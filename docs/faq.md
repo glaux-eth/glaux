@@ -8,7 +8,7 @@ Short answers to the questions people ask when learning how glaux works. For ful
 
 ### What is glaux? Is it a wallet app?
 
-glaux is an open EVM smart account protocol, not a single wallet application. Any compatible mobile wallet, desktop wallet, or command-line recovery tool can integrate and operate the account without changing its address ([Specification §1.1](spec/spec-part-01.md#11-intent), [§7.9](spec/spec-part-03.md#79-recovery)).
+glaux is an open EVM smart account protocol for personal self-custody. Compatible mobile wallets, desktop wallets, and command-line recovery tools can operate the same account address. [Specification §1.1](spec/spec-part-01.md#11-intent), [§7.9](spec/spec-part-03.md#79-recovery)
 
 ### Why does glaux exist if hardware wallets already exist?
 
@@ -22,7 +22,7 @@ No original wallet vendor or recovery service must approve recovery when the hol
 
 ### Is there a seed phrase?
 
-No. A glaux account is controlled by three or four individual classical keys of equal power, and any two distinct keys act together ([Specification §1.1](spec/spec-part-01.md#11-intent), [Specification §1.2](spec/spec-part-01.md#12-requirements)). There is no seed phrase, no root key, and no deployer key. Because creation uses a zero salt, the account address and initial configuration can be recomputed from public key data alone ([Specification §5.3](spec/spec-part-02.md#53-configuration-commitment)). See [Key slots and threshold](concepts.md#key-slots-and-threshold).
+glaux uses individual keys without a seed phrase, root key, or deployer key. In classical mode, any two of three or four equal classical keys can act. Native `n = 0` accounts use two SLH-DSA keys for core spending from creation. The address and initial configuration can be recomputed from public birth data using the zero creation salt. [Specification §1.2](spec/spec-part-01.md#12-requirements), [§5.3](spec/spec-part-02.md#53-configuration-commitment), [§5.8](spec/spec-part-02.md#58-atomic-creation-with-full-proofs)
 
 ### How should I choose my three or four keys?
 
@@ -218,7 +218,7 @@ Yes, if the protocol tracks the position by your glaux address and accepts calls
 
 ### Is glaux quantum-resistant, or does anything guarantee proven quantum security today?
 
-No, not in absolute terms, and not before MIGRA. glaux is **post-quantum ready from day one** (quantum protection built in from birth): up to four fingerprints (`keccak256` hashes of Pure SLH-DSA-SHA2-128s public keys, FIPS 205) enter the account address at creation, while ordinary spending uses classical curve signatures only and performs no post-quantum verification ([Specification §5.3](spec/spec-part-02.md#53-configuration-commitment), [Specification §6.1](spec/spec-part-02.md#61-reserve-at-creation)). Until MIGRA lands on a network, whoever breaks those classical signatures first can spend and rotate classical keys there ([Specification §6.7](spec/spec-part-02.md#67-consequences-of-broken-curves), [Specification §10.4](spec/spec-part-04.md#104-limits-and-qualification-gates)). In addition, glaux claims no proven quantum resistance: SLH-DSA relies on hash-function security assumptions, and formal post-quantum proofs (including quantum random oracle model analysis and signing-budget bounds) remain deferred work on the public roadmap ([Specification §3](spec/spec-part-01.md#3-assumptions), [Specification §6.1](spec/spec-part-02.md#61-reserve-at-creation), [Specification §6.7](spec/spec-part-02.md#67-consequences-of-broken-curves)). See [Fingerprints and the post-quantum reserve](post-quantum.md#fingerprints-and-the-post-quantum-reserve) and [Declared risks, operational limits, and deferred proofs](post-quantum.md#declared-risks-operational-limits-and-deferred-proofs).
+Native `n = 0` accounts are **PQ-only from block 0**. They start with zero classical keys and use a two-key SLH-DSA quorum for native spending. Hybrid accounts with a usable SLH-DSA reserve are **PQ-ready** and remain exposed to a classical curve break on each network until `MIGRA` executes there. A holder can authorize `MIGRA` immediately with two usable reserve keys, without waiting for a hard fork. Formal QROM analysis and an external audit remain open. [Post-quantum design](post-quantum.md), [Specification §6.4](spec/spec-part-02.md#64-migra), [§6.7](spec/spec-part-02.md#67-consequences-of-broken-curves)
 
 ### Who triggers MIGRA, how does it work, and why is there no automatic "quantum canary"?
 
@@ -230,7 +230,7 @@ Pure SLH-DSA-SHA2-128s (FIPS 205 final, empty context over the exact 32-byte dig
 
 ### Can glaux adopt cheaper everyday post-quantum schemes—such as ML-DSA or STARK aggregation—later?
 
-Yes, after MIGRA, without changing your address. Two post-quantum keys can install, replace, or remove an optional post-quantum module—checked on every forwarded call for deployed code, exact `EXTCODEHASH`, and the absence of an EIP-7702 delegation designator (code starting with `0xef0100`), whose mutable target a matching code hash would not pin—designed to add a lighter everyday post-quantum scheme when one becomes practical, such as an ML-DSA verifier backed by a future network precompile ([Specification §5.10](spec/spec-part-02.md#510-dispatch-and-standard-interfaces), [Specification §6.5](spec/spec-part-02.md#65-spending-after-migra)). ML-DSA, WebAuthn ML-DSA, and STARK aggregation are listed as future evolutions, and no everyday post-quantum module is implemented or qualified yet ([Specification §1.3](spec/spec-part-01.md#13-non-goals), [Specification §6.5](spec/spec-part-02.md#65-spending-after-migra)). An installed module runs via `DELEGATECALL` with full access to account storage, except that the core bounds its changes to the state word, module slots, and post-quantum root on every return; the built-in SLH-DSA spend remains available as long as the post-quantum root stays openable and the spend nonce stays below its `2^40 - 1` maximum ([Specification §6.5](spec/spec-part-02.md#65-spending-after-migra), [Specification §10.4](spec/spec-part-04.md#104-limits-and-qualification-gates)). After MIGRA, the ERC-4337 (`validateUserOp` for validation, a module selector for execution) and ERC-1271 (`isValidSignature`) entry points also forward to an admissible module, while the built-in post-quantum spend, certificate, and module-change operations stay with the immutable core; with no admissible module, those entry points return `1`, revert with `NoModule()`, and return `0xffffffff` respectively ([Specification §5.10](spec/spec-part-02.md#510-dispatch-and-standard-interfaces)). See [Optional post-quantum module](post-quantum.md#optional-post-quantum-module) and [Future everyday schemes (planned, not implemented)](post-quantum.md#future-everyday-schemes-planned-not-implemented).
+Yes. Native `n = 0` birth can commit a module at creation. Two current post-quantum keys can install one during `MIGRA` or change it via `SEL_PQ_MODULE` while keeping the address. ML-DSA and STARK-based verification remain possible future module integrations. The candidate includes `Glaux7579Adapter` as an opt-in adapter that is OFF by default and requires separate qualification. `CompactModule v2`, the external Falcon-512 daily PQ singleton, is pending publication and qualification. Local tests here exercise the module interface with mocks and fixtures. The built-in two-key SLH-DSA spend works independently of the module. An active delegated module can move funds until its revocation or epoch rotation takes effect on that network. [Optional post-quantum module](post-quantum.md#optional-post-quantum-module), [Daily modules and qualification](post-quantum.md#daily-modules-and-qualification)
 
 ### How many post-quantum fingerprints should I register, and what if my hardware cannot hold SLH-DSA keys?
 
@@ -238,7 +238,7 @@ The post-quantum reserve has four positions independent of your three or four cl
 
 ### How are other wallets, smart accounts, and blockchains approaching post-quantum security?
 
-When comparing wallets, check which keys authorize a payment today and which keys can authorize a future switch. In glaux, spending stays classical until two reserve keys authorize MIGRA and it takes effect on that network ([Specification §6.1](spec/spec-part-02.md#61-reserve-at-creation)–[§6.4](spec/spec-part-02.md#64-migra)). See the [post-quantum comparison](comparison.md#post-quantum-comparison) for the reviewed designs and their sources.
+When comparing wallets, check which keys authorize a payment and who can retire classical signatures. A hybrid glaux account spends with classical keys until `MIGRA` executes on the network. A native `n = 0` account uses post-quantum authorization from birth. [Specification §6.1](spec/spec-part-02.md#61-reserve-at-creation), [Post-quantum comparison](comparison.md#post-quantum-comparison)
 
 ## Choosing an account
 
