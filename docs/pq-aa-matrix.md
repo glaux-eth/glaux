@@ -1,0 +1,160 @@
+# PQ-AA compatibility matrix
+
+> **Status.** Release `v0.6.0` is an unbroadcast candidate for the local test bench only.
+> Do not use the candidate to hold real funds. The public Sepolia deployments
+> in the deployment record are `v0.4.0`. [Deployment evidence](evidence.md)
+
+The study tracks simulation, admission, and inclusion across Ethereum, Base,
+and Arbitrum, starting on their Sepolia networks. Commercial bundler and
+on-chain study runs on Sepolia and mainnet are `pending-live-run`.
+[Study scope](https://github.com/glaux-eth/glaux/issues/47)
+
+## Scenarios and public-mempool limits
+
+| Scenario | Ethereum | Base | Arbitrum | Structural assessment and transport |
+| --- | --- | --- | --- | --- |
+| Single `GlauxSlhVerifier` verification | Pending | Pending | Pending | Measure a native verifier call. When used in ERC-4337 validation, reference SLH verification exceeds the gas cap. Check the packed size of the complete UserOp. |
+| Hybrid birth with dormant PQ reserve | Pending | Pending | Pending | Use `GlauxEntry` in a native EOA transaction. Birth verifies possession of the PQ keys even though ordinary classical spending leaves the reserve dormant. |
+| `MIGRA` with `2-of-m` SLH-DSA | Pending | Pending | Pending | Deliver the transition to the account in a native EOA transaction. Two proof entries alone occupy 15,778 B, before adding the opening, operation fields, or ABI framing. |
+| Native `n = 0` PQ-only birth | Pending | Pending | Pending | Use the native `GlauxEntry` path and native birth format. The full birth proofs cross the public-mempool limits. |
+| Built-in `pqSpend` vs compact daily PQ session | Pending | Pending | Pending | Use a native EOA transaction for built-in `pqSpend` with the full proof pair. Test compact sessions separately. Compact signatures can fit the size limit while their verification gas exceeds the gas cap. |
+| Commercial ERC-4337 bundler admission | Pending | Pending | Pending | Capture the estimate and actual submission responses for each provider, profile, and phase. Include a secp256k1 control and record the reason for each PQ rejection. |
+
+- `LIM-010` sets `MAX_USEROP_SIZE = 8,192 B`. The probe counts
+  `abi.encode(PackedUserOperation)` for EntryPoint v0.7, including factory and
+  paymaster packing, dynamic length words, and ABI padding. The flag is true
+  above 8,192 B. The 7,856 B SLH-DSA-SHA2-128s signature alone fits, while the
+  minimal packed v0.7 UserOp carrying that signature is 8,320 B.
+- `LIM-060` requires each of `verificationGasLimit` and
+  `paymasterVerificationGasLimit` to be below 500,000. The flag is true at
+  500,000 or more. `LIM-030` adds 4,000 gas to measured validation usage for
+  each applicable limit. The probe checks the supplied fields and keeps
+  the bundler's returned estimate separate.
+- The reference SLH corpus measured 812,127–822,187 gas per verifier call
+  (`source: "local-measured"`, reference corpus). Transaction and account
+  validation overheads have their own measurements.
+
+[ERC-7562](https://eips.ethereum.org/EIPS/eip-7562) ·
+[Reference verifier and native birth specification](spec/spec-part-02.md#58-atomic-creation-with-full-proofs) ·
+[PQ proof encoding](post-quantum.md)
+
+## Record a probe
+
+Run the tools from the repository root. Start with a dry run to check payloads
+and limits without connecting to a provider. The optional metrics flag adds
+structural fields to the existing dry-run payload list.
+
+```sh
+python3 -m scripts.bundler.probe_bundler --dry-run --report-metrics \
+  --json-out dry-run.json
+```
+
+Add `--ops-json signed-ops.json` for the actual profiles under study. The
+file contains a list of objects with `profile`, `phase`, and `operation`
+keys. The probe forwards the operation as supplied. The built-in profiles use
+unsigned placeholders and only exercise RPC availability and error classification.
+Use signed, reproducible test vectors for reported bundler observations, with
+the release, contract code hashes, and test conditions recorded alongside the run.
+
+The example below performs a read-only estimate on Base Sepolia. Use
+`11155111` for Ethereum Sepolia and `421614` for Arbitrum Sepolia.
+Mainnet IDs are `1`, `8453`, and `42161` respectively. Use endpoint
+environment variables and publish the provider's public name.
+
+```sh
+python3 -m scripts.bundler.probe_bundler --rpc-url "$BUNDLER_RPC_URL" \
+  --chain-id 84532 --ops-json signed-ops.json --json-out estimate.json
+```
+
+- `simulation_verdict` records the estimation RPC response. An estimation
+  rejection can occur during the bundler's policy checks, before EVM
+  simulation. `bundler_admission` records the separate response from
+  `eth_sendUserOperation`. An accepted submission returns a UserOperation
+  hash and may still await inclusion.
+- For an authorized test transaction, add `--submit` to the estimate command.
+  The probe estimates and then submits each supplied operation, including
+  those with rejected estimates, to capture the admission response. This
+  sends signed operations that can be included and charge fees. The probe
+  checks for a receipt once. For a later check, run the command with
+  `--userop-hash "$USEROP_HASH"` and an operations file containing just that
+  operation. It reads the receipt without re-estimating or resubmitting.
+- For a native scenario use `--rpc-url "$CHAIN_RPC_URL" --chain-id 84532`
+  with `--native-call-json native-call.json` for `eth_estimateGas` or
+  `--tx-hash "$TRANSACTION_HASH"` for an existing transaction receipt.
+  A native estimate checks whether the call reverts. Check return values
+  separately for calls such as the standalone verifier.
+- `rejection_reason` gives the reported rule or classification, such as
+  `MAX_USEROP_SIZE`, `LIM-060`, or `precompile_0x100_rejected`.
+  The JSON preserves the redacted estimation and submission messages.
+  A static limit flag alone leaves the live verdict fields empty.
+
+[ERC-4337 JSON-RPC stages and receipt fields](https://eips.ethereum.org/EIPS/eip-7769)
+
+## Compare inclusion gas and data costs
+
+`onchain_inclusion_gas` comes from `actualGasUsed` for a UserOperation or
+`gasUsed` for a native transaction. The report also includes the transaction
+hash, block number, and execution success when a receipt is available.
+
+| Chain | Data component to report |
+| --- | --- |
+| Ethereum | EIP-7623 applies a calldata floor to total transaction gas. The floor is `21,000 + 10 × (zero bytes + 4 × nonzero bytes)`. The receipt gas reflects the transaction charge and `l1_data_fee_wei` is null. [EIP-7623](https://eips.ethereum.org/EIPS/eip-7623) |
+| Base | Use the OP Stack transaction receipt's `l1Fee` as `l1_data_fee_wei`. [Base network fees](https://docs.base.org/specifications/transactions/network-fees) |
+| Arbitrum | Calculate `l1_data_fee_wei` as `gasUsedForL1 × effectiveGasPrice`. The L1 gas component is already part of total transaction gas. [Arbitrum gas and fees](https://docs.arbitrum.io/how-arbitrum-works/deep-dives/gas-and-fees) |
+
+Rollup fees have transaction scope. A bundle containing several UserOps has
+one transaction-level data fee. Use single-operation bundles for direct fee
+comparisons, or report the bundle total with its scope. Missing receipt
+fields stay null.
+
+## Build the artifacts
+
+Each input JSON object names a `chain` (`ethereum`, `base`, `arbitrum`),
+a `scenario` (`single-slh-verifier`, `hybrid-birth`, `migra`,
+`pq-only-birth`, `pq-spend-vs-session`, `commercial-bundler-admission`),
+and its provenance. One input can contain multiple observations from the same
+source. Use separate inputs for each release, provider, or run.
+
+| Provenance | Required evidence |
+| --- | --- |
+| `v0.6.0-candidate` | `source: "local-measured"` with a reproducible reference and local measurements, or `source: "live-probe"` with checked-chain probe data once the candidate is deployed. |
+| `historical-v0.4.0` | The same source rules, with evidence from `v0.4.0`. Historical observations leave candidate coverage pending. |
+| `local-simulation` | `source: "local-measured"` with a bench reference and local measurements. An optional `release` records the tested version. |
+| `pending-live-run` | `status: "pending-live-run"` with optional structural measurements or a dry-run payload list. |
+
+For local measurements, pass a `reference` identifying the reproducible
+bench run and a `measurements` list. Each row accepts `profile`, `phase`,
+`serialized_bytes`, `calldata_bytes`, `verification_gas_limit`,
+`paymaster_verification_gas_limit`, `local_execution_gas`,
+`local_verification_gas_used`, `local_paymaster_gas_used`, and
+`local_simulation_verdict` (either `accepted` or `rejected`). Use only
+observed local results under this source label.
+
+For a live input, place the probe's JSON object in the `probe` field. Signed
+bundler reports require a public `provider` label. The matrix checks the
+declared provenance, chain ID, RPC stages, and receipt evidence. This offline
+validation relies on the operator to identify the tested bytecode and supply
+genuine probe output. RPC URLs and credentials belong outside the published
+inputs and artifacts. Error text is redacted before publication.
+
+Wrap the dry-run output and generate both artifacts with the following
+commands. The generated grid always covers all six scenarios on the three
+chains. Additional inputs use the same schema.
+
+```sh
+python3 -c '
+import json
+from pathlib import Path
+report = json.loads(Path("dry-run.json").read_text())
+print(json.dumps({
+    "chain": "base",
+    "scenario": "commercial-bundler-admission",
+    "provenance": "pending-live-run",
+    "status": "pending-live-run",
+    "probe": report,
+}))
+' > base-structural.json
+
+python3 -m scripts.bundler.pq_aa_matrix base-structural.json \
+  --json-out matrix.json --markdown-out matrix.md
+```
