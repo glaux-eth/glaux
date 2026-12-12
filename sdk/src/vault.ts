@@ -33,7 +33,7 @@ import {
 /** Resolve save only after durable commit. Load must independently read the stored descriptor. */
 export interface VaultPersistence {
   save(address: Address, descriptor: string): Promise<void> | void;
-  load(address: Address): Promise<string | undefined> | string | undefined;
+  load(address: Address): Promise<string | null | undefined> | string | null | undefined;
 }
 
 export type VaultConnectOptions = {
@@ -76,6 +76,10 @@ export interface VaultSweepPlan extends EoaSweepPlan {
   readonly chainId: bigint;
   readonly sourceFingerprint: Hex32;
   readonly gasReserveWei: bigint;
+  /** Fee cap behind the reserve. Sign every transaction with `maxFeePerGas` at or below it. */
+  readonly maxFeePerGasWei: bigint;
+  /** Gas limit for each transaction, parallel to `transactions`. Empty when no native remainder is swept. */
+  readonly gasLimits: readonly bigint[];
   readonly stepIds: readonly Hex32[];
 }
 
@@ -101,7 +105,7 @@ export interface VaultSavedState<T extends Plan = Plan> {
 }
 
 function fingerprint(...fields: readonly unknown[]): Hex32 {
-  return bytesToHex(keccak_256(utf8ToBytes(JSON.stringify(fields))));
+  return bytesToHex(keccak_256(utf8ToBytes(JSON.stringify(fields, (_k, v) => (typeof v === "bigint" ? `${v}n` : v)))));
 }
 
 function pendingSteps(ids: readonly Hex32[], completed: readonly Hex32[]) {
@@ -160,14 +164,16 @@ async function nativeBudget(
   if (cap === 0n || cap < price) throw new GlauxError("Gas fee cap below current gas price or zero");
   const balance = rpcQuantity(await rpcRead(provider, "eth_getBalance", [transactions[0]!.from, block]), "eth_getBalance");
   let reserve = 0n;
+  const gas: bigint[] = [];
   for (const tx of transactions) {
     const call = { ...tx, value: toQuantity(tx.value) };
-    const gas = rpcQuantity(await rpcRead(provider, "eth_estimateGas", [call, block]), "eth_estimateGas");
-    if (gas === 0n) throw new GlauxError("Invalid zero gas estimate");
-    reserve += gas * cap;
+    const estimate = rpcQuantity(await rpcRead(provider, "eth_estimateGas", [call, block]), "eth_estimateGas");
+    if (estimate === 0n) throw new GlauxError("Invalid zero gas estimate");
+    gas.push(estimate);
+    reserve += estimate * cap;
   }
   if (balance <= reserve) throw new GlauxError("Insufficient balance after gas reserve");
-  return { reserve, available: balance - reserve };
+  return { reserve, available: balance - reserve, gas };
 }
 
 /** Bind signed history to journal positions independently of transport encoding. */
@@ -359,8 +365,9 @@ export class GlauxVault {
     if (!this.#storage) throw new GlauxError("A durable descriptor store is required");
     const text = serializeRecoveryDescriptor(prepared.descriptor);
     const existing = await this.#storage.load(prepared.address);
-    if (existing !== undefined && existing !== text) throw new CommitmentError("Refusing to overwrite another descriptor");
-    if (existing === undefined) await this.#storage.save(prepared.address, text);
+    // Treat both null and undefined as a miss so localStorage-style stores work.
+    if (existing != null && existing !== text) throw new CommitmentError("Refusing to overwrite another descriptor");
+    if (existing == null) await this.#storage.save(prepared.address, text);
     if (await this.#storage.load(prepared.address) !== text || generation !== this.#plans) {
       throw new GlauxError("Descriptor persistence could not be verified");
     }
@@ -405,16 +412,18 @@ export class GlauxVault {
     const transactions = sweep.transactions.filter(pending);
     const stepIds = ids.filter(pending);
     let gasReserveWei = 0n;
+    let gasLimits: readonly bigint[] = [];
     if (transactions.at(-1)?.value === 1n) {
       const budget = await nativeBudget(this.#provider, transactions, cap, blockTag);
       gasReserveWei = budget.reserve;
+      gasLimits = budget.gas;
       const last = transactions.length - 1;
       transactions[last] = { ...transactions[last]!, value: budget.available };
     }
     await this.#checkConnection();
     if (generation !== this.#plans) throw new GlauxError("Vault changed during planning");
     const plan = freeze<VaultSweepPlan>({ ...sweep, transactions, kind: "sweep", chainId: this.chainId,
-      sourceFingerprint, gasReserveWei, stepIds });
+      sourceFingerprint, gasReserveWei, maxFeePerGasWei: cap, gasLimits, stepIds });
     this.#plans.set(plan, cap);
     return plan;
   }
@@ -427,8 +436,13 @@ export class GlauxVault {
       await this.#ready();
       const last = plan.transactions.at(-1);
       if (last && last.value > 0n) {
-        const { available } = await nativeBudget(this.#provider, plan.transactions, cap, "latest");
-        if (last.value > available) throw new GlauxError("Insufficient balance after gas reserve");
+        const { reserve, available, gas } = await nativeBudget(this.#provider, plan.transactions, cap, "latest");
+        // The wallet signs the planned limits, so a higher live estimate would make a transaction fail.
+        if (gas.length !== plan.gasLimits.length || gas.some((g, i) => g > plan.gasLimits[i]!)) {
+          throw new GlauxError("Gas estimate exceeds the planned limit");
+        }
+        const planned = plan.gasLimits.reduce((sum, g) => sum + g * cap, 0n);
+        if (last.value + planned > available + reserve) throw new GlauxError("Insufficient balance after gas reserve");
       }
       const code = await readCode(this.#provider, this.walletAddress, "latest");
       const expected = plan.source.kind === "eip7702" ? EIP7702_DELEGATION_PREFIX + plan.source.delegate.slice(2) : "0x";
@@ -470,9 +484,14 @@ export class GlauxVault {
     if (cap === undefined) throw new CommitmentError("Rebuild the plan before resuming");
     const pending = pendingSteps(plan.stepIds, completed);
     const stepIds = plan.stepIds.filter(pending);
-    const remaining = freeze(plan.kind === "sweep"
-      ? { ...plan, stepIds, transactions: plan.transactions.filter(pending) }
-      : { ...plan, stepIds, targets: plan.targets.filter(pending) });
+    let remaining: Plan;
+    if (plan.kind === "sweep") {
+      const gasLimits = plan.gasLimits.length ? plan.gasLimits.filter(pending) : [];
+      remaining = freeze<VaultSweepPlan>({ ...plan, stepIds, transactions: plan.transactions.filter(pending), gasLimits,
+        gasReserveWei: gasLimits.reduce((sum, gas) => sum + gas * cap, 0n) });
+    } else {
+      remaining = freeze<VaultFanoutPlan>({ ...plan, stepIds, targets: plan.targets.filter(pending) });
+    }
     this.#plans.delete(plan);
     this.#plans.set(remaining, cap);
     return remaining;

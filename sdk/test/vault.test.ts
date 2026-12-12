@@ -10,8 +10,8 @@ import {
   LocalSlhSigner, OP_REMOVE, Secp256k1Eip712Signer, Secp256k1RawSigner, TESTNET_CANDIDATE_K1_MANIFEST,
   ZERO_ADDRESS, ZERO_WORD, bytesToHex, checksumAddress, cloneRuntime, commitX, computePqBirthCommitment,
   configBallot, configDigest, create2Address, decodeBirthSegment, decodeInitializeCalldata, deploymentInitHash,
-  eip712SigningDigest, encodeUpdateBlock, hexToBytes, journalPositionKey, keyId, parseRecoveryDescriptor,
-  pqRoot, predictPqBirthAddress, slhKeygen, validateRecoveryDescriptor,
+  eip712SigningDigest, encodePqCertificate, encodeUpdateBlock, hexToBytes, journalPositionKey, keyId,
+  parseRecoveryDescriptor, pqRoot, pqcertDigest, predictPqBirthAddress, slhKeygen, validateRecoveryDescriptor,
 } from "../src/index.js";
 
 const manifest = TESTNET_CANDIDATE_K1_MANIFEST;
@@ -36,6 +36,7 @@ class Wallet implements Eip1193Provider {
   code = "0x";
   destination = "0x";
   balance = 1_000_000n;
+  extraGas = 0n;
   methods: string[] = [];
   async request({ method, params = [] }: Parameters<Eip1193Provider["request"]>[0]): Promise<unknown> {
     this.methods.push(method);
@@ -47,7 +48,8 @@ class Wallet implements Eip1193Provider {
       case "eth_getCode": return params[0] === account ? this.code : params[0] === token ? "0xab" : this.destination;
       case "eth_getBalance": return quantity(this.balance);
       case "eth_gasPrice": return "0x2";
-      case "eth_estimateGas": return quantity((params[0] as { to: string }).to === token ? 50_000n : 21_000n);
+      case "eth_estimateGas":
+        return quantity(((params[0] as { to: string }).to === token ? 50_000n : 21_000n) + this.extraGas);
       case "eth_signTypedData_v4": {
         if (this.refuse) throw new Error("Wallet declined");
         assert.equal(params[0], checksumAddress(account));
@@ -227,6 +229,20 @@ test("a failed, discarded or conflicting write never counts as persistence", asy
   }
 });
 
+test("a localStorage-style store returning null on a miss persists on first use", async () => {
+  class NullStorage implements VaultPersistence {
+    text: string | null = null;
+    save(_address: Address, text: string) { this.text = text; }
+    load() { return this.text; }
+  }
+  const storage = new NullStorage();
+  const { vault, prepared } = await fixture(storage);
+  await vault.verify(prepared);
+  await vault.persist(prepared);
+  assert.equal(vault.birthPersisted, true);
+  assert.deepEqual(parseRecoveryDescriptor(storage.text!), prepared.descriptor);
+});
+
 test("plain EOA sweeps are immutable unsigned transactions bound to this connection", async () => {
   const { vault, prepared, provider } = await ready();
   const plan = await vault.planSweep({ erc20Transfers: [transfer] });
@@ -333,6 +349,29 @@ test("replanning with completed receipts estimates only pending gas and binds re
   await assert.rejects(vault.planSweep({ ...params, completed }), /Receipt/);
 });
 
+test("sweep plans bind per-transaction gas limits and the fee cap, and a higher live estimate invalidates them", async () => {
+  const { vault, provider } = await ready();
+  const plan = await vault.planSweep({ erc20Transfers: [transfer], native });
+  assert.equal(plan.maxFeePerGasWei, native.maxFeePerGasWei);
+  assert.deepEqual(plan.gasLimits, [50_000n, 21_000n]);
+  assert.equal(plan.gasReserveWei, (50_000n + 21_000n) * 3n);
+  const tokens = await vault.planSweep({ erc20Transfers: [transfer] });
+  assert.equal(tokens.maxFeePerGasWei, 0n);
+  assert.deepEqual(tokens.gasLimits, []);
+  const pending = vault.resume({ plan, completed: [plan.stepIds[0]!] });
+  assert.deepEqual(pending.gasLimits, [21_000n]);
+  assert.equal(pending.gasReserveWei, 21_000n * 3n);
+  assert.equal(pending.maxFeePerGasWei, native.maxFeePerGasWei);
+  assert.deepEqual(pending.transactions, plan.transactions.slice(1));
+  await vault.confirmSweep(pending);
+  provider.extraGas = 1n;
+  await assert.rejects(vault.confirmSweep(pending), /planned limit/);
+  provider.extraGas = 0n;
+  await assert.rejects(vault.confirmSweep(pending), /invalidated/);
+  await assert.rejects(vault.planSweep({ native: { maxFeePerGasWei: 0n } }), /fee cap/);
+  assert.ok(!provider.methods.some(m => /sign|send/i.test(m)));
+});
+
 const empty = { chainId: 1n, anchored: false, modePq: false, updateNonce: 0, pqEpoch: 0 };
 
 test("fanout preserves divergence checks, isolates chains and skips completed targets", async () => {
@@ -375,10 +414,39 @@ test("fanout binds signed configuration updates to the journal and rejects a con
   }
   const salt = bytesToHex(seed);
   assert.equal((await branch(salt)).targets[0]!.actions[0]!.kind, "config");
+  // Replanning the same signed update is idempotent.
+  assert.equal((await branch(salt)).targets[0]!.actions[0]!.kind, "config");
   const payloadHash = configDigest(prepared.address, 1, OP_REMOVE, 3, ZERO_WORD, salt);
   const { key } = journalPositionKey({ kind: "update", account: prepared.address, updateNonce: 1, payloadHash });
   assert.equal(journal.get(key), payloadHash);
   await assert.rejects(branch(bytesToHex(new Uint8Array(32).fill(2))), EquivocationError);
+});
+
+test("fanout binds signed PQ certificates to the journal and rejects a conflicting reserve change", async () => {
+  const journal = new InMemoryJournalStore();
+  const vault = await GlauxVault.connect({ ...options, provider: new Wallet(), journal, persistence: new Storage() });
+  const reserve = [5, 6].map(i => new LocalSlhSigner(slhKeygen(new Uint8Array(48).fill(i)).sk, { deterministic: true }));
+  const prepared = await vault.prepare({ mode: "pq", sourceAccount: account, pqSigners: reserve });
+  await vault.verify(prepared);
+  await vault.persist(prepared);
+  const ids = [reserve[0]!.keyId, reserve[1]!.keyId, ZERO_WORD, ZERO_WORD];
+  const oldPqRoot = pqRoot(1, ids);
+  const targets = [empty];
+  async function change(keyIds: Hex[]) {
+    const digest = pqcertDigest(prepared.address, oldPqRoot, pqRoot(2, keyIds));
+    const certificate = { opening: { pqEpoch: 1, keyIds: ids }, newKeyIds: keyIds, proofs: [],
+      pair: { a: await reserve[0]!.signPqLeg(0, digest), b: await reserve[1]!.signPqLeg(1, digest) } };
+    return vault.planFanout({ targets, descriptor: { ...prepared.descriptor, pq_changes: [
+      { pq_epoch: 2, after_update_nonce: 0, key_ids: keyIds, certificate: bytesToHex(encodePqCertificate(certificate)) },
+    ] } });
+  }
+  const kinds = ["initialize", "pq_cert"];
+  assert.deepEqual((await change(ids)).targets[0]!.actions.map(a => a.kind), kinds);
+  assert.deepEqual((await change(ids)).targets[0]!.actions.map(a => a.kind), kinds);
+  const payloadHash = pqcertDigest(prepared.address, oldPqRoot, pqRoot(2, ids));
+  const { key } = journalPositionKey({ kind: "pqCert", account: prepared.address, oldPqRoot, payloadHash });
+  assert.equal(journal.get(key), payloadHash);
+  await assert.rejects(change([ids[1]!, ids[0]!, ZERO_WORD, ZERO_WORD]), EquivocationError);
 });
 
 test("vault entry point has no Node imports", () => {
