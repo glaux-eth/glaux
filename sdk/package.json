@@ -28,6 +28,16 @@
         "default": "./dist/cjs/index.js"
       }
     },
+    "./node": {
+      "import": {
+        "types": "./dist/types/node/fileJournal.d.ts",
+        "default": "./dist/esm/node/fileJournal.js"
+      },
+      "require": {
+        "types": "./dist/cjs/node/fileJournal.d.ts",
+        "default": "./dist/cjs/node/fileJournal.js"
+      }
+    },
     "./package.json": "./package.json"
   },
   "files": [

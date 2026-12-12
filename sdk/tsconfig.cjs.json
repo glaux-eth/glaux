@@ -2,6 +2,7 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "module": "CommonJS",
+    "types": ["node"],
     "moduleResolution": "Node10",
     "ignoreDeprecations": "5.0",
     "verbatimModuleSyntax": false,

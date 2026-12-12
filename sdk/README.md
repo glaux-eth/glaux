@@ -33,7 +33,7 @@ Node.js 20 or later. The package is dual ESM + CommonJS with TypeScript declarat
 | Safety rails | Per-call gas budgets (`estimateSignedCallGas`, and `callGasThreshold(minCallGas, { newAccount })`, which takes `CALL_OVERHEAD_NEW_ACCOUNT` in place of `CALL_OVERHEAD` for a value transfer to an account with no balance and no code) and a write-before-sign anti-equivocation journal (`guardBeforeSign`). |
 | Recovery | Recovery Descriptors (`parseRecoveryDescriptor`, `serializeRecoveryDescriptor`, `validateRecoveryDescriptor`, `mergeRecoveryDescriptors`) whose reserve changes (`PqChangeRecord`) carry their signed `certificate`, checked on replay (`parseChangeCertificate`, `encodePqCertificate`, `decodePqCertificate`), strict account event decoders, history reconstruction from the chain at one pinned block (`reconstructChainState`, `reconstructWithDescriptor`), and authenticated account discovery (`discoverAccountsByTopic0`, `discoverAccountsBySlotHash`, `discoverAccount`). |
 | Encrypted recovery | `verifyEip4444Completeness` checks signed history offline. `encryptRecoveryBackup` and `decryptRecoveryBackup` protect a descriptor with AES-256-GCM using a raw key or passphrase. |
-| Multichain catch-up | `planMultichainFanout` derives ordered initialization, configuration and certificate calldata for each reported copy. Divergent copies receive a reason and an empty action list. |
+| Multichain catch-up | `planMultichainFanout` derives ordered initialization, configuration and certificate calldata for each reported copy. Supply `MultichainCopyStatus.commitmentHigh` to detect different classical histories even when counters and `currentRoot` match. Divergent copies receive a reason and an empty action list. |
 | Passkey independence | `auditPasskeyRpIds` groups slots sharing a relying-party hash from a hostname or WebAuthn authenticator data. `assertNoCorrelatedRpIds` enforces the result. |
 | Independent clear signing | `inspectAccountCalldata` displays operation details, amounts, spenders and risks. `verifyClearSigningIntent` compares the selector and digest against independent expectations using the signing context supplied by the caller. |
 
@@ -53,6 +53,22 @@ Reserve an `upgrade` journal record with `account`, `n`, `currentEpoch`, `target
 Recovery exposes `moduleAddress` and `moduleEpoch` for the active core after upgrade. The separate `schemeAddress`, `schemeEpoch` and `schemeCodeHash` come from the preserved storage slots. Use `TESTNET_CANDIDATE_MANIFESTS["0.4.0"]` for the historical deployment records.
 
 The EIP-5792 adapter checks the clone at a pinned block on discovery and submission. Supply `qualifiedCoreHash` in the account lookup for a replacement core known to implement the adapter’s atomic batch and ERC ports. A migrated account also needs a live scheme matching `qualifiedSchemeHash` for ERC-1271 or ERC-4337. The unupgraded migrated core uses scheme-specific execution calldata.
+
+## Checking copies and reserving signatures
+
+Read each copy at one block. Pass `commitmentHigh: bytesToHex(uintToBytes(decodeStateWord(word).commitmentHigh, 32))` to `planMultichainFanout`. This encodes the high 192 bits as a left-padded word. A known full 32-byte configuration commitment also works. Omitting the field skips this check. Unanchored and native PQ copies report zero. A migrated copy retains the value from before migration, even as its reserve advances.
+
+On Node.js, import the synchronous reference store from the separate `@glaux-eth/sdk/node` entry point. The main entry point stays free of filesystem imports.
+
+```ts
+import { guardBeforeSign } from "@glaux-eth/sdk";
+import { FileJournalStore } from "@glaux-eth/sdk/node";
+
+const journal = new FileJournalStore("./private/signing.json");
+await guardBeforeSign(journal, record, sign);
+```
+
+Create a private directory first. All signers must share one path on a local filesystem supporting exclusive creation, atomic rename and directory sync. The store refuses corrupt files and busy locks. If a crash leaves a `.lock` file, stop all writers and verify the journal before removing only the stale lock. Deleting the journal or restoring an older copy can allow conflicting signatures.
 
 ## Quickstart
 

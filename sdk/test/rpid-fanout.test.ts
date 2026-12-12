@@ -15,7 +15,7 @@ import {
   birthDigest, birthpqDigest, bytesToHex, commitX, computePqBirthCommitment, configBallot, create2Address, decodeConfigCalldata,
   decodeInitializeCalldata, decodePqCertCalldata, deploymentInitHash, encodeBirthSegment,
   encodePqBirthSegment, encodePqCertificate, encodeUpdateBlock, hashOpeningCommitment, pqRoot, pqcertDigest,
-  pqreservekeyDigest, reserveConfigBallot, slhKeygen,
+  pqreservekeyDigest, reserveConfigBallot, slhKeygen, commitC, uintToBytes,
 } from "../src/index.js";
 import { type MultichainCopyStatus, planMultichainFanout } from "../src/recovery/fanout.js";
 import { verifyEip4444Completeness } from "../src/recovery/backup.js";
@@ -57,6 +57,57 @@ test("unanchored copies initialize with the signed birth, anchored copies at bir
   assert.equal(initialize.to, descriptor.account);
   assert.deepEqual(decodeInitializeCalldata(initialize.calldata).birth, segment);
   assert.equal(targets[1]!.status, "synced");
+  assert.deepEqual(targets[1]!.actions, []);
+});
+
+test("fanout distinguishes two signed histories at the same nonce, epoch and root", async () => {
+  const { descriptor, signers, segment } = await signedBirth();
+  const { slotHashes } = segment.opening;
+  const branch = async (newSalt: Hex): Promise<RecoveryDescriptor> => {
+    const ballot = configBallot(descriptor.account, 1, OP_REMOVE, 3, ZERO_WORD, newSalt);
+    const block = encodeUpdateBlock({
+      op: OP_REMOVE, index: 3, pqRoot: ZERO_WORD, oldSalt: ZERO_WORD, newSalt,
+      opening: { n: 4, slotHashes, i0: 0, i1: 1, x: commitX(ZERO_WORD, ZERO_WORD),
+        key0: segment.curveProofs[0]!.key, key1: segment.curveProofs[1]!.key },
+      sig0: await signers[0]!.signVote(ballot, 0, slotHashes[0]!),
+      sig1: await signers[1]!.signVote(ballot, 1, slotHashes[1]!),
+    });
+    return { ...descriptor, updates: [
+      { update_nonce: 1, op: "REMOVE", block_bytes: bytesToHex(block), published_on: [] },
+    ] };
+  };
+  const history = await branch(bytesToHex(new Uint8Array(32).fill(1)));
+  const other = await branch(bytesToHex(new Uint8Array(32).fill(2)));
+  const matched = validateRecoveryDescriptor(history).commitment;
+  const fork = validateRecoveryDescriptor(other).commitment;
+  const copy = { ...anchored, updateNonce: 1 };
+  const high = (c: Hex) => bytesToHex(uintToBytes(BigInt(c) >> 64n, 32));
+  const { targets } = planMultichainFanout(history, [
+    { ...copy, commitmentHigh: matched },
+    { ...copy, chainId: 2n, commitmentHigh: fork },
+    { ...anchored, chainId: 3n, commitmentHigh: descriptor.birth.commitment },
+    { ...copy, chainId: 4n, commitmentHigh: high(matched) },
+    { ...copy, chainId: 5n, commitmentHigh: high(fork) },
+    { ...anchored, chainId: 6n, commitmentHigh: fork },
+  ]);
+  assert.deepEqual(targets.map(t => t.status), ["synced", "diverged", "catch_up", "synced", "diverged", "diverged"]);
+  for (const plan of targets.filter(t => t.status === "diverged")) {
+    assert.match(plan.reason, /classical configuration commitment/);
+    assert.deepEqual(plan.actions, []);
+  }
+});
+
+test("fanout requires a canonical word and an empty commitment before anchoring", async () => {
+  const { descriptor } = await signedBirth();
+  const copy = { ...anchored, anchored: false };
+  for (const commitmentHigh of ["0x0g", "0x12", ZERO_WORD + "00"] as Hex[]) {
+    assert.throws(() => planMultichainFanout(descriptor, [{ ...copy, commitmentHigh }]), CodecError);
+  }
+  const { targets } = planMultichainFanout(descriptor, [
+    { ...copy, commitmentHigh: ZERO_WORD },
+    { ...copy, chainId: 2n, commitmentHigh: descriptor.birth.commitment },
+  ]);
+  assert.deepEqual(targets.map(t => t.status), ["catch_up", "diverged"]);
   assert.deepEqual(targets[1]!.actions, []);
 });
 
@@ -137,21 +188,28 @@ test("fanout replays INIT_RESERVE, an intervening certificate, REMOVE, then batc
   assert.equal(validateRecoveryDescriptor(archived).pqRoot, root(7));
   const modified = encodeMigraCalldata({ ...migration, opening: { pqEpoch: 3, keyIds: ids } });
   assert.throws(() => validateRecoveryDescriptor({ ...archived, migra: bytesToHex(modified) }), CommitmentError);
+  const afterRemove = (epoch: number) => commitC(3, voters.slotHashes.slice(0, 3), commitX(root(epoch), salt2));
   const { targets } = planMultichainFanout(history, [
     { ...anchored, anchored: false },
     { ...anchored, chainId: 2n, updateNonce: 2, pqEpoch: 2, currentRoot: root(2), modePq: true },
-    { ...anchored, chainId: 3n, updateNonce: 2, pqEpoch: 7, currentRoot: root(7) },
+    { ...anchored, chainId: 3n, updateNonce: 2, pqEpoch: 7, currentRoot: root(7), commitmentHigh: afterRemove(7) },
     { ...anchored, chainId: 4n, updateNonce: 3 },
     { ...anchored, chainId: 5n, updateNonce: 2, pqEpoch: 8 },
     { ...anchored, chainId: 6n, updateNonce: 2, pqEpoch: 2, currentRoot: root(7) },
-    { ...anchored, chainId: 7n, updateNonce: 2, pqEpoch: 1, currentRoot: root(1) },
+    { ...anchored, chainId: 7n, updateNonce: 2, pqEpoch: 1, currentRoot: root(1), commitmentHigh: afterRemove(1) },
     { ...anchored, chainId: 8n, updateNonce: 1, pqEpoch: 1, currentRoot: root(1), modePq: true },
     { ...anchored, chainId: 9n, modePq: true },
     { ...anchored, chainId: 10n, anchored: false, updateNonce: 2 },
     { ...anchored, chainId: 11n, updateNonce: 2, pqEpoch: 5, currentRoot: root(5) },
-    { ...anchored, chainId: 12n, updateNonce: 1, pqEpoch: 7, currentRoot: root(7) },
+    { ...anchored, chainId: 12n, updateNonce: 1, pqEpoch: 7, currentRoot: root(7),
+      commitmentHigh: commitC(4, voters.slotHashes, commitX(root(7), salt1)) },
     { ...anchored, chainId: 13n, updateNonce: 0, pqEpoch: 1, currentRoot: root(1) },
     { ...anchored, chainId: 14n, updateNonce: 1, pqEpoch: 7, currentRoot: root(7), modePq: true },
+    { ...anchored, chainId: 15n, updateNonce: 2, pqEpoch: 7, currentRoot: root(7), modePq: true,
+      commitmentHigh: afterRemove(1) },
+    { ...anchored, chainId: 16n, updateNonce: 2, pqEpoch: 7, currentRoot: root(7), modePq: true,
+      commitmentHigh: descriptor.birth.commitment },
+    { ...anchored, chainId: 17n, updateNonce: 2, pqEpoch: 7, currentRoot: root(7), commitmentHigh: afterRemove(1) },
   ]);
   const classical = targets[0]!.actions;
   assert.deepEqual(classical.map(a => a.kind), ["initialize", "config", "pq_cert", "config", "pq_cert", "pq_cert"]);
@@ -191,6 +249,7 @@ test("fanout replays INIT_RESERVE, an intervening certificate, REMOVE, then batc
   // A migrated copy only advances its reserve, retaining its earlier update nonce.
   assert.deepEqual(targets[7]!.actions.map(a => a.kind), ["pq_cert", "pq_cert"]);
   assert.equal(targets[13]!.status, "synced");
+  assert.deepEqual(targets.slice(14).map(t => t.status), ["synced", "diverged", "diverged"]);
   // This copy received every certificate before the final curve update.
   assert.deepEqual(targets[11]!.actions.map(a => a.kind), ["config"]);
   const rebuilt = decodeConfigCalldata(targets[11]!.actions[0]!.calldata).block;
@@ -242,10 +301,12 @@ test("an anchored classical-mode target is divergent for a native PQ descriptor"
   const copy = { ...anchored, updateNonce: 0, pqEpoch: 1, currentRoot: birthRoot };
   const { targets } = planMultichainFanout(descriptor, [
     { ...copy, modePq: false },
-    { ...copy, chainId: 2n, modePq: true },
+    { ...copy, chainId: 2n, modePq: true, commitmentHigh: ZERO_WORD },
+    { ...copy, chainId: 3n, modePq: true, commitmentHigh: descriptor.birth.commitment },
   ]);
   assert.equal(targets[0]!.status, "diverged");
   assert.ok(targets[0]!.status === "diverged" && targets[0]!.reason.includes("native PQ"));
+  assert.equal(targets[2]!.status, "diverged");
   assert.deepEqual(targets[0]!.actions, []);
   assert.equal(targets[1]!.status, "catch_up");
   assert.deepEqual(targets[1]!.actions.map(a => a.kind), ["pq_cert"]);

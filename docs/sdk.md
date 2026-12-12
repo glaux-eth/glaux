@@ -168,6 +168,16 @@ Two different authorizations for the same `updateNonce`, post-quantum root, modu
 
 An `UpgradeJournalRecord` uses `kind: "upgrade"` and records `account`, proposed epoch `n`, mandatory `currentEpoch`, `target`, `codeHash`, `validUntil`, and `pqRoot`. The journal requires `currentEpoch < n <= currentEpoch + 2^16`. A durable store reserves the position and updates the account's highest reserved upgrade epoch atomically, returning `highestUpgradeEpoch`.
 
+### Node file journal
+
+Import `FileJournalStore` from `@glaux-eth/sdk/node` with ESM or CommonJS. The main package has no filesystem dependency. Pass `new FileJournalStore(path)` to `guardBeforeSign` or `SlhAuthorizationJournal`. This synchronous reference adapter is for small journals on one host. Use a private, existing directory on a local filesystem supporting exclusive file creation, atomic rename and directory `fsync`. Every signer for the account must use the same path.
+
+Each reservation takes an exclusive `<path>.lock`, reloads the file and replays its records through the SDK's reservation rules. A new upgrade takes `max(currentEpoch, highestReserved) + 1`. Only the highest epoch can renew, with a strictly later `validUntil` and unchanged account, target, code hash and PQ root. A write returns the pre-write `previousUpgrade` checkpoint or `null` for the first reservation. Identical retries return `existing` and the current maximum for upgrades.
+
+The store writes records and upgrade checkpoints together to a private temporary file in the same directory, syncs the file, renames it over the journal and syncs the directory. An identical retry also syncs the directory in case a previous sync failed after rename. A failed signature leaves its reservation intact. `get(key)` and `highestUpgradeEpoch(account)` reload the last published snapshot.
+
+Only a missing journal starts empty. Malformed records, duplicate reservations, inconsistent checkpoints and checksum failures stop signing. The checksum detects accidental damage. Protect the file against deletion, tampering and rollback separately. Contention fails immediately. After a crash, stop all writers, verify the journal and remove only the abandoned lock before retrying. The lock records a PID for diagnosis. Its age or PID alone cannot prove the writer has stopped.
+
 ## EIP-5792 wallet calls
 
 `GlauxEip5792Adapter` implements `wallet_getCapabilities`, `wallet_sendCalls`, and `wallet_getCallsStatus` at `EIP5792_VERSION` `2.0.0` for the accounts of one integrator. Every option is explicit:
@@ -233,13 +243,17 @@ The report contains `hasBirthSegment`, `missingUpdateNonces`, `missingPqEpochs`,
 
 ## Multichain catch-up
 
-`planMultichainFanout(descriptor, targets, options?)` verifies the signed descriptor once and returns a plan for each target in input order. Supply the observed `chainId`, `anchored`, `updateNonce`, `pqEpoch`, `modePq`, and optionally `currentRoot` (the PQ root at that epoch). The planner accepts the same manifest pinning options as backup decryption.
+`planMultichainFanout(descriptor, targets, options?)` verifies the signed descriptor once and returns a plan for each target in input order. Supply the observed `chainId`, `anchored`, `updateNonce`, `pqEpoch`, `modePq`, and optionally `currentRoot` (the PQ root at that epoch) and `commitmentHigh`. Read each copy at a single block. The planner accepts the same manifest pinning options as backup decryption.
+
+Set `MultichainCopyStatus.commitmentHigh` to `bytesToHex(uintToBytes(decodeStateWord(word).commitmentHigh, 32))`. The decoded high 192 bits are left-padded with zeros. If the full commitment is known, the planner also accepts that exact 32-byte hash. Both forms require lowercase hex with a `0x` prefix. Malformed values raise `CodecError`. Without this field, identical counters and roots can hide divergent classical updates.
+
+For a classical copy, the planner combines the slots and salt at the reported update nonce with the reserve at the reported PQ epoch. A migrated copy freezes the classical commitment before migration, so an earlier installed reserve can also match. Native PQ birth and unanchored copies require a zero word when supplied.
 
 | Target status | Meaning |
 | --- | --- |
 | `catch_up` | Send the listed actions in order. Each has a `kind`, an account address in `to` and compact `calldata`. An unanchored copy starts with `initialize`; the caller supplies the clone on that chain. |
 | `synced` | The copy has all applicable updates and certificates. A migrated copy retains its classical update nonce. |
-| `diverged` | The reported root, counters or mode conflict with the history. The plan includes a reason and zero actions. |
+| `diverged` | The reported commitment, root, counters or mode conflict with the history. The plan includes a reason and zero actions. |
 
 Each ordinary configuration update retains its signed fields. Its transport opening changes when the target received certificates in a different order. `INIT_RESERVE` advances the update nonce and reserve epoch together. Each `pq_cert` action carries at most four consecutive certificates. Classical copies need current slot hashes and salt in the opening, while migrated copies use the reserve opening stored in the descriptor. The planner performs no RPC reads, sends no transactions and never schedules a migration.
 

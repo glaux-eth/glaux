@@ -6,7 +6,8 @@ import {
   encodeInitializeCalldata, encodePqCertCalldata,
 } from "../codec/operations.js";
 import { rebuildUpdateBlockTransport } from "../codec/transport.js";
-import { OP_INIT_RESERVE, ZERO_WORD } from "../constants.js";
+import { commitC, commitX } from "../commitment.js";
+import { COMMITMENT_SHIFT, OP_INIT_RESERVE, ZERO_WORD } from "../constants.js";
 import { type DeploymentManifest, loadDeploymentManifest } from "../deployments.js";
 import { CodecError } from "../errors.js";
 import { optionalRecord, requireChainId, requireKnownFields, requireRecord } from "../support.js";
@@ -14,7 +15,7 @@ import {
   type DerivedHistoryState, type RecoveryDescriptor, parseChangeCertificate, validatedRecoveryTimeline,
 } from "./descriptor.js";
 
-/** The copy's observed counters and optional reserve root, before any planned call. */
+/** The copy's observed state before any planned call. */
 export interface MultichainCopyStatus {
   readonly chainId: bigint;
   readonly anchored: boolean;
@@ -22,6 +23,8 @@ export interface MultichainCopyStatus {
   readonly pqEpoch: number;
   readonly modePq: boolean;
   readonly currentRoot?: Hex32;
+  /** The decoded high 192 bits, left-padded to 32 bytes, or the full configuration commitment if known. */
+  readonly commitmentHigh?: Hex32;
 }
 
 export interface MultichainFanoutAction {
@@ -49,7 +52,8 @@ type History = ReturnType<typeof validatedRecoveryTimeline>;
 function readTarget(input: unknown, index: number): MultichainCopyStatus {
   const name = `targets[${index}]`;
   const target = requireRecord(input, name);
-  requireKnownFields(target, ["chainId", "anchored", "updateNonce", "pqEpoch", "modePq", "currentRoot"], name, "a copy status");
+  requireKnownFields(target, ["chainId", "anchored", "updateNonce", "pqEpoch", "modePq", "currentRoot", "commitmentHigh"],
+    name, "a copy status");
   if (typeof target.chainId !== "bigint" || typeof target.updateNonce !== "number" || typeof target.pqEpoch !== "number") {
     throw new CodecError(`${name} requires a bigint chainId and numeric updateNonce and pqEpoch`);
   }
@@ -63,6 +67,9 @@ function readTarget(input: unknown, index: number): MultichainCopyStatus {
     anchored: target.anchored,
     modePq: target.modePq,
     ...(target.currentRoot === undefined ? {} : { currentRoot: assertHex(target.currentRoot, `${name}.currentRoot`, 32) }),
+    ...(target.commitmentHigh === undefined ? {} : {
+      commitmentHigh: assertHex(target.commitmentHigh, `${name}.commitmentHigh`, 32),
+    }),
   };
 }
 
@@ -81,6 +88,24 @@ function encodeCertificates(batch: readonly PendingCertificate[], modePq: boolea
     opening: { n: before.n, slotHashes: before.slotHashes, salt: before.salt, ...certificate.opening },
   }));
   return bytesToHex(encodePqCertCalldata({ modePq, certificates }));
+}
+
+function matchesCommitment(
+  observed: Hex32, classical: DerivedHistoryState, reserve: DerivedHistoryState, modePq: boolean,
+  timeline: History["timeline"],
+): boolean {
+  if (classical.n === 0) return observed === ZERO_WORD;
+  // Ordinary updates and certificates commute. Reopen this nonce against the copy's own reserve.
+  const matches = (root: Hex32): boolean => {
+    const expected = root === classical.pqRoot ? classical.commitment :
+      commitC(classical.n, classical.slotHashes, commitX(root, classical.salt));
+    return observed === expected || BigInt(observed) === (BigInt(expected) >> COMMITMENT_SHIFT);
+  };
+  if (matches(reserve.pqRoot)) return true;
+  // MIGRA freezes the prefix before any bundled certificates. Later PQ certificates leave it unchanged.
+  // The migration epoch is unknown, so any earlier installed reserve is a possible match.
+  return modePq && timeline.some(({ state }) =>
+    state.pqEpoch > 0 && state.pqEpoch < reserve.pqEpoch && matches(state.pqRoot));
 }
 
 function planCopy({ descriptor, timeline }: History, target: MultichainCopyStatus): MultichainCopyPlan {
@@ -109,6 +134,10 @@ function planCopy({ descriptor, timeline }: History, target: MultichainCopyStatu
     if (target.currentRoot !== undefined && target.currentRoot !== reserve.pqRoot) {
       return diverged("The reported PQ root disagrees with the signed history at the target epoch");
     }
+    if (target.commitmentHigh !== undefined &&
+        !matchesCommitment(target.commitmentHigh, classical, reserve, effectiveModePq, timeline)) {
+      return diverged("The reported classical configuration commitment disagrees with the signed history at the target update nonce");
+    }
     if (target.modePq && reserve.keyIds.filter(id => id !== ZERO_WORD).length < 2) {
       return diverged("Migration requires two keys in the reserve");
     }
@@ -120,8 +149,9 @@ function planCopy({ descriptor, timeline }: History, target: MultichainCopyStatu
       }
     }
   } else if (target.updateNonce !== 0 || target.pqEpoch !== 0 || target.modePq ||
-      (target.currentRoot !== undefined && target.currentRoot !== ZERO_WORD)) {
-    return diverged("An unanchored copy must have zero counters, an empty reserve and classical mode");
+      (target.currentRoot !== undefined && target.currentRoot !== ZERO_WORD) ||
+      (target.commitmentHigh !== undefined && target.commitmentHigh !== ZERO_WORD)) {
+    return diverged("An unanchored copy must have zero counters, an empty reserve, a zero commitment and classical mode");
   }
 
   const actions: MultichainFanoutAction[] = [];
