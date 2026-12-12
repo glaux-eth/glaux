@@ -200,7 +200,8 @@ function nonzeroRoot(value: unknown, name: string): Hex32 {
   return root;
 }
 
-function canonicalRecord(value: unknown): CanonicalRecord {
+/** @internal Shared with the Node store so persisted records use the same validation as signing. */
+export function canonicalRecord(value: unknown): CanonicalRecord {
   const fields: Fields = requireRecord(value, "record");
   const kind = requireKind(fields["kind"]);
   requireKnownFields(fields, RECORD_FIELDS[kind], "record", `a journal record of kind ${kind}`);
