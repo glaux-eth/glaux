@@ -15,14 +15,16 @@ import {EconomicPortsKit} from "../account/EconomicPortsKit.sol";
 /// software fallback, the caller and state guards of validateUserOp, the stale (expectedConfig, expectedUpdateNonce)
 /// of an operation validated before a key rotation in the same bundle, and the prefund with and without a deposit.
 /// @dev No bundler, tracer or ERC-7562 simulation runs here. The ERC-7562 limits below are measured on the EVM
-/// branch only (size of the ABI-encoded operation, gas of the validation frame, storage slots and accounts touched);
+/// branch only (operation size, verification gas limit and margin, storage slots and accounts touched);
 /// a green result is evidence for admission, not admission itself. The 0x100 backend is detected at run time, never
 /// skipped: under Prague it is absent and is emulated with the software verifier code for the precompile branch; under
 /// Osaka the native precompile answers and the software verifier is checked directly.
 contract BundlerValidationMatrixTest is EconomicPortsKit {
-    /// @dev ERC-7562 canonical mempool limits: maximum userOp size and maximum verification gas.
+    /// @dev ERC-7562 limits on userOp size, verification gas and unused verification gas.
     uint256 private constant MAX_USEROP_SIZE = 8_192;
     uint256 private constant MAX_VERIFICATION_GAS = 500_000;
+    uint256 private constant MIN_VERIFICATION_GAS_SLACK = 4_000;
+    uint256 private constant M_VERIFICATION_GAS = MAX_VERIFICATION_GAS - 1;
 
     bytes32 private constant M_UOH = keccak256("glaux.test.bundler-matrix.userOpHash");
     uint256 private constant M_MISSING = 0.01 ether;
@@ -53,19 +55,21 @@ contract BundlerValidationMatrixTest is EconomicPortsKit {
     /// @notice A 2-of-3 secp256k1 quorum (raw and EIP-712 seats) validates as the EntryPoint: validationData is
     /// exactly validUntil << 160 (sigFailed 0, validAfter 0), no storage is written, every slot read is one of the
     /// account's own slots, no CREATE, SELFDESTRUCT, BALANCE or value transfer happens, no P-256 backend is touched,
-    /// and the frame stays below MAX_VERIFICATION_GAS. The same signed operation then runs through handleOps, with
-    /// verificationGasLimit = MAX_VERIFICATION_GAS, and execute4337WithCallGas performs its transfer.
+    /// and validation leaves at least 4,000 gas unused under a verificationGasLimit below MAX_VERIFICATION_GAS.
+    /// The same signed operation then runs through handleOps and execute4337WithCallGas performs its transfer.
     function test_validateUserOp_secp256k1Quorum_storageAndOpcodeProfile() public {
         BBirth memory b = _born(3, _k(3, 4, 1, 0), 0x4337_0001);
         vm.deal(b.acct, P_FUNDS);
         uint40 vu = _vu();
         PackedUserOperation memory op = bundleOp(b, 0, epNonce(b.acct), calls1(payCall(M_SENT)));
-        op.accountGasLimits = bytes32((MAX_VERIFICATION_GAS << 128) | uint256(P_CALL_GAS));
+        op.accountGasLimits = bytes32((M_VERIFICATION_GAS << 128) | uint256(P_CALL_GAS));
         signOp(b, op, 0, 1, vu);
         assertLe(abi.encode(op).length, MAX_USEROP_SIZE, "ERC-7562: ABI-encoded userOp size");
+        uint256 verificationGasLimit = uint256(op.accountGasLimits) >> 128;
+        assertLt(verificationGasLimit, MAX_VERIFICATION_GAS, "ERC-7562 LIM-060: verificationGasLimit");
 
         bytes memory data = abi.encodeCall(IGlauxAccount.validateUserOp, (op, opHash(op), 0));
-        uint256 vd = _bmStorageProfile(b.acct, data);
+        uint256 vd = _bmStorageProfile(b.acct, data, verificationGasLimit);
         _bmAssertValidationData(vd, vu);
         _bmAccessProfile(b.acct, data);
 
@@ -80,8 +84,11 @@ contract BundlerValidationMatrixTest is EconomicPortsKit {
     }
 
     /// @dev Validation as the EntryPoint under vm.record: one word returned, no write, every read on an account slot,
-    /// STATE_SLOT among them, and the gas of the frame below MAX_VERIFICATION_GAS.
-    function _bmStorageProfile(address acct, bytes memory data) private returns (uint256 vd) {
+    /// STATE_SLOT among them, and at least 4,000 gas unused under the operation's verificationGasLimit.
+    function _bmStorageProfile(address acct, bytes memory data, uint256 verificationGasLimit)
+        private
+        returns (uint256 vd)
+    {
         vm.record();
         uint256 g0 = gasleft();
         vm.prank(ENTRYPOINT);
@@ -92,7 +99,9 @@ contract BundlerValidationMatrixTest is EconomicPortsKit {
         assertEq(ret.length, 32, "validateUserOp returndata is one word");
         vd = abi.decode(ret, (uint256));
         _bmAssertOwnSlots(reads, writes);
-        assertLt(used, MAX_VERIFICATION_GAS, "ERC-7562: validation gas of the secp256k1 quorum");
+        assertLe(
+            used + MIN_VERIFICATION_GAS_SLACK, verificationGasLimit, "ERC-7562 LIM-030: secp256k1 validation gas margin"
+        );
         emit log_named_uint("validateUserOp gas, secp256k1 2-of-3", used);
     }
 
@@ -163,30 +172,34 @@ contract BundlerValidationMatrixTest is EconomicPortsKit {
     // ============================================================== 2. P-256: 0x100 versus software fallback
 
     /// @notice Two P-256 raw seats. The 0x100 backend is detected with the known vector the account itself uses.
-    /// Osaka (0x100 present): the native run validates and never reaches the software verifier, below
-    /// MAX_VERIFICATION_GAS. Prague (0x100 absent): the native run validates through the software verifier, exactly
-    /// once per seat; with 0x100 then emulated by the software verifier code, the same operation validates with no
-    /// call to the software verifier and costs less gas. On both forks the software verifier accepts both seat votes
-    /// and the known vector directly, and the operation runs through handleOps on the fork's own backend.
+    /// Osaka (0x100 present): the native run uses a verificationGasLimit below MAX_VERIFICATION_GAS and never
+    /// reaches the software verifier. Prague (0x100 absent): the operation uses the bundle fixture's gas limit
+    /// and calls the software verifier once per seat. With the verifier code at 0x100, validation costs less gas
+    /// and makes no call to the software verifier address. Each measured run leaves at least 4,000 gas unused.
+    /// On both forks the software verifier accepts both seat votes and the known vector directly, and the operation
+    /// runs through handleOps on the fork's own backend.
     function test_validateUserOp_p256Precompile0x100_vsSoftwareFallback() public {
         BBirth memory b = _born(3, _k(1, 1, 3, 0), 0x4337_0002);
         vm.deal(b.acct, P_FUNDS);
         uint40 vu = _vu();
-        PackedUserOperation memory op = signedOp(b, 0, epNonce(b.acct), calls1(payCall(M_SENT)), 0, 1);
+        bool native = _cP256NativePresent();
+        PackedUserOperation memory op = bundleOp(b, 0, epNonce(b.acct), calls1(payCall(M_SENT)));
+        if (native) op.accountGasLimits = bytes32((M_VERIFICATION_GAS << 128) | uint256(P_CALL_GAS));
+        signOp(b, op, 0, 1, vu);
         bytes32 h = opHash(op);
         _bmSoftwareVerifierAccepts(b, h, vu);
 
-        bool native = _cP256NativePresent();
+        uint256 verificationGasLimit = uint256(op.accountGasLimits) >> 128;
         bytes memory data = abi.encodeCall(IGlauxAccount.validateUserOp, (op, h, 0));
-        MRun memory nat = _bmP256Run(b.acct, data);
+        MRun memory nat = _bmP256Run(b.acct, data, verificationGasLimit);
         assertEq(nat.vd, _vd(vu), "validationData on the fork's own 0x100 backend");
         emit log_named_uint("0x100 present (1) or absent (0)", native ? 1 : 0);
         emit log_named_uint("validateUserOp gas, P-256 2-of-3, fork backend", nat.gas);
         if (native) {
             assertEq(nat.softCalls, 0, "0x100 present: the software verifier was reached");
-            assertLt(nat.gas, MAX_VERIFICATION_GAS, "ERC-7562: validation gas through 0x100");
+            assertLt(verificationGasLimit, MAX_VERIFICATION_GAS, "ERC-7562 LIM-060: verificationGasLimit");
         } else {
-            _bmEmulatedPrecompile(b.acct, data, nat, vu);
+            _bmEmulatedPrecompile(b.acct, data, nat, vu, verificationGasLimit);
         }
 
         uint256 recipient = RECIPIENT.balance;
@@ -198,11 +211,17 @@ contract BundlerValidationMatrixTest is EconomicPortsKit {
 
     /// @dev Prague branch: 0x100 has no code and the fallback ran once per seat; then 0x100 holds the software
     /// verifier code for one run and is emptied again.
-    function _bmEmulatedPrecompile(address acct, bytes memory data, MRun memory fallbackRun, uint40 vu) private {
+    function _bmEmulatedPrecompile(
+        address acct,
+        bytes memory data,
+        MRun memory fallbackRun,
+        uint40 vu,
+        uint256 verificationGasLimit
+    ) private {
         assertEq(address(0x100).code.length, 0, "0x100 absent but holds code");
         assertEq(fallbackRun.softCalls, 2, "0x100 absent: one software verification per seat");
         vm.etch(address(0x100), P256_SOFT_ADDR.code);
-        MRun memory emu = _bmP256Run(acct, data);
+        MRun memory emu = _bmP256Run(acct, data, verificationGasLimit);
         vm.etch(address(0x100), bytes(""));
         assertEq(emu.vd, _vd(vu), "validationData through the emulated 0x100");
         assertEq(emu.softCalls, 0, "0x100 emulated: the software verifier was reached");
@@ -211,13 +230,14 @@ contract BundlerValidationMatrixTest is EconomicPortsKit {
     }
 
     /// @dev One gas-measured run with no recorder, then one recorded run counting STATICCALLs to the software verifier.
-    function _bmP256Run(address acct, bytes memory data) private returns (MRun memory m) {
+    function _bmP256Run(address acct, bytes memory data, uint256 verificationGasLimit) private returns (MRun memory m) {
         uint256 g0 = gasleft();
         vm.prank(ENTRYPOINT);
         (bool ok, bytes memory ret) = acct.call(data);
         m.gas = g0 - gasleft();
         assertTrue(ok, "validateUserOp reverted");
         assertEq(ret.length, 32, "validateUserOp returndata is one word");
+        assertLe(m.gas + MIN_VERIFICATION_GAS_SLACK, verificationGasLimit, "ERC-7562 LIM-030: P-256 validation margin");
         m.vd = abi.decode(ret, (uint256));
 
         startDiff();
@@ -406,7 +426,7 @@ contract BundlerValidationMatrixTest is EconomicPortsKit {
     }
 
     function _bmPrefundPaidByAccount(BBirth memory b) private {
-        uint256 required = (MAX_VERIFICATION_GAS + M_CALL_GAS + M_PRE_VERIFICATION_GAS) * M_FEE;
+        uint256 required = (M_VERIFICATION_GAS + M_CALL_GAS + M_PRE_VERIFICATION_GAS) * M_FEE;
         assertEq(IEntryPoint(ENTRYPOINT).balanceOf(b.acct), 0, "setup: deposit");
         PackedUserOperation memory op = _bmFeeOp(b, epNonce(b.acct));
         uint256 account0 = b.acct.balance;
@@ -447,10 +467,11 @@ contract BundlerValidationMatrixTest is EconomicPortsKit {
         assertEq(IEntryPoint(ENTRYPOINT).balanceOf(b.acct), deposit0 + M_MISSING, "prefund credited to the deposit");
     }
 
-    /// @dev One transfer, verificationGasLimit = MAX_VERIFICATION_GAS, maxFeePerGas = maxPriorityFeePerGas = M_FEE.
+    /// @dev One transfer with verificationGasLimit below MAX_VERIFICATION_GAS and both fee fields set to M_FEE.
     function _bmFeeOp(BBirth memory b, uint256 nonce) private view returns (PackedUserOperation memory op) {
         op = bundleOp(b, 0, nonce, calls1(payCall(M_SENT)));
-        op.accountGasLimits = bytes32((MAX_VERIFICATION_GAS << 128) | M_CALL_GAS);
+        op.accountGasLimits = bytes32((M_VERIFICATION_GAS << 128) | M_CALL_GAS);
+        assertLt(uint256(op.accountGasLimits) >> 128, MAX_VERIFICATION_GAS, "ERC-7562 LIM-060: verificationGasLimit");
         op.preVerificationGas = M_PRE_VERIFICATION_GAS;
         op.gasFees = bytes32((M_FEE << 128) | M_FEE);
         signOp(b, op, 0, 1, _vu());
