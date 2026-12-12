@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 /**
- * Assisted migration of an externally owned account to an account clone, and the refusal of EIP-7702 delegations.
+ * Assisted migration of an externally owned account to an account clone.
  *
  * The migration is a sweep: the externally owned account sends its assets to the clone in ordinary transactions.
  * `planEoaSweep` writes those transactions and sends nothing. It writes them only once the clone is known to be
@@ -9,9 +9,8 @@
  *
  *     targetClone = create2Address(birthCommitment(birth), initHash)
  *
- * An account never becomes a Glaux account by an EIP-7702 delegation, and nothing here writes one. Code that starts
- * with the delegation designator `0xef0100` is refused wherever it is found: on the swept account, on the clone, on
- * a token contract and on the module of the clone.
+ * The planner allows an existing EIP-7702 delegation only on the swept account. It rejects delegation designators
+ * on the clone, its module and all token contracts. The sweep grants the delegate no authority over the clone.
  */
 
 import { keccak_256 } from "@noble/hashes/sha3";
@@ -255,9 +254,22 @@ export interface EoaSweepTransaction {
  */
 export type EoaSweepCloneStatus = "undeployed" | "deployed_unanchored" | "anchored";
 
+/** An active delegation can authorize other asset movements until revoked. */
+export type SweepSourceWarning = "DELEGATED_SOURCE";
+
+/** Source code observed at the pinned block, or `unchecked` when no provider was supplied. */
+export type SweepSource =
+  | { readonly kind: "unchecked"; readonly warnings: readonly [] }
+  | { readonly kind: "eoa"; readonly warnings: readonly [] }
+  | { readonly kind: "eip7702"; readonly delegate: Address; readonly warnings: readonly [SweepSourceWarning] };
+
+export type SweepSourceKind = SweepSource["kind"];
+
 /** The transactions of a sweep and what was verified to write them. */
 export interface EoaSweepPlan {
   readonly eoa: Address;
+  /** The sweep leaves any EIP-7702 delegation active. Surface its warning before signing. */
+  readonly source: SweepSource;
   readonly targetClone: Address;
   /** The commitment of the birth: the CREATE2 salt of the clone. */
   readonly commitment: Hex32;
@@ -392,6 +404,21 @@ function requireAcceptedBirth(account: Address, birth: BirthSegment, commitment:
   return fingerprints.length;
 }
 
+/** The source requires an exact designator. The stricter target guard rejects even a delegation prefix. */
+function classifySweepSource(code: Hex): SweepSource {
+  if (code === "0x") {
+    return { kind: "eoa", warnings: Object.freeze([] as const) };
+  }
+  if (!/^0xef0100[0-9a-f]{40}$/i.test(code)) {
+    throw new CommitmentError("params.eoa has code: it is not an externally owned account");
+  }
+  const delegate: Address = `0x${code.slice(EIP7702_DELEGATION_PREFIX.length)}`;
+  if (delegate === ZERO_ADDRESS) {
+    throw new CommitmentError("Invalid delegation target");
+  }
+  return { kind: "eip7702", delegate, warnings: Object.freeze(["DELEGATED_SOURCE"] as const) };
+}
+
 /** Read what stands at the address of the clone and refuse anything that is not the clone or the place for it. */
 async function inspectClone(
   provider: Eip1193Provider,
@@ -461,14 +488,17 @@ async function inspectClone(
  *
  * With `provider`, the chain is read at `blockTag` and the plan is refused when:
  *
- *   - the code of `eoa`, of `targetClone`, of a token contract or of the module of the clone is an EIP-7702
+ *   - the code of `targetClone`, of a token contract or of the module of the clone is an EIP-7702
  *     delegation designator (`CommitmentError`, "EIP-7702 delegation target refused");
- *   - `eoa` has any other code: it is not an externally owned account;
+ *   - `eoa` has nonempty code other than an exact EIP-7702 designator with a nonzero delegate;
  *   - `targetClone` has code that is not the clone of the implementation, or a state that is neither untouched nor
  *     that of an initialized account that is not locked and not upgraded;
  *   - a token contract has no code: a call to it would succeed and move nothing.
  *
- * Without `provider` none of this is read, `onchainChecked` is `false` and the caller answers for the chain state.
+ * A delegated source carries the `DELEGATED_SOURCE` warning. The delegation remains active and can authorize
+ * other asset movements until revoked. The plan adds no delegate calls, authorization lists or revocations.
+ *
+ * Without `provider`, `source.kind` is `unchecked`, `onchainChecked` is `false` and the caller answers for chain state.
  * The provider must serve the network the sweep is for: its chain id is not checked here.
  */
 export async function planEoaSweep(params: PlanEoaSweepParams): Promise<EoaSweepPlan> {
@@ -560,13 +590,11 @@ export async function planEoaSweep(params: PlanEoaSweepParams): Promise<EoaSweep
   }
   const pqFingerprints = requireAcceptedBirth(targetClone, birth, commitment);
 
+  let source: SweepSource = { kind: "unchecked", warnings: Object.freeze([] as const) };
   let cloneStatus: EoaSweepCloneStatus | undefined;
   if (provider !== undefined) {
     const blockTag = await pinBlockTag(provider, requestedTag);
-    const eoaCode = await codeWithoutDelegation(provider, eoa, blockTag, "params.eoa");
-    if (eoaCode !== "0x") {
-      throw new CommitmentError("params.eoa has code: it is not an externally owned account");
-    }
+    source = classifySweepSource(await readCode(provider, eoa, blockTag));
     cloneStatus = await inspectClone(provider, targetClone, initHashValue, blockTag);
     const checkedTokens = new Set<Address>();
     for (const item of [...erc20, ...erc721, ...erc1155]) {
@@ -607,6 +635,7 @@ export async function planEoaSweep(params: PlanEoaSweepParams): Promise<EoaSweep
 
   const plan: Mutable<EoaSweepPlan> = {
     eoa,
+    source: Object.freeze(source),
     targetClone,
     commitment,
     initHash: initHashValue,

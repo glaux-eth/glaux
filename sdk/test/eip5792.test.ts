@@ -2,7 +2,7 @@
 
 /**
  * Unit tests for `sdk/src/eip5792.ts` (EIP-5792 atomic batching adapter) and `sdk/src/migration.ts`
- * (assisted EOA-to-clone sweep and EIP-7702 delegation refusal).
+ * (assisted EOA-to-clone sweep and EIP-7702 delegation checks).
  */
 
 import assert from "node:assert/strict";
@@ -547,10 +547,27 @@ describe("EIP-5792 adapter", () => {
 // 2. migration.ts
 // ---------------------------------------------------------------------------------------------------------------
 
-describe("EOA migration sweep and EIP-7702 refusal", () => {
+describe("EOA migration sweep and EIP-7702 checks", () => {
+  const delegation23B: Hex = `0xEF0100${"aB".repeat(20)}`;
+
+  function sweepProvider(account: Address, sourceCode: Hex, delegatedTarget?: Address): Eip1193Provider {
+    return {
+      async request({ method, params }) {
+        if (method === "eth_getBlockByNumber") return { number: "0x42" };
+        assert.equal(method, "eth_getCode");
+        const [addr, blockTag] = params as readonly [Address, string];
+        assert.equal(blockTag, "0x42");
+        if (addr === EOA_ADDR) return sourceCode;
+        if (addr === delegatedTarget) return delegation23B;
+        if (addr === account) return "0x";
+        assert.ok([TOKEN_20, TOKEN_721, TOKEN_1155].includes(addr));
+        return "0x6000";
+      },
+    };
+  }
+
   it("detects and refuses EIP-7702 0xef0100 delegation code", async () => {
-    const delegation23B = `${EIP7702_DELEGATION_PREFIX}1111111111111111111111111111111111111111` as Hex;
-    assert.equal(isEip7702DelegationCode(delegation23B), true);
+    assert.equal(isEip7702DelegationCode(`${EIP7702_DELEGATION_PREFIX}${"11".repeat(20)}`), true);
     assert.equal(isEip7702DelegationCode("0x"), false);
     assert.equal(isEip7702DelegationCode("0xef0100"), true);
 
@@ -565,9 +582,8 @@ describe("EOA migration sweep and EIP-7702 refusal", () => {
     await assert.rejects(() => assertNotEip7702Delegated(provider7702, EOA_ADDR), CommitmentError);
   });
 
-  it("plans deterministic EOA-to-clone asset sweep and enforces birth persistence & anti-7702 guards", async () => {
+  it("plans only the requested transfers for plain, delegated and unchecked sources", async () => {
     const { account, birth, commitment } = await makeCloneBirth();
-    const delegation23B = `${EIP7702_DELEGATION_PREFIX}1111111111111111111111111111111111111111` as Hex;
 
     // Must refuse without explicit birthConfirmedPersisted === true.
     await assert.rejects(
@@ -596,22 +612,7 @@ describe("EOA migration sweep and EIP-7702 refusal", () => {
       CommitmentError,
     );
 
-    // With provider checking EOA is clean, clone undeployed, and all token contracts have code:
-    const cleanProvider: Eip1193Provider = {
-      async request({ method, params }) {
-        if (method === "eth_getBlockByNumber") return { number: "0x42" };
-        if (method === "eth_getCode") {
-          const [addr] = params as readonly [Address];
-          if (addr === EOA_ADDR || addr === account) {
-            return "0x";
-          }
-          return "0x6000";
-        }
-        throw new Error(`unexpected ${method}`);
-      },
-    };
-
-    const plan = await planEoaSweep({
+    const params = {
       eoa: EOA_ADDR,
       targetClone: account,
       birth,
@@ -621,8 +622,10 @@ describe("EOA migration sweep and EIP-7702 refusal", () => {
       erc20Transfers: [{ token: TOKEN_20, amount: 250n }],
       erc721Transfers: [{ token: TOKEN_721, tokenId: 7n }],
       erc1155Transfers: [{ token: TOKEN_1155, id: 9n, amount: 3n, data: "0xabcd" }],
-      provider: cleanProvider,
-    });
+    } as const;
+    const plan = await planEoaSweep({ ...params, provider: sweepProvider(account, "0x") });
+    assert.deepEqual(plan.source, { kind: "eoa", warnings: [] });
+    assert.equal(plan.onchainChecked, true);
     assert.equal(plan.commitment, commitment);
     assert.equal(plan.cloneStatus, "undeployed");
     assert.equal(plan.transactions.length, 4);
@@ -646,30 +649,20 @@ describe("EOA migration sweep and EIP-7702 refusal", () => {
     assert.equal(plan.transactions[3]?.to, account);
     assert.equal(plan.transactions[3]?.value, 5_000n);
 
-    // Reject if EOA is EIP-7702 delegated.
-    const delegatedEoaProvider: Eip1193Provider = {
-      async request({ method, params }) {
-        if (method === "eth_getBlockByNumber") return { number: "0x42" };
-        if (method === "eth_getCode") {
-          const [addr] = params as readonly [Address];
-          return addr === EOA_ADDR ? delegation23B : "0x6000";
-        }
-        throw new Error(`unexpected ${method}`);
-      },
-    };
-    await assert.rejects(
-      () =>
-        planEoaSweep({
-          eoa: EOA_ADDR,
-          targetClone: account,
-          birth,
-          initHash: IMPL_INIT_HASH,
-          birthConfirmedPersisted: true,
-          nativeValueWei: 1n,
-          provider: delegatedEoaProvider,
-        }),
-      CommitmentError,
-    );
+    const delegated = await planEoaSweep({ ...params, provider: sweepProvider(account, delegation23B) });
+    assert.deepEqual(delegated.source, {
+      kind: "eip7702",
+      delegate: `0x${"ab".repeat(20)}`,
+      warnings: ["DELEGATED_SOURCE"],
+    });
+    assert.equal(delegated.onchainChecked, true);
+    assert.equal(delegated.cloneStatus, "undeployed");
+    assert.deepEqual(delegated.transactions, plan.transactions);
+
+    const unchecked = await planEoaSweep(params);
+    assert.deepEqual(unchecked.source, { kind: "unchecked", warnings: [] });
+    assert.equal(unchecked.onchainChecked, false);
+    assert.deepEqual(unchecked.transactions, plan.transactions);
 
     // Reject unknown field cleanly.
     await assert.rejects(
@@ -686,9 +679,44 @@ describe("EOA migration sweep and EIP-7702 refusal", () => {
     );
   });
 
+  it("rejects contract code and malformed or zero delegation targets at the source", async () => {
+    const { account, birth } = await makeCloneBirth();
+    const params = { eoa: EOA_ADDR, targetClone: account, birth, impl: IMPL_ADDR, birthConfirmedPersisted: true };
+    for (const code of ["0x6000", "0xef01", "0xef01001234", `${delegation23B}00`, `0xef0101${"11".repeat(20)}`] as const) {
+      await assert.rejects(
+        planEoaSweep({ ...params, provider: sweepProvider(account, code) }),
+        CommitmentError,
+        code,
+      );
+    }
+    await assert.rejects(
+      planEoaSweep({ ...params, provider: sweepProvider(account, `0xef0100${ZERO_ADDRESS.slice(2)}`) }),
+      (error) => error instanceof CommitmentError && error.message === "Invalid delegation target",
+    );
+  });
+
+  it("refuses a delegated clone or token even when the source is delegated", async () => {
+    const { account, birth } = await makeCloneBirth();
+    for (const target of [account, TOKEN_20, TOKEN_721, TOKEN_1155]) {
+      await assert.rejects(
+        planEoaSweep({
+          eoa: EOA_ADDR,
+          targetClone: account,
+          birth,
+          impl: IMPL_ADDR,
+          birthConfirmedPersisted: true,
+          erc20Transfers: [{ token: TOKEN_20, amount: 1n }],
+          erc721Transfers: [{ token: TOKEN_721, tokenId: 7n }],
+          erc1155Transfers: [{ token: TOKEN_1155, id: 9n, amount: 3n }],
+          provider: sweepProvider(account, delegation23B, target),
+        }),
+        (error) => error instanceof CommitmentError && error.message.includes(target),
+      );
+    }
+  });
+
   it("enforces clone state, lock flag, token checks, caller buffer copies, and PQ birth proofs", async () => {
     const { account, birth } = await makeCloneBirth();
-    const delegation23B = `${EIP7702_DELEGATION_PREFIX}1111111111111111111111111111111111111111` as Hex;
     const expectedClone = bytesToHex(cloneRuntime(IMPL_ADDR));
     const abiStateSel = bytesToHex(keccak_256(new TextEncoder().encode("state()")).subarray(0, 4));
     const abiModuleSel = bytesToHex(keccak_256(new TextEncoder().encode("module()")).subarray(0, 4));
