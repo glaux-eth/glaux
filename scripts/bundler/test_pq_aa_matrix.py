@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -47,6 +48,37 @@ class ProbeMetricsTest(unittest.TestCase):
                 self.assertEqual(outcome.rejection_rule, "MAX_USEROP_SIZE")
                 self.assertNotIn("example-query", outcome.message)
                 self.assertIn("<redacted>", outcome.message)
+
+    def test_size_and_gas_patterns_are_linear_on_long_remote_errors(self):
+        long_messages = (
+            "exceed" * 20_000,
+            "exceeds " * 20_000,
+            "max" * 40_000,
+            "verification gas " + "exceed" * 20_000,
+        )
+        for message in long_messages:
+            with self.subTest(prefix=message[:24]):
+                started = time.monotonic()
+                probe.classify_bundler_error({"code": -32602, "message": message})
+                self.assertLess(time.monotonic() - started, 1.0)
+        for wording in (
+            "UserOp exceeds maximum size 8192",
+            "max userop size exceeded",
+            "userOperation size exceeds the limit",
+            "exceeded maximum size for useroperation",
+        ):
+            with self.subTest(wording=wording):
+                outcome = probe.classify_bundler_error({"code": -32602, "message": wording})
+                self.assertEqual(outcome.category, probe.USEROP_SIZE_EXCEEDED)
+                self.assertEqual(outcome.rejection_rule, "MAX_USEROP_SIZE")
+        for wording in (
+            "verificationGasLimit exceeded",
+            "exceeded verification gas limit",
+            "exceeds max verification gas",
+        ):
+            with self.subTest(wording=wording):
+                outcome = probe.classify_bundler_error({"code": -32602, "message": wording})
+                self.assertEqual(outcome.category, probe.GAS_EXCEEDED)
 
     def test_structural_limits_for_pq_operations_and_curve_control(self):
         cases = (

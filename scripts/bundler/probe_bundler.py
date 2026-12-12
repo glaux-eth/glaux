@@ -104,17 +104,22 @@ _HEX_LITERAL = re.compile(r"\b0x[0-9a-f]+\b", re.IGNORECASE)
 _OUT_OF_GAS = re.compile(r"out\s+of\s+gas|(?<!\bor\s)\bOOG\b", re.IGNORECASE)
 # The account's own verification gas: neither preVerificationGas nor paymasterVerificationGasLimit.
 _ACCOUNT_GAS = r"(?<!pre)(?<!pre[-_\s])(?<!paymaster)(?<!paymaster[-_\s])verification[\s_]*gas(?:[\s_]*limit)?"
+# The bundler's error text is remote input of up to MAX_RESPONSE_BYTES: every pattern below must match in linear time.
+# "exceed" is therefore spelled out with its inflections and anchored at a word boundary, never as `exceed\w*`, whose
+# unbounded tail would overlap the gaps that follow it and backtrack quadratically on a long run of word characters.
+_EXCEED = r"\bexceed(?:s|ed|ing)?\b"
 _VERIFICATION_GAS = re.compile(
     r"max(?:imum)?[\s_]*verification[\s_]*gas"
-    rf"|(?:over|above|exceed\w*|too\s+little|too\s+much)\s+(?:the\s+)?(?:max(?:imum)?[\s_]*)?{_ACCOUNT_GAS}"
-    rf"|{_ACCOUNT_GAS}\s*(?:is\s+|was\s+)?(?:exceed\w*|too\s+(?:high|low|small|large|little|much))",
+    rf"|(?:over|above|{_EXCEED}|too\s+little|too\s+much)\s+(?:the\s+)?(?:max(?:imum)?[\s_]*)?{_ACCOUNT_GAS}"
+    rf"|{_ACCOUNT_GAS}\s*(?:is\s+|was\s+)?(?:{_EXCEED}|too\s+(?:high|low|small|large|little|much))",
     re.IGNORECASE,
 )
 _USEROP_SIZE = re.compile(
     r"\b(?:MAX[ _-]USER[ _-]?OP[ _-]SIZE|LIM[ _-]?010)\b"
     r"|\buser[ _-]?op(?:eration)?\s+(?:(?:is|was)\s+)?too (?:large|big)\b"
     r"|\buser[ _-]?op(?:eration)?\s+(?:size|length)\b[^.\n]{0,40}(?:exceed|too (?:large|big))"
-    r"|(?:max(?:imum)?|exceed\w*)[^.\n]{0,40}(?:size|length)[^.\n]{0,25}user[ _-]?op(?:eration)?\b",
+    rf"|\buser[ _-]?op(?:eration)?\s+{_EXCEED}\s+(?:the\s+)?(?:max(?:imum)?\s+)?(?:size|length)\b"
+    rf"|(?:max(?:imum)?|{_EXCEED})[^.\n]{{0,40}}(?:size|length)[^.\n]{{0,25}}user[ _-]?op(?:eration)?\b",
     re.IGNORECASE,
 )
 _LIM_060 = re.compile(r"\bLIM[ _-]?060\b|\bMAX[ _-]VERIFICATION[ _-]GAS\b", re.IGNORECASE)
