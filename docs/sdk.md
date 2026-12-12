@@ -296,6 +296,16 @@ The result includes `displayLines`, `risks`, the ordered `digests`, and `callsHa
 
 The unbroadcast v0.6.0 manifest skips live mode. With deployment records present, setting `GLAUX_RPC_421614`, `GLAUX_RPC_84532`, or `GLAUX_RPC_11155111` (or `GLAUX_TESTNET_RPCS="421614=https://…,84532=https://…"`, where a per-network variable wins) adds read-only checks for the recorded networks. The checks confirm the endpoint's chain id, compare the runtime code hash of every manifest contract with its pin, run the sweep planner's on-chain clone inspection, check the live entry contract's deployed code, chain id, and block timestamp over RPC before running the local ERC-6492 cryptographic check (`{ initHash, entry }`), and query `wallet_getCapabilities` through live providers. The example uses throwaway keys and sends no transactions. Endpoint URLs are never echoed, only their host. A failed live check sets a non-zero exit code.
 
+## ERC-7579 multichain PQ demo
+
+The multichain PQ demo uses `local-zero-fee` by default. In live mode, pass `--fee-profile bundler-realistic` or set `GLAUX_DEMO_FEE_PROFILE=bundler-realistic` to exercise paid session execution on the demo's disposable nodes. The CLI flag takes precedence over the environment variable. [Demo source](../sdk/examples/multichain-pq-7579-demo.ts)
+
+The paid profile reads the latest block's base fee and uses a 1 gwei priority fee by default. Set `GLAUX_DEMO_BASE_FEE_PER_GAS` or `GLAUX_DEMO_MAX_PRIORITY_FEE_PER_GAS` to override either input in decimal wei. The fee cap is twice the base fee plus the priority fee. The pre-verification estimate uses 21,000 gas, the zero and nonzero byte costs of serialized `handleOps` calldata with a full-size Falcon signature placeholder, and a 29,000-gas margin.
+
+The demo budgets 1,300,000 gas for Falcon validation and adds 100,000 gas of headroom. It reports `non-standard-high-verification-gas` because ERC-7562 requires a limit below 500,000 gas after allowing at least 4,000 gas of validation slack. The reported class covers these verification-gas limits. The demo submits directly to EntryPoint. [ERC-7562 limits](https://eips.ethereum.org/EIPS/eip-7562#limitations)
+
+Before signing, the demo checks the account's balance for the transfer and funds any EntryPoint deposit shortfall using the demo relayer. After inclusion it checks that the deposit decreased by the positive `UserOperationEvent.actualGasCost`. The session report includes the gas limits, fee caps, required prefund, actual charge, and, for the paid profile, the deposit before and after inclusion. Fees, prefund, charge, and deposits are decimal wei strings.
+
 ## Continuous integration
 
 The `sdk` job in `.github/workflows/ci.yml` runs on Node.js 22 from `sdk/`, with the npm cache keyed on `sdk/package-lock.json`:

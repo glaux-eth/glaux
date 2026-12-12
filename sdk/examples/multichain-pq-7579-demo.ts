@@ -22,6 +22,7 @@ import { shake256 } from "@noble/hashes/sha3";
 import * as g from "../src/index.js";
 import { verifyAddressClaim } from "../src/verifyAddress.js";
 import type { Address, Hex, Hex32, PackedUserOperation } from "../src/index.js";
+import { buildFeeProfile, parseFeeProfile, type FeeProfile } from "./fee-profiles.js";
 
 const CHAINS = [31337, 31338] as const;
 const START = 1_800_000_000;
@@ -32,6 +33,12 @@ const RECIPIENT: Address = "0x000000000000000000000000000000000000abcd";
 const FALCON_HASH = "0x22ddfdd076bdecfd8d811368405c0b3d8d53cf5d346de3fb3889fee36d8ceafb";
 const EP_HASH = "0x8db5ff695839d655407cc8490bb7a5d82337a86a6b39c3f0258aa6c3b582fc58";
 const VERIFIER_GAS = 1_100_000;
+// Budget the verifier's full allowance, surrounding validation, and additional headroom.
+const SESSION_VALIDATION_ESTIMATE = BigInt(VERIFIER_GAS) + 200_000n;
+const SESSION_VALIDATION_MARGIN = 100_000n;
+const SESSION_PER_TX = 10n ** 18n;
+const SESSION_VALUE = 1n;
+const FALCON_SIGNATURE_BYTES = 666;
 const ENTRY_EVENT = g.TOPIC_USER_OPERATION_EVENT;
 const OP_TUPLE = "(address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes)";
 const packed = (...values: readonly Hex[]): Hex => g.bytesToHex(g.concatBytes(...values.map(v => g.hexToBytes(v))));
@@ -47,10 +54,17 @@ const batch = () => g.bytesToHex(g.encodeCalls(calls));
 const zeroModule = { initialModule: g.ZERO_ADDRESS, initialModuleCodeHash: g.ZERO_WORD, initPolicyHash: g.ZERO_WORD };
 
 class EnvironmentError extends Error {}
+type SessionFees = { profile: FeeProfile; baseFeePerGas?: bigint; maxPriorityFeePerGas?: bigint };
 function setting(name: string): string {
   const value = process.env[name];
   if (!value) throw new EnvironmentError(`missing ${name}`);
   return resolve(value);
+}
+function weiSetting(name: string): bigint | undefined {
+  const value = process.env[name];
+  if (value === undefined) return undefined;
+  if (!/^[0-9]+$/.test(value)) throw new EnvironmentError(name + " must be an unsigned integer in wei");
+  return BigInt(value);
 }
 async function document(path: string) {
   try { return JSON.parse(await readFile(path, "utf8")); }
@@ -150,6 +164,11 @@ class Chain {
   }
   code(address: Address) { return this.rpc<Hex>("eth_getCode", [address, "latest"]); }
   balance(address: Address) { return this.rpc<Hex>("eth_getBalance", [address, "latest"]).then(BigInt); }
+  async baseFeePerGas() {
+    const block = await this.rpc<{ baseFeePerGas?: Hex }>("eth_getBlockByNumber", ["latest", false]);
+    if (block.baseFeePerGas === undefined) throw new EnvironmentError("latest block has no baseFeePerGas");
+    return BigInt(block.baseFeePerGas);
+  }
   storage(address: Address, slot: Hex, block = "latest") {
     return this.rpc<Hex>("eth_getStorageAt", [address, slot, block]).then(BigInt);
   }
@@ -285,7 +304,7 @@ function falcon(requests: readonly { seat: number; digest32: Hex }[]): FalconRow
     assert.equal(row.seat, requests[i]!.seat);
     assert.equal(row.digest32, requests[i]!.digest32);
     g.toHex(row.hNtt1024, "NTT public key", 1024);
-    g.toHex(row.sig666, "Falcon signature", 666);
+    g.toHex(row.sig666, "Falcon signature", FALCON_SIGNATURE_BYTES);
   }
   return rows;
 }
@@ -317,7 +336,7 @@ function falconSpend(chain: Chain, a: Accounts, s: Setup, p: Policy, who: Addres
     : g.COMPACT_V2_SELECTORS.SEL_COMPACT_SPEND;
   return packed(prefix, sig, batch());
 }
-function handleOps(op: PackedUserOperation) {
+export function handleOps(op: PackedUserOperation) {
   const tuple = abi(word(op.sender), word(op.nonce), { dynamic: tail(op.initCode) }, { dynamic: tail(op.callData) },
     op.accountGasLimits, word(op.preVerificationGas), op.gasFees, { dynamic: tail(op.paymasterAndData) }, { dynamic: tail(op.signature) });
   return packed(selector("handleOps(" + OP_TUPLE + "[],address)"),
@@ -327,7 +346,7 @@ function handleOps(op: PackedUserOperation) {
 function sessionPlan(s: Setup, p: Policy, salt: Hex) {
   const sessionId = id("glaux.local-demo.session");
   const permissions = packed(word(1), word(RECIPIENT), g.ZERO_WORD);
-  const config = abi(sessionId, { dynamic: tail(p.seats[0]!) }, word(UNTIL), word(10n ** 18n), word(2n * 10n ** 18n),
+  const config = abi(sessionId, { dynamic: tail(p.seats[0]!) }, word(UNTIL), word(SESSION_PER_TX), word(2n * SESSION_PER_TX),
     word(g.ZERO_ADDRESS), { dynamic: permissions });
   const initData = abi({ dynamic: packed(word(1), word(32), config) });
   const init = { typeId: 1, module: s.validator, codeHash: s.validatorHash, initData };
@@ -336,18 +355,30 @@ function sessionPlan(s: Setup, p: Policy, salt: Hex) {
     abi(salt, { dynamic: packed(word(1), word(32), tuple) }));
   return { sessionId, bootstrap, policyHash: g.compute7579BootstrapPolicyHash(salt, [init]) };
 }
-function sessionOp(chain: Chain, account: Address, s: Setup, p: Policy, nonce: bigint,
-  plan: ReturnType<typeof sessionPlan>, epoch: number) {
+async function sessionOp(chain: Chain, account: Address, s: Setup, p: Policy, nonce: bigint,
+  plan: ReturnType<typeof sessionPlan>, epoch: number, pricing: SessionFees) {
   const ns = g.compute7579Namespace(false, epoch, plan.policyHash);
-  const callData = packed(selector("execute(bytes32,bytes)"), abi(g.ZERO_WORD, { dynamic: tail(packed(RECIPIENT, word(1))) }));
-  const op: PackedUserOperation = { sender: account, nonce, initCode: "0x", callData, signature: "0x",
-    accountGasLimits: g.packAccountGasLimits(3_000_000, 500_000), gasFees: g.packGasFees(0, 0), preVerificationGas: 70000n, paymasterAndData: "0x" };
+  const callData = packed(selector("execute(bytes32,bytes)"), abi(g.ZERO_WORD, { dynamic: tail(packed(RECIPIENT, word(SESSION_VALUE))) }));
+  const unsigned = { sender: account, nonce, initCode: "0x", callData, signature: "0x", paymasterAndData: "0x" } as const;
+  const prefix = packed(s.validator, ns, number(1, 8), plan.sessionId);
+  const fees = pricing.profile === "local-zero-fee" ? buildFeeProfile({ profile: pricing.profile }) : buildFeeProfile({
+    profile: pricing.profile,
+    baseFeePerGas: pricing.baseFeePerGas ?? await chain.baseFeePerGas(),
+    ...(pricing.maxPriorityFeePerGas === undefined ? {} : { maxPriorityFeePerGas: pricing.maxPriorityFeePerGas }),
+    estimatedValidationGas: SESSION_VALIDATION_ESTIMATE,
+    validationGasMargin: SESSION_VALIDATION_MARGIN,
+    serializeHandleOps: gas => handleOps({ ...unsigned, ...gas,
+      signature: packed(prefix, `0x${"ff".repeat(FALCON_SIGNATURE_BYTES)}`) }),
+  });
+  const { accountGasLimits, preVerificationGas, gasFees } = fees;
+  const op: PackedUserOperation = { ...unsigned, accountGasLimits, preVerificationGas, gasFees };
+  const depositBefore = fees.profile === "bundler-realistic" ? await fundSessionOp(chain, account, fees.requiredPrefund) : undefined;
   const opHash = g.computeUserOpHash(op, chain.id);
   const tag = g.bytesToHex(g.utf8ToBytes("erc7579.glaux.falcon-session.v1"));
   const digest = hash(abi({ dynamic: tail(tag) }, word(chain.id), word(account), word(s.validator), ns, word(1), plan.sessionId, opHash));
   const [signature] = falcon([{ seat: 0, digest32: digest }]);
   assert.equal(signature!.hNtt1024, p.seats[0]);
-  return { ...op, signature: packed(s.validator, ns, number(1, 8), plan.sessionId, signature!.sig666) };
+  return { op: { ...op, signature: packed(prefix, signature!.sig666) }, fees, depositBefore };
 }
 type Row = { step: string; chain: number; tx: string; calldataBytes: number; receipt: number };
 function row(rows: Row[], step: string, chain: Chain, data: Hex, r: Receipt) {
@@ -383,6 +414,20 @@ async function epNonce(chain: Chain, account: Address) {
   const query = packed(selector("getNonce(address,uint192)"), word(account), word(0));
   return BigInt(await chain.call(g.ENTRYPOINT, query));
 }
+async function epDeposit(chain: Chain, account: Address) {
+  return BigInt(await chain.call(g.ENTRYPOINT, packed(selector("balanceOf(address)"), word(account))));
+}
+async function fundSessionOp(chain: Chain, account: Address, requiredPrefund: bigint) {
+  assert.ok(requiredPrefund + SESSION_VALUE <= SESSION_PER_TX, "prefund and transfer must fit the session spending limit");
+  const [deposit, balance] = await Promise.all([epDeposit(chain, account), chain.balance(account)]);
+  assert.ok(balance >= SESSION_VALUE, "account balance must cover the session transfer");
+  if (deposit >= requiredPrefund) return deposit;
+  // The funded demo relayer supplies the deposit so validation can rely on it even after revocation.
+  await chain.send(g.ENTRYPOINT, packed(selector("depositTo(address)"), word(account)), { value: requiredPrefund - deposit });
+  const funded = await epDeposit(chain, account);
+  assert.ok(funded >= requiredPrefund, "EntryPoint deposit must cover the required prefund");
+  return funded;
+}
 async function simulationPass(chain: Chain, data: Hex) {
   await chain.call(g.ENTRYPOINT, data);
   const trace = await chain.rpc<Frame>("debug_traceCall", [{ from: RELAYER, to: g.ENTRYPOINT, data, gas: "0x1000000" },
@@ -417,28 +462,50 @@ function measuredGas(r: Receipt, trace: Frame, account: Address, s: Setup, op: P
     packedUserOperationBytes: size(handleOps(op)) - 4 - 128,
     accountValidationHeadroom: Number(g.unpackAccountGasLimits(op.accountGasLimits).verificationGasLimit) - validation };
 }
-async function sessionLane(chain: Chain, a: Accounts, second: g.CurveSigner, startSalt: Hex, s: Setup, p: Policy, rows: Row[]) {
+async function sessionLane(chain: Chain, a: Accounts, second: g.CurveSigner, startSalt: Hex, s: Setup, p: Policy,
+  rows: Row[], pricing: SessionFees) {
   const first = sessionPlan(s, p, id("glaux.local-demo.bootstrap.1"));
   const active = { module: s.adapter, moduleCodeHash: s.adapterHash, initPolicyHash: first.policyHash };
   const enable = await change(a, second, startSalt, 2, active);
   await chain.send(a.hybrid, enable.wire);
   await chain.send(a.hybrid, first.bootstrap);
-  const issued = sessionOp(chain, a.hybrid, s, p, await epNonce(chain, a.hybrid), first, 1);
+  const { op: issued, fees, depositBefore } = await sessionOp(chain, a.hybrid, s, p, await epNonce(chain, a.hybrid), first, 1, pricing);
   const included = handleOps(issued);
   const before = await chain.balance(RECIPIENT);
   const r = await chain.send(g.ENTRYPOINT, included);
   const event = r.logs.find(l => l.address.toLowerCase() === g.ENTRYPOINT && l.topics[0] === ENTRY_EVENT &&
     l.topics[1] === g.computeUserOpHash(issued, chain.id));
   assert.ok(event);
-  assert.equal(BigInt("0x" + event.data.slice(66, 130)), 1n, "UserOperationEvent.success");
-  assert.equal(await chain.balance(RECIPIENT), before + 1n);
+  const eventData = g.hexToBytes(event.data, "UserOperationEvent.data", 128);
+  assert.equal(g.bytesToUint(eventData.subarray(32, 64)), 1n, "UserOperationEvent.success");
+  const actualGasCost = g.bytesToUint(eventData.subarray(64, 96));
+  let depositAfter: bigint | undefined;
+  if (depositBefore !== undefined) {
+    assert.ok(actualGasCost > 0n && actualGasCost <= fees.requiredPrefund, "UserOperationEvent.actualGasCost must be positive and within prefund");
+    depositAfter = await epDeposit(chain, a.hybrid);
+    assert.equal(depositBefore - depositAfter, actualGasCost, "EntryPoint deposit debit equals UserOperationEvent.actualGasCost");
+  }
+  assert.equal(await chain.balance(RECIPIENT), before + SESSION_VALUE);
   row(rows, "ERC-7579 session UserOperation", chain, included, r);
-  const gas = measuredGas(r, await chain.trace(r), a.hybrid, s, issued);
+  const gas = {
+    ...measuredGas(r, await chain.trace(r), a.hybrid, s, issued),
+    feeProfile: fees.profile,
+    mempoolClass: fees.mempoolClass,
+    verificationGasLimit: Number(fees.verificationGasLimit),
+    callGasLimit: Number(fees.callGasLimit),
+    preVerificationGas: Number(fees.preVerificationGas),
+    maxPriorityFeePerGas: fees.maxPriorityFeePerGas.toString(),
+    maxFeePerGas: fees.maxFeePerGas.toString(),
+    requiredPrefund: fees.requiredPrefund.toString(),
+    actualGasCost: actualGasCost.toString(),
+    depositBefore: depositBefore?.toString(),
+    depositAfter: depositAfter?.toString(),
+  };
 
   // The second signed operation is only used in eth_call/debug_traceCall.
   const nonce = await epNonce(chain, a.hybrid);
   assert.equal(nonce, issued.nonce + 1n);
-  const pending = handleOps(sessionOp(chain, a.hybrid, s, p, nonce, first, 1));
+  const pending = handleOps((await sessionOp(chain, a.hybrid, s, p, nonce, first, 1, pricing)).op);
   await simulationPass(chain, pending);
   const revoke = await change(a, second, enable.newSalt, 3,
     { module: g.ZERO_ADDRESS, moduleCodeHash: g.ZERO_WORD, initPolicyHash: g.ZERO_WORD });
@@ -456,7 +523,7 @@ async function sessionLane(chain: Chain, a: Accounts, second: g.CurveSigner, sta
   await chain.send(a.hybrid, next.bootstrap);
   await signatureRejected(chain, pending);
   assert.equal(await epNonce(chain, a.hybrid), nonce);
-  const fresh = handleOps(sessionOp(chain, a.hybrid, s, p, nonce, next, 3));
+  const fresh = handleOps((await sessionOp(chain, a.hybrid, s, p, nonce, next, 3, pricing)).op);
   await simulationPass(chain, fresh);
   return { gas, pending: fresh, nonce };
 }
@@ -474,7 +541,8 @@ async function preFund(chain: Chain, a: Accounts, s: Setup, rows: Row[]) {
     assert.equal(await chain.code(who), "0x");
   }
 }
-async function hybridLane(left: Chain, right: Chain, a: Accounts, s: Setup, p: Policy, manifest: g.DeploymentManifest, seed: Hex, rows: Row[]) {
+async function hybridLane(left: Chain, right: Chain, a: Accounts, s: Setup, p: Policy, manifest: g.DeploymentManifest, seed: Hex,
+  rows: Row[], pricing: SessionFees) {
   const entry = manifest.addresses.Entry;
   const second = a.signers[1];
   const initialSpend = g.bytesToHex(g.encodeSpendCalldata(await curveSpend(left, a, second, g.ZERO_WORD, 0)));
@@ -512,7 +580,7 @@ async function hybridLane(left: Chain, right: Chain, a: Accounts, s: Setup, p: P
     await chain.call(a.hybrid, valid);
   }
 
-  const active = await sessionLane(left, a, replacement, rotatedSalt, s, p, rows);
+  const active = await sessionLane(left, a, replacement, rotatedSalt, s, p, rows, pricing);
   const digest = g.migraDigest(a.hybrid, a.root, s.compact, s.compactHash, p.policyHash);
   const migration = g.bytesToHex(g.encodeMigraCalldata({ certificates: [], opening: a.pq, module: s.compact, moduleCodeHash: s.compactHash,
     initPolicyHash: p.policyHash, pair: await pair(a, digest) }));
@@ -571,7 +639,7 @@ async function nativeLane(chain: Chain, a: Accounts, s: Setup, p: Policy, entry:
   await assert.rejects(() => chain.call(a.native, g.SEL_SPEND), e => isRevert(e, "BadState()"));
   row(rows, "PQ-only deployment, enrollment and first spend", chain, data, r);
 }
-export async function live(seed: Hex, manifestPath: string) {
+export async function live(seed: Hex, manifestPath: string, pricing: SessionFees = { profile: "local-zero-fee" }) {
   const raw = await document(resolve(manifestPath));
   const manifest = g.loadDeploymentManifest(raw, { allowNonCanonical: true });
   const core = setting("GLAUX_OUT_DIR");
@@ -602,7 +670,7 @@ export async function live(seed: Hex, manifestPath: string) {
     const a = await accounts(seed, manifest.addresses.I, { initialModule: s.compact, initialModuleCodeHash: s.compactHash, initPolicyHash: p.policyHash });
     const rows: Row[] = [];
     for (const chain of [left, right]) await preFund(chain, a, s, rows);
-    const gas = await hybridLane(left, right, a, s, p, manifest, seed, rows);
+    const gas = await hybridLane(left, right, a, s, p, manifest, seed, rows, pricing);
     for (const chain of [left, right]) await nativeLane(chain, a, s, p, manifest.addresses.Entry, rows);
     return { mode: "live", hardfork: "osaka", pillars: 8, chainIds: CHAINS, hybrid: a.hybrid, native: a.native, gas, rows };
   } finally {
@@ -614,10 +682,17 @@ export async function live(seed: Hex, manifestPath: string) {
 }
 async function main() {
   const args = parseArgs({ options: { offline: { type: "boolean" }, seed: { type: "string", default: "0x01" },
-    manifest: { type: "string" }, json: { type: "string" } } }).values;
+    manifest: { type: "string" }, json: { type: "string" }, "fee-profile": { type: "string" } } }).values;
   const seed = g.toHex(args.seed, "seed");
   if (size(seed) === 0) throw new EnvironmentError("expected a nonempty public demo seed");
-  const report = args.offline ? await offline(seed) : await live(seed, args.manifest ?? setting("GLAUX_MANIFEST"));
+  const profile = parseFeeProfile(args["fee-profile"] ?? process.env.GLAUX_DEMO_FEE_PROFILE);
+  const baseFeePerGas = profile === "bundler-realistic" ? weiSetting("GLAUX_DEMO_BASE_FEE_PER_GAS") : undefined;
+  const maxPriorityFeePerGas = profile === "bundler-realistic" ? weiSetting("GLAUX_DEMO_MAX_PRIORITY_FEE_PER_GAS") : undefined;
+  const report = args.offline ? await offline(seed) : await live(seed, args.manifest ?? setting("GLAUX_MANIFEST"), {
+    profile,
+    ...(baseFeePerGas === undefined ? {} : { baseFeePerGas }),
+    ...(maxPriorityFeePerGas === undefined ? {} : { maxPriorityFeePerGas }),
+  });
   if (args.json) await writeFile(args.json, JSON.stringify(report, null, 2) + "\n");
   if ("rows" in report) {
     console.table(report.rows);
