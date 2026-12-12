@@ -1,427 +1,653 @@
-# L1→L2 Native State-Proof Keystore for Synchronized MIGRA and Multichain Revocation
+# L1→L2 state proofs for MIGRA and PQ reserve continuity
 
 > **Status.** glaux is an unaudited reference implementation. Release `v0.6.0` is an unbroadcast candidate for the local test bench only. The computed manifest in `deploy/glaux-k1-testnet-candidate.json` and the pins in `codehash.lock` are marked `canonical: false`. There are no chain deployment records (`chains: {}`). Do not use the candidate to hold real funds.
 
-| Field | Value |
-|---|---|
-| **Issue** | Glaux #58 |
-| **Status** | Draft Technical Design Specification |
-| **Frozen Baseline** | Glaux `v0.6.0` (commit `d7dfcb46`, frozen for initial audit) |
-| **Target Release** | Post-audit `v0.8+` |
-| **Scope** | L1 canonical keystore anchor, rollup-native L1→L2 state-proof & message verification, permissionless multichain `MIGRA` / revocation propagation |
+**Research proposal for `v0.8+` · Refs #58.** The baseline is `v0.6.0` (`d7dfcb46`).
+The anchor, settlement adapters, proof verifier and replacement core below are proposed contracts.
+No network is qualified for this protocol. The frozen contracts remain unchanged.
 
----
+## 1. What a checkpoint adds
 
-## Executive Summary
+A holder can already sign a change once and let anyone deliver it on each compatible copy.
+Classical configuration updates, PQ certificates (including new-key proofs) and `MIGRA`
+bind the account, omit `chainId` and have no expiry. Spending has separate chain and
+expiry checks. A relayer still needs the signed data, an eligible destination state,
+inclusion and gas on each network. Until delivery, a lagging copy can still accept
+a compromised quorum. Even a finalized change on Ethereum cannot stop a spend that
+wins that race on another network.
 
-Glaux deploys personal `CREATE2` EIP-1167 minimal proxies (`52 B` runtime) at the same counterfactual address across Ethereum L1 and EVM L2 rollups. In `v0.6.0`, every chain maintains independent authorization state (`STATE_SLOT`, `PQ_ROOT_SLOT`). Propagating an emergency post-quantum migration (`MIGRA`) or compromised-key revocation across `N` networks via `@glaux-eth/sdk`'s `planMultichainFanout` requires `N` separate transactions, `N` gas payments, and `N` per-chain cryptographic authorizations.
-
-This specification defines a minimal, governance-free L1 keystore anchor (`GlauxKeystoreAnchor`) paired with rollup-native L2 verification (`GlauxL1SyncVerifier` + thin `v0.8` core integration). Its primary advantage is **permissionless propagation**: once an account holder executes `MIGRA` or advances `revocationEpoch` once on Ethereum L1, **any third party holding zero private keys** can prove that finalized L1 storage slot on OP Stack rollups (and relay it natively on Arbitrum and ZK rollups) to permanently lock out classical curves (`secp256k1`, `P-256`) and advance PQ key roots across all L2 deployments.
-
-To preserve `v0.6.0` (`d7dfcb46`) unmodified for audit and stay strictly within the `24,576 B` EIP-170 runtime limit (`GlauxAccount` has `1,620 B` remaining), RLP/MPT/SSZ proof verification never enters core account bytecode. All proof parsing lives in external per-chain singleton verifiers, targeting a phased post-audit `v0.8+` rollout.
-
----
-
-## 1. Problem Statement: Asymmetric Multichain Exposure
-
-### 1.1 The Multichain Synchronization Gap
-
-A Glaux account shares one deterministic `CREATE2` address across Ethereum L1 and every EVM L2 where it is used, operating with a `2-of-3` or `2-of-4` classical everyday quorum (`secp256k1` raw / EIP-712 `kind 4`, `P-256` raw / WebAuthn) backed by an optional dormant `SLH-DSA-SHA2-128s` (FIPS 205) post-quantum reserve (`2..4` keys, `2-of-m` quorum) or a native `n = 0` PQ-only birth.
-
-Because each chain's `STATE_SLOT` (`MODE_PQ`, `ROTATED`, `LOCK`, nonces) and `PQ_ROOT_SLOT` are isolated in local rollup storage, two severe asymmetric exposure windows arise whenever an emergency state transition occurs:
-
-1. **Emergency `MIGRA` race (quantum capability or classical curve break)**: The account holder triggers `MIGRA` on Ethereum L1, permanently latching `MODE_PQ = 1` and disabling `secp256k1` and `P-256`. Until the holder also signs and lands `MIGRA` on Base, Optimism, Arbitrum, Unichain, Scroll, and every other L2 holding funds, those L2 clones continue accepting classical `2-of-3` / `2-of-4` signatures. An adversary observing the L1 `MIGRA` transaction in the mempool or in an L1 block can race the owner on lagging L2s and drain assets before the owner finishes fanout.
-2. **Compromised-key revocation lag**: If a classical signer (or a PQ reserve leaf) is compromised and revoked on L1 via key rotation, the compromised key remains valid in the quorum of every un-updated L2 clone. If the owner lacks native gas on an infrequently used L2, experiences RPC failure, or cannot safely bring cold PQ keys online repeatedly across `N` networks, exposure persists indefinitely.
-
-### 1.2 Comparison with Existing `planMultichainFanout`
-
-Today, `@glaux-eth/sdk` provides `planMultichainFanout`, which constructs and broadcasts per-chain signed `UpdateBlock` / `MIGRA` transactions across `N` networks.
-
-| Dimension | `planMultichainFanout` (`v0.6.0`, available today) | L1→L2 Native State-Proof Keystore (`v0.8+`) |
+| Question | Direct delivery in `v0.6.0` | Proposed opt-in sync |
 |---|---|---|
-| **L1 dependency** | None (works for L2-only accounts with zero L1 gas) | Requires 1 L1 anchor write (deployed clone or counterfactual PQ cert) |
-| **Holder signatures required** | `N` chain-bound authorizations (one per network) | **1** L1 authorization total across all `N` networks |
-| **Who can complete L2 propagation** | Holder (or holder with pre-signed fanout bundle) | **Anyone** (permissionless watchtowers, bundlers, third parties with zero keys) |
-| **L2 execution gas (OP Stack / MPT)** | `~975,456` standalone tx gas per `SLH-DSA` sig (`~1.65M+` verifier gas for `2-of-m` quorum) | `~100k–250k` gas per L2 (RLP + 2-level MPT proof) |
-| **L2 calldata per chain** | `8,196 B` baseline per sig (`~16 KB` for `2-of-m` PQ quorum; EIP-7623 floor `339,990` per sig) | `~3–6 KB` proof calldata per L2 |
-| **Finality latency** | Immediate upon L2 inclusion (seconds) | ~12.8 min (2 L1 epochs) for irreversible `MODE_PQ` latch; seconds for optional reversible pause |
-| **Resilience to L1 fee spikes / censorship** | Unaffected by L1 congestion | Local L2 `SLH-DSA` path remains unconditionally available as fallback |
+| Where does a submitter find the change? | Signed recovery history, published transactions and events | One canonical Ethereum checkpoint for an enrolled account, plus its openings and history |
+| Who authorizes and delivers it? | The required quorum signs once per change. Anyone can submit. | PQ enrollment and anchor-specific signatures cost extra. Anyone can submit proofs. |
+| What does each destination verify? | Local preconditions and signatures | Finalized L1 state, enrollment, ancestry and local preconditions |
+| When can it take effect? | On successful local execution | After L1 finality, proof availability and successful local execution |
+| What costs remain? | Delivery, execution and data on each chain | L1 setup and writes, proof or message delivery and execution on each chain |
 
-`planMultichainFanout` is not deprecated: it remains the fastest zero-L1-dependency path for routine multi-L2 operations and the emergency fallback during extreme L1 congestion. The L1→L2 keystore closes the asymmetric exposure gap by making L1 the single authoritative root of emergency revocation with permissionless L2 convergence.
+The proposed gain is L1-backed availability of a common discovery point and one rule
+for convergence. A supported rollup might spend less on execution or calldata if
+proofs replace repeated SLH verification. That requires benchmarks. Direct delivery
+remains independent of this anchor and can be faster in an emergency.
 
----
+[`planMultichainFanout`](../sdk/src/recovery/fanout.ts) is an offline planner. Given
+a validated recovery descriptor with signed history and supplied copy states, it
+plans `initialize`, `config` and `pq_cert` actions or reports divergence. It makes no
+RPC calls, signs nothing and does no broadcasting. An external submitter obtains
+state, arranges clone deployment if needed, pays or sponsors gas and sends calls.
+For migration, use [`encodeMigraCalldata`](../sdk/src/codec/operations.ts) separately
+with zero to four ordered certificates, the final opening, module triple and signed pair.
+See [multichain delivery](multichain.md) and [PQ recovery](post-quantum.md).
 
-## 2. Minimal L1 Keystore Anchor (`GlauxKeystoreAnchor`)
+### Authority in scope
 
-### 2.1 Design Principles
+Only the PQ reserve and the irreversible transition to PQ mode synchronize.
+This design cannot revoke an individual classical signer, spend funds, install
+a general module or upgrade a copy through an L1 proof. Classical changes still
+use the signed `config` or `updateAndSpend` path. A future classical protocol
+would need a separate authenticated configuration head, each signed `UpdateBlock`
+in exact 16-bit `updateNonce + 1` order without wrap, current curve and reserve
+openings, two current votes, operation-specific checks and incoming-key proofs.
+It would reconstruct the new slots, salt, `X` and `c`, check the previous commitment,
+write the new commitment and nonce together and reproduce recovery events such as
+`KeyChanged` and `Discover` where applicable. A PQ sequence number conveys none of this.
 
-`GlauxKeystoreAnchor` is a single, immutable, governance-free contract deployed deterministically on Ethereum L1 via `CREATE2`. It holds **no admin keys, no pause switches, no upgradeability, and no ETH**. Its sole purpose is to maintain an authoritative, strictly monotonic emergency state commitment per Glaux account in a storage layout optimized for minimal `eth_getProof` Merkle-Patricia Trie (MPT) proofs.
+## 2. Identity and enrollment
 
-### 2.2 Storage Layout: Single-Slot Proof Commitment
+### Reconstruct the account
 
-A naive layout storing `modePq`, `revocationEpoch`, and a full 256-bit `pqRoot` across two separate storage slots requires proving two storage MPT branches on every L2 (~`2×` storage proof calldata and gas). Conversely, truncating `pqRoot` to fit inside one 32-byte slot alongside `modePq` and `revocationEpoch` weakens collision resistance below 256 bits.
-
-`GlauxKeystoreAnchor` avoids both compromises by storing a **256-bit commitment hash in Slot 0** of each account's record while keeping unpacked monotonic metadata in Slot 1 (and optionally `pqRoot` in Slot 2 for L1 `eth_call` visibility):
-
-```solidity
-// Canonical L1 storage layout (immutable, no proxy)
-struct AnchorRecord {
-    // Storage slot base + 0 (THE ONLY SLOT PROVEN ON L2):
-    // commitment = keccak256(abi.encodePacked(uint8(1), modePq, revocationEpoch, pqRoot))
-    bytes32 commitment;
-
-    // Storage slot base + 1 (L1 monotonicity enforcement only; never needs L2 proof):
-    // bit 0:      modePq (0 -> 1 irreversible)
-    // bits 1..64: revocationEpoch (uint64, strictly non-decreasing)
-    // bits 65..128: updatedAtBlock (uint64, L1 block.number)
-    uint256 packedMeta;
-
-    // Storage slot base + 2 (L1 readability & counterfactual Path B key continuity):
-    bytes32 pqRoot;
-}
-
-// Mapping slot index = 0.
-// Proven L2 storage key for `account`:
-//   storageKey = keccak256(abi.encode(account, uint256(0)))
-//   mptKey     = keccak256(abi.encodePacked(storageKey))
-mapping(address => AnchorRecord) public anchors;
-```
-
-**Why this layout is optimal:**
-
-1. **Single storage MPT proof per L2 sync**: The L2 verifier proves only `anchors[account].commitment` (mapping slot `0`, struct offset `0`). The relayer supplies `(uint8 version, bool modePq, uint64 revocationEpoch, bytes32 pqRoot)` (`42 B` of calldata), and the L2 verifier checks `keccak256(abi.encodePacked(version, modePq, revocationEpoch, pqRoot)) == provenCommitment` (~`42` gas).
-2. **Full 256-bit `pqRoot` binding**: No hash truncation is required.
-3. **Strict L1 monotonicity**: `packedMeta` enforces on L1 that `modePq` can never transition `1 → 0`, and that every update either strictly increases `revocationEpoch` or flips `modePq` from `0 → 1` at the current epoch.
-4. **Low L1 write cost**: First anchor write touches 3 cold slots (~`66k` gas plus event); subsequent updates touch warm/non-zero slots (~`15k` gas).
-
-### 2.3 Deterministic Binding to Counterfactual `CREATE2` Addresses
-
-Every Glaux account address is uniquely determined by:
+Pin the qualified deployment profile, including the implementation address and
+runtime hash, its dependencies, the deterministic deployment proxy `NICK` and
+the implementation-specific clone creation hash. [`GlauxEntry`](../src/GlauxEntry.sol)
+orchestrates creation and initialization. The CREATE2 deployer is `NICK`
+(`0x4e59b44847b379578588920cA78FbF26c0B4956C`). Follow
+[`GlauxCommit`](../src/lib/GlauxCommit.sol) and [`GlauxCodec`](../src/lib/GlauxCodec.sol).
 
 ```text
-account = address(uint160(uint256(keccak256(abi.encodePacked(
-    bytes1(0xff),
-    GLAUX_FACTORY,
-    salt,
-    EIP1167_INITCODE_HASH
-)))))
+pqRoot    = birth.opening.pqRoot = GlauxCommit.pqRoot(pqEpoch, keyIds)
+X         = commitX(pqRoot, bytes32(0))
+hybrid    c = commitC(n, slotHashes, X)                         // n = 3 or 4
+native PQ c = commitPqBirth(X, module, codeHash, initPolicyHash) // n = 0
+INIT_HASH = keccak256(cloneInitCode(implementation))
+account   = last20(keccak256(0xff || NICK || c || INIT_HASH))
 ```
 
-where `salt` commits deterministically to the account's immutable `BirthSegment` (classical keys or `n = 0` PQ-only birth policy, initial `pqRoot`, and birth configuration). `GlauxKeystoreAnchor` supports **two mutually exclusive authorization paths** per account, guaranteeing deterministic binding whether or not the L1 EIP-1167 clone has ever been deployed:
+The configuration salt is zero at birth. The CREATE2 salt is `c`. Proof bytes
+are outside `c`. Use the 62-byte creation code for the 52-byte runtime, with the
+implementation embedded. Require exact agreement with `birth.opening.c`, the entry
+commitment if present and the requested account. Address equality alone supplies
+only the 160-bit address binding.
 
-```mermaid
-flowchart LR
-    A["Account Holder on L1"] --> B{"L1 clone deployed?<br/>(account.code.length &gt; 0)"}
-    B -- "Yes (Path A)" --> C["L1 GlauxAccount<br/>executes MIGRA / rotation"]
-    C --> D["Calls GlauxKeystoreAnchor<br/>msg.sender == account"]
-    B -- "No (Path B)" --> E["Counterfactual call with<br/>BirthSegment + 2-of-m SLH-DSA cert"]
-    E --> F["Verify CREATE2 address == account<br/>&amp; verify cert via GlauxSlhVerifier"]
-    F --> G["Write AnchorRecord<br/>(commitment, packedMeta, pqRoot)"]
-    D --> G
-    G --> H["Emit AnchorUpdated<br/>L1 stateRoot updated"]
+Parse the complete length-delimited `BirthSegment` under [§5.8](spec/spec-part-02.md#58-atomic-creation-with-full-proofs).
+Require exact consumption, correct tags, lengths, indices, salt, mask and epoch,
+distinct valid classical keys matching their slot hashes, each classical birth vote
+in its proper domain and one account-bound birth proof per nonzero PQ fingerprint.
+Reject duplicate nonzero fingerprints. Hybrid birth uses epoch zero for an empty
+reserve and one otherwise. Native PQ birth requires epoch one, at least two
+fingerprints and a valid module triple, and starts in PQ mode. This first profile
+requires **at least two fingerprints at birth**. Copies that needed `INIT_RESERVE`
+remain on direct delivery pending a separately verified bootstrap for those updates.
+
+### Establish a common starting point
+
+A birth proof establishes identity. It cannot prove that the birth keys still have
+authority. This proposal therefore requires an independent enrollment checkpoint,
+even when the Ethereum address has no code. The following conservative bootstrap
+adds a one-time settlement dependency.
+
+1. Pin a nonempty set of reference rollups and their canonical settlement verifiers
+   in the immutable anchor profile. Every reference copy must be initialized.
+   A submitter cannot choose the reference set or omit a member. On each reference
+   copy require a qualified core and an explicit enrollment authorization by two
+   current PQ keys over the same account, profile, anchor and proposed initial head.
+   The core checks its live mode and full root and records consent against that
+   state. A reserve, mode or route change invalidates pending consent locally.
+2. On L1 verify each consent and the corresponding account state against the
+   **latest settled output** recognized by the pinned settlement contract at execution.
+   Require final settlement under that rollup's rules, including dispute resolution
+   where applicable. Prove the output-to-state binding, clone and implementation
+   identity, `ANCHORED`, route and code pins, full root, mode and consent in that
+   same state. Reject stale outputs, missing proofs, unsupported upgrades or disagreement.
+   A generic RPC response or a proposed output is insufficient. Without this verifier
+   the profile cannot enroll.
+3. Starting at the verified birth, replay every intervening reserve certificate
+   and any migration with the original account-bound digests, openings, quorum,
+   possession and policy checks of [§6](spec/spec-part-02.md#6-post-quantum-reserve).
+   Hash the ordered semantic steps into the enrollment history. Require the exact
+   terminal root, epoch and mode on every reference copy and any initialized L1 copy.
+   Verify the enrollment pair against that **terminal** reserve. Require an empty
+   anchor and install the initial commitment once. For an initialized L1 copy
+   this installation and [handover](#atomic-l1-handover) must succeed together.
+   Never reset the record from birth.
+4. Each destination independently joins with a fresh current local PQ pair binding
+   its chain, account, core and verifier pins, anchor, initial commitment, authenticated
+   tip, local state and a checked one-use join nonce. Verify descent from the signed
+   initial commitment, compare the live opening and mode with the finalized tip
+   and install the cursor atomically. A lagging copy first catches up by native
+   authorized operations. Reject conflicts under [§4](#4-destination-acceptance-and-reconciliation).
+   Matching addresses never imply enrollment.
+
+Settlement can lag live changes. No proof discovers every copy or every unpublished
+certificate. Check the signing journal for conflicts before enrollment. An unknown
+or more recent branch cannot be overwritten by enrolling elsewhere. Unlisted copies
+have no sync authority or protection until they independently join. If no settled
+reference exists, use native creation and recovery first.
+
+## 3. One PQ authorization rule for every L1 state
+
+`GlauxKeystoreAnchor` is an immutable, permissionless verifier with no administrative
+write path. A classical quorum can make the clone call arbitrary contracts.
+Consequently **`msg.sender == account` grants no authority**. Whoever submits the
+transaction, including the clone, must supply the same PQ evidence. The anchor
+checks it independently against its stored head. No caller-supplied mode or root,
+ERC-1271 result, event or module assertion can substitute for that check.
+
+### Commitments and votes
+
+Use fixed, distinct type tags and canonical `abi.encode` for every hash below.
+`H` denotes Keccak-256 of that encoding. Bind the profile to the exact deployment,
+reference set, verification rules and version. Use the Ethereum chain ID (1 for
+mainnet), the actual anchor address and the derived account in the domain.
+
+```text
+D   = H(DOMAIN, version, l1ChainId, anchor, account, profileHash, c, INIT_HASH)
+S   = (bool modePq, uint32 pqEpoch, bytes32 pqRoot)
+C0  = H(ENROLL, D, uint64(0), historyHash, S0)
+Ci  = H(STEP, D, uint64(i), Cprev, Sprev, action, Snext, policyHash)
+vote = H(AUTHORIZE, D, Ci)
+incoming(j) = H(POSSESSION, D, Ci, uint8(j), newIds[j])
 ```
 
-#### Path A: Deployed L1 Account (`msg.sender == account`)
+Define the history hash by folding from `H(BIRTH, D, birthState)` with
+`H(HISTORY, priorHash, action, Sprev, Snext, policyHash)` per verified step.
+The policy hash commits to the complete migration triple, and is zero for a
+rotation. Enrollment signs `H(CONSENT, D, C0)`. Require separate tags for joining,
+handover and reconciliation. Use Pure SLH-DSA-SHA2-128s with empty context on
+each exact 32-byte digest. These are **new** votes. A native certificate or
+`MIGRA` signature alone does not bind an anchor predecessor. Keep native signed
+operations available for independent recovery.
 
-- **Entrypoint**: `anchorFromAccount(bool modePq, uint64 revocationEpoch, bytes32 pqRoot)`
-- **Authorization**: `msg.sender` is the L1 Glaux EIP-1167 clone itself. Because the L1 clone already verified the account's active quorum (`2-of-m` `SLH-DSA` for `MIGRA`, or active policy for rotation), `GlauxKeystoreAnchor` performs **zero signature verification**.
-- **Enforcement**:
-  - `if (prev.modePq && !modePq) revert ModePqIrreversible();`
-  - `if (revocationEpoch < prev.revocationEpoch) revert EpochRegression();`
-  - `if (revocationEpoch == prev.revocationEpoch && !(modePq && !prev.modePq)) revert NoStateAdvancement();`
-  - Updates `commitment`, `packedMeta`, and `pqRoot`, and emits `AnchorUpdated(account, modePq, revocationEpoch, pqRoot, commitment)`.
-- **UX**: Can be bundled as an atomic post-`MIGRA` call in the same L1 transaction, adding ~`66k` gas on top of the L1 `MIGRA` transaction.
+For every pair, require an exact four-position reserve opening. Recompute the
+nonzero full root from the 32-bit epoch and ordered IDs using `GlauxCommit.pqRoot`.
+Require two to four distinct nonzero IDs among the four positions, allowing zero
+vacancies. Check `0 <= a < b < 4`, distinct occupied seats and
+`keccak256(pk) == keyIds[index]` for both 32-byte public keys before verification.
+Require both exact-length signatures to pass the pinned verifier with exactly one
+return word equal to one. Reject trailing data, failed calls and malformed replies.
+Reproduce the account binding explicitly. [`GlauxChecks`](../src/GlauxChecks.sol)
+uses its caller as the account on native paths, so calling it from the anchor
+without adapting the digest would verify a different identity.
 
-#### Path B: Counterfactual Direct Anchoring (No L1 Clone Deployment Required)
+### Allowed steps
 
-Many users deploy and transact exclusively on L2s and have never deployed their `52 B` EIP-1167 proxy on L1. Path B allows these users to anchor `MIGRA` or key revocation directly on L1 without deploying their L1 account first:
+Require the submitted predecessor commitment, sequence, mode and full opening to
+equal storage. Set `i = previousSequence + 1` with checked `uint64` arithmetic.
+Verify the current pair over `vote` for the recomputed successor. There are two actions.
 
-- **Entrypoint**: `anchorCounterfactual(bytes32 salt, BirthSegment calldata birth, bool modePq, uint64 revocationEpoch, bytes32 pqRoot, PqCert calldata cert)`
-- **Authorization & Invariants**:
-  1. **Deterministic address derivation**: Recompute `account` from `GLAUX_FACTORY`, `EIP1167_INITCODE_HASH`, and `salt`, verifying that `salt` matches `keccak256(abi.encode(birth))` (matching Glaux's exact counterfactual birth derivation).
-  2. **Deployed-account exclusivity (critical invariant)**: Require `account.code.length == 0`. The moment an account deploys its L1 clone, Path B **permanently disables** for that address and Path A becomes exclusively authoritative. Without this rule, a compromised birth PQ key could use Path B to overwrite an L1 clone whose `PQ_ROOT_SLOT` has already been rotated.
-  3. **Active root continuity**:
-     - If `anchors[account].commitment == bytes32(0)` (first anchor): verify the `2-of-m` `SLH-DSA-SHA2-128s` certificate against `birth.pqRoot` (reverting if `birth.pqRoot == bytes32(0)`, i.e., classical-only account with no PQ reserve).
-     - If `anchors[account].commitment != bytes32(0)` (subsequent counterfactual update): verify against `anchors[account].pqRoot`, **never** against `birth.pqRoot`. This prevents replay of previously rotated-out birth PQ keys while the L1 clone remains undeployed.
-  4. **Domain-separated PQ digest**: Verify `2-of-m` distinct leaves via the deployed L1 `GlauxSlhVerifier` (`2,058 B`, `0` storage, SHA-256 `0x02` precompile) over:
-     ```text
-     digest = keccak256(abi.encode(
-         "GLAUX_L1_ANCHOR_V1",
-         block.chainid,        // must be 1 on Ethereum L1
-         address(this),        // GlauxKeystoreAnchor address
-         account,
-         modePq,
-         revocationEpoch,
-         pqRoot
-     ))
-     ```
-  5. **L1 gas reality**: Verifying a `2-of-m` `SLH-DSA-SHA2-128s` quorum on L1 via `GlauxSlhVerifier` (`826,860` verifier-frame gas per signature) consumes roughly `~1.8M–2.0M` L1 gas total (including calldata and storage writes). While nontrivial during L1 congestion, this is a **one-time emergency cost** amortized across all `N` L2s via permissionless propagation and requires zero L1 proxy deployment.
+| Action | Exact successor |
+|---|---|
+| Reserve certificate | Keep mode. Increment `pqEpoch` by exactly one without `uint32` wrap. Validate the entire successor vector under the same uniqueness and quorum rules and compute its root locally. |
+| `MIGRA` | Require classical mode. Set `modePq` to true. Preserve epoch, vector and full root byte for byte. This sync profile signs the all-zero module triple for built-in PQ spending. |
 
----
+For a certificate, compute [`newKeyMask`](../src/lib/GlauxCodec.sol) against **all**
+old positions. Require exactly one indexed `incoming(j)` proof in ascending order
+for each nonzero ID absent from the predecessor, including a reintroduced ID.
+Check its public key hash and SLH signature. A moved existing ID needs no new proof.
+Apply pending certificates as separate ordered steps before migration. The final
+reserve signs migration. Reject skips, repeats, mode reversal, other actions and
+overflow. Exhausting the PQ epoch prevents another rotation. A mode-only step
+still needs sequence capacity. Neither counter wraps or resets.
 
-## 3. Per-Rollup Native L1 State-Root Availability & Proof Verification Matrix
+### One storage proof per head
 
-Rollups differ substantially in how—and whether—they expose Ethereum L1 block hashes or state roots inside the L2 execution environment. A credible multichain design must account for these differences honestly rather than assuming a uniform L1 state-root oracle.
+Keep `mapping(address => AnchorRecord) anchors` at slot zero. At offset zero store
+`W = H(HEAD, D, Ci, uint64(writtenAt))`, using the actual L1 write timestamp and
+`C0` at enrollment. The signed predecessor is the state commitment `Cprev`.
+The outer word authenticates publication time. A link or retry without a new
+step must leave that word unchanged. Reserve zero for absence. Keep the sequence, current commitment,
+state and association metadata separately for enforcement. Check consistency and
+write atomically. Emit and publish enough data to reconstruct each preimage,
+including the predecessor, action, vectors, timestamp and policy. Archive history
+and signatures for catch-up. The current word alone cannot recover old openings.
 
-### 3.1 OP Stack (Base, Optimism, Unichain, and OP Chains)
+This is a full-width 256-bit commitment with roughly [128 bits of generic classical
+collision resistance](https://csrc.nist.gov/projects/hash-functions). For comparison,
+`(uint8, bool, uint64, bytes32)` takes 42 B packed or 128 B as an ordinary ABI tuple,
+before any selector or wrapper. Neither size describes this richer witness.
+Under [EIP-2929](https://eips.ethereum.org/EIPS/eip-2929), storage warmth is transaction-local.
+An existing nonzero slot can be cold on first access in a later transaction.
+Measure access costs separately from zero-to-nonzero and replacement writes.
 
-- **Native predeploys**:
-  - `L1Block` (`0x4200000000000000000000000000000000000015`): Updated by the sequencer's L1 attributes deposit transaction; exposes `number()`, `timestamp()`, and `hash()` of the current L1 origin block.
-  - `EIP-4788` Beacon Block Root Contract (`0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02`): Ring buffer storing the last `8,191` L1 parent beacon block roots (~`27.3` hours at 12-second slots), indexed by L1 block timestamp.
-- **Verification chain**:
-  - **Sub-path 1 — Via `EIP-4788` Beacon Root (Recommended for finalized proofs)**:
-    1. Read `beaconRoot = EIP4788.staticcall(abi.encode(l1Timestamp))` for a timestamp proven to be at least `FINALITY_SECONDS` (≥ 2 epochs / ~12.8 min) older than `L1Block.timestamp()`.
-    2. Verify a compact SSZ Merkle branch (~`11–12` SHA-256 hashes via precompile `0x02`, ~`5k` gas, ~`384 B` calldata) from `beaconRoot` to `ExecutionPayloadHeader.state_root` (and `block_number` for monotonicity checks).
-    3. Verify **Account MPT proof** for `keccak256(abi.encodePacked(GLAUX_KEYSTORE_ANCHOR))` against `state_root` → extract `storageRoot`.
-    4. Verify **Storage MPT proof** for `keccak256(abi.encodePacked(keccak256(abi.encode(account, uint256(0)))))` against `storageRoot` → extract `commitment`.
-    5. Verify `keccak256(abi.encodePacked(uint8(1), modePq, revocationEpoch, pqRoot)) == commitment`.
-    - *Key engineering advantage*: Because `EIP-4788` retains `8,191` historical roots (~27.3 hours), relayer transactions **never suffer mempool freshness races** when L1 advances by one block, and can directly reference a **finalized** L1 block without requiring any stateful checkpointing contract on L2.
-  - **Sub-path 2 — Via `L1Block.hash()` + RLP Execution Header (Fallback & Fast Pause)**:
-    1. Submit the RLP-encoded L1 execution block header (`~550–650 B`) and verify `keccak256(rlpHeader) == L1Block.hash()` (or against a permissionless L2 ring-buffer contract that snapshots `L1Block.hash()` whenever anyone pings it).
-    2. Parse `stateRoot` (field index 3) and `number` (field index 8) from the RLP header.
-    3. Verify Account MPT proof → Storage MPT proof → `commitment` preimage as above.
-    - *Caveat*: Querying `L1Block.hash()` directly only matches the *current* L1 origin block, making uncheckpointed transactions vulnerable to race failures when a new L1 block arrives. Furthermore, `L1Block.hash()` reflects the sequencer's current L1 origin—which is typically only a few L1 blocks behind head, **not** L1 finalized. Therefore, raw `L1Block.hash()` without finality aging is suitable only for the **reversible pause** tier (Section 4.2), unless paired with an L2 checkpoint ring buffer that waits `FINALITY_DEPTH` blocks before marking a recorded hash finalized.
+### Atomic L1 handover
 
-### 3.2 Arbitrum One & Arbitrum Nova
+Classify the L1 address **at execution** on enrollment, handover and every write.
+For an address with code, check the exact clone runtime, implementation code
+and `initHash()` before trusting the immutable views `state()`, `pqRoot()` and
+`module()`. Require successful, exact-size returns. Reject foreign code, invalid
+flags, a set execution lock, inconsistent slots and unqualified routes.
 
-- **Honest disclosure**: Arbitrum Nitro's EVM does **not** expose an arbitrary historical L1 `stateRoot` or `L1Block.hash()` predeploy analogous to OP Stack's `L1Block`. On Arbitrum, `ArbSys` (`0x0000000000000000000000000000000000000064`) handles L2 block numbers and L2→L1 withdrawals, while `block.number` returns an L1 block number estimate rather than an L1 block hash or state root. Direct trustless MPT verification against a native L1 predeploy is therefore **not available out of the box** on Arbitrum today.
-- **Native L1→L2 path on Arbitrum (Available Today)**:
-  - **Retryable Tickets (`IInbox.createRetryableTicket`) + L1-to-L2 Address Aliasing**: A stateless L1 relay contract (`GlauxArbitrumL1Relay`) reads `anchors[account]` directly from `GlauxKeystoreAnchor` on L1 (anyone can call it permissionlessly—even batching multiple accounts in one ticket) and submits a retryable ticket through Arbitrum's canonical `Inbox`.
-  - On Arbitrum, `GlauxArbitrumSyncReceiver` verifies:
-    ```solidity
-    require(msg.sender == AddressAliasHelper.applyL1ToL2Alias(L1_RELAY_ADDRESS), "Not L1 relay");
-    ```
-    (where aliasing adds `0x1111000000000000000000000000000000001111` mod `2^160`).
-  - **Trade-offs**:
-    - *Pros*: Zero MPT/RLP verification gas on Arbitrum (~`30k–60k` L2 gas on receiver); 100% native Arbitrum bridge security; guaranteed censorship resistance via Arbitrum's Delayed Inbox force-inclusion (~24 h max delay).
-    - *Cons*: Requires an L1 transaction to create the retryable ticket (though permissionless and batchable across many accounts, and only paid if an account actually uses Arbitrum).
-- **Forward convergence (`EIP-7888`)**: Once an `EIP-7888` Crosschain Broadcaster is deployed over Arbitrum's canonical inbox (pushing finalized L1 block hashes to Arbitrum periodically, amortized across all protocols), Arbitrum can consume the exact same RLP + 2-level MPT proof verifier used on OP Stack with zero per-account L1 relay transactions.
+| L1 state | Rule |
+|---|---|
+| Undeployed | With no code and no prior association, allow the enrolled counterfactual record to advance by [§3](#allowed-steps). Deployment must still satisfy CREATE2 creation rules. |
+| Bare clone | Anyone can deploy through `NICK`. Require the exact clone, zero state, zero root and empty route. With `ANCHORED` clear, keep the same counterfactual rule. |
+| Initialized base | `ANCHORED` is set and `UPGRADED` is clear. Require reconciliation and the PQ-authorized upgrade in [§7](#7-integration-through-a-qualified-replacement-core) before linking. Suspend independent anchor writes pending handover. |
+| Upgraded | Require both flags, the qualified destination, epoch and runtime hash. Link once or check the existing association and cursor. A route change requires fresh checked handover to the qualified successor. |
 
-### 3.3 ZK Rollups (Scroll, Linea, zkSync Era) & Emerging Standards
+The association is one-way. Never infer a return to counterfactual operation from
+missing code, a cleared flag or a failed call. Permissionless initialization can
+delay linking. It cannot grant the initializer a signing right or reset the record.
 
-- **Scroll**: Exposes canonical L1→L2 message passing via `L1ScrollMessenger` / `L2ScrollMessenger` (`xDomainMessageSender()` check) with forced inclusion via `L1MessageQueue`. Lacks a standard arbitrary historical L1 `stateRoot` predeploy today; uses either native message relay (like Arbitrum) or an `EIP-7888` L1 blockhash broadcaster over `L1ScrollMessenger`.
-- **Linea**: Exposes canonical L1→L2 messaging via `L1MessageService` (`sender()` check on L2). Same pattern: native message push today, or MPT proof verification once a canonical `EIP-7888` broadcaster relays finalized L1 roots.
-- **zkSync Era**: Exposes canonical L1→L2 priority transactions via its L1 Diamond Proxy (`requestL2Transaction`, authenticated on L2 via address aliasing `L1_ADDR + 0x1111...1111`). Note that while zkSync Era's own state uses a custom Merkle tree (not Ethereum MPT), verifying an **L1** Ethereum MPT proof inside zkSync Era works identically in Solidity once an L1 `stateRoot` is bridged (with zkSync-specific ergs/gas pricing for `keccak256` and calldata).
-- **Emerging Standards Alignment**:
-  - **`EIP-7888` (Crosschain Broadcaster)**: Minimal standard for broadcasting L1 block hashes to L2s via each rollup's native bridge (`Broadcaster` on L1 → `Receiver` on L2). Directly solves the Arbitrum/Scroll/Linea/zkSync root-availability gap by providing a uniform `blockHash(uint256 l1BlockNumber)` interface across all rollups.
-  - **`ERC-7786` (Cross-Chain Messaging Gateway)**: Standardizes `sendMessage` / `receiveMessage` across native rollup messengers, avoiding bespoke per-rollup relay ABIs for push adapters.
-  - **`RIP-7755` (Cross-L2 Call / Storage Proof Standard)**: Standardizes cross-L2 storage proofs anchored through L1 state roots. Glaux Issue #58 deliberately anchors on **L1** rather than L2→L2 to avoid compounding fault-proof windows (7 days on optimistic rollups), while keeping `GlauxKeystoreAnchor`'s single-slot commitment format directly compatible with future `RIP-7755` verifiers.
+1. Serialize per account with a reentrancy guard. Compare the expected association,
+   head and live classification. For a first link, bring the clone to the exact
+   authenticated anchor history using native signed steps. If it is ahead, validate
+   the missing [§3](#allowed-steps) packets in order against the stored head and stage only the
+   matching prefix through its live state. Reject a fork. For enrollment with a
+   deployed copy use the agreed `C0`. Never transplant a root into a bare clone.
+2. In one transaction initialize through `GlauxEntry` if needed, finish any required
+   catch-up and tag-zero upgrade, then verify a current PQ pair over
+   `H(LINK, D, oldHead, agreedHead, agreedState, priorRouteHash, newRouteHash, linkNonce)`.
+   Use zero for an absent old head or association. Bind each route hash to
+   address, epoch and code hash. Consume the checked
+   per-account link nonce once. Require the exact agreed root, mode and qualified
+   route in the clone. The replacement core verifies the matching link and writes
+   its cursor. Re-read all postconditions and commit the association and anchor
+   head together. No partially linked state is usable. Long histories may be
+   prepared in separate native calls, with final agreement rechecked at link time.
+3. Once linked, require both cursors and the clone state to match the predecessor.
+   The anchor validates [§3](#allowed-steps), exposes only that exact pending transition to the
+   linked core during the guarded call and checks the resulting cursor, state
+   and route before committing. The core admits only the pinned anchor for this
+   L1 callback and checks the pending digest and predecessor itself. A local
+   emergency step instead uses the reconciliation rule below. Any mismatch,
+   nested write or failed callback rolls back the transaction.
 
-### 3.4 Rollup Availability & Proof Verification Matrix
+A bare deployment racing a submission leaves the same authority. If initialization,
+rotation or upgrade wins first, reclassify and require the matching handover or
+revert. If the anchor write wins, the handover must use the new head. The existing
+base clone has no anchor hook. Until linked it can act locally and may diverge.
 
-| Rollup / Family | Native L1 Root / Hash Predeploy | Verification Mechanism | Trust Model | Force-Inclusion / Censorship Resistance | Est. L2 Gas (per account) | `v0.8+` Phase |
-|---|---|---|---|---|---|---|
-| **OP Stack** (Base, Optimism, Unichain) | `EIP-4788` (`0x000F...ac02`, 8,191 slots) + `L1Block` (`0x4200...0015`) | SSZ (`EIP-4788`) or RLP (`L1Block`) + 2-level MPT proof | Native OP Stack L1 derivation | OP Stack L1 `OptimismPortal` deposit | `~100k–250k` gas (`~3–6 KB` calldata) | **Phase 1** |
-| **Arbitrum One / Nova** | None (no L1 `stateRoot` predeploy) | Native Retryable Ticket (`Inbox` + L1 alias); later `EIP-7888` + MPT | Native Arbitrum Delayed Inbox | Arbitrum Delayed Inbox (~24 h force-include) | `~30k–60k` gas (push) / `~100k–250k` (`EIP-7888`) | **Phase 3** |
-| **Scroll** | None natively | `L1ScrollMessenger` relay; later `EIP-7888` + MPT | Native Scroll L1 bridge + ZK prover | `L1MessageQueue` force-include | `~40k–70k` gas (push) / `~100k–250k` (`EIP-7888`) | **Phase 3** |
-| **Linea** | None natively | `L1MessageService` relay; later `EIP-7888` + MPT | Native Linea bridge + ZK prover | Canonical L1 message service | `~40k–70k` gas (push) / `~100k–250k` (`EIP-7888`) | **Phase 3** |
-| **zkSync Era** | None natively | L1 Priority Tx (`requestL2Transaction` + alias); later `EIP-7888` + MPT | Native zkSync Diamond Proxy + ZK prover | L1 Priority Queue force-include | `~50k–90k` ergs-equiv (push) | **Phase 3** |
+## 4. Destination acceptance and reconciliation
 
-### 3.5 Quantitative Gas Comparison & The Killer Property
+Store the enrolled domain, initial commitment, last applied `(sequence, Ci, Si)`
+and last finalized execution block number and hash in dedicated extension storage.
+Keep a digest of subsequent local PQ steps. Do not compare the 64-bit sequence
+with the 32-bit `pqEpoch` embedded in the reserve opening.
 
-Using Glaux `v0.6.0`'s verified baseline for `GlauxSlhVerifier` (`826,860` verifier-frame gas, `~975,456` standalone tx gas with `8,196 B` calldata, EIP-7623 calldata floor `339,990` gas):
+1. Require the finalized proof in [§5](#5-what-proves-ethereum-finality) for this account and profile. Reject a lower
+   block number, a different hash at equal height or a lower sequence. An identical
+   head at equal sequence is an idempotent no-op only if local state still agrees.
+   Different commitments at equal sequence are a conflict. The same execution
+   block cannot authenticate two different words for this account.
+2. Open the proven word and supply the contiguous ordered steps from the stored
+   cursor. Check exact increments, action rules, policies, openings and each
+   predecessor commitment and root. Recompute the hash chain to the proven tip.
+   Only the pinned anchor's verification of the committed steps permits omitting
+   repeated SLH checks. Missing links, unsupported formats and over-limit witnesses
+   fail closed. Use authenticated intermediate checkpoints or native catch-up for
+   long gaps. Never accept an unproven prefix as a finalized tip.
+3. Under a local guard, compare live mode and full root to the expected state.
+   Apply only the unmatched suffix. Recheck before writing. Commit the cursor,
+   state changes and recovery events atomically. No step clears `MODE_PQ`.
+   A proof authenticates a point in history. It cannot prove there is no newer
+   finalized update. Fetch the newest available proof and continue monitoring.
 
-| Operation per L2 | Execution Gas | Calldata Size | Keys Needed on L2 |
-|---|---|---|---|
-| Direct L2 `SLH-DSA-SHA2-128s` (1 sig baseline) | `~975,456` (`826,860` verifier frame) | `8,196 B` (EIP-7623 floor `339,990`) | Active PQ signing key |
-| Direct L2 `MIGRA` (`2-of-m` PQ quorum) | `~1.75M–1.95M` (2× `SLH-DSA` verify) | `~16.4 KB` | 2-of-m active PQ signing keys |
-| **OP Stack L1→L2 MPT Proof Sync (`v0.8+`)** | **`~100,000–250,000`** | **`~3–6 KB`** | **Zero (permissionless)** |
-| **Arbitrum Retryable Relay (`v0.8+`)** | **`~30,000–60,000`** (L2 side) | **`~200 B`** | **Zero (permissionless)** |
+For each standalone rotation before migration, require a fresh local `HashOpening`.
+Check its reserve against `PQ_ROOT_SLOT` and its classical commitment against
+`ROTATED` and the stored high 192 bits. Preserve local slot hashes, `n` and salt.
+Recompute `commitC(n, slotHashes, commitX(newRoot, salt))` and write via
+`withCommitment` together with the full new root. Preserve the nonces. After
+migration use only the PQ opening and leave the classical commitment untouched.
+For an atomic group of up to four rotations followed by migration, verify them on PQ
+openings alone as in [`GlauxCold._migra`](../src/GlauxCold.sol). Latch mode on
+the final unchanged migration root. Emit `PqChanged` per rotation and `Migrated`
+with the authenticated triple on the flip. Classical key changes cannot veto
+that migration by changing the local salt.
 
-**Gas savings (~4×–10× vs. single-sig baseline; ~8×–16× vs. `2-of-m` PQ quorum) are only the secondary benefit.**
+### Local emergencies and forks
 
-The **killer property** of this architecture is **permissionless, key-free propagation**:
+Local PQ operations remain available without contacting L1. On a linked copy
+record each native step's predecessor, successor, action and policy in order,
+starting at the last cursor. Preserve the native signature checks. If the proven
+path has that **exact** local prefix, authenticate the prefix against the journal,
+skip its already executed effects and apply the remainder. For a linked L1 copy
+the anchor must first verify the corresponding [§3](#allowed-steps) authorizations and confirm
+the live result atomically. A shorter proof must never undo a local step.
 
-1. The account holder signs `MIGRA` (or key revocation) **once** on Ethereum L1 and immediately returns cold PQ keys to offline storage.
-2. Once that single L1 transaction lands in `GlauxKeystoreAnchor`, **anyone**—an automated watchtower, a mobile companion app, a paymaster, a family guardian, or a public relayer—can fetch `eth_getProof` and execute the L2 sync transaction on Base, Optimism, Unichain, Arbitrum, and every other supported L2 **with zero private keys and zero signing authority**.
-3. Even if the owner holds zero ETH on a forgotten L2 where tokens sit idle, any third party can sponsor the `~100k–250k` L2 gas to permanently disable classical curves on that chain.
+For example, two certificates from epoch 7 can produce different roots at epoch 8.
+A later epoch 9 on one branch says nothing about descent from the other. Stop
+automatic sync on a missing journal, incompatible mode or policy, or any fork.
+No last-writer rule, epoch maximum or unconditional mode OR resolves it.
 
----
+To rejoin, first use independently authorized native certificates on each branch
+(and [§3](#allowed-steps) packets on the anchor branch) to reach the same fresh vector at the same
+epoch, with matching mode and compatible policy. Advance the shorter history
+one valid step at a time. Never undo migration. Require explicit reconciliation
+votes from **both original branch quorums** over both head commitments, the local
+journal digest, destination, agreed successor and a one-use reconciliation nonce.
+Verify both paths, the finalized anchor tip on L2 and a fresh join by the resulting
+quorum. Rebind the cursor atomically without reverting any state. For a divergent
+linked L1 copy, stage the anchor path and perform the same checks in the guarded
+handover transaction. If a quorum, proof or compatible path is unavailable, the
+copy stays unsynchronized. No administrator can select the winning branch.
 
-## 4. Fail-Closed Security Invariants & Threat Model
+## 5. What proves Ethereum finality
 
-### 4.1 Strict Monotonicity & Conflict Resolution
+For every irreversible **import**, including a `MODE_PQ` latch, root change or
+reconciliation, require an authenticated Ethereum finalized checkpoint and the
+execution state it commits to. Native locally signed recovery retains its own
+rules. Neither 64 blocks nor 900 seconds, even together, proves finality. Blocks
+can continue during non-finality. Signatures, message delivery and an RPC
+`finalized` label alone do not authenticate the checkpoint.
 
-Every state transition in both `GlauxKeystoreAnchor` (L1) and `GlauxL1SyncVerifier` / `GlauxCold` (L2) MUST enforce strict monotonicity:
+### OP Stack proof path
 
-1. **Irreversible `MODE_PQ` latch**: `MODE_PQ` transitions exclusively `0 → 1`. No L1 proof, no L2 sync message, and no module call may ever transition `MODE_PQ` from `1 → 0`. On L2:
-   ```text
-   newModePq = localModePq || provenL1ModePq
-   ```
-2. **Strictly non-decreasing `revocationEpoch`**: Each L2 account tracks `syncedL1Epoch` (initialized to `0`). A finalized L1 proof is accepted only if:
-   - `provenEpoch > syncedL1Epoch` (advances epoch, optionally updates `PQ_ROOT_SLOT`, and OR-latches `MODE_PQ`), **OR**
-   - `provenEpoch == syncedL1Epoch && provenModePq && !localModePq` (same-epoch `MODE_PQ` latch).
-   - Stale proofs with `provenEpoch < syncedL1Epoch` MUST revert unconditionally.
-3. **Anti-regression against local L2 emergency rotations**: If a user rotated `PQ_ROOT_SLOT` locally on L2 (via the independent local `SLH-DSA` path during an L1 outage), a stale earlier L1 proof MUST NOT revert the L2's `PQ_ROOT_SLOT` back to an older compromised root. To enforce this cleanly:
-   - Every local L2 PQ rotation increments a local `minAcceptedL1Epoch` watermark (or requires the user to declare the new epoch `> syncedL1Epoch`), OR
-   - On L2, L1 proofs unconditionally enforce `MODE_PQ = 1` (purely tightening security), while overwriting `PQ_ROOT_SLOT` requires `provenEpoch > max(syncedL1Epoch, localPqEpoch)` so a newer local L2 PQ rotation is never clobbered by an older L1 root.
+Qualify the target chain's fork schedule and canonical derivation first. Under
+the [OP execution-engine rules](https://specs.optimism.io/protocol/exec-engine.html)
+the imported value is the **parent beacon block root of the L1 origin**.
+The [EIP-4788](https://eips.ethereum.org/EIPS/eip-4788) storage operation runs
+during L2 block processing.
 
-### 4.2 Reorg & Finality Safety: Two-Tier Head Model
+1. Discover a retained **L2 execution block timestamp** from L2 headers. Call
+   `0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02` by `STATICCALL` with that timestamp
+   as a single 32-byte big-endian word, without a selector. A missing timestamp
+   reverts. Reject failure, malformed length and a zero placeholder. The index is
+   timestamp modulo 8,191. At steady two-second L2 blocks the ring cycles in
+   16,382 seconds (about 4.55 hours). Several entries can repeat one origin's root.
+2. Match the SSZ hash-tree-root of the supplied beacon header to that returned
+   root. From the header's beacon `state_root`, verify the SSZ branch for
+   `BeaconState.finalized_checkpoint.root`. Require a nonzero root and match it
+   to the hash-tree-root of the supplied **finalized beacon block header**.
+   Use the authenticated slots and pinned Ethereum fork schedule. For example,
+   the [Altair state index](https://github.com/ethereum/consensus-specs/blob/master/specs/altair/light-client/sync-protocol.md)
+   is 105 and the [Electra index](https://github.com/ethereum/consensus-specs/blob/master/specs/electra/light-client/sync-protocol.md)
+   is 169. Do not let the prover select an index or infer a block by subtracting slots.
+3. From the finalized header's `body_root`, verify the fork-correct
+   [execution payload branch](https://github.com/ethereum/consensus-specs/blob/master/specs/capella/light-client/sync-protocol.md)
+   and the matching SSZ execution payload header. Authenticate its execution
+   `state_root` (`stateRoot`), block number, block hash and timestamp together.
+   Select this layout by the finalized slot, which can precede a fork crossed
+   by the observation header. Check field encodings, branch lengths, direction,
+   SHA-256 hashing and slot ordering. Reject unknown forks and inconsistent metadata.
+4. Verify the account and storage proofs below against that execution root.
+   The anchor write must be reflected in the finalized state. Merely proving a
+   recent observation header or its own execution payload is insufficient.
 
-Latching `MODE_PQ = 1` is **irreversible**. If an L2 verifier accepted an unfinalized L1 block root and L1 subsequently experienced a short reorg (or a faulty/malicious sequencer injected an invalid unsafe L1 origin prior to settlement), an account could be prematurely locked into PQ-only mode on one L2 while L1 never finalized the `MIGRA`.
+This path trusts the rollup's import of the canonical observation root. If the
+rollup does not authenticate that root, require a separately qualified Ethereum
+consensus light client with a trusted bootstrap and verified finality updates or
+disable permanent sync. A cached hash cannot acquire finality by aging.
 
-Conversely, waiting ~`12.8` minutes (2 Ethereum Beacon Chain epochs / 64 slots) before taking *any* protective action leaves a 12.8-minute race window for an attacker holding compromised classical keys.
+### Ethereum account and storage inclusion
 
-Glaux resolves this tension with a **Two-Tier Fail-Closed Finality Model**:
+Use [`eth_getProof`](https://eips.ethereum.org/EIPS/eip-1186) at the authenticated
+execution block to obtain witnesses. Treat providers as untrusted.
 
-```mermaid
-sequenceDiagram
-    participant Owner as "Owner (L1)"
-    participant Anchor as "GlauxKeystoreAnchor (L1)"
-    participant Relayer as "Permissionless Relayer"
-    participant L2Sync as "GlauxL1SyncVerifier + Account (L2)"
-
-    Owner->>Anchor: "1. MIGRA / Revocation tx (t = 0s)"
-    Note over Anchor: "AnchorUpdated emitted in L1 block B"
-
-    Relayer->>L2Sync: "2. Optional Fast Pause Proof (unsafe/safe head, t ~ 15-30s)"
-    L2Sync-->>L2Sync: "Verify MPT proof against recent L1Block / EIP-4788 root"
-    Note over L2Sync: "Sets REVERSIBLE classical freeze (LOCK window, e.g. 45 min)<br/>Classical keys blocked; local SLH-DSA stays live"
-
-    Note over Anchor: "L1 reaches Finality (2 epochs, ~12.8 min)"
-
-    Relayer->>L2Sync: "3. Finalized Proof (EIP-4788 / finalized root, t ~ 13 min)"
-    L2Sync-->>L2Sync: "Verify l1BlockAge >= FINALITY_DEPTH (64+ blocks / ~15 min)"
-    Note over L2Sync: "Sets IRREVERSIBLE MODE_PQ = 1 & advances PQ_ROOT_SLOT"
+```text
+accountPath = keccak256(bytes20(anchor))
+storageKey  = keccak256(abi.encode(account, uint256(0)))
+storagePath = keccak256(abi.encodePacked(storageKey))
 ```
 
-1. **Tier 1 — Finalized Head (Mandatory for Irreversible State Changes)**:
-   - Permanent `MODE_PQ = 1` latching and `PQ_ROOT_SLOT` replacement **MUST** verify that the proven L1 block has reached Ethereum finality:
-     - Using `EIP-4788` on OP Stack: require `L1Block.timestamp() - provenL1Timestamp >= FINALITY_DELAY` (conservatively `900` seconds = `15` minutes, exceeding 2 epochs = `768` seconds with safety margin; alternatively `>= 75` L1 blocks if reading `block_number` from SSZ/RLP header, noting that missed slots make epoch/time-bounded or finality-oracle checks preferable—specifically enforcing **both** `elapsedTime >= 900s` and `elapsedBlocks >= 64` guards against both clock skew and long non-finality periods; during an Ethereum inactivity leak > 4 epochs, users still have local L2 `SLH-DSA`).
-   - Note an honest subtlety about Ethereum finality during an **inactivity leak**: wall-clock elapsed time (`900s`) and `64` blocks confirm finality under normal PoS operation (>2/3 participation), but an L2 EVM cannot natively read the Beacon Chain's `finalized_checkpoint` without a Beacon light-client proof. For `v0.8`, requiring `elapsedBlocks >= 64 && elapsedTime >= 900` (with an option to verify `EIP-4788` `finalized_checkpoint` SSZ branch if stronger proof-of-finality is desired) is explicit, transparent, and strictly fail-closed because an attacker **still cannot forge an authorized L1 anchor write** without the owner's PQ or L1 account keys.
-2. **Tier 2 — Unsafe/Safe Head (Optional Fast Reversible Classical Freeze)**:
-   - Any permissionless relayer can prove a newly included (unfinalized) L1 `AnchorRecord` with `modePq == true` or `revocationEpoch > syncedL1Epoch` immediately (~15–30 s after L1 inclusion).
-   - This does **not** set irreversible `MODE_PQ = 1`. Instead, it sets a **time-bounded reversible classical freeze** (`classicalFreezeUntil = block.timestamp + 45 minutes`, reusing or complementing the core `LOCK` semantic):
-     - Classical `secp256k1` and `P-256` executions revert while `block.timestamp < classicalFreezeUntil`.
-     - Local `SLH-DSA-SHA2-128s` executions remain **unconditionally live**.
-     - If the L1 block finalizes normally, Tier 1 upgrades the freeze into irreversible `MODE_PQ = 1`.
-     - If the L1 block reorgs and the L1 anchor reverts to `0`, the freeze automatically expires after 45 minutes (or can be cleared immediately via a finalized L1 non-inclusion proof or local PQ signature).
-   - **Anti-griefing property**: Because even Tier 2 requires a valid MPT proof against a real L1 state root showing `anchors[account].commitment != 0`, a random attacker **cannot** pause an arbitrary user's classical keys without the user's own L1 authorization.
+Verify the Ethereum account trie path under `stateRoot`. Decode the four-field
+account, require the pinned immutable anchor code hash and extract `storageRoot`.
+Verify the storage trie path under that root. Decode the canonical RLP integer,
+left-pad to 32 bytes and compare with the recomputed nonzero `W`. Require
+`writtenAt <= executionTimestamp`. Enforce canonical lengths, node references,
+hex-prefix paths, complete key consumption and bounded proofs. Reject absence,
+wrong keys, duplicate or unused witness data and malformed or truncated nodes.
 
-### 4.3 Liveness Under L1 Fee Spikes & Sequencer Censorship
+A witness can expire or be evicted during submission. A relayer can use a newer
+retained observation and regenerate proofs of the persistent **current** head
+if the needed state and history are available. An overwritten historical word
+requires historical evidence. Retention of the latest word does not archive every step.
 
-- **L1 congestion independence**: During a quantum scare or market crash, L1 gas fees may spike by 10×–100×. Because `GlauxL1SyncVerifier` is purely additive, every L2 Glaux account retains its full, self-contained local `SLH-DSA-SHA2-128s` (`GlauxSlhVerifier`) execution path. A holder can always execute `MIGRA` or recovery directly on any L2 without touching Ethereum L1.
-- **Sequencer censorship resistance**: If an L2 sequencer censors permissionless sync transactions:
-  - On OP Stack, any relayer or user can force-include the sync transaction via `OptimismPortal.depositTransaction` on L1.
-  - On Arbitrum, retryable tickets force-include via the Delayed Inbox after the delayed-inbox window.
-  - On Scroll/zkSync, canonical L1 forced-inclusion queues guarantee delivery.
-- **No fail-deadly hooks**: Any L1 sync hook must NEVER block `SLH-DSA` post-quantum execution, even if the L2's L1 root predeploy (`EIP-4788` / `L1Block`) temporarily returns zero or stalls.
+Track L1 finality separately from L2 delivery. On [OP Stack](https://specs.optimism.io/protocol/derivation.html),
+unsafe inclusion reflects the sequencer view, safe inclusion follows derivation
+from canonical L1 data, and L2 finality requires the relevant L1 data to finalize.
+An unsafe result can disappear. Recheck receipts, canonical block hashes and
+account state through destination finality. Retry on reorg.
 
-### 4.4 Zero Third-Party Bridge or Multisig Trust
+## 6. Optional provisional pause
 
-`GlauxL1SyncVerifier` and all relay adapters MUST rely **exclusively** on Ethereum L1 consensus and each rollup's canonical L1→L2 settlement/derivation channel. External bridge networks, multisig committees, MPC oracles, and optimistic third-party relayer quorums are explicitly out of scope and prohibited.
+This feature is off by default. On an eligible OP chain use the current origin
+from the [`L1Block` predeploy](https://specs.optimism.io/protocol/predeploys.html)
+at `0x4200000000000000000000000000000000000015`. Require the canonical fork-specific
+RLP execution header to hash to [`L1Block.hash()`](https://github.com/ethereum-optimism/optimism/blob/develop/packages/contracts-bedrock/src/L2/L1Block.sol).
+Check fields 8 and 11 against `number()` and `timestamp()`. Use field 3
+(`stateRoot`) for both trie proofs in [§5](#5-what-proves-ethereum-finality). A changed origin requires a new proof.
+This path establishes provisional inclusion only.
 
-### 4.5 Threat Matrix
+- Accept only the immediate next `MIGRA` from the exact synchronized classical
+  predecessor, with no pending local changes. Verify its [§3](#allowed-steps) commitment and the
+  proven write timestamp. Disable this feature unless the chain's clock rules
+  support a checked origin-to-L2 deadline.
+- Store a consumed migration ID and deadline in dedicated, namespaced extension
+  slots. Use `H(PAUSE, D, Cprev, Ci)`, excluding the witness and timestamp.
+  Atomically consume it once and allow at most one provisional pause per enrollment.
+  Require `writtenAt <= originTimestamp <= block.timestamp < writtenAt + 2700`
+  with checked arithmetic. The authenticated L1 write time fixes the 45-minute
+  deadline even if later origins contain the same word. Reject stale or future
+  evidence. No reproof, re-inclusion or early clearance refreshes the deadline.
+- While active reject classical spend, combined update and spend, configuration,
+  classical module and session actions, executor and fallback bypasses. Fail
+  classical ERC-4337 validation without prefunding, recheck at execution even for
+  previously validated calls, and return ERC-1271 failure for classical signatures.
+  Keep read-only discovery, receipt of assets, finalized sync and eligible local
+  PQ certificates, `MIGRA`, PQ spending and PQ-authorized recovery available.
+- Expire by local time even if L1 stalls or reorgs. Allow early clearance by a
+  fresh current PQ pair bound to the pause ID or by successful migration. Keep
+  the consumed marker across clearance and compatible upgrades. On an L2 reorg
+  the marker can roll back with the pause. Revalidate canonical state.
 
-| Threat Vector | Attack Mechanism | Mitigation & Invariant |
+The pause changes neither the finalized cursor nor mode, reserve or nonces.
+`LOCK` is bit 57, a transient execution guard in the state word. Never persist it
+as a pause. A failed verifier call cannot be a prerequisite for native recovery.
+
+## 7. Integration through a qualified replacement core
+
+[`GlauxAccount`](../src/GlauxAccount.sol) pins `GlauxCold` by immutable address
+and constructor-checked runtime hash. Direct calls to the cold runtime revert.
+An existing clone keeps its address through the following [§8 upgrade](spec/spec-part-03.md#8-code-upgrades).
+
+1. Submit `SEL_UPGRADE` tag `0x00` on an anchored, unlocked copy. Require the
+   current full PQ opening, two distinct reserve signatures, increasing 32-bit
+   upgrade epoch, nonzero unexpired deadline, destination and runtime hash under
+   the existing account-bound upgrade digest (`curveConfig = 0`, no chain ID).
+   Enforce admissibility, excluded targets and clone-template checks. The account
+   probes `glauxCoreUpgradeLayout()` by 30,000-gas static call for exactly one
+   `CORE_LAYOUT` word. A layout response alone cannot establish qualification.
+2. The immutable dispatcher sets `UPGRADED` and installs the core address, epoch
+   and hash in `MODULE_SLOT` and `MODULE_HASH_SLOT`. On first upgrade in PQ mode it
+   preserves the old scheme in the separate PQ scheme slots. On first classical
+   upgrade it clears `INIT_POLICY_SLOT`. Later upgrades replace the same route.
+   The path is clone → immutable implementation → current replacement core.
+3. Put a collision-checked new `syncFromL1(bytes)` selector in that replacement.
+   Unknown calldata can reach it through fallback. Require zero value, anchored,
+   upgraded and unlocked state even for self-calls, the expected delegate context,
+   route and authenticated opt-in. The core makes a bounded `STATICCALL` to a
+   pinned external `GlauxL1SyncVerifier`. Check code identity, exact return shape,
+   chain, account, domain, proof tier and all [§4](#4-destination-acceptance-and-reconciliation) conditions before committing.
+   A verifier cannot delegate into the account or choose storage writes.
+
+### Frame integrity and scheme isolation
+
+Follow [the eight-slot return guard](spec/spec-part-02.md#module-frame-return-guard).
+Preserve the module word and hash, publication slot and initialization policy.
+Keep bits 57–63 fixed on return, never clear bit 56 and require a nonzero root.
+When already in PQ mode, preserve every state bit above the low 40 and respect
+the bounded nonce step (at most 255). Sync itself leaves the spend and update
+nonces unchanged. A classical-mode certificate may rebuild the high commitment
+as in [§4](#4-destination-acceptance-and-reconciliation). Do not write a new initialization policy through a delegated frame.
+
+Use `PQ_SCHEME_SLOT` and `PQ_SCHEME_HASH_SLOT` for the optional scheme. Ordinary
+replacement frames must leave unused upper bits zero and respect the guard's
+bounded 32-bit epoch delta (at most 255). At zero delta preserve both words.
+A positive step requires a valid address/hash pair. For the zero-triple migration
+require an empty, epoch-zero scheme and zero initialization policy, and leave
+them empty. Do not erase an installed scheme during a reserve-only update.
+Native `MIGRA` and `pqSetModule` retain their own signed policy and epoch checks.
+Reject incompatible policies for sync.
+
+Tag `0x01` remains under immutable classification and can reach the scheme
+directly in PQ mode. Its frame must preserve the scheme and root. Qualify every
+reachable scheme for current-root checks and isolation of sync storage. The
+eight-slot guard does **not** protect extensions. Authenticate first initialization
+independently of any pre-existing extension bytes, isolate namespaces and reject
+untrusted prior writers or incompatible upgrade histories. Require explicit
+continuity checks on later upgrades. An arbitrary PQ-authorized replacement can
+break extension guarantees. Only qualified routes are in scope.
+
+Test the replacement's native SLH spend, local migration, certificate recovery,
+publication, reentrancy, EntryPoint and stale-operation checks and ERC-1271 static
+relay. An [ERC-7579 adapter hook](../src/modules/Glaux7579Adapter.sol) can guard
+only operations routed through it. It cannot enforce this protocol on the native
+entrypoints of an unmodified base copy.
+
+## 8. Other delivery channels
+
+Treat each route as a candidate for qualification. Pin the source chain, anchor,
+relay code, bridge version, canonical destination messenger or alias, receiver
+and destination chain. The L1 relay must read the anchor itself. Bind account,
+domain, sequence, commitment, destination and message ID in the payload.
+Authenticate both the immediate transport and original sender. Deduplicate
+successful deliveries and enforce [§4](#4-destination-acceptance-and-reconciliation) even across different message IDs.
+
+A push can announce a head. For permanent sync require the [§5](#5-what-proves-ethereum-finality) finality chain
+and inclusion of that same head, verified on the destination or by a pinned
+verifier whose authenticated finalized result the canonical channel transports.
+In the latter case authenticate the verifier's exact output and source block,
+including finality of the referenced state, independently of relay submission.
+Without a qualified finality path, treat messages as discovery hints only.
+A bridge receipt, alias or sequencer assertion alone cannot latch mode.
+
+### Arbitrum One and Nova
+
+[`ArbSys` at `0x64`](https://docs.arbitrum.io/arbitrum-essentials/precompiles)
+reports the L2 block number via `arbBlockNumber()`. Solidity
+[`block.number`](https://docs.arbitrum.io/arbitrum-essentials/arbitrum-vs-ethereum/solidity-support)
+estimates the first non-Arbitrum ancestor's height. Neither supplies a finalized
+Ethereum state root.
+
+For a [retryable](https://docs.arbitrum.io/how-arbitrum-works/deep-dives/l1-to-l2-messaging),
+fund the chain's canonical `Inbox.createRetryableTicket` from the pinned L1
+contract. On direct redemption require the expected L1 contract alias as
+`msg.sender` under that chain's alias rules. Track submission, ticket creation,
+auto-redemption and receiver success separately. Retry failed execution by
+manual redemption while live, extend where supported or resubmit after expiry
+with current fees and evidence. [Delayed Inbox force inclusion](https://docs.arbitrum.io/how-arbitrum-works/deep-dives/forced-transactions)
+depends on chain parameters and inbox availability. It can advance ordering
+without making a reverting or underfunded call succeed. Qualify settlement,
+data availability and administrative assumptions separately for each chain.
+
+### Scroll, Linea and ZKsync
+
+| Candidate | Source authentication and delivery | Failure handling |
 |---|---|---|
-| **Stale L1 proof replay** | Relayer submits an older finalized L1 proof after a newer rotation | `provenEpoch > syncedL1Epoch` strictly enforced; `MODE_PQ` is logical OR (`0 → 1` only) |
-| **Path B takeover after L1 deploy** | Compromised birth PQ key calls `anchorCounterfactual` after L1 clone rotated `PQ_ROOT_SLOT` | `anchorCounterfactual` reverts if `account.code.length > 0`; subsequent Path B calls verify against `anchors[account].pqRoot`, never `birth.pqRoot` |
-| **Malformed RLP / MPT malleability** | Crafted non-canonical RLP encodings or truncated trie nodes bypass value extraction | Strict canonical RLP length/prefix checks, exact 32-byte key nibble traversal, empty-node non-inclusion distinct from zero value, differential testing vs. `go-ethereum` |
-| **L1 reorg causing false `MODE_PQ`** | Unfinalized L1 block reorgs after L2 ingests `L1Block.hash()` | Tier 1 irreversible `MODE_PQ` requires `elapsedBlocks >= 64 && elapsedTime >= 900` (or finalized checkpoint SSZ proof); unsafe head triggers only a 45-min reversible classical freeze |
-| **Fake freeze griefing** | Attacker tries to spam Tier 2 classical pauses against honest accounts | Tier 2 still requires valid L1 MPT proof of an authorized `AnchorRecord` with `modePq == 1` or `revocationEpoch > syncedL1Epoch` |
-| **L1 `EIP-4788` ring-buffer eviction** | Relayer submits a proof for an L1 block older than `8,191` slots (~27.3 h) | `EIP-4788` returns `0` → verifier fails closed; relayer simply generates a fresh `eth_getProof` against any recent finalized L1 block (since `GlauxKeystoreAnchor` state persists permanently on L1!) |
+| [Scroll](https://docs.scroll.io/en/technology/bridge/cross-domain-messaging/) | Send via `L1ScrollMessenger`. Require the pinned [`L2ScrollMessenger`](https://github.com/scroll-tech/scroll-contracts/blob/main/src/L2/L2ScrollMessenger.sol) as caller and its in-call `xDomainMessageSender()` equal to the L1 relay. | Check relay outcome. For eligible gas failures use `replayMessage` with revised gas and fees under that messenger version. A queued transaction can fail. |
+| [Linea](https://docs.linea.build/reference/smart-contracts/messageservice/l2/v1/l2messageservicev1) | Dispatch through the authorized L1 message service. Require the destination message service as caller and its in-claim `sender()` equal to the L1 relay. | Track message availability and successful `claimMessage` delivery. Arrange a manual claim if needed. After failure check claimability, fees and service restrictions before retrying. |
+| [ZKsync](https://docs.zksync.io/zksync-protocol/contracts/l1-contracts/l1-ecosystem-contracts) | Request a funded priority transaction with `BridgeHub.requestL2TransactionDirect` for the correct chain. Require the [expected aliased contract sender](https://docs.zksync.io/zksync-protocol/contracts/l1-contracts) for that direct route. | Track the priority operation and L2 execution result. Check gas and pubdata limits, expiry rules and refund destination. Submit a fresh request if necessary. |
 
-Notice the final row: because `GlauxKeystoreAnchor` persists the account's latest commitment **permanently** in L1 state, proofs never expire! Even 6 months after an L1 `MIGRA`, any relayer can generate a proof against *today's* finalized L1 `stateRoot` and sync a dormant L2 account.
+[Native EraVM CREATE2](https://docs.zksync.io/zksync-protocol/era-vm/differences/evm-instructions)
+uses different deployment inputs and address derivation. The
+[EVM interpreter](https://docs.zksync.io/zksync-protocol/era-vm/evm-interpreter/overview)
+supports Ethereum-style address derivation for EVM bytecode. Verify the actual
+deployer, initcode, address, runtime pins, execution semantics and pricing on
+the selected route before assuming compatibility.
 
----
+For each bridge, qualify replay windows, expiry or lack of expiry, version
+changes, pauses and retry procedures. Rebuild stale proofs and reconcile the
+destination after failures. Neither queue admission nor forced inclusion ensures
+successful execution. `eth_getProof` supplies Ethereum witnesses only.
 
-## 5. Architecture Placement & EIP-170 Budget
+### Standards to evaluate
 
-### 5.1 Frozen `v0.6.0` (`d7dfcb46`) Bytecode Budget
+- [ERC-7888](https://eips.ethereum.org/EIPS/eip-7888) describes storage-backed
+  message broadcasting and verification against state commitments. It supplies
+  no universal `blockHash(uint256)` oracle.
+- [ERC-7786](https://eips.ethereum.org/EIPS/eip-7786) defines cross-chain gateway
+  and recipient interfaces including `sendMessage` and `receiveMessage`. Qualify
+  the gateway, source encoding, authentication and delivery semantics separately.
+- [RIP-7755](https://github.com/ethereum/RIPs/blob/master/RIPS/rip-7755.md)
+  describes cross-L2 calls and fulfillment receipts with chain-specific proof
+  validation. An anchor storage word is insufficient as a fulfillment receipt.
 
-The `v0.6.0` architecture is frozen for its initial security audit and operates close to the `24,576 B` EIP-170 runtime bytecode limit:
+Each integration needs an explicit adapter and compatibility tests. None is a
+dependency of the proposed OP proof path.
 
-| Contract (`v0.6.0` @ `d7dfcb46`) | Deployed Runtime Size | EIP-170 Limit | Remaining Margin |
-|---|---:|---:|---:|
-| `GlauxAccount` | `22,956 B` | `24,576 B` | **`1,620 B`** |
-| `GlauxChecks` | `21,687 B` | `24,576 B` | **`2,889 B`** |
-| `GlauxCold` | `20,794 B` | `24,576 B` | **`3,782 B`** |
-| `GlauxEntry` | `6,250 B` | `24,576 B` | `18,326 B` |
-| `GlauxSlhVerifier` | `2,058 B` | `24,576 B` | `22,518 B` |
+## 9. Measurements and qualification
 
-### 5.2 Why MPT / RLP / SSZ Verification Must Never Enter `GlauxAccount`
+### Baseline bytes and gas
 
-A hardened RLP decoder, 2-level Ethereum Merkle-Patricia Trie verifier, and `EIP-4788` SSZ branch verifier compiles to roughly **`4,500–9,000 B`** of runtime bytecode. Placing this logic inside `GlauxAccount` (`1,620 B` margin) or `GlauxChecks` (`2,889 B` margin) is physically impossible under EIP-170. Even apart from size constraints, embedding rollup-specific L1 root extraction (`EIP-4788`, `L1Block`, Arbitrum aliasing, `EIP-7888`) into the core account contract would:
+| Quantity | Evidence |
+|---|---|
+| Raw SLH-DSA signature | 7,856 B |
+| Compact `PqSig` | 7,889 B including index and 32-byte public key |
+| Compact `PqPair` | 15,778 B |
+| Standalone ABI `verifyPure` calldata | 8,196 B for one public key, empty context, 32-byte message and signature |
+| Direct zero-certificate `MIGRA` calldata | 15,999 B including selector, count, 132-byte opening, 84-byte triple and pair |
+| Reference verifier corpus | 812,127–822,187 gas per call |
+| Account-shaped verifier corpus | 763,405–899,985 gas per call across 39 signatures |
+| Historical Osaka `v0.2.0` `MIGRA (0,0)` | 2,043,765 total gas including 1,768,025 execution gas |
 
-1. Expand the core audit surface with complex byte-parsing logic;
-2. Break Glaux's identical-bytecode model across chains; and
-3. Force core account upgrades whenever rollup L1 state-root standards evolve.
+See [encoding constants](../src/lib/GlauxConstants.sol), the
+[account verifier call](../src/GlauxChecks.sol), [reference corpus](pq-aa-matrix.md),
+[historical grid](spec/spec-part-01.md#43-continuous-integration-measurements)
+and [calldata assertion](../test/migra/MigraCapGrid2p24.t.sol). For `k` certificates
+and `q` incoming fingerprints the compact migration length is
+`221 + 260k + 7,889 × (2 + 2k + q)` bytes.
 
-### 5.3 Clean Modular Placement (`v0.8+`)
+For the two [`cell-k0-q0.json` signatures](../test/vectors/migra-grid/cell-k0-q0.json),
+ABI-encode `verifyPure(bytes,bytes,bytes,bytes)` with `(pk, "", digest, sig)`.
+The calls have 305 and 298 zero bytes respectively. The [EIP-7623](https://eips.ethereum.org/EIPS/eip-7623)
+floor `21,000 + 10 × (zeroBytes + 4 × nonzeroBytes)` gives **339,690–339,900 gas**
+for these standalone transactions. This floor varies with the bytes and is
+compared with ordinary transaction cost, never added to it. Verifier frames and
+historical transactions are separate measurements. Neither establishes current
+end-to-end sync cost.
 
-All cryptographic proof verification lives in an **external, per-chain stateless singleton (`GlauxL1SyncVerifier`)** deployed once per L2 (zero per-account bytecode overhead). Account integration follows two clear tiers, with an honest boundary between what is possible on unmodified `v0.6.0` and what requires `v0.8`:
+### Runtime budgets
 
-```mermaid
-flowchart TD
-    subgraph L2 ["Target L2 Rollup"]
-        Relayer["Permissionless Relayer<br/>(zero keys)"] --> Verifier["GlauxL1SyncVerifier (Singleton)<br/>~5-8 KB RLP/MPT/SSZ verifier<br/>+ Rollup Root Adapter"]
-        Verifier --> Registry["Verified L1 Anchor Cache<br/>account =&gt; (modePq, epoch, pqRoot, finalized)"]
-        subgraph Account ["User Glaux Clone (52 B EIP-1167 Proxy)"]
-            Core["GlauxAccount (22,956 B)<br/>UNTOUCHED in v0.6.0"]
-            Cold["GlauxCold (20,794 B; 3,782 B margin)<br/>v0.8: +~400-600 B syncFromL1()"]
-            Adapter["Glaux7579Adapter (opt-in)<br/>GlauxL1SyncModule hook"]
-        end
-        Relayer -. "v0.8 universal sync" .-> Cold
-        Cold -- "STATICCALL verify" --> Verifier
-        Cold -- "Writes STATE_SLOT (MODE_PQ / LOCK)<br/>&amp; PQ_ROOT_SLOT" --> Core
-        Adapter -- "Reads pause/sync status<br/>for 7579 flows" --> Registry
-    end
-```
+The [candidate sizes](evidence.md#candidate-contract-sizes) correspond to the
+frozen build. [`codehash.lock`](../codehash.lock) pins runtime templates.
+For on-chain identity use the qualified runtime hashes after binding immutables.
+The [candidate manifest](../deploy/glaux-k1-testnet-candidate.json) illustrates
+the distinction. All candidate pins remain noncanonical.
 
-#### 1. Opt-in ERC-7579 Module (`GlauxL1SyncModule` via `Glaux7579Adapter`) — Immediate Compatibility, Scoped Enforcement
+| Contract | Runtime | Margin to 24,576 B |
+|---|---:|---:|
+| `GlauxAccount` | 22,956 B | 1,620 B |
+| `GlauxChecks` | 21,687 B | 2,889 B |
+| `GlauxCold` | 20,794 B | 3,782 B |
+| `GlauxEntry` | 6,250 B | 18,326 B |
+| `GlauxSlhVerifier` | 2,058 B | 22,518 B |
 
-- **How it works**: A `v0.6.0` account that enables the opt-in `Glaux7579Adapter` (`MODULE_SLOT` / `MODULE_HASH_SLOT`) installs `GlauxL1SyncModule` as an ERC-7579 hook. On `preCheck`, the hook queries the L2 `GlauxL1SyncVerifier` singleton registry (`isClassicalFrozenOrMigrated(account)`) and reverts classical executions routed through the 7579 adapter.
-- **Honest limitation**: Because `v0.6.0` core classical entrypoints (`secp256k1` raw / EIP-712 `kind 4`, `P-256` / WebAuthn) validate directly in `GlauxAccount` and do not grant external ERC-7579 modules write access to core `STATE_SLOT` (`MODE_PQ`) or `PQ_ROOT_SLOT`, an ERC-7579 hook alone **cannot** close native core classical paths on an unmodified `v0.6.0` deployment. It protects 7579-routed sessions/executors, not direct core transactions.
+**Unmeasured engineering targets.** Aim for 100,000–250,000 execution gas and
+3–6 KB of witness data for a single OP proof check. These estimates exclude
+account integration and backlog processing. A full finality witness may exceed
+both. A 9,000 B external parser budget is a design target. Compile and measure
+the entire replacement core, anchor, verifier and each adapter independently
+against EIP-170 and initcode limits. Existing cold-runtime headroom cannot be
+spent on the new core.
 
-#### 2. Universal Core Sync (`v0.8` Thin Delegate in `GlauxCold`, Reachable via `SEL_UPGRADE`) — Complete Enforcement
+Counterfactual enrollment must budget for all classical and PQ birth proofs,
+settlement proofs, historical pairs and incoming-key proofs, enrollment votes,
+storage and logs. A new anchor rotation alone requires `2 + q` SLH checks for
+`q` incoming IDs. Include separate native authorizations, handover, proof
+construction, L1 fees, L2 execution, data availability, bridge fees and retries
+in comparisons. No measured sync price, savings ratio or universal gas bound
+is available.
 
-- **How it works**: In `v0.8`, `GlauxCold` (`20,794 B`, **`3,782 B` margin**) adds a minimal, opt-in permissionless entrypoint (`syncFromL1(bytes calldata proof)`) costing roughly **`~400–600 B`** of runtime bytecode—leaving `>3,100 B` of margin in `GlauxCold` and `0 B` added to `GlauxAccount`.
-- **Execution flow**:
-  1. Reads the account's opt-in `L1SyncConfig` (stored in a dedicated extension slot or derived from `INIT_POLICY_SLOT` / module registry, disabled by default for L2-only users who want zero L1 coupling).
-  2. Performs a `STATICCALL` to the configured per-chain `GlauxL1SyncVerifier` singleton:
-     `(bool finalized, bool modePq, uint64 epoch, bytes32 pqRoot) = verifier.verify(address(this), proof)`.
-  3. If `finalized`: enforces monotonicity against `syncedL1Epoch`, latches `MODE_PQ = 1` in `STATE_SLOT` if `modePq`, and updates `PQ_ROOT_SLOT` if `pqRoot != bytes32(0)` and `epoch > max(syncedL1Epoch, localPqEpoch)`.
-  4. If `!finalized` (Tier 2 unsafe head): sets the 45-minute reversible classical freeze in `STATE_SLOT` (`LOCK` / freeze timestamp) without mutating `MODE_PQ` or `PQ_ROOT_SLOT`.
-- **Upgrade path for `v0.6.0` accounts**: Existing `v0.6.0` (`d7dfcb46`) accounts require zero redeployment and retain their exact `CREATE2` address. Once `v0.8` is audited and released, holders who want universal L1→L2 sync opt in via Glaux's existing PQ-authorized `SEL_UPGRADE` (`UPGRADED` flag in `STATE_SLOT`), pointing their clone to the audited `v0.8` implementation.
+### Before enabling a profile
 
----
-
-## 6. Phased Post-Audit Implementation Plan (`v0.8+`)
-
-> **Release Gate**: Glaux `v0.6.0` (`d7dfcb46`) remains completely frozen through its initial security audit. No code for Issue #58 merges onto the `v0.6.0` audit branch.
-
-### Phase 1: `GlauxKeystoreAnchor` + OP Stack Proof Verifier PoC & Foundry Differential Tests
-
-- **Contracts**:
-  - `GlauxKeystoreAnchor.sol`: Immutable L1 anchor implementing `AnchorRecord` (`commitment` in slot 0, `packedMeta` in slot 1, `pqRoot` in slot 2), Path A (`anchorFromAccount`), and Path B (`anchorCounterfactual` with `CREATE2` verification, `account.code.length == 0` guard, active-root continuity, and `GlauxSlhVerifier` integration).
-  - `GlauxMptVerifier.sol` & `GlauxSszVerifier.sol`: Hardened canonical RLP decoder, 2-level Ethereum MPT verifier, and `EIP-4788` `ExecutionPayloadHeader.state_root` SSZ verifier.
-  - `GlauxOpStackSyncVerifier.sol`: Singleton verifier combining `EIP-4788` (Tier 1 finalized proofs) and `L1Block.hash()` (Tier 2 optional fast pause).
-  - `GlauxCold` (`v0.8` branch): Thin `syncFromL1` delegate (~`400–600 B`) + opt-in `GlauxL1SyncModule` prototype.
-- **Verification & Differential Testing**:
-  - Foundry fork tests against real Ethereum L1 + OP Stack RPC `eth_getProof` witnesses and beacon block SSZ proofs.
-  - Differential fuzzing against `go-ethereum` / `alloy-trie` trie roots, including adversarial non-canonical RLP, truncated/duplicated trie nodes, and empty-slot non-inclusion proofs.
-  - Explicit negative invariant tests: Path B reverts once L1 clone has code; `MODE_PQ` `1 → 0` reverts; `revocationEpoch` regression reverts; unfinalized proof cannot latch `MODE_PQ = 1`; local `SLH-DSA` remains live during Tier 2 freeze and `EIP-4788` failure.
-  - CI bytecode gate confirming `GlauxAccount` unchanged (`22,956 B`) and `GlauxCold` comfortably under `24,576 B`.
-
-### Phase 2: Permissionless Watchtower & Proof-Builder CLI in `@glaux-eth/sdk`
-
-- **SDK APIs (`@glaux-eth/sdk`)**:
-  - `fetchL1AnchorState(l1Rpc, account)`: Reads `GlauxKeystoreAnchor` record and determines sync delta per target L2.
-  - `buildOpStackSyncProof(l1Rpc, beaconApi, account, { tier: "pause" | "finalized" })`: Fetches `eth_getProof` for `GlauxKeystoreAnchor` slot `keccak256(abi.encode(account, 0))` + `EIP-4788` SSZ witness (or RLP header for Tier 2 pause) and returns ready-to-submit calldata.
-  - Unified orchestration helper combining `planMultichainFanout` (for chains without L1 sync enabled or under L1 fee spikes) with permissionless L1→L2 state-proof sync.
-- **Stateless Watchtower CLI (`glaux-watchtower`)**:
-  - Watches `AnchorUpdated` events on L1 for a configured list of account addresses (zero private keys for those accounts; only a hot gas-sponsor key on target L2s).
-  - Immediately submits optional Tier 2 pause proofs on OP Stack L2s, waits for L1 finality (~15 min), and submits Tier 1 finalized proofs automatically.
-  - Ships with self-hosting runbook (single-binary/Docker) and gas-estimation alerts.
-
-### Phase 3: Arbitrum Retryable/Alias Adapter & `EIP-7888` / `RIP-7755` Alignment
-
-- **Arbitrum Native Push Adapter**:
-  - `GlauxArbitrumL1Relay.sol`: Permissionless, batchable L1 relay reading `GlauxKeystoreAnchor` and dispatching retryable tickets through Arbitrum's canonical `Inbox`.
-  - `GlauxArbitrumSyncReceiver.sol`: Authenticates `AddressAliasHelper.applyL1ToL2Alias(L1_RELAY_ADDRESS)` and feeds verified finalized records directly to `GlauxCold.syncFromL1` (zero MPT verification gas on Arbitrum).
-- **Multi-Rollup Standard Convergence**:
-  - `GlauxEip7888RootProvider.sol`: Pluggable root-provider adapter consuming canonical `EIP-7888` L1 blockhash broadcasters on Arbitrum, Scroll, Linea, and zkSync Era so all rollups converge on the same `GlauxMptVerifier`.
-  - Optional `ERC-7786` gateway adapter for Scroll/Linea native messengers and compatibility verification with `RIP-7755` proof formats.
-- **Pre-Release Security Audit (`v0.8`)**:
-  - Dedicated audit covering RLP/MPT/SSZ parsers, `GlauxKeystoreAnchor` Path B counterfactual verification, finality bounds, Arbitrum address aliasing, and `v0.6.0 → v0.8` `SEL_UPGRADE` migration invariants prior to mainnet deployment.
+1. Test unauthorized clone calls, stale birth keys, omitted reference states,
+   invalid openings and possession proofs, concurrent deployments and upgrades,
+   partial handovers, local forks, nonce exhaustion and malicious extension writes.
+2. Differential-test SSZ and RLP/trie parsing against consensus and execution
+   clients. Include fork boundaries, missed slots, long non-finality, ring eviction,
+   stale or forged relay context, reorgs, pause replay and failed redemption.
+3. Exercise all account paths under the immutable guard, including direct scheme
+   dispatch and native recovery with the verifier offline. Benchmark complete
+   transactions on each fork. If a history exceeds the transaction cap, require
+   verified staging with an atomic final check or leave that profile disabled.
+4. Build a proof fetcher and external submitter that can archive openings, detect
+   conflicts, retry and confirm finality. Publish reproducible vectors, bytecode,
+   network assumptions and independent qualification results before activation.
