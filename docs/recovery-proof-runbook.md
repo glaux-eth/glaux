@@ -53,7 +53,7 @@ The [native spend checks](spec/spec-part-03.md#71-native-spending) verify expiry
 
 ## Bundle JSON schema
 
-Use a single UTF-8 JSON object with unique keys, integer numbers and no extra schema fields. Byte strings use `0x` followed by pairs of hex digits. Use lower-case RPC encodings, 20-byte addresses, 32-byte hashes, and minimal hex quantities such as `0x1` for RPC numbers. Preserve the RPC representation in the recorded input and receipt. The following tables define all fields. A complete **synthetic** instance is constructed by `fixture()` in [the tests](../scripts/tools/test_verify_recovery_proof.py).
+Use a single UTF-8 JSON object with unique keys, integer numbers and no extra schema fields. Byte strings, 20-byte addresses and 32-byte hashes use `0x` followed by pairs of lower-case hex digits, as RPC replies encode them. The verifier rejects upper-case digits, including EIP-55 checksummed addresses copied from a manifest. Use minimal hex quantities such as `0x1` for RPC numbers. Preserve the RPC representation in the recorded input and receipt. The following tables define all fields. A complete **synthetic** instance is constructed by `fixture()` in [the tests](../scripts/tools/test_verify_recovery_proof.py). The tests also cover every signer kind, a nonzero reserve root and the contract vectors under `test/vectors`.
 
 | Top-level key | Required value |
 | --- | --- |
@@ -61,7 +61,7 @@ Use a single UTF-8 JSON object with unique keys, integer numbers and no extra sc
 | `canonical` | Boolean `false` |
 | `signer_class` | `"software"` or `"hardware"`. Use software if any signer is simulated or software-based. Describe mixed custody in the report. |
 | `limits` | `{"correlated_domains":true,"gas_required":true,"signed_history_required":true,"lagging_chain_race":true}` |
-| `manifest` | Object keyed by exactly `F`, `V`, `C`, `R`, `I`, `Entry`. Each node contains `address` and `runtime_codehash` copied from `nick_dag.nodes`. Map manifest role `E` to `Entry`. Use the materialized runtime hash. Zero and empty-code pins are rejected. |
+| `manifest` | Object keyed by exactly `F`, `V`, `C`, `R`, `I`, `Entry`. Each node contains `address` and `runtime_codehash` copied from `nick_dag.nodes` and lower-cased. Map manifest role `E` to `Entry`. Use the materialized runtime hash. Zero and empty-code pins are rejected. |
 | `origin`, `lagging` | One chain object each, defined below |
 | `chain_pair` (optional) | Ordered pair of distinct integer chain IDs greater than 1 for an explicitly declared alternate test pair. Omission selects the two Sepolias. Alternate pairs cannot establish the named Sepolia result. |
 

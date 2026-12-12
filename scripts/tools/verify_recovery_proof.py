@@ -65,7 +65,8 @@ def hx(value: bytes) -> str:
 
 
 def raw(value: Any, check: str, size: int | None = None) -> bytes:
-    require(isinstance(value, str) and re.fullmatch(r"0x(?:[0-9a-fA-F]{2})*", value) is not None, check)
+    # Lower-case only, as RPC replies encode bytes, so offline checks and RPC string comparisons agree.
+    require(isinstance(value, str) and re.fullmatch(r"0x(?:[0-9a-f]{2})*", value) is not None, check)
     data = bytes.fromhex(value[2:])
     require(size is None or len(data) == size, check)
     return data
@@ -145,6 +146,57 @@ def tag(name: str) -> bytes:
 def clone_init(implementation: bytes) -> bytes:
     head = bytes.fromhex("3d603480600a3d3981f33615603257363d3d373d3d3d363d73")
     return head + implementation + bytes.fromhex("5af43d82803e903d91603057fd5bf35b00")
+
+
+# Words fixed by src/lib/GlauxConstants.sol. The tests pin each one to checked-in contract vectors.
+ANCHORED = 1 << 60
+ROTATED = 1 << 58
+SEL_SPEND = tag("glaux.spend")[:4]
+SEL_CONFIG = tag("glaux.config")[:4]
+SEL_UPDATE_SPEND = tag("glaux.updateAndSpend")[:4]
+VIEWS = {name: tag(name + "()")[:4] for name in ("state", "pqRoot")}
+DOMAIN_TYPEHASH = tag("EIP712Domain(string name,string version,address verifyingContract)")
+BIRTH_TYPEHASH = tag("GlauxBirth(bytes32 config,uint8 index,bytes32 subject)")
+VOTE_TYPEHASH = tag("GlauxVote(bytes32 operationDigest,uint8 voterIndex,bytes32 voterSlotHash)")
+CALL_TYPEHASH = tag("GlauxCall(address to,uint256 value,uint32 minCallGas,bytes32 dataHash)")
+PARAMS = {
+    "Config": "uint16 updateNonce,uint8 op,uint8 index,bytes32 subject,bytes32 newSalt",
+    "Spend": "uint256 chainId,uint64 nonce,uint40 validUntil,bytes32 callsHash",
+}
+TYPEHASHES = {family: tag(f"Glaux{family}({params})") for family, params in PARAMS.items()}
+VOTE_TYPEHASHES = {
+    family: tag(f"Glaux{family}Vote({params},uint8 voterIndex,bytes32 voterSlotHash)")
+    for family, params in PARAMS.items()
+}
+
+
+def create2(salt: bytes, init_hash: bytes) -> bytes:
+    return keccak(b"\xff" + NICK + salt + init_hash)[12:]
+
+
+def pq_root(epoch: int, ids: list[bytes]) -> bytes:
+    """Reserve root as GlauxCommit.pqRoot: zero for four zero fingerprints whatever the epoch."""
+    return keccak(b"\x12" + epoch.to_bytes(4, "big") + b"".join(ids)) if any(map(any, ids)) else ZERO
+
+
+def commit_x(root: bytes, salt: bytes) -> bytes:
+    return keccak(b"\x11" + root + salt)
+
+
+def commit_c(slots: bytes, x: bytes) -> bytes:
+    return keccak(b"\x10\x04" + slots + x)
+
+
+def state_word(commitment: bytes, update: int, nonce: int) -> bytes:
+    """Packed `state()` of a classical account with a four-seat configuration.
+
+    GlauxAccount._initialize (src/GlauxAccount.sol) stores `GlauxCommit.withCommitment(ANCHORED, c)` and
+    withCommitment (src/lib/GlauxCommit.sol) also sets ROTATED. Both flags are therefore set from the birth
+    receipt onward. Classical updates rewrite the commitment through the same helper and keep both flags. The
+    word holds the high 192 commitment bits, the flags, the 16-bit update counter at bit 40 and the spend nonce.
+    """
+    low = ANCHORED | ROTATED | update << 40 | nonce
+    return commitment[:24] + low.to_bytes(8, "big")
 
 
 # Public-data ECDSA verification only. Affine points, with None for infinity.
@@ -283,8 +335,7 @@ def wrap(account: bytes, struct: bytes) -> bytes:
 
 def authenticate(account: bytes, key: bytes, sig: bytes, digest: bytes, typed: bytes, check: str) -> None:
     if key[0] == 4:
-        domain = tag("EIP712Domain(string name,string version,address verifyingContract)")
-        separator = keccak(domain + tag("Glaux") + tag("1") + account.rjust(32, b"\0"))
+        separator = keccak(DOMAIN_TYPEHASH + tag("Glaux") + tag("1") + account.rjust(32, b"\0"))
         digest = keccak(b"\x19\x01" + separator + typed)
     if key[0] == 2:
         auth = sig[1 : 1 + sig[0]]
@@ -303,13 +354,13 @@ class Config:
     update: int
 
     def x(self) -> bytes:
-        return keccak(b"\x11" + self.root + self.salt)
+        return commit_x(self.root, self.salt)
 
     def slots(self) -> bytes:
         return b"".join(map(keccak, self.keys))
 
     def commitment(self) -> bytes:
-        return keccak(b"\x10\x04" + self.slots() + self.x())
+        return commit_c(self.slots(), self.x())
 
 
 CONFIGURED = tag("Configured(uint8,bytes32[4],uint32,bytes32[4],bytes32)")
@@ -327,7 +378,7 @@ def birth(data: bytes, account: bytes) -> tuple[Config, list[Event]]:
     ids = [cur.take(32) for _ in range(4)]
     fingerprints = [key for key in ids if key != ZERO]
     require(len(set(fingerprints)) == len(fingerprints) and epoch == int(bool(fingerprints)), "birth.reserve")
-    root = keccak(b"\x12" + epoch.to_bytes(4, "big") + b"".join(ids)) if epoch else ZERO
+    root = pq_root(epoch, ids)
     cur.expect(ZERO, "salt")
     proofs = []
     for _ in range(4):
@@ -336,10 +387,9 @@ def birth(data: bytes, account: bytes) -> tuple[Config, list[Event]]:
     config = Config(tuple(key for key, _ in proofs), root, ZERO, 0)
     require(config.slots() == slots, "birth.slots")
     for i, (key, sig) in enumerate(proofs):
-        struct = keccak(
-            tag("GlauxBirth(bytes32 config,uint8 index,bytes32 subject)") + config.commitment() + word(i) + keccak(key)
-        )
+        struct = keccak(BIRTH_TYPEHASH + config.commitment() + word(i) + keccak(key))
         authenticate(account, key, sig, wrap(account, struct), struct, f"birth.slot{i}")
+    # One proof per nonzero fingerprint in ascending seat order: index, public key, fixed-length signature.
     for i, fingerprint in enumerate(ids):
         if fingerprint != ZERO:
             require(cur.number(1) == i and keccak(cur.take(32)) == fingerprint, "birth.fingerprint")
@@ -360,16 +410,12 @@ def voters(cur: Cursor, config: Config, start: int) -> list[tuple[int, bytes, by
 
 
 def operation(account: bytes, family: str, args: bytes, votes: list, check: str) -> tuple[bytes, bytes]:
-    params = {
-        "Config": "uint16 updateNonce,uint8 op,uint8 index,bytes32 subject,bytes32 newSalt",
-        "Spend": "uint256 chainId,uint64 nonce,uint40 validUntil,bytes32 callsHash",
-    }[family]
-    struct = keccak(tag(f"Glaux{family}({params})") + args)
+    struct = keccak(TYPEHASHES[family] + args)
     digest = wrap(account, struct)
     for i, key, sig in votes:
         seat = word(i) + keccak(key)
-        vote = keccak(tag("GlauxVote(bytes32 operationDigest,uint8 voterIndex,bytes32 voterSlotHash)") + digest + seat)
-        typed = keccak(tag(f"Glaux{family}Vote({params},uint8 voterIndex,bytes32 voterSlotHash)") + args + seat)
+        vote = keccak(VOTE_TYPEHASH + digest + seat)
+        typed = keccak(VOTE_TYPEHASHES[family] + args + seat)
         authenticate(account, key, sig, wrap(account, vote), typed, f"{check}.slot{i}")
     return digest, struct
 
@@ -402,8 +448,7 @@ def spend(cur: Cursor, account: bytes, config: Config, chain_id: int, nonce: int
         gas = cur.number(4)
         require(len(value) <= 32 and not value.startswith(b"\0") and gas > 0, cur.check + ".call")
         payload = cur.take(cur.number(3))
-        call_type = tag("GlauxCall(address to,uint256 value,uint32 minCallGas,bytes32 dataHash)")
-        calls.append(keccak(call_type + to.rjust(32, b"\0") + value.rjust(32, b"\0") + word(gas) + keccak(payload)))
+        calls.append(keccak(CALL_TYPEHASH + to.rjust(32, b"\0") + value.rjust(32, b"\0") + word(gas) + keccak(payload)))
     cur.end()
     require(bool(calls), cur.check + ".calls")
     args = word(chain_id) + word(nonce) + word(expiry) + keccak(b"".join(calls))
@@ -544,14 +589,14 @@ def verify(bundle: dict) -> None:
     config, birth_events = birth(entry.take(entry.number(2)), account)
     entry.end()
     require(initial == config.commitment(), "origin.birth.commitment")
-    init_hash = keccak(clone_init(addresses["I"]))
-    require(account == keccak(b"\xff" + NICK + initial + init_hash)[12:], "origin.create2")
+    require(account == create2(initial, keccak(clone_init(addresses["I"]))), "origin.create2")
+    # Key material ignores the kind byte, as GlauxCodec.sameKey does.
     materials = {key[1:] for key in config.keys}
     require(len(materials) == 4, "birth.distinct")
     check_step(origin["birth"], account, config, 0, birth_events, entry.check)
 
     first = read("origin", "initial_spend")
-    first.expect(tag("glaux.spend")[:4], "selector")
+    first.expect(SEL_SPEND, "selector")
     event = spend(first, account, config, origin["chainId"], 0)
     check_step(origin["initial_spend"], account, config, 1, [event], first.check)
 
@@ -559,7 +604,7 @@ def verify(bundle: dict) -> None:
     replay_events = birth_events.copy()
     for step in ("replace_a", "replace_b"):
         cur = read("origin", step)
-        cur.expect(tag("glaux.config")[:4], "selector")
+        cur.expect(SEL_CONFIG, "selector")
         history += cur.data[4:]
         config, events = replace(cur, account, config)
         replay_events.extend(events)
@@ -568,13 +613,13 @@ def verify(bundle: dict) -> None:
         check_step(origin[step], account, config, 1, events, cur.check)
 
     current = read("origin", "spend")
-    current.expect(tag("glaux.spend")[:4], "selector")
+    current.expect(SEL_SPEND, "selector")
     event = spend(current, account, config, origin["chainId"], 1)
     check_step(origin["spend"], account, config, 2, [event], current.check)
 
     delivery = read("lagging", "delivery")
     delivery.expect(entry.data, "birth")
-    delivery.expect(tag("glaux.updateAndSpend")[:4] + b"\x02" + history, "history")
+    delivery.expect(SEL_UPDATE_SPEND + b"\x02" + history, "history")
     event = spend(delivery, account, config, lagging["chainId"], 0)
     check_step(lagging["delivery"], account, config, 1, replay_events + [event], delivery.check)
 
@@ -665,12 +710,11 @@ def live(bundle: dict, side: str, url: str) -> None:
             require(bool(code) and keccak(code) == raw(node["runtime_codehash"], pin, 32), pin)
         require(rpc(url, "eth_getCode", [account, block], check + ".clone") == hx(runtime), check + ".clone")
         after = tx["after"]
-        low = (1 << 60) | (1 << 58) | (after["updateNonce"] << 40) | after["nonce"]
-        # The account stores only the high 192 commitment bits above the flags and counters.
-        high = raw(after["commitment"], check + ".commitment", 32)[:24]
-        state = hx(high + low.to_bytes(8, "big"))
+        # ANCHORED and ROTATED hold from the birth receipt on; see state_word.
+        commitment = raw(after["commitment"], check + ".commitment", 32)
+        state = hx(state_word(commitment, after["updateNonce"], after["nonce"]))
         for name, expected in (("state", state), ("pqRoot", after["pqRoot"])):
-            call = {"to": account, "data": hx(tag(name + "()")[:4])}
+            call = {"to": account, "data": hx(VIEWS[name])}
             require(rpc(url, "eth_call", [call, block], check + "." + name) == expected, check + "." + name)
     negative = chain["negative"]
     probe = {"to": account, "data": negative["input"]}
