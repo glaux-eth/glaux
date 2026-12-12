@@ -196,9 +196,19 @@ For eligible accounts the adapter reports `atomic: { status: "supported" }`. It 
 
 - `birthConfirmedPersisted: true`: the birth must already be stored durably, so the account remains creatable.
 - `targetClone` must equal the address the birth commits to under `initHash` or `impl`, and every proof in the birth must be valid for that address.
-- With a `provider`, the EOA must have no code. The clone must be absent, or be an untouched or initialized, unlocked, non-upgraded clone of the implementation. Every token must have code, and no address involved may carry an EIP-7702 delegation designator (`isEip7702DelegationCode`, `assertNotEip7702Delegated`).
+- With a `provider`, the planner reads all code and state at one pinned block. The clone must be absent, or be an untouched or initialized, unlocked, non-upgraded clone of the implementation. Every token must have code. The planner rejects EIP-7702 delegation designators on the destination clone, its module and all token contracts (`isEip7702DelegationCode`, `assertNotEip7702Delegated`).
 
-Without a provider, the plan reports `onchainChecked: false`, and the caller answers for chain state.
+Only the source EOA may be delegated. Inspect `EoaSweepPlan.source` (type `SweepSource`) before signing.
+
+| Source observed | `source` | `onchainChecked` |
+| --- | --- | --- |
+| Empty code (`0x`) | `{ kind: "eoa", warnings: [] }` | `true` |
+| `0xef0100` followed by exactly one nonzero 20-byte address | `{ kind: "eip7702", delegate, warnings: ["DELEGATED_SOURCE"] }` | `true` |
+| No provider | `{ kind: "unchecked", warnings: [] }` | `false` |
+
+For `source.kind === "eip7702"`, `source.delegate` is the lowercase address from the designator. A zero delegate, malformed designator or any other nonempty source bytecode raises `CommitmentError`. Without a provider, the caller must verify chain state, including any source delegation.
+
+**Show `DELEGATED_SOURCE` before signing.** The delegation remains active and can authorize other asset movements until revoked. The planner adds no calls to the delegate, authorization lists or revocations. The sweep transfers assets to the clone without granting the delegate any Glaux authority.
 
 ## Recovery
 
