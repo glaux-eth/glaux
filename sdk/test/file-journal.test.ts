@@ -169,9 +169,10 @@ test("malformed, duplicated or silently altered journal data fails closed on rea
   store.reserveOrVerify(update);
   store.reserveOrVerify(upgrade);
   const raw = readFileSync(path, "utf8");
+  assert.ok(raw.startsWith("{"));
   const parsed = JSON.parse(raw);
   for (const broken of [
-    "", "{", "null", "{}", raw.replace("{", '{"schema":null,'),
+    "", "{", "null", "{}", '{"schema":null,' + raw.slice(1),
     raw.replace(payloadHash, pqRoot), JSON.stringify({ ...parsed, extra: true }),
     JSON.stringify({ ...parsed, latestUpgrades: {} }),
     JSON.stringify({ ...parsed, entries: [...parsed.entries, parsed.entries[0]] }),
