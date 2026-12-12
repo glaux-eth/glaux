@@ -45,6 +45,7 @@ export {
 } from "./bytes.js";
 
 export {
+  type EntryPointVersion,
   ABI_DECODE_VALIDATION,
   ABI_INIT_HASH,
   ABI_IS_PQ_MODE,
@@ -80,6 +81,10 @@ export {
   DOMAIN_VERSION_HASH,
   EMPTY_CODE_HASH,
   ENTRYPOINT,
+  ENTRYPOINT_V07,
+  ENTRYPOINT_V08,
+  ENTRYPOINT_V09,
+  entryPointAddress,
   EPOCH_MAX,
   ERROR_SELECTORS,
   ERR_BAD_AUTH,
@@ -556,18 +561,27 @@ export {
   type SignUserOperationParams,
   type SignedUserOperation,
   type UserOperationV07Rpc,
+  ERC4337_DOMAIN_NAME,
+  ERC4337_DOMAIN_VERSION,
+  INITCODE_EIP7702_MARKER,
+  PACKED_USEROP_TYPEHASH,
   buildGlauxInitCode,
   buildUserOperation,
   computeUserOpHash,
   encodePackedUserOpForRpc,
   encodeUserOpForBundlerRpc,
+  entryPointDomainSeparator,
   hashPackedUserOperation,
   packAccountGasLimits,
   packGasFees,
+  packedUserOpStructHash,
   recoverFromAA10,
   signUserOperation,
   unpackAccountGasLimits,
   unpackGasFees,
+  userOpHash,
+  userOpHashForVersion,
+  userOpHashV08,
 } from "./erc4337.js";
 
 export {
