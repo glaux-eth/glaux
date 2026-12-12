@@ -22,16 +22,22 @@ installation path that works under that lock. [Adapter source](../src/modules/Gl
 - **UserOperation signature** — `validator[20] || namespace[32] || generation[8] || innerSignature`.
   Read the namespace and generation from `validatorContext(validator)` and
   encode the generation as a packed big-endian `uint64`. The adapter strips
-  exactly 60 bytes before invoking the validator. For a generic validator,
-  `uint160(op.nonce >> 96)` must equal `uint160(validator)`. Within the ERC-4337
-  nonce, the validator address occupies the high 160 bits, followed by 32
-  bits of key space and the low 64-bit sequence. Use the validator's own
-  signing rules for the inner signature. The OwnableValidator reference signs
-  the EIP-191 personal-message digest of the EntryPoint's UserOperation hash.
+  exactly 60 bytes before invoking the validator. For every non-chargeable
+  validator, whether generic or namespace-aware,
+  `address(uint160(op.nonce >> 96))` must equal `validator`. Within the
+  ERC-4337 nonce, the validator address occupies the high 160 bits, followed
+  by 32 bits of free key space and the low 64-bit sequence. Only validators
+  that report `IFalconSessionChargeable` through ERC-165 at installation
+  instead require `op.nonce >> 64 == 0` and a 32-byte session ID after the
+  60-byte prefix. Use the validator's own signing rules for the inner
+  signature. The in-repository OwnableValidator reference signs the EIP-191
+  personal-message digest of the EntryPoint's UserOperation hash.
 - **ERC-1271 signature** — `validator[20] || innerSignature`. The adapter
   resolves the validator in the live namespace and relays the authenticated
-  caller to `isValidSignatureWithSender`. The OwnableValidator reference
-  signs the supplied message digest directly. A namespace-aware validator
+  caller to `isValidSignatureWithSender`. The in-repository OwnableValidator
+  reference signs the supplied message digest directly. Upstream validators
+  may apply EIP-191 or ERC-7739 wrapping in `isValidSignatureWithSender`, so
+  follow the deployed module's signing rules. A namespace-aware validator
   must enforce its live context in this path as well.
 - **Execution** — Single-call data is packed `target[20] || value[32] || calldata`.
   Batch data is `abi.encode(Execution[])`. Use leading mode byte `0x00` for

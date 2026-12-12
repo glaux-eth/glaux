@@ -537,6 +537,11 @@ contract ThirdPartyGenericValidatorInteropTest is ThirdPartyGenericValidatorFixt
         op.signature = _envelope(address(validator), namespace ^ bytes32(uint256(1)), generation, innerSig);
         assertEq(_validate(op), 1);
 
+        // Bits 64..95 are free key space, so only the validator address field is constrained.
+        op.nonce ^= uint256(1) << 64;
+        op.signature = _envelope(address(validator), namespace, generation, _sign(OWNER_KEY, _personal(_hash(op))));
+        assertEq(_validate(op), 0);
+
         op.nonce ^= uint256(1) << 96;
         // Sign the changed operation so the nonce binding is the only failing check.
         op.signature = _envelope(address(validator), namespace, generation, _sign(OWNER_KEY, _personal(_hash(op))));
@@ -559,6 +564,23 @@ contract ThirdPartyGenericValidatorLifecycleTest is ThirdPartyGenericValidatorFi
         assertEq(_validate(op), 1);
         assertEq(_erc1271(address(validator), messageSig), INVALID);
         _rejectGenericReinstall();
+    }
+
+    function testForcedValidatorUninstallRevokesDespiteRetainedOwner() public {
+        (bytes32 namespace, uint64 generation) = _context(address(validator));
+        PackedUserOperation memory op = _operation(address(validator));
+        op.signature = _envelope(address(validator), namespace, generation, _sign(OWNER_KEY, _personal(_hash(op))));
+        bytes memory messageSig = _sign(OWNER_KEY, MESSAGE);
+        assertEq(_validate(op), 0);
+        assertEq(_erc1271(address(validator), messageSig), VALID);
+
+        // Forced removal skips onUninstall, so the external owner record survives.
+        vm.expectCall(address(validator), abi.encodeCall(IModule.onUninstall, (bytes(""))), 0);
+        _rootCall(abi.encodeCall(Glaux7579Adapter.forceUninstallModule, (1, address(validator), bytes(""))));
+        assertFalse(account.isModuleInstalled(1, address(validator), ""));
+        assertEq(validator.ownerOf(address(account)), owner, "the external owner is retained");
+        assertEq(_validate(op), 1);
+        assertEq(_erc1271(address(validator), messageSig), INVALID);
     }
 
     function testGenericCannotBeReusedAfterSignedNamespaceChange() public {
@@ -661,7 +683,7 @@ contract ThirdPartyNamespaceAwareInteropTest is ThirdPartyValidatorFixture {
     }
 }
 
-abstract contract ThirdPartyExecutorFixture is ThirdPartyInteropFixture {
+abstract contract ThirdPartyExecutorFixture is ThirdPartyValidatorFixture {
     OwnableExecutorReference internal executor;
 
     function setUp() public virtual override {
@@ -713,6 +735,13 @@ contract ThirdPartyExecutorInteropTest is ThirdPartyExecutorFixture {
         ];
         for (uint256 i; i < calls.length; ++i) {
             bytes memory data = abi.encodePacked(address(executor), uint256(0), calls[i]);
+            vm.prank(owner);
+            vm.expectRevert(GlauxExecution.BadExecution.selector);
+            executor.executeOnOwnedAccount(address(account), data);
+        }
+        // The guard is selector-based, so it also applies to a target that is not an installed module.
+        for (uint256 i; i < calls.length; ++i) {
+            bytes memory data = abi.encodePacked(address(target), uint256(0), calls[i]);
             vm.prank(owner);
             vm.expectRevert(GlauxExecution.BadExecution.selector);
             executor.executeOnOwnedAccount(address(account), data);
@@ -851,5 +880,35 @@ contract ThirdPartyHookUninstallTest is ThirdPartyHookFixture {
         ColdStoragePolicyReference.Checks memory seen = hook.checksOf(address(account));
         assertEq(seen.preCalls, 0);
         assertEq(seen.postCalls, 0);
+    }
+}
+
+contract ThirdPartyHookUserOpInteropTest is ThirdPartyHookFixture {
+    function testGlobalHookReceivesEntryPointAndNormalizedExecuteOnWrappedUserOp() public {
+        OwnableValidatorReference validator =
+            OwnableValidatorReference(vm.deployCode("ThirdPartyInterop.t.sol:OwnableValidatorReference"));
+        _install(1, address(validator), _owners(owner));
+        _installHook(false);
+
+        (bytes32 namespace, uint64 generation) = _context(address(validator));
+        PackedUserOperation memory op = _operation(address(validator));
+        bytes32 hash = _hash(op);
+        op.signature = _envelope(address(validator), namespace, generation, _sign(OWNER_KEY, _personal(hash)));
+        bytes memory payload = abi.encodeCall(IERC7579Account.execute, (SINGLE, _single(address(target), 1 wei, 1)));
+        vm.expectCall(address(hook), abi.encodeCall(IHook.preCheck, (G.ENTRYPOINT, uint256(0), payload)), 1);
+        vm.expectCall(address(hook), abi.encodeCall(IHook.postCheck, (abi.encode(RESERVE))), 1);
+        InteropEntryPoint(G.ENTRYPOINT).run(op, hash);
+
+        ColdStoragePolicyReference.Checks memory seen = hook.checksOf(address(account));
+        assertEq(seen.preCalls, 1);
+        assertEq(seen.postCalls, 1);
+        assertEq(seen.sender, G.ENTRYPOINT);
+        assertEq(seen.value, 0);
+        assertEq(seen.dataHash, keccak256(payload));
+        assertEq(seen.balanceBefore, 10 ether);
+        assertEq(seen.balanceAfter, 10 ether - 1 wei);
+        assertEq(target.calls(), 1);
+        assertEq(target.lastCaller(), address(account));
+        assertEq(target.lastValue(), 1 wei);
     }
 }
