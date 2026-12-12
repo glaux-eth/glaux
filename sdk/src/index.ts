@@ -761,3 +761,4 @@ export {
   type AddressCertificate, type AddressExpectations, type BirthProofMode, type VerifyAddressOptions,
   AddressVerificationError, verifyAddressClaim,
 } from "./verifyAddress.js";
+export * from "./vault.js";

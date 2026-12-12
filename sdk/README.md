@@ -37,6 +37,34 @@ Node.js 20 or later. The package is dual ESM + CommonJS with TypeScript declarat
 | Passkey independence | `auditPasskeyRpIds` groups slots sharing a relying-party hash from a hostname or WebAuthn authenticator data. `assertNoCorrelatedRpIds` enforces the result. |
 | Independent clear signing | `inspectAccountCalldata` displays operation details, amounts, spenders and risks. `verifyClearSigningIntent` compares the selector and digest against independent expectations using the signing context supplied by the caller. |
 
+## Personal vault
+
+`GlauxVault` manages one birth at a time. Supply a trusted deployment manifest, an EIP-1193 wallet, and a durable descriptor store. For a read-only endpoint, replace `provider` with `rpc`, an explicit `account` and its kind 4 `signer`. Only the wallet path checks the first live `eth_accounts` entry. Both paths check the network.
+
+```ts
+import { GlauxVault } from "@glaux-eth/sdk";
+
+const vault = await GlauxVault.connect({ provider, chainId, manifest, persistence, journal });
+const prepared = await vault.prepare({
+  mode: "classical", seats: [vault.signer, second, third],
+  pqSigners: [reserveA, reserveB], requirePqAuthority: true,
+});
+await vault.verify(prepared);
+await vault.persist(prepared);
+const plan = await vault.planSweep({ erc20Transfers, native: { maxFeePerGasWei } });
+// Review the destination, source warnings, fee cap and unsigned transactions.
+await vault.confirmSweep(plan);
+```
+
+The candidate manifest requires explicit `allowNonCanonical: true` for local tests. Verification checks the signed birth, CREATE2 address and any existing clone runtime. It does not qualify a network or establish current control of an already anchored account.
+
+- `prepare` requests possession proofs from all signers. A classical birth uses three or four independent seats including the wallet. Two to four distinct SLH-DSA signers give `pq-reserve`, dormant until migration. Omitting them gives `classical-only` unless `requirePqAuthority` is true. A single fingerprint is always refused.
+- For `pq-active`, use `{ mode: "pq", sourceAccount: vault.walletAddress, pqSigners: [a, b] }`. This creates a native PQ birth with no initial module. The wallet funds it and has no signing seat. Status describes birth only.
+- Implement `persistence.save(address, text)` and `load(address)` with durable storage such as IndexedDB. Resolve writes only after commit. Return the exact stored text or `undefined` on a miss. Keep a separate backup. The optional signing journal defaults to memory. Inject a shared durable `JournalStore` such as Node's `FileJournalStore` for conflict detection across restarts.
+- Sweep planning reserves the sum of RPC gas estimates times the supplied fee cap. Review the estimates and any network-specific fees before signing. Confirm immediately before execution. A failed confirmation invalidates the plan. The facade never sends or signs sweep transactions.
+- `await vault.planFanout({ targets, descriptor })` checks signed history against the same birth and journal. It plans initialization, configuration updates and PQ certificates supported by `planMultichainFanout`. Supply fresh target observations including `commitmentHigh` when available.
+- Record each `plan.stepIds[i]` only after confirming the corresponding transaction or entire target chain succeeded. Call `vault.resume({ plan, completed })` with those IDs, then confirm the remaining sweep before signing. After reconnecting, call `await vault.restore(address)` with an independently retained address and rebuild from the original inputs. Pass `completed` to `planSweep` to skip settled transfers before estimating gas. Keep receipts scoped to one migration and reconcile pending or reorganized transactions independently.
+
 ## Sweeping an EOA
 
 Check `EoaSweepPlan.source` before signing. With a provider, `onchainChecked` is `true` and the planner reports either `{ kind: "eoa", warnings: [] }` for empty code or `{ kind: "eip7702", delegate, warnings: ["DELEGATED_SOURCE"] }` for an exact EIP-7702 designator with a nonzero delegate. The planner still refuses delegated destination clones, token contracts and clone modules. Without a provider, `source` is `{ kind: "unchecked", warnings: [] }` and `onchainChecked` is `false`.
