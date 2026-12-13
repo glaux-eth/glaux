@@ -1247,15 +1247,10 @@ contract StarkBatchAggregatorEntryPointTest is StarkBatchAggregatorTestBase {
 
 contract StarkBatchAggregatorCodeSizeTest is Test {
     function test_suiteFitsOsakaCodeSizeLimits() public view {
-        string[8] memory artifacts = [
-            "StarkBatchAggregator.t.sol:StarkBatchAggregatorVectorsTest",
-            "StarkBatchAggregator.t.sol:StarkBatchAggregatorSubmissionTest",
-            "StarkBatchAggregator.t.sol:StarkBatchAggregatorMerkleTest",
-            "StarkBatchAggregator.t.sol:StarkBatchAggregatorEncodingTest",
-            "StarkBatchAggregator.t.sol:StarkBatchAggregatorVerificationTest",
-            "StarkBatchAggregator.t.sol:StarkBatchAggregatorHooksTest",
-            "StarkBatchAggregator.t.sol:StarkBatchAggregatorEntryPointTest",
-            "StarkBatchAggregator.t.sol:StarkBatchAggregatorCodeSizeTest"
+        string[3] memory artifacts = [
+            "StarkBatchAggregator.t.sol:StarkBatchAggregator",
+            "StarkBatchAggregator.t.sol:MockStarkVerifier",
+            "StarkBatchAggregator.t.sol:StarkBatchAggregatorHarness"
         ];
         for (uint256 i; i < artifacts.length; ++i) {
             assertLe(vm.getDeployedCode(artifacts[i]).length, 24_576, artifacts[i]);
