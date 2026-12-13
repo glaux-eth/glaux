@@ -66,9 +66,9 @@ class CostMatrixTests(unittest.TestCase):
         prices = report["fee-model"]["costs"]
         blob = (16_065 + 120) * 131_072 / 126_976
         expected = {
-            "l2_normal": 3_500_000 * 0.02 + blob,
-            "l2_stress_60g": 3_500_000 * 0.5 + blob * 60,
-            "l2_stress_100g": 3_500_000 * 0.5 + blob * 100,
+            "l2_normal": 3_774_860 * 0.02 + blob,
+            "l2_stress_60g": 3_774_860 * 0.5 + blob * 60,
+            "l2_stress_100g": 3_774_860 * 0.5 + blob * 100,
             "l1_5g": 3_774_860 * 5,
             "l1_20g": 3_774_860 * 20,
         }
@@ -81,7 +81,7 @@ class CostMatrixTests(unittest.TestCase):
             self.assertEqual(single["usd_per_tx"], single["usd_per_op"])
 
     def test_cli_outputs(self):
-        with tempfile.TemporaryDirectory(dir=".") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             source, out, md = (Path(tmp) / name for name in ("rows.json", "prices.json", "prices.md"))
             source.write_text(json.dumps([BATCH]))
             cost.main(["--input", str(source), "--eth-usd", "2000", "--json-out", str(out), "--markdown-out", str(md)])

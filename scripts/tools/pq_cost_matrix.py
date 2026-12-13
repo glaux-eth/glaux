@@ -48,11 +48,11 @@ def matrix(rows, eth_usd=3000):
     costs = {}
     for row in rows:
         blob_gas = (row["calldata_bytes"] + OVERHEAD) * BLOB_GAS / USABLE_BYTES
-        fees = {k: row["exec_gas"] * execution + blob_gas * blob for k, (execution, blob) in L2.items()}
+        fees = {k: row["eip7623_total_gas"] * execution + blob_gas * blob for k, (execution, blob) in L2.items()}
         fees.update({k: row["eip7623_total_gas"] * price for k, price in L1.items()})
         prices = {}
         for profile, gwei in fees.items():
-            tx = gwei * 1e-9 * eth_usd
+            tx = gwei * eth_usd / 1e9
             op = tx / row["ops_count"]
             if not math.isfinite(tx) or op <= 0:
                 raise ValueError("USD cost outside numeric range")
@@ -91,9 +91,9 @@ def markdown(report):
         "",
         "## fee-model",
         "",
-        f"ETH price is ${model['eth_usd']:g}. L1 uses the EIP-7623 total. "
-        f"L2 prices execution gas plus a share of {BLOB_GAS:,} blob gas per {USABLE_BYTES:,} usable bytes "
-        f"with {OVERHEAD} extra bytes per transaction.",
+        f"ETH price is ${model['eth_usd']:g}. Both L1 and L2 execution use the EIP-7623 total "
+        f"(pre-refund execution gas plus intrinsic 21,000 and calldata floor), and L2 adds a share of "
+        f"{BLOB_GAS:,} blob gas per {USABLE_BYTES:,} usable bytes with {OVERHEAD} extra bytes per transaction.",
         "",
         "| Scenario | Profile | Gas (gwei) | Blob (gwei) | USD per tx | USD per op |",
         "|---|---|---:|---:|---:|---:|",

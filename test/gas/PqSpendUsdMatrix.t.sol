@@ -54,10 +54,6 @@ contract PqSpendUsdMatrixTest is CoreTestBase {
         bytes memory probe = abi.encode(digest, r, s, x, y);
         (bool ok, bytes memory result) = address(0x100).staticcall(probe);
         nativeP256 = ok && result.length == 32 && abi.decode(result, (uint256)) == 1;
-        if (!nativeP256) {
-            vm.etch(address(0x100), F.code);
-            assertEq(invoke(address(0x100), probe), abi.encode(uint256(1)));
-        }
     }
 
     function _key(uint8 kind, uint256 scalar) private pure returns (bytes memory) {
@@ -122,7 +118,11 @@ contract PqSpendUsdMatrixTest is CoreTestBase {
         vm.cool(V);
         vm.cool(G.NICK);
         vm.cool(address(TOKEN));
-        if (!nativeP256) vm.cool(address(0x100));
+        if (!nativeP256) vm.cool(F);
+        for (uint160 i; i < 10; ++i) {
+            vm.cool(address(uint160(FIRST) + i));
+        }
+        // Conservatively cools the target account's storage/code accesses; real txs start with `to` warm.
         vm.cool(target);
         result = invoke(target, packet);
         gasUsed = vm.lastCallGas().gasTotalUsed;
