@@ -264,7 +264,7 @@ A non-secret, versioned public record (protocol version, deployment manifest ref
 
 ### Reference implementation
 
-Code published to show and test the design. The `v0.4.0` deployments on three Sepolia testnets are historical. Release `v0.7.0` (with `src/` frozen at the unaudited `v0.6.0` baseline `d7dfcb46`) is computed and unbroadcast. Do not use real funds.
+Code published to show and test the design. The `v0.4.0` deployments on three Sepolia testnets are historical. Release `v0.8.0` (with core contracts frozen at the unaudited `v0.6.0` baseline `d7dfcb46` and an expanded opt-in `src/modules/` suite) is computed and unbroadcast. Do not use real funds.
 
 ### Relayer
 

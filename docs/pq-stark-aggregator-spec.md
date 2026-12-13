@@ -1,11 +1,28 @@
 # Transparent STARK aggregator for post-quantum daily authorization
 
-> **Status.** glaux is an unaudited reference implementation. Release `v0.7.0` is an unbroadcast candidate for the local test bench only, keeping `src/` contracts, `codehash.lock`, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`). Do not use the candidate to hold real funds.
+> **Status.** glaux is an unaudited reference implementation. Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`), with the opt-in `src/modules/` suite expanded and locked with `canonical: false`. Do not use the candidate to hold real funds.
 
-**Engineering specification for `v0.8+`.** The baseline is `v0.6.0` (`d7dfcb46`).
-The aggregator, batch verifier and daily module below are proposed contracts. None of
-them ships in `v0.7.0`, no network is qualified for them and the frozen contracts remain
-unchanged. Every cost figure in this document is an `analytical-model` estimate.
+**Engineering specification, implemented in `v0.8.0`.** The core baseline is `v0.6.0` (`d7dfcb46`).
+`StarkBatchAggregator` is implemented in
+[`src/modules/StarkBatchAggregator.sol`](../src/modules/StarkBatchAggregator.sol) and the daily
+module in [`src/modules/GlauxPqDailyModule.sol`](../src/modules/GlauxPqDailyModule.sol). Both are
+opt-in, OFF by default, unaudited and locked in `codehash.lock` with `canonical: false`. The core
+contracts are unchanged. No transparent STARK verifier, proof program or parameter set is qualified,
+and no network is qualified for this protocol. Every cost figure in this document is an
+`analytical-model` estimate.
+
+### Contract constants
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `HEADER_VERSION` | `1` | Required `BatchHeader.version` |
+| `MAX_BATCH_SIZE` | `1 << 16` (`65,536`) | Largest `opCount`, so the Merkle depth is at most 16 |
+| `MAX_BATCH_TTL` | `7 days` | Upper bound of the registration window for `validUntil` |
+| `SCHEME_ID` | `1` | Pure SLH-DSA-SHA2-128s. `0x02` stays reserved for leanSPHINCS and every other value is rejected |
+| `SIG_PREFIX_LENGTH` | `uint16` immutable set at deployment | Length in bytes of the opaque leading prefix before the canonical per-operation signature body |
+
+[`src/modules/StarkBatchAggregator.sol`](../src/modules/StarkBatchAggregator.sol) is authoritative
+for every constant above.
 
 ## 1. Scope and status
 
@@ -22,7 +39,9 @@ The design has three parts.
    WHIR or leanVM.
 2. A permissionless `StarkBatchAggregator` verifies the proof once and records the batch root.
    It implements the ERC-4337 EntryPoint v0.7 `IAggregator` interface.
-3. A daily post-quantum module on each account accepts the aggregator for authorized keys.
+3. A daily post-quantum module on each account, `GlauxPqDailyModule`, accepts the aggregator
+   for authorized keys. Accounts that route daily validators through `Glaux7579Adapter` `1.1.0`
+   authorize the aggregator with `setAggregator` instead.
 
 The frozen two-key SLH-DSA reserve, `MIGRA` and built-in `pqSpend` stay exactly as specified
 in [§6](spec/spec-part-02.md#6-post-quantum-reserve). The aggregator is a daily companion and
@@ -91,7 +110,7 @@ A verifier must reject `leafIndex >= opCount` and paths whose length differs fro
 
 ```solidity
 struct BatchHeader {
-    uint32  version;          // 1
+    uint32  version;          // HEADER_VERSION = 1
     uint64  chainId;          // must equal block.chainid
     address entryPoint;       // pinned EntryPoint v0.7
     address aggregator;       // address(this) of the verifying aggregator
@@ -108,11 +127,30 @@ headerHash   = keccak256(abi.encode(HEADER_TAG, header))
 publicValues = abi.encode(header)   // exactly 352 bytes
 ```
 
-The proof's public values are exactly `publicValues`. The verifier must absorb `programId`
-and `keccak256(publicValues)` into the Fiat-Shamir transcript before the first commitment.
-A proof is valid only for one header, one program and one parameter set. No other public
-input exists. In particular, the proof cannot carry per-operation flags that the contract
-does not recompute.
+The only public input of the proof is the 32-byte `publicInputsHash(header)`. The aggregator
+exposes `publicInputsHash(BatchHeader)` as a view so that the prover, the verifier and third
+parties derive the identical value from the canonical header. The header carries `programId`,
+so the public input binds the program and parameter set as well as the batch. The aggregator
+calls its pinned verifier through one interface:
+
+```solidity
+interface IStarkBatchVerifier {
+    function verifyProof(bytes32 publicInputsHash, bytes calldata proof) external view returns (bool);
+}
+```
+
+The verifier must absorb `publicInputsHash` into the Fiat-Shamir transcript before the first
+commitment. A proof is valid only for one header, one program and one parameter set. No other
+public input exists. In particular, the proof cannot carry per-operation flags that the contract
+does not recompute. The exact preimage of `publicInputsHash` is `abi.encode(PROGRAM_ID, keccak256(abi.encode(header)))`, defined in [`src/modules/StarkBatchAggregator.sol`](../src/modules/StarkBatchAggregator.sol).
+
+The commitment and Merkle PoC suite
+[`test/pq-daily/StarkBatchAggregator.t.sol`](../test/pq-daily/StarkBatchAggregator.t.sol) predates
+this interface. Its mock verifier still uses the earlier
+`verifyBatch(bytes32 programId, bytes publicValues, bytes proof)` draft, which `verifyProof`
+replaces. The production suite
+[`test/modules/StarkBatchAggregatorProd.t.sol`](../test/modules/StarkBatchAggregatorProd.t.sol)
+tests the interface above.
 
 ### EntryPoint v0.7 aggregator binding
 
@@ -128,32 +166,44 @@ interface IStarkBatchAggregator /* is IAggregator */ {
     function validateSignatures(PackedUserOperation[] calldata userOps, bytes calldata signature) external view;
     function validateUserOpSignature(PackedUserOperation calldata userOp) external view returns (bytes memory);
     function aggregateSignatures(PackedUserOperation[] calldata userOps) external view returns (bytes memory);
+
+    // Deterministic helpers shared with provers and clients
+    function publicInputsHash(BatchHeader calldata header) external view returns (bytes32);
+    function userOpHash(PackedUserOperation calldata userOp) external view returns (bytes32);
 }
 
-// userOp.signature
+// userOp.signature: fixed prefix, then the canonical body
+prefix (SIG_PREFIX_LENGTH bytes) ||
 abi.encode(bytes32 headerHash, uint32 leafIndex, uint8 schemeId, uint48 validUntil, bytes32[] keyIds, bytes32[] path)
 // UserOpsPerAggregator.signature
 abi.encode(bytes32 headerHash)
 ```
 
-`submitBatch` is an ordinary transaction outside ERC-4337 validation. It must check `version`,
-`chainId`, `entryPoint`, `aggregator`, `programId`, `batchSeq`, `prevHeaderHash` and the
-`validUntil` registration window (`block.timestamp < validUntil <= block.timestamp + MAX_BATCH_TTL`),
-then verify the proof. On success it stores `(merkleBatchRoot, opCount, validUntil)` under
+`userOp.signature` is an envelope. The first `SIG_PREFIX_LENGTH` bytes form an opaque fixed prefix skipped during decoding (for example a validity/routing header), and the canonical 6-field body starts exactly at offset `SIG_PREFIX_LENGTH`. Every decoding rule below applies to that body, with `SIG_PREFIX_LENGTH` configured as an immutable `uint16` in [`src/modules/StarkBatchAggregator.sol`](../src/modules/StarkBatchAggregator.sol). The Python codec
+[`scripts/tools/pq_stark_batch_codec.py`](../scripts/tools/pq_stark_batch_codec.py) encodes and decodes
+the body only. `userOpHash(userOp)` recomputes the EntryPoint v0.7 hash locally from the pinned
+`entryPoint` and `block.chainid`.
+
+`submitBatch` is an ordinary transaction outside ERC-4337 validation. It must check `version`
+(`HEADER_VERSION`), `chainId`, `entryPoint`, `aggregator`, `programId`, `batchSeq`, `prevHeaderHash`,
+`1 <= opCount <= MAX_BATCH_SIZE` and the `validUntil` registration window
+(`block.timestamp < validUntil <= block.timestamp + MAX_BATCH_TTL`), then require
+`IStarkBatchVerifier.verifyProof(publicInputsHash(header), proof)` to succeed. On success it stores `(merkleBatchRoot, opCount, validUntil)` under
 `headerHash` and emits the full header. A failed proof writes nothing.
 
 Both `validateUserOpSignature` and `validateSignatures` execute the exact same shared per-operation
 verification procedure `_verifyPerOp(userOp, expectedHeaderHash)` without reading `TIMESTAMP`:
 
-1. Decode `userOp.signature` canonically (rejecting non-canonical offsets/lengths or trailing bytes)
-   as `abi.encode(headerHash, leafIndex, schemeId, validUntil, keyIds, path)`. When called from
+1. Skip the `SIG_PREFIX_LENGTH`-byte prefix of `userOp.signature`, then decode the body canonically
+   (rejecting non-canonical offsets/lengths or trailing bytes) as
+   `abi.encode(headerHash, leafIndex, schemeId, validUntil, keyIds, path)` with `schemeId == SCHEME_ID`. When called from
    `validateSignatures`, require `headerHash == expectedHeaderHash`.
 2. Load the stored `BatchRecord` for `headerHash`; require `opCount != 0`, `storedValidUntil != 0`,
    and **`validUntil == storedValidUntil`**. Expiry is never checked against `TIMESTAMP` inside
    validation; EntryPoint and bundler simulation enforce `block.timestamp <= validUntil`.
 3. Require `leafIndex < opCount`, `path.length == ceil(log2(opCount))` (with `depth = 0` when
    `opCount == 1`), and strictly ascending distinct `keyIds` matching `signerCount` (`1` or `2`).
-4. Recompute `userOpHash` locally using the EntryPoint v0.7 formula from the pinned `entryPoint`
+4. Recompute `userOpHash(userOp)` locally using the EntryPoint v0.7 formula from the pinned `entryPoint`
    and `block.chainid`, reconstruct `keySetHash` and `opLeaf`, and verify the binary Merkle `path` at
    `leafIndex` against the stored `merkleBatchRoot`. Revert on any mismatch.
 
@@ -179,12 +229,14 @@ shape four constraints for public-mempool admission.
   identical replacement signature) both decode the same 6-field signature and produce the exact same
   `validationData` return value per ERC-7766.
 
-A per-operation signature at depth 16 with canonical ABI framing is **832 B** for two keys
-(**800 B** for one key), leaving at least `7,360 B` within ERC-7562's `MAX_USEROP_SIZE` (`8,192 B`)
+A per-operation signature body at depth 16 with canonical ABI framing is **832 B** for two keys
+(**800 B** for one key). The deployed envelope adds `SIG_PREFIX_LENGTH` bytes to each figure, and the
+analytical model below counts the body only. The body leaves at least `7,360 B` within ERC-7562's `MAX_USEROP_SIZE` (`8,192 B`)
 for the remainder of `PackedUserOperation`; public-mempool admission independently requires the full
 ABI-encoded `PackedUserOperation` to be `<= 8,192 B` (meaning `callData <= 6,912 B` when
 `initCode` and `paymasterAndData` are empty at depth 16 with 2 keys, or `8,224 B > 8,192 B` at
-`callData = 6,913 B`) and each group's bundle calldata `<= MAX_BUNDLE_SIZE` (`262,144 B`). The model's
+`callData = 6,913 B`, both computed for the body without the prefix, so the deployed prefix lowers the
+`callData` bound accordingly) and each group's bundle calldata `<= MAX_BUNDLE_SIZE` (`262,144 B`). The model's
 `public_mempool_admissible` field tracks full operation and bundle size eligibility. A native SLH-DSA
 pair cannot fit `MAX_USEROP_SIZE`
 ([public-mempool limits](post-quantum.md#creation-with-fingerprints-uses-the-native-path-only)), and a
@@ -195,11 +247,15 @@ bundler can include an operation only after `submitBatch` for its header has lan
 In `MODE_PQ` the account delegates `validateUserOp` to an admissible module
 ([optional post-quantum module](post-quantum.md#optional-post-quantum-module)). Both during
 individual validation and during repeated validation under `handleAggregatedOps` with the replacement
-signature returned by `validateUserOpSignature`, the daily module decodes the canonical 6-field
-`userOp.signature`, enforces `schemeId`, `keyIds`, policy caps, and positive `validUntil`, and returns
-identical `validationData = packValidationData(aggregator, validUntil, 0)` (with the pinned aggregator
-address in the low 160 bits and `validUntil` in bits `[160..207]`). It never returns success without
-the aggregator. Installing, replacing or removing the module uses the existing two-key `SEL_PQ_MODULE` path under
+signature returned by `validateUserOpSignature`, `GlauxPqDailyModule` decodes the canonical 6-field
+body after the `SIG_PREFIX_LENGTH` prefix, enforces `schemeId`, `keyIds`, policy caps, and positive
+`validUntil`, and returns identical `validationData = packValidationData(aggregator, validUntil, 0)`
+(with the pinned aggregator address in the low 160 bits and `validUntil` in bits `[160..207]`). An
+aggregated envelope never validates without the pinned aggregator. The separate direct path, which
+carries the original signatures, returns a zero authorizer
+([daily authorization](pq-daily-aggregation.md#direct-path)). On the ERC-7579 route,
+`Glaux7579Adapter` `1.1.0` accepts the aggregator result only for an aggregator authorized with
+`setAggregator`. Installing, replacing or removing the module uses the existing two-key `SEL_PQ_MODULE` path under
 [§6.5](spec/spec-part-02.md#65-spending-after-migra). The module and aggregator need their
 own qualification. Neither changes core code or reserve rules.
 

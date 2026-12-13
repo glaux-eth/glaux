@@ -1,10 +1,12 @@
 # L1→L2 state proofs for MIGRA and PQ reserve continuity
 
-> **Status.** glaux is an unaudited reference implementation. Release `v0.7.0` is an unbroadcast candidate for the local test bench only, keeping `src/` contracts, `codehash.lock`, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`). Do not use the candidate to hold real funds.
+> **Status.** glaux is an unaudited reference implementation. Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`), with the opt-in `src/modules/` suite expanded and locked with `canonical: false`. Do not use the candidate to hold real funds.
 
 **Research proposal for `v0.8+` · Refs #58.** The baseline is `v0.6.0` (`d7dfcb46`).
-The anchor, settlement adapters, proof verifier and replacement core below are proposed contracts.
-No network is qualified for this protocol. The frozen contracts remain unchanged.
+The anchor, settlement adapters, on-chain proof verifier and replacement core below are proposed contracts.
+Since `v0.8.0` the offline, network-free checks of sections 2 to 5 are implemented in
+[`scripts/tools/verify_l1_l2_proof.py`](../scripts/tools/verify_l1_l2_proof.py). No network is
+qualified for this protocol. The frozen core contracts remain unchanged.
 
 ## 1. What a checkpoint adds
 
