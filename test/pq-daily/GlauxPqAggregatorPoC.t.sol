@@ -4,6 +4,7 @@ pragma solidity =0.8.28;
 import {IAggregator} from "account-abstraction/interfaces/IAggregator.sol";
 import {IEntryPoint} from "account-abstraction/interfaces/IEntryPoint.sol";
 import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
+import {IERC20} from "forge-std/interfaces/IERC20.sol";
 import {GlauxState} from "../../src/lib/GlauxState.sol";
 import {Photo, UpgradedKit} from "../account/UpgradedKit.sol";
 import {IGlauxAccount} from "../base/IGlauxAccount.sol";
@@ -46,6 +47,9 @@ struct AuthorizedCall {
 /// @dev Publicly computable fixture values. They have no signature or proof security.
 library PqDailyFixtures {
     bytes32 internal constant SIGNER_SLOT = bytes32(uint256(keccak256("glaux.pqDaily.poc.signerSetRoot")) - 1);
+    /// @dev Authority generation of the daily policy. Advancing it invalidates outstanding authorizations and tickets.
+    bytes32 internal constant GENERATION_SLOT =
+        bytes32(uint256(keccak256("glaux.pqDaily.poc.authorityGeneration")) - 1);
     uint256 internal constant KEY_LENGTH = 1024;
     uint256 internal constant WITNESS_LENGTH = KEY_LENGTH + 32;
     bytes1 internal constant DIRECT = 0x00;
@@ -61,15 +65,20 @@ library PqDailyFixtures {
     }
 }
 
-/// @dev Delegated single-call profile for one known ERC-20. The fixture installs the signer commitment directly.
+/// @notice MOCK ONLY — NO CRYPTOGRAPHIC SECURITY — DO NOT DEPLOY.
+/// @dev Delegated single-call profile for one known ERC-20. The direct path accepts publicly computable fixture
+/// signatures, so anyone can authorize any call inside the policy. The fixture installs the signer commitment and
+/// the authority generation directly.
 contract GlauxPqDailyModulePoC {
     bytes32 private constant AUTHORIZATION_DOMAIN = keccak256("glaux.pqDaily.authorization.v1");
+    bytes32 private constant TICKET_DOMAIN = keccak256("glaux.pqDaily.poc.ticket");
     bytes32 private constant MOCK_SCHEME = keccak256("glaux.pqDaily.poc.mockSignature");
-    bytes4 private constant TRANSFER = bytes4(keccak256("transfer(address,uint256)"));
-    bytes4 private constant APPROVE = bytes4(keccak256("approve(address,uint256)"));
+    bytes4 private constant TRANSFER = IERC20.transfer.selector;
+    bytes4 private constant APPROVE = IERC20.approve.selector;
 
     address private immutable ENTRY_POINT;
     address private immutable AGGREGATOR;
+    bytes32 private immutable AGGREGATOR_HASH;
     address private immutable TOKEN;
     address private immutable RECIPIENT;
     address private immutable SPENDER;
@@ -79,6 +88,7 @@ contract GlauxPqDailyModulePoC {
     bytes32 private immutable ASSET_LIMITS;
     bytes32 private immutable POLICY_HASH;
 
+    error InvalidPolicy();
     error InvalidDailyOperation();
     error TokenCallFailed();
 
@@ -89,20 +99,30 @@ contract GlauxPqDailyModulePoC {
         AssetLimit memory approvalLimit,
         uint256 maxFeeWei
     ) {
+        if (
+            entryPoint == address(0) || aggregator.code.length == 0 || transferLimit.token.code.length == 0
+                || approvalLimit.token != transferLimit.token || transferLimit.action != IERC20.transfer.selector
+                || approvalLimit.action != IERC20.approve.selector || transferLimit.counterparty == address(0)
+                || approvalLimit.counterparty == address(0)
+        ) revert InvalidPolicy();
         ENTRY_POINT = entryPoint;
         AGGREGATOR = aggregator;
+        AGGREGATOR_HASH = aggregator.codehash;
         TOKEN = transferLimit.token;
         RECIPIENT = transferLimit.counterparty;
         SPENDER = approvalLimit.counterparty;
         TRANSFER_CAP = transferLimit.maxAmount;
         APPROVAL_CAP = approvalLimit.maxAmount;
         MAX_FEE_WEI = maxFeeWei;
+        // One token, so the canonical order is by action: approve (0x095ea7b3) before transfer (0xa9059cbb).
         AssetLimit[] memory limits = new AssetLimit[](2);
         limits[0] = approvalLimit;
         limits[1] = transferLimit;
         bytes32 limitsHash = keccak256(abi.encode(limits));
         ASSET_LIMITS = limitsHash;
-        POLICY_HASH = keccak256(abi.encode("glaux.pqDaily.poc.policy", entryPoint, aggregator, limitsHash, maxFeeWei));
+        POLICY_HASH = keccak256(
+            abi.encode("glaux.pqDaily.poc.policy", entryPoint, aggregator, aggregator.codehash, limitsHash, maxFeeWei)
+        );
     }
 
     function validateUserOp(PackedUserOperation calldata op, bytes32, uint256 missingAccountFunds)
@@ -128,13 +148,16 @@ contract GlauxPqDailyModulePoC {
                 || (op.signature.length != 1 && op.signature.length != 1 + PqDailyFixtures.WITNESS_LENGTH)
         ) {
             return 1;
+        } else if (!GlauxState.admissible(AGGREGATOR, AGGREGATOR_HASH)) {
+            // The pinned aggregator lost its code, changed code or became a delegation: fail closed.
+            return 1;
         }
 
         if (missingAccountFunds != 0) {
             (bool paid,) = payable(ENTRY_POINT).call{value: missingAccountFunds}("");
             if (!paid) return 1;
         }
-        bytes32 ticket = _ticket(op.callData);
+        bytes32 ticket = _ticket(item);
         assembly ("memory-safe") {
             tstore(ticket, 1)
         }
@@ -148,7 +171,8 @@ contract GlauxPqDailyModulePoC {
 
     function executeDaily(DailyCall calldata item) external {
         if (msg.sender != ENTRY_POINT || !_withinPolicy(item)) revert InvalidDailyOperation();
-        bytes32 ticket = _ticket(msg.data);
+        // Recomputed from the live epoch and generation: a change since validation finds no ticket.
+        bytes32 ticket = _ticket(item);
         uint256 authorized;
         assembly ("memory-safe") {
             authorized := tload(ticket)
@@ -183,30 +207,49 @@ contract GlauxPqDailyModulePoC {
     }
 
     function _digest(DailyCall memory item, bytes32 root) private view returns (bytes32) {
-        AuthorizedCall[] memory calls = new AuthorizedCall[](1);
-        calls[0] = AuthorizedCall(TOKEN, 0, abi.encodeWithSelector(item.action, item.counterparty, item.amount));
         DailyAuthorization memory auth = DailyAuthorization({
             account: address(this),
             chainId: block.chainid,
-            policyHash: POLICY_HASH,
-            moduleEpoch: uint32(GlauxState.loadModuleWord() >> 160),
+            policyHash: keccak256(abi.encode(POLICY_HASH, _authorityGeneration())),
+            moduleEpoch: _moduleEpoch(),
             schemeId: MOCK_SCHEME,
             signerSetRoot: root,
             nonce: item.nonce,
             validUntil: item.validUntil,
-            callsHash: keccak256(abi.encode(calls)),
+            callsHash: _callsHash(item),
             assetLimits: ASSET_LIMITS,
             maxFeeWei: MAX_FEE_WEI
         });
         return keccak256(abi.encode(AUTHORIZATION_DOMAIN, auth));
     }
 
-    function _ticket(bytes calldata data) private pure returns (bytes32) {
-        return keccak256(abi.encode("glaux.pqDaily.poc.ticket", keccak256(data)));
+    /// @dev Ticket key over (account, moduleEpoch, authorityGeneration, nonce, callsHash).
+    function _ticket(DailyCall memory item) private view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                TICKET_DOMAIN, address(this), _moduleEpoch(), _authorityGeneration(), item.nonce, _callsHash(item)
+            )
+        );
+    }
+
+    function _callsHash(DailyCall memory item) private view returns (bytes32) {
+        AuthorizedCall[] memory calls = new AuthorizedCall[](1);
+        calls[0] = AuthorizedCall(TOKEN, 0, abi.encodeWithSelector(item.action, item.counterparty, item.amount));
+        return keccak256(abi.encode(calls));
+    }
+
+    function _moduleEpoch() private view returns (uint32) {
+        return uint32(GlauxState.loadModuleWord() >> 160);
+    }
+
+    function _authorityGeneration() private view returns (uint256) {
+        return uint256(GlauxState.loadWord(uint256(PqDailyFixtures.GENERATION_SLOT)));
     }
 }
 
-/// @dev Replaces a verified batch proof with an ordered transcript hash. Aggregation checks the original witnesses.
+/// @notice MOCK ONLY — NO CRYPTOGRAPHIC SECURITY — DO NOT DEPLOY.
+/// @dev Replaces a verified batch proof with an ordered transcript hash that anyone can compute. It stands in for an
+/// on-chain hash-based STARK verifier and provides none of its soundness. Aggregation checks the original witnesses.
 contract MockPqStarkAggregator is IAggregator {
     IEntryPoint private immutable ENTRY_POINT;
 
@@ -391,6 +434,171 @@ contract GlauxPqAggregatorPoCTest is UpgradedKit {
         assertEq(token.allowance(account, RECIPIENT), 0);
     }
 
+    function test_wrongRecipientAndUnsupportedSelectorRejected() public {
+        address account = _newDailyAccount();
+        // A transfer within the cap to anyone other than the pinned recipient, including the pinned spender.
+        _assertRejected(_op(account, token.transfer.selector, SPENDER, 1, 1 gwei));
+        _assertRejected(_op(account, token.transfer.selector, address(0xDEAD), 1, 1 gwei));
+        _assertRejected(_op(account, token.transfer.selector, address(0), 1, 1 gwei));
+        // Selectors outside the pinned transfer and approve actions, aimed at either pinned counterparty.
+        _assertRejected(_op(account, IERC20.transferFrom.selector, RECIPIENT, 1, 1 gwei));
+        _assertRejected(_op(account, IERC20.transferFrom.selector, SPENDER, 1, 1 gwei));
+        _assertRejected(_op(account, bytes4(keccak256("increaseAllowance(address,uint256)")), SPENDER, 1, 1 gwei));
+        _assertRejected(_op(account, bytes4(0), RECIPIENT, 1, 1 gwei));
+        assertEq(token.balanceOf(account), 100);
+        assertEq(IEntryPoint(ENTRYPOINT).getNonce(account, 0), 0);
+    }
+
+    /// @dev The ceiling is (verificationGasLimit + callGasLimit + preVerificationGas) * maxFeePerGas. Each gas field
+    /// alone can breach it at the exact ceiling price.
+    function test_feeCapCoversEveryGasField() public {
+        address account = _newDailyAccount();
+        PackedUserOperation memory op = _op(account, token.transfer.selector, RECIPIENT, 1, 1 gwei);
+        op.accountGasLimits = bytes32(((VERIFICATION_GAS + 1) << 128) | CALL_GAS);
+        _assertRejected(op);
+
+        op = _op(account, token.transfer.selector, RECIPIENT, 1, 1 gwei);
+        op.accountGasLimits = bytes32((VERIFICATION_GAS << 128) | (CALL_GAS + 1));
+        _assertRejected(op);
+
+        op = _op(account, token.transfer.selector, RECIPIENT, 1, 1 gwei);
+        op.preVerificationGas = PRE_VERIFICATION_GAS + 1;
+        _assertRejected(op);
+
+        // Shifting gas between fields at the same total stays within the ceiling.
+        op = _op(account, token.transfer.selector, RECIPIENT, 1, 1 gwei);
+        op.accountGasLimits = bytes32(((VERIFICATION_GAS + 1) << 128) | CALL_GAS);
+        op.preVerificationGas = PRE_VERIFICATION_GAS - 1;
+        op.signature = _witness(op, PqDailyFixtures.DIRECT);
+        _handleDirect(op);
+        assertEq(token.balanceOf(RECIPIENT), 1);
+    }
+
+    /// @dev EntryPoint calls the group's aggregator before account validation, so the account must refuse an
+    /// aggregator address whose code no longer matches the policy. A refusal pays no prefund and issues no ticket.
+    function test_aggregatedValidationFailsClosedWhenAggregatorLosesAdmissibility() public {
+        address account = _newDailyAccount();
+        PackedUserOperation memory op = _op(account, token.transfer.selector, RECIPIENT, 1, 1 gwei);
+        op.signature = hex"01";
+        bytes32 opHash = IEntryPoint(ENTRYPOINT).getUserOpHash(op);
+        bytes memory aggregatorCode = address(aggregator).code;
+        uint256 balance = account.balance;
+
+        // Run refused validation and execution probe in one external call so transient tickets survive `isolate = true`.
+        this.runRefusedAggregatorNoTicketCheck(account, op, opHash, balance);
+
+        // The direct path does not depend on the aggregator.
+        op.signature = _witness(op, PqDailyFixtures.DIRECT);
+        vm.prank(ENTRYPOINT);
+        assertEq(IGlauxAccount(account).validateUserOp(op, opHash, 0), 0, "direct path");
+
+        vm.etch(address(aggregator), aggregatorCode);
+        op.signature = hex"01";
+        vm.prank(ENTRYPOINT);
+        assertEq(
+            IGlauxAccount(account).validateUserOp(op, opHash, 0), uint256(uint160(address(aggregator))), "restored"
+        );
+    }
+
+    function runRefusedAggregatorNoTicketCheck(
+        address account,
+        PackedUserOperation memory op,
+        bytes32 opHash,
+        uint256 balance
+    ) external {
+        require(msg.sender == address(this), "self only");
+        vm.etch(address(aggregator), hex"00");
+        vm.prank(ENTRYPOINT);
+        assertEq(IGlauxAccount(account).validateUserOp(op, opHash, 1 wei), 1, "changed aggregator code");
+
+        vm.etch(address(aggregator), hex"");
+        vm.prank(ENTRYPOINT);
+        assertEq(IGlauxAccount(account).validateUserOp(op, opHash, 1 wei), 1, "removed aggregator code");
+        assertEq(account.balance, balance, "prefund paid on refusal");
+
+        vm.prank(ENTRYPOINT);
+        (bool ok, bytes memory ret) = account.call(op.callData);
+        assertFalse(ok, "a refused validation issued a ticket");
+        assertEq(ret, abi.encodeWithSelector(GlauxPqDailyModulePoC.InvalidDailyOperation.selector));
+    }
+
+    function test_executionTicketBindsAccountEpochGenerationNonceAndCalls() public {
+        address account = _newDailyAccount();
+        address peer = _newDailyAccount();
+        PackedUserOperation memory op = _op(account, token.transfer.selector, RECIPIENT, 2, 1 gwei);
+        op.signature = _witness(op, PqDailyFixtures.DIRECT);
+        DailyCall memory item =
+            DailyCall(op.nonce, uint48(block.timestamp + 1 days), token.transfer.selector, RECIPIENT, 2);
+        assertEq(op.callData, abi.encodeCall(GlauxPqDailyModulePoC.executeDaily, (item)));
+
+        // Run validate + negative probes + consume in one external call so transient tickets survive `isolate = true`.
+        this.runTicketBindingChecks(account, peer, op, item);
+        assertEq(token.balanceOf(RECIPIENT), 2);
+    }
+
+    function runTicketBindingChecks(address account, address peer, PackedUserOperation memory op, DailyCall memory item)
+        external
+    {
+        require(msg.sender == address(this), "self only");
+        vm.prank(ENTRYPOINT);
+        assertEq(IGlauxAccount(account).validateUserOp(op, bytes32(0), 0), 0);
+
+        DailyCall memory other = DailyCall(item.nonce, item.validUntil, item.action, item.counterparty, 1);
+        _expectNoTicket(account, abi.encodeCall(GlauxPqDailyModulePoC.executeDaily, (other)), "other calls");
+        other = DailyCall(item.nonce + 1, item.validUntil, item.action, item.counterparty, item.amount);
+        _expectNoTicket(account, abi.encodeCall(GlauxPqDailyModulePoC.executeDaily, (other)), "other nonce");
+        _expectNoTicket(peer, op.callData, "other account");
+
+        vm.store(account, PqDailyFixtures.GENERATION_SLOT, bytes32(uint256(1)));
+        _expectNoTicket(account, op.callData, "advanced generation");
+        vm.store(account, PqDailyFixtures.GENERATION_SLOT, bytes32(0));
+
+        installModule(account, address(module), 2);
+        _expectNoTicket(account, op.callData, "advanced module epoch");
+        installModule(account, address(module), 1);
+
+        (bool ok, bytes memory ret) = account.call(op.callData);
+        assertFalse(ok, "consumed by a caller other than EntryPoint");
+        assertEq(ret, abi.encodeWithSelector(GlauxPqDailyModulePoC.InvalidDailyOperation.selector));
+
+        vm.prank(ENTRYPOINT);
+        (ok,) = account.call(op.callData);
+        assertTrue(ok, "exact ticket");
+        _expectNoTicket(account, op.callData, "consumed ticket");
+    }
+
+    function test_constructorRejectsInconsistentPolicy() public {
+        PqDailyTestToken other = new PqDailyTestToken();
+        AssetLimit memory transferLimit = AssetLimit(address(token), IERC20.transfer.selector, RECIPIENT, TRANSFER_CAP);
+        AssetLimit memory approvalLimit = AssetLimit(address(token), IERC20.approve.selector, SPENDER, APPROVAL_CAP);
+
+        approvalLimit.token = address(other);
+        _expectInvalidPolicy(address(aggregator), transferLimit, approvalLimit);
+        approvalLimit.token = address(token);
+
+        transferLimit.action = IERC20.transferFrom.selector;
+        _expectInvalidPolicy(address(aggregator), transferLimit, approvalLimit);
+        transferLimit.action = IERC20.approve.selector;
+        _expectInvalidPolicy(address(aggregator), transferLimit, approvalLimit);
+        transferLimit.action = IERC20.transfer.selector;
+
+        approvalLimit.action = IERC20.transfer.selector;
+        _expectInvalidPolicy(address(aggregator), transferLimit, approvalLimit);
+        approvalLimit.action = bytes4(keccak256("increaseAllowance(address,uint256)"));
+        _expectInvalidPolicy(address(aggregator), transferLimit, approvalLimit);
+        approvalLimit.action = IERC20.approve.selector;
+
+        transferLimit.counterparty = address(0);
+        _expectInvalidPolicy(address(aggregator), transferLimit, approvalLimit);
+        transferLimit.counterparty = RECIPIENT;
+
+        _expectInvalidPolicy(address(0xA66), transferLimit, approvalLimit);
+
+        GlauxPqDailyModulePoC accepted =
+            new GlauxPqDailyModulePoC(ENTRYPOINT, address(aggregator), transferLimit, approvalLimit, MAX_FEE_WEI);
+        assertEq(address(accepted).codehash, address(module).codehash);
+    }
+
     function test_directVerificationReadsOneSignerCommitmentWord() public {
         address account = _newDailyAccount();
         PackedUserOperation memory op = _op(account, token.transfer.selector, RECIPIENT, 1, 1 gwei);
@@ -406,8 +614,11 @@ contract GlauxPqAggregatorPoCTest is UpgradedKit {
         assertEq(writes.length, 0);
         bool readRoot;
         for (uint256 i; i < reads.length; ++i) {
-            if (reads[i] == PqDailyFixtures.SIGNER_SLOT) readRoot = true;
-            else assertTrue(_isCoreSlot(reads[i]), "unexpected persistent signer storage");
+            if (reads[i] == PqDailyFixtures.SIGNER_SLOT) {
+                readRoot = true;
+            } else if (reads[i] != PqDailyFixtures.GENERATION_SLOT) {
+                assertTrue(_isCoreSlot(reads[i]), "unexpected persistent signer storage");
+            }
         }
         assertTrue(readRoot);
 
@@ -458,6 +669,22 @@ contract GlauxPqAggregatorPoCTest is UpgradedKit {
         op.signature = _witness(op, PqDailyFixtures.DIRECT);
         vm.expectRevert(abi.encodeWithSelector(IEntryPoint.FailedOp.selector, 0, "AA24 signature error"));
         _handleDirect(op);
+    }
+
+    function _expectNoTicket(address account, bytes memory callData, string memory tag) private {
+        vm.prank(ENTRYPOINT);
+        (bool ok, bytes memory ret) = account.call(callData);
+        assertFalse(ok, tag);
+        assertEq(ret, abi.encodeWithSelector(GlauxPqDailyModulePoC.InvalidDailyOperation.selector), tag);
+    }
+
+    function _expectInvalidPolicy(
+        address aggregatorAddress,
+        AssetLimit memory transferLimit,
+        AssetLimit memory approvalLimit
+    ) private {
+        vm.expectRevert(GlauxPqDailyModulePoC.InvalidPolicy.selector);
+        new GlauxPqDailyModulePoC(ENTRYPOINT, aggregatorAddress, transferLimit, approvalLimit, MAX_FEE_WEI);
     }
 
     function _coreFrame(address account) private view returns (bytes32) {
