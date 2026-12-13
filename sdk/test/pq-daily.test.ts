@@ -13,14 +13,22 @@ import {
   DAILY_AUTHORIZATION_TYPEHASH,
   DEFAULT_MAX_FEE_USD,
   GlauxError,
+  buildDailyAuthorization,
   bytesToHex,
   encodeDailyAuthorization,
   evaluateFeeCap,
+  hashDailyAssetLimits,
   hashDailyAuthorization,
+  hashDailyCalls,
+  hashDailySignerSet,
   hexToBytes,
   utf8ToBytes,
+  type BuildDailyAuthorizationParams,
+  type DailyAssetLimit,
   type DailyAuthorizationParams,
+  type DailyAuthorizedCall,
   type FeeCapParams,
+  type Hex,
 } from "../src/index.js";
 
 const CHECKSUMMED = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
@@ -762,4 +770,180 @@ test("a negative, fractional, non-finite or coerced gas, price or data fee is re
   for (const value of [null, undefined, [], "x", 1]) {
     assert.throws(() => evaluateFeeCap(value as unknown as FeeCapParams), GlauxError);
   }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Signer set, asset limit and call commitments.
+// ---------------------------------------------------------------------------------------------------------------
+
+/** One ABI word as 64 hex digits. */
+const W = (value: bigint | number): string => BigInt(value).toString(16).padStart(64, "0");
+/** An address as one left-padded word. */
+const A = (address: string): string => address.slice(2).toLowerCase().padStart(64, "0");
+/** Hex digits padded on the right to a whole number of words. */
+const R = (digits: string): string => digits.padEnd(Math.ceil(digits.length / 64) * 64, "0");
+const keccakHex = (digits: string): string => bytesToHex(keccak_256(hexToBytes(`0x${digits}`)));
+
+const SIGNER_A = "0xb569321de72d0af89c2fb48a484de3fc9343f31600ae1f3e13d633cb48cbf816";
+const SIGNER_B = "0xc4bd59e1394781d1c7bf20a2c0b30c2acc9fbdd52dc5e0d76917de4034ebdf59";
+const TOKEN_1 = `0x${"01".repeat(20)}`;
+const TOKEN_2 = `0x${"02".repeat(20)}`;
+const ZERO_ADDRESS = `0x${"00".repeat(20)}`;
+const TARGET_1 = `0x${"aa".repeat(20)}`;
+const TARGET_2 = CHECKSUMMED;
+
+test("hashDailySignerSet matches the golden vector and the ABI encoding", () => {
+  assert.equal(hashDailySignerSet([SIGNER_A, SIGNER_B]), "0x8c0b79a1edacbef7a2b7192b469e2ce0291a8e1ed64edd247a9d562c7f878ea5");
+  assert.equal(hashDailySignerSet([hexToBytes(SIGNER_A), hexToBytes(SIGNER_B)]), hashDailySignerSet([SIGNER_A, SIGNER_B]));
+  assert.equal(hashDailySignerSet([SIGNER_A]), keccakHex(W(0x20) + W(1) + SIGNER_A.slice(2)));
+  const four: Hex[] = [1, 2, 3, 4].map((n) => `0x${W(n)}` as Hex);
+  assert.equal(hashDailySignerSet(four), keccakHex(W(0x20) + W(4) + four.map((k) => k.slice(2)).join("")));
+});
+
+test("hashDailySignerSet refuses an empty, oversized, unsorted or duplicated set", () => {
+  const five: Hex[] = [1, 2, 3, 4, 5].map((n) => `0x${W(n)}` as Hex);
+  assert.throws(() => hashDailySignerSet([]), CodecError);
+  assert.throws(() => hashDailySignerSet(five), CodecError);
+  assert.throws(() => hashDailySignerSet([SIGNER_B, SIGNER_A]), CodecError);
+  assert.throws(() => hashDailySignerSet([SIGNER_A, SIGNER_A]), CodecError);
+  assert.throws(() => hashDailySignerSet([SIGNER_A, "0x1234"]), CodecError);
+  assert.throws(() => hashDailySignerSet("nope" as unknown as Hex[]), CodecError);
+});
+
+test("hashDailyAssetLimits encodes the exact ABI bytes", () => {
+  const limits: DailyAssetLimit[] = [
+    { token: ZERO_ADDRESS, action: "0xa9059cbb", counterparty: TARGET_1, maxAmount: 5n },
+    { token: TOKEN_1, action: "0x095ea7b3", counterparty: TOKEN_2, maxAmount: (1n << 256n) - 1n },
+    { token: TOKEN_1, action: "0x095ea7b3", counterparty: TARGET_2.toLowerCase(), maxAmount: 7 },
+  ];
+  const expected =
+    W(0x20) + W(3) +
+    A(ZERO_ADDRESS) + R("a9059cbb") + A(TARGET_1) + W(5) +
+    A(TOKEN_1) + R("095ea7b3") + A(TOKEN_2) + "ff".repeat(32) +
+    A(TOKEN_1) + R("095ea7b3") + A(TARGET_2) + W(7);
+  assert.equal(expected.length, 2 * 64 + 12 * 64);
+  assert.equal(hashDailyAssetLimits(limits), keccakHex(expected));
+  assert.equal(hashDailyAssetLimits([]), keccakHex(W(0x20) + W(0)));
+});
+
+test("hashDailyAssetLimits refuses unsorted, duplicate and malformed limits", () => {
+  const one: DailyAssetLimit = { token: TOKEN_1, action: "0x095ea7b3", counterparty: TOKEN_2, maxAmount: 1n };
+  const bad = (patch: Record<string, unknown>) => ({ ...one, ...patch }) as never;
+  assert.throws(() => hashDailyAssetLimits([one, one]), CodecError);
+  assert.throws(() => hashDailyAssetLimits([bad({ token: TOKEN_2 }), one]), CodecError);
+  assert.throws(() => hashDailyAssetLimits([bad({ action: "0x095ea7b4" }), one]), CodecError);
+  assert.throws(() => hashDailyAssetLimits([bad({ counterparty: TARGET_1 }), one]), CodecError);
+  assert.throws(() => hashDailyAssetLimits([bad({ action: "0x095ea7" })]), CodecError);
+  assert.throws(() => hashDailyAssetLimits([bad({ action: "0x095ea7b300" })]), CodecError);
+  assert.throws(() => hashDailyAssetLimits([bad({ token: "0x01" })]), CodecError);
+  assert.throws(() => hashDailyAssetLimits([bad({ maxAmount: -1n })]), CodecError);
+  assert.throws(() => hashDailyAssetLimits([bad({ maxAmount: 1n << 256n })]), CodecError);
+  assert.throws(() => hashDailyAssetLimits([bad({ extra: 1 })]), CodecError);
+  assert.throws(() => hashDailyAssetLimits([{ token: TOKEN_1 } as never]), CodecError);
+});
+
+test("hashDailyCalls encodes one call with empty data", () => {
+  const expected = W(0x20) + W(1) + W(0x20) + A(TARGET_1) + W(9) + W(0x60) + W(0);
+  assert.equal(hashDailyCalls([{ target: TARGET_1, value: 9n, data: "0x" }]), keccakHex(expected));
+});
+
+test("hashDailyCalls encodes a batch of calls with 0, 4, 36 and 68 bytes of data", () => {
+  const d4 = "a9059cbb";
+  const d36 = d4 + "11".repeat(32);
+  const d68 = d4 + "22".repeat(32) + "33".repeat(32);
+  const expected =
+    W(0x20) + W(4) +
+    W(0x80) + W(0x100) + W(0x1a0) + W(0x260) +
+    A(TARGET_1) + W(0) + W(0x60) + W(0) +
+    A(TARGET_2) + W(1) + W(0x60) + W(4) + R(d4) +
+    A(TARGET_1) + W(2) + W(0x60) + W(36) + R(d36) +
+    A(ZERO_ADDRESS) + W(3) + W(0x60) + W(68) + R(d68);
+  const calls = [
+    { target: TARGET_1, value: 0n, data: "0x" },
+    { target: TARGET_2, value: 1, data: `0x${d4}` },
+    { target: TARGET_1, value: 2n, data: hexToBytes(`0x${d36}`) },
+    { target: ZERO_ADDRESS, value: 3n, data: `0x${d68}` },
+  ] as const;
+  assert.equal(hashDailyCalls(calls), keccakHex(expected));
+});
+
+test("hashDailyCalls refuses an empty batch and malformed calls", () => {
+  const call: DailyAuthorizedCall = { target: TARGET_1, value: 0n, data: "0x" };
+  assert.throws(() => hashDailyCalls([]), CodecError);
+  assert.throws(() => hashDailyCalls({} as never), CodecError);
+  assert.throws(() => hashDailyCalls([{ ...call, target: "0x01" }]), CodecError);
+  assert.throws(() => hashDailyCalls([{ ...call, value: -1n }]), CodecError);
+  assert.throws(() => hashDailyCalls([{ ...call, value: 1n << 256n }]), CodecError);
+  assert.throws(() => hashDailyCalls([{ ...call, data: "0xabc" }]), CodecError);
+  assert.throws(() => hashDailyCalls([{ ...call, data: 5 as never }]), CodecError);
+  assert.throws(() => hashDailyCalls([{ ...call, extra: 1 } as never]), CodecError);
+  assert.throws(() => hashDailyCalls([{ target: TARGET_1, value: 0n } as never]), CodecError);
+});
+
+const buildBase = (): BuildDailyAuthorizationParams => ({
+  account: base.account,
+  chainId: 8453n,
+  policyHash: base.policyHash,
+  moduleEpoch: 3,
+  schemeId: 1,
+  signerKeyIds: [SIGNER_A, SIGNER_B],
+  nonce: 7n,
+  validUntil: 1_800_000_000,
+  calls: [{ target: TARGET_1, value: 0n, data: "0xa9059cbb" }],
+  assetLimits: [{ token: TOKEN_1, action: "0xa9059cbb", counterparty: TOKEN_2, maxAmount: 100n }],
+  feeCap: { ethUsd: 2000, executionGas: 100_000, gasPriceGwei: 15, l1DataFeeWei: 0 },
+});
+
+test("buildDailyAuthorization builds the commitments, the encoding and the digest", () => {
+  const params = buildBase();
+  const built = buildDailyAuthorization(params);
+  assert.equal(built.signerSetRoot, "0x8c0b79a1edacbef7a2b7192b469e2ce0291a8e1ed64edd247a9d562c7f878ea5");
+  assert.equal(built.callsHash, hashDailyCalls(params.calls));
+  assert.equal(built.assetLimitsHash, hashDailyAssetLimits(params.assetLimits));
+  assert.equal(built.fee.allowed, true);
+  assert.equal(built.fee.maxFeeWei, 1_500_000_000_000_000n);
+  const expected: DailyAuthorizationParams = {
+    account: base.account,
+    chainId: 8453n,
+    policyHash: base.policyHash,
+    moduleEpoch: 3n,
+    schemeId: 1n,
+    signerSetRoot: built.signerSetRoot,
+    nonce: 7n,
+    validUntil: 1_800_000_000n,
+    callsHash: built.callsHash,
+    assetLimitsHash: built.assetLimitsHash,
+    maxFeeWei: 1_500_000_000_000_000n,
+  };
+  assert.deepEqual(built.params, expected);
+  assert.equal(built.encoding, encodeDailyAuthorization(expected));
+  assert.equal(built.digest, hashDailyAuthorization(expected));
+});
+
+test("buildDailyAuthorization accepts a ready signer set root and exactly one source of signers", () => {
+  const rest = { ...buildBase() } as Record<string, unknown>;
+  delete rest["signerKeyIds"];
+  const root = `0x${"55".repeat(32)}` as const;
+  assert.equal(buildDailyAuthorization({ ...rest, signerSetRoot: root } as unknown as BuildDailyAuthorizationParams).signerSetRoot, root);
+  assert.throws(() => buildDailyAuthorization(rest as unknown as BuildDailyAuthorizationParams), CodecError);
+  assert.throws(() => buildDailyAuthorization({ ...buildBase(), signerSetRoot: root }), CodecError);
+});
+
+test("buildDailyAuthorization fails closed above the fee cap and builds with allowExceededFee", () => {
+  const over = { ...buildBase(), feeCap: { ethUsd: 2000, executionGas: 100_000, gasPriceGwei: 16, l1DataFeeWei: 0 } };
+  assert.throws(() => buildDailyAuthorization(over), GlauxError);
+  assert.throws(() => buildDailyAuthorization({ ...over, allowExceededFee: false }), GlauxError);
+  const built = buildDailyAuthorization({ ...over, allowExceededFee: true });
+  assert.equal(built.fee.allowed, false);
+  assert.equal(built.fee.reason, "FEE_CAP_EXCEEDED");
+  assert.equal(built.params.maxFeeWei, built.fee.maxFeeWei);
+});
+
+test("buildDailyAuthorization refuses unknown fields and malformed parts", () => {
+  assert.throws(() => buildDailyAuthorization({ ...buildBase(), extra: 1 } as never), CodecError);
+  assert.throws(() => buildDailyAuthorization({ ...buildBase(), allowExceededFee: "yes" } as never), CodecError);
+  assert.throws(() => buildDailyAuthorization({ ...buildBase(), calls: [] }), CodecError);
+  assert.throws(() => buildDailyAuthorization({ ...buildBase(), signerKeyIds: [SIGNER_B, SIGNER_A] }), CodecError);
+  assert.throws(() => buildDailyAuthorization({ ...buildBase(), nonce: 1n << 64n }), CodecError);
+  assert.throws(() => buildDailyAuthorization(null as never), GlauxError);
 });
