@@ -11,8 +11,8 @@
     },
     {
       "name": "Glaux7579Adapter",
-      "runtime_keccak": "0x0f795f4781b0d53e36fb2c9e0e751898f828c01391d0492fa82922e695429623",
-      "initcode_keccak": "0x0649e868c3fb3c3f46d24d5239fb9bfe2b182460a332499e2178a867efac4e13",
+      "runtime_keccak": "0x078a845154871f999cfa6892194d338a94b97abc077ddcc3a283c205afdcd78b",
+      "initcode_keccak": "0x6ff412938de41f796ebf6c19e8a4373fe4331ef6c39d103d6a1b001e461c33d2",
       "solc": "0.8.28+commit.7893614a",
       "via_ir": false,
       "canonical": false
@@ -141,6 +141,14 @@
       "name": "PqDailyRulesCode",
       "runtime_keccak": "0x43be0b2449beee248ad3cfb6ffcc039e10a439611a5dc2c37d70f162e5181b25",
       "initcode_keccak": "0x9d592244fe1ba774939a4e4fb5c19efe903fe813a1384d5f7492a53962314882",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
+      "name": "StarkBatchAggregator",
+      "runtime_keccak": "0x32865a194c45427e7f710080f4f28322e01352c56b34e34ff138641fe9560479",
+      "initcode_keccak": "0xe7d1bdb49c4728a40d99895a5ecdd84e26ad1be640458de83de36a6c916e315d",
       "solc": "0.8.28+commit.7893614a",
       "via_ir": false,
       "canonical": false
