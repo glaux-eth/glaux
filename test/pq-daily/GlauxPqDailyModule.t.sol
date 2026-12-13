@@ -646,7 +646,9 @@ abstract contract DailyModuleTestBase is Test {
     }
 
     function test_RuntimeFitsOsaka() public view {
-        assertLe(address(this).code.length, 24_576);
+        assertLe(vm.getDeployedCode("GlauxPqDailyModule.t.sol:GlauxPqDailyModule").length, 24_576);
+        assertLe(vm.getDeployedCode("GlauxPqDailyModule.t.sol:MockDailyAggregator").length, 24_576);
+        assertLe(vm.getDeployedCode("GlauxPqDailyModule.t.sol:MockPqDirectVerifier").length, 24_576);
     }
 
     function _dailyBoot(uint8 threshold, bytes32[] memory keys) internal {
