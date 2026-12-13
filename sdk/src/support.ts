@@ -123,8 +123,8 @@ export function requireValidUntil(value: unknown, name: string): bigint {
 }
 
 /**
- * The creation hash of the clones of an implementation, from `initHash`, from `impl`, or from both when they agree.
- * `undefined` when neither is given.
+ * Accept a caller-supplied 32-byte creation hash or derive it from `impl`. When both are given, require them to
+ * agree. With neither, return `undefined`.
  */
 export function resolveInitHash(initHash: unknown, impl: unknown, name: string): Hex32 | undefined {
   const given = initHash === undefined ? undefined : toHex(initHash, `${name}.initHash`, WORD_LENGTH);
@@ -175,7 +175,10 @@ export async function pinBlockTag(provider: Eip1193Provider, tag: string): Promi
   return toQuantity(rpcQuantity(block.number, "block.number"));
 }
 
-/** Check the complete clone runtime against an explicit family pin or the embedded candidate families. */
+/**
+ * Check the complete clone runtime and match its derived creation hash to the explicit pin, if supplied.
+ * With no pin, allow the embedded candidate families.
+ */
 export function matchesClone(code: Hex, expectedInitHash?: Hex32): boolean {
   const runtime = hexToBytes(code);
   if (runtime.length !== CLONE_RUNTIME_LENGTH) return false;
