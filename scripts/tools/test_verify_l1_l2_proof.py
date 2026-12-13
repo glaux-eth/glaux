@@ -375,11 +375,18 @@ class MptTest(Case):
         self.assertRejects("mpt.duplicate_node", self.lookup, self.path, proof + [proof[0]])
 
     def test_bounded_proofs(self):
-        self.assertRejects("mpt.proof_length", self.lookup, self.path, [bytes([i]) * 40 for i in range(65)])
+        self.assertRejects("mpt.proof_length", self.lookup, self.path, [bytes([i]) * 40 for i in range(66)])
         self.assertRejects("mpt.node_size", self.lookup, self.path, [bytes(2000)])
         self.assertRejects("mpt.node_size", self.lookup, self.path, ["0x80"])
         self.assertRejects("mpt.key", vp.verify_mpt_proof, self.trie.root, bytes(31), [])
         self.assertRejects("mpt.root", vp.verify_mpt_proof, bytes(31), self.path, [])
+
+    def test_proof_can_contain_a_branch_at_each_nibble_and_a_leaf(self):
+        items = {self.path: self.value}
+        items.update({flip(self.path, i): self.value for i in range(64)})
+        root, proof = full_trie(items, self.path)
+        self.assertEqual(len(proof), 65)
+        self.assertEqual(vp.verify_mpt_proof(root, self.path, proof), self.value)
 
     def test_non_minimal_root_node_encoding(self):
         proof = self.trie.proof(self.path)
@@ -428,6 +435,38 @@ class MptTest(Case):
         proof = [vp.encode_rlp(extension), vp.encode_rlp(branch)]
         root = vp.keccak(proof[0])
         self.assertRejects("mpt.embedded_size", vp.verify_mpt_proof, root, bytes(31) + b"\x05", proof)
+
+    def test_exact_hash_reference_boundary(self):
+        path = bytes(31) + b"\x05"
+        for value_length in (28, 29):
+            with self.subTest(value_length=value_length):
+                value = b"\x01" * value_length
+                trie = ReferenceTrie({path: value, flip(path, 63): b"\x02"})
+                proof = trie.proof(path)
+                branch = vp.decode_rlp(proof[1])
+                raw_leaf = vp.encode_rlp([hex_prefix([], True), value])
+                self.assertEqual(len(raw_leaf), value_length + 3)
+                if len(raw_leaf) == 32:
+                    self.assertEqual(branch[5], vp.keccak(raw_leaf))
+                    self.assertEqual(proof[2:], [raw_leaf])
+                else:
+                    self.assertEqual(vp.encode_rlp(branch[5]), raw_leaf)
+                    self.assertEqual(proof[2:], [])
+                self.assertEqual(vp.verify_mpt_proof(trie.root, path, proof), value)
+
+    def test_malformed_embedded_siblings_are_rejected(self):
+        cases = [
+            ([], "mpt.node_shape"),
+            ([b"\x40", b"\x01"], "mpt.path_flag"),
+            ([b"\x21", b"\x01"], "mpt.path_padding"),
+            ([b"\x30", b"\x01"], "mpt.leaf_path_length"),
+        ]
+        for sibling, code in cases:
+            with self.subTest(code=code):
+                branch = [b""] * 17
+                branch[5], branch[6] = [hex_prefix([], True), b"\x01"], sibling
+                root, proof = single_root([hex_prefix([0] * 63, False), branch])
+                self.assertRejects(code, vp.verify_mpt_proof, root, bytes(31) + b"\x05", proof)
 
     def test_malformed_nodes(self):
         cases = [
@@ -601,8 +640,13 @@ class CommitVectorTest(Case):
 
     def test_commit_c_rejects_bad_arity(self):
         self.assertRejects("commit.n", vp.commit_c, 2, [bytes(32)] * 2, bytes(32))
-        self.assertRejects("commit.slot_hashes", vp.commit_c, 3, [bytes(32)] * 4, bytes(32))
+        self.assertRejects("commit.slot_hashes", vp.commit_c, 4, [bytes(32)] * 3, bytes(32))
+        self.assertRejects("commit.slot_hashes", vp.commit_c, 3, [bytes(32)] * 5, bytes(32))
         self.assertRejects("key.length", vp.key_id, bytes(33))
+
+    def test_three_slot_commitment_ignores_the_fourth_solidity_slot(self):
+        slots = [word(i) for i in range(1, 4)]
+        self.assertEqual(vp.commit_c(3, [*slots, OTHER], WORD), vp.commit_c(3, slots, WORD))
 
     def test_module_triple_rule(self):
         self.assertTrue(vp.valid_module_triple(bytes(20), bytes(32), bytes(32)))
@@ -662,6 +706,8 @@ class AnchorDomainTest(Case):
     def test_link_digest_binds_routes_and_nonce(self):
         domain, state = vp.keccak(b"d"), vp.State(True, 2, vp.keccak(b"root"))
         base = vp.link_digest(domain, bytes(32), OTHER, state, bytes(32), CODE, 1)
+        encoded = vp.LINK + domain + bytes(32) + OTHER + word(1) + word(2) + state.pq_root + bytes(32) + CODE + word(1)
+        self.assertEqual(base, vp.keccak(encoded))
         self.assertNotEqual(base, vp.link_digest(domain, bytes(32), OTHER, state, bytes(32), CODE, 2))
         self.assertNotEqual(base, vp.link_digest(domain, bytes(32), OTHER, state, CODE, CODE, 1))
 
@@ -1074,6 +1120,14 @@ class BundleRejectionTest(Case):
         proof["account"], proof["storage"] = proof["storage"], proof["account"]
         self.reject(bundle, "account.mpt.node_hash")
 
+    def test_oversized_hex_witness_fields(self):
+        bundle = self.fresh()
+        bundle["proof"]["storage"][0] = hx(bytes(vp.MAX_NODE_BYTES + 1))
+        self.reject(bundle, "proof.storage")
+        bundle = self.fresh()
+        bundle["execution"]["header"] = hx(bytes(vp.MAX_RLP_BYTES + 1))
+        self.reject(bundle, "execution.header")
+
     def test_fork_at_equal_sequence(self):
         bundle = self.fresh("at_head")
         bundle["cursor"]["commitment"] = hx(OTHER)
@@ -1095,6 +1149,27 @@ class BundleRejectionTest(Case):
         bundle["cursor"]["blockNumber"] = bundle["execution"]["blockNumber"]
         bundle["cursor"]["blockHash"] = bundle["execution"]["blockHash"]
         self.reject(bundle, "cursor.block_conflict")
+
+    def test_cursor_conflicts_with_a_different_word_at_the_same_sequence(self):
+        cursor_bundle = self.fresh("at_head")
+        cursor = cursor_bundle.pop("cursor")
+        cursor["word"] = verify(cursor_bundle)["word"]
+        for same_block in (False, True):
+            with self.subTest(same_block=same_block):
+                bundle = build(written_at=cursor_bundle["head"]["writtenAt"] + 1)
+                bundle["cursor"] = dict(cursor)
+                if same_block:
+                    bundle["cursor"]["blockNumber"] = bundle["execution"]["blockNumber"]
+                    bundle["cursor"]["blockHash"] = bundle["execution"]["blockHash"]
+                self.reject(bundle, "cursor.word_conflict")
+
+    def test_cursor_without_a_word_can_only_advance(self):
+        bundle = self.fresh("behind")
+        bundle["cursor"].pop("word", None)
+        self.assertEqual(verify(bundle)["status"], "advance")
+        bundle = self.fresh("at_head")
+        bundle["cursor"].pop("word", None)
+        self.reject(bundle, "cursor.word_missing")
 
     def test_sequence_regression(self):
         bundle = build(steps=(("RESERVE_CERT", (1, 2, 4, 0)),))
@@ -1151,6 +1226,24 @@ class CliTest(Case):
             missing = str(Path(directory) / "missing.json")
             code, out, _ = run_cli(["--bundle", missing, "--json"])
             self.assertEqual((code, json.loads(out)["code"]), (1, "bundle.read"))
+
+    def test_nonfinite_json_numbers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for value in ("NaN", "Infinity", "-Infinity", "1e9999", "-1e9999"):
+                with self.subTest(value=value):
+                    path = self.write(directory, '{"extra": [{"value": ' + value + "}]}")
+                    code, out, err = run_cli(["--bundle", path, "--json"])
+                    self.assertEqual((code, json.loads(out)["code"], err), (1, "bundle.json", ""))
+
+    def test_oversized_numeric_fields(self):
+        bundle = copy.deepcopy(self.bundle)
+        with tempfile.TemporaryDirectory() as directory:
+            for value in (1 << 64, "0x" + "ff" * 1024):
+                with self.subTest(type=type(value).__name__):
+                    bundle["head"]["sequence"] = value
+                    path = self.write(directory, json.dumps(bundle))
+                    code, out, err = run_cli(["--bundle", path, "--json"])
+                    self.assertEqual((code, json.loads(out)["code"], err), (1, "head.sequence", ""))
 
     def test_usage_errors(self):
         code, out, _ = run_cli(["--json"])

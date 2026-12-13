@@ -9,12 +9,12 @@ Implements the network-free checks of docs/l1-l2-keystore-proofs.md:
 * section 5: eth_getProof account and storage inclusion of W under the execution state root, with
   a strict canonical RLP decoder and a Keccak-256 Merkle Patricia trie verifier.
 
-Trust boundary. Everything from the execution block hash down is authenticated here: the RLP
-header must hash to the block hash and supply the state root, number and timestamp. The beacon
-finality path of section 5 (EIP-4788 root and SSZ branches) is out of scope: the caller must take
-the block hash from a qualified finality verifier, and the bundle must mark the block finalized.
-SLH-DSA signatures are checked for length, seat and key binding; cryptographic verification needs
-a verifier callback (slh_verify), otherwise the report says the signatures are deferred.
+Trust boundary. The caller must match the bundle's deployment profile, account and cursor to
+trusted local values and its execution block hash to a qualified finality verifier's output.
+The RLP header binds that hash to the state root, number and timestamp. The bundle's finalized
+flag is required metadata. Birth and enrollment history are checked as commitment preimages;
+the pinned anchor attests to their validation. SLH-DSA signatures are checked for length, seat
+and key binding. Cryptographic verification uses an optional slh_verify callback.
 
 Usage:
     python -m scripts.tools.verify_l1_l2_proof --bundle checkpoint.json [--json]
@@ -25,6 +25,7 @@ Exit codes: 0 accepted, 1 rejected, 2 usage error.
 
 import argparse
 import json
+import math
 import re
 import sys
 from collections.abc import Callable, Sequence
@@ -57,7 +58,7 @@ ANCHOR_SLOT = 0
 # Bounds that make oversized witnesses fail closed.
 MAX_RLP_BYTES = 1 << 16
 MAX_RLP_DEPTH = 16
-MAX_PROOF_NODES = 64
+MAX_PROOF_NODES = 65  # A branch per nibble of a 32-byte key, followed by a leaf.
 MAX_NODE_BYTES = 1024
 MAX_STEPS = 256
 MAX_BUNDLE_BYTES = 1 << 26
@@ -151,11 +152,11 @@ def commit_x(root: bytes, salt: bytes) -> bytes:
 
 
 def commit_c(n: int, slot_hashes: Sequence[bytes], x: bytes) -> bytes:
-    """GlauxCommit.commitC for a hybrid configuration of n = 3 or 4 curve slots."""
+    """GlauxCommit.commitC over the first n slots of a compact or four-word vector."""
     _require(type(n) is int and n in (3, 4), "commit.n", "n must be 3 or 4")
-    _require(isinstance(slot_hashes, (list, tuple)) and len(slot_hashes) == n, "commit.slot_hashes")
+    _require(isinstance(slot_hashes, (list, tuple)) and len(slot_hashes) in (n, 4), "commit.slot_hashes")
     _require(all(_is_bytes(s, 32) for s in slot_hashes) and _is_bytes(x, 32), "commit.c")
-    return keccak(bytes([TAG_C, n]) + b"".join(slot_hashes) + x)
+    return keccak(bytes([TAG_C, n]) + b"".join(slot_hashes[:n]) + x)
 
 
 def commit_pq_birth(x: bytes, module: bytes, code_hash: bytes, init_policy_hash: bytes) -> bytes:
@@ -582,21 +583,35 @@ def decode_hex_prefix(encoded: RlpItem) -> tuple[list[int], bool]:
     return nibbles, flag >= 2
 
 
-def _check_reference(ref: RlpItem) -> None:
+def _check_reference(ref: RlpItem, remaining: int, *, after_extension: bool = False) -> None:
     if isinstance(ref, bytes):
         _require(len(ref) == 32, "mpt.reference", "a child is a 32-byte hash or an embedded node")
     else:
         _require(len(encode_rlp(ref)) < 32, "mpt.embedded_size", "nodes of 32 bytes or more are hashed")
+        _check_node(ref, remaining, after_extension=after_extension)
 
 
-def _check_branch(node: list) -> None:
-    _require(node[16] == b"", "mpt.branch_value", "a secure-trie branch stores no value")
-    children = 0
-    for child in node[:16]:
-        if child != b"":
-            _check_reference(child)
-            children += 1
-    _require(children >= 2, "mpt.branch_arity", "a canonical branch has at least two children")
+def _check_node(node: list, remaining: int, *, after_extension: bool) -> tuple[list[int], bool] | None:
+    """Validate the node and its embedded descendants. Return the path data for a short node."""
+    if len(node) == 17:
+        _require(remaining > 0, "mpt.branch_depth", "branch below the full key length")
+        _require(node[16] == b"", "mpt.branch_value", "a secure-trie branch stores no value")
+        children = [child for child in node[:16] if child != b""]
+        _require(len(children) >= 2, "mpt.branch_arity", "a canonical branch has at least two children")
+        for child in children:
+            _check_reference(child, remaining - 1)
+        return None
+
+    _require(len(node) == 2, "mpt.node_shape", f"a trie node has 2 or 17 items, not {len(node)}")
+    _require(not after_extension, "mpt.extension_child", "an extension must lead to a branch")
+    nibbles, leaf = decode_hex_prefix(node[0])
+    if leaf:
+        _require(len(nibbles) == remaining, "mpt.leaf_path_length", "a leaf must consume the key")
+        _require(isinstance(node[1], bytes) and len(node[1]) > 0, "mpt.leaf_value", "empty leaf value")
+    else:
+        _require(0 < len(nibbles) < remaining, "mpt.extension_path_length", "bad extension length")
+        _check_reference(node[1], remaining - len(nibbles), after_extension=True)
+    return nibbles, leaf
 
 
 def verify_mpt_proof(root: bytes, key: bytes, proof_nodes: Sequence[bytes]) -> bytes | None:
@@ -635,9 +650,8 @@ def verify_mpt_proof(root: bytes, key: bytes, proof_nodes: Sequence[bytes]) -> b
             _require(used == 1 and pos == 0, "mpt.empty_node", "only an empty trie has an empty node")
             break
         _require(isinstance(node, list), "mpt.node_shape", "a trie node is an RLP list")
-        if len(node) == 17:
-            _check_branch(node)
-            _require(pos < len(path), "mpt.branch_depth", "branch below the full key length")
+        short = _check_node(node, len(path) - pos, after_extension=after_extension)
+        if short is None:
             child = node[path[pos]]
             pos += 1
             after_extension = False
@@ -645,21 +659,13 @@ def verify_mpt_proof(root: bytes, key: bytes, proof_nodes: Sequence[bytes]) -> b
                 break
             ref = child
             continue
-        _require(len(node) == 2, "mpt.node_shape", f"a trie node has 2 or 17 items, not {len(node)}")
-        _require(not after_extension, "mpt.extension_child", "an extension must lead to a branch")
-        nibbles, leaf = decode_hex_prefix(node[0])
-        remaining = path[pos:]
+        nibbles, leaf = short
         if leaf:
-            _require(len(nibbles) == len(remaining), "mpt.leaf_path_length", "a leaf must consume the key")
-            value = node[1]
-            _require(isinstance(value, bytes) and len(value) > 0, "mpt.leaf_value", "empty leaf value")
-            if nibbles == remaining:
-                result = value
+            if nibbles == path[pos:]:
+                result = node[1]
             break
-        _require(0 < len(nibbles) < len(remaining), "mpt.extension_path_length", "bad extension length")
-        _check_reference(node[1])
         shared = len(nibbles)
-        if remaining[:shared] != nibbles:
+        if path[pos : pos + shared] != nibbles:
             break
         pos += shared
         ref = node[1]
@@ -754,7 +760,7 @@ def verify_execution_header(header_rlp: bytes, block: ExecutionBlock) -> None:
 # ---------------------------------------------------------------------------------------------
 # Bundle decoding. Every object has an exact key set; hex is 0x-prefixed with an even length.
 
-_HEX = re.compile(r"0x(?:[0-9a-fA-F]{2})*")
+_HEX = re.compile(r"[0-9a-fA-F]*")
 _BUNDLE_KEYS = ("schema", "profile", "identity", "enrollment", "steps", "head", "execution", "proof")
 _PROFILE_KEYS = ("version", "l1ChainId", "anchor", "anchorCodeHash", "profileHash", "implementation")
 _STEP_KEYS = ("sequence", "action", "next", "commitment", "pair", "possession")
@@ -762,11 +768,16 @@ _EXECUTION_KEYS = ("finalized", "blockNumber", "blockHash", "timestamp", "stateR
 _CURSOR_KEYS = ("sequence", "commitment", "blockNumber", "blockHash", "state")
 
 
-def _hex(value: Any, code: str, size: int | None = None) -> bytes:
-    _require(isinstance(value, str) and _HEX.fullmatch(value) is not None, code, "expected 0x-prefixed hex")
-    data = bytes.fromhex(value[2:])
-    _require(size is None or len(data) == size, code, f"expected {size} bytes")
-    return data
+def _hex(value: Any, code: str, size: int | None = None, *, max_size: int = MAX_RLP_BYTES) -> bytes:
+    has_hex_prefix = isinstance(value, str) and value.startswith("0x") and len(value) % 2 == 0
+    _require(has_hex_prefix, code, "expected 0x-prefixed hex")
+    length = (len(value) - 2) // 2
+    if size is None:
+        _require(length <= max_size, code, f"expected at most {max_size} bytes")
+    else:
+        _require(length == size, code, f"expected {size} bytes")
+    _require(_HEX.fullmatch(value, 2) is not None, code, "expected 0x-prefixed hex")
+    return bytes.fromhex(value[2:])
 
 
 def _uint(value: Any, code: str, bits: int) -> int:
@@ -1014,21 +1025,24 @@ def _execution(obj: Any) -> ExecutionBlock:
 
 
 def _proof_nodes(value: Any, code: str) -> list[bytes]:
-    return [_hex(item, code) for item in _list(value, code, MAX_PROOF_NODES)]
+    return [_hex(item, code, max_size=MAX_NODE_BYTES) for item in _list(value, code, MAX_PROOF_NODES)]
 
 
 def reconcile_cursor(
     cursor: Any,
     chain: Sequence[tuple[bytes, Opening]],
     block: ExecutionBlock,
+    word: bytes,
 ) -> tuple[str, list[int]]:
     """Section 4 acceptance against a destination cursor; returns (status, sequences to apply)."""
-    _fields(cursor, _CURSOR_KEYS, "cursor")
+    _fields(cursor, _CURSOR_KEYS, "cursor", ("word",))
     seq = _uint(cursor["sequence"], "cursor.sequence", 64)
     commitment = _hex(cursor["commitment"], "cursor.commitment", 32)
     number = _uint(cursor["blockNumber"], "cursor.blockNumber", 64)
     block_hash = _hex(cursor["blockHash"], "cursor.blockHash", 32)
     local = _opening(cursor["state"], "cursor.state")
+    cursor_word = _hex(cursor["word"], "cursor.word", 32) if "word" in cursor else None
+    _require(cursor_word != ZERO32, "cursor.word", "zero is reserved for absence")
     _require(block.number >= number, "cursor.stale_block", "the execution block is older than the cursor")
     same_block = block.number == number
     conflict = same_block and block.block_hash != block_hash
@@ -1039,6 +1053,8 @@ def reconcile_cursor(
     _require(proven_c == commitment, "cursor.fork", f"different commitments at sequence {seq}")
     _require(proven_state == local, "cursor.state", "the local mode or reserve differs from the proven path")
     if seq == head_seq:
+        _require(cursor_word is not None, "cursor.word_missing", "a retry needs the previously proven word")
+        _require(cursor_word == word, "cursor.word_conflict", "the word differs at the same sequence")
         return "noop", []
     _require(not same_block, "cursor.block_conflict", "one execution block cannot prove two heads")
     return "advance", list(range(seq + 1, head_seq + 1))
@@ -1096,7 +1112,7 @@ def verify_checkpoint_bundle(bundle: Any, *, slh_verify: SlhVerifier | None = No
         execution_timestamp=block.timestamp,
     )
     if "cursor" in bundle:
-        status, pending = reconcile_cursor(bundle["cursor"], chain, block)
+        status, pending = reconcile_cursor(bundle["cursor"], chain, block, anchor_proof.word)
     else:
         status, pending = "fresh", []
     state = head_state.state()
@@ -1314,12 +1330,14 @@ def build_synthetic_bundle(
     }
     if cursor_sequence is not None:
         cursor_c, cursor_state = chain[cursor_sequence]
+        cursor_written_at = max(0, written_at - (len(chain) - 1 - cursor_sequence))
         bundle["cursor"] = {
             "sequence": cursor_sequence,
             "commitment": hx(cursor_c),
             "blockNumber": block_number - 1,
             "blockHash": hx(keccak(b"glaux.l1-l2.fixture.cursor-block")),
             "state": _opening_json(cursor_state),
+            "word": hx(head_word(domain, cursor_c, cursor_written_at)),
         }
     return bundle
 
@@ -1377,6 +1395,17 @@ class _Parser(argparse.ArgumentParser):
         raise VerificationError("args.usage", message)
 
 
+def _check_json_floats(value: Any) -> None:
+    if isinstance(value, float):
+        _require(math.isfinite(value), "bundle.json", "non-finite number")
+    elif isinstance(value, dict):
+        for item in value.values():
+            _check_json_floats(item)
+    elif isinstance(value, list):
+        for item in value:
+            _check_json_floats(item)
+
+
 def _load_bundle(path: Path) -> Any:
     try:
         with path.open("rb") as handle:
@@ -1385,7 +1414,9 @@ def _load_bundle(path: Path) -> Any:
         raise VerificationError("bundle.read", exc.strerror or type(exc).__name__) from exc
     _require(len(data) <= MAX_BUNDLE_BYTES, "bundle.size", "bundle file too large")
     try:
-        return strict_json.loads(data.decode("utf-8"))
+        bundle = strict_json.loads(data.decode("utf-8"))
+        _check_json_floats(bundle)
+        return bundle
     except (ValueError, RecursionError) as exc:
         raise VerificationError("bundle.json", str(exc)) from exc
 
