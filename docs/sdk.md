@@ -1,12 +1,12 @@
 # TypeScript SDK
 
-> **Status.** glaux is an unaudited reference implementation. Release `v0.6.0` is an unbroadcast candidate for the local test bench only. The computed manifest in `deploy/glaux-k1-testnet-candidate.json` and the pins in `codehash.lock` are marked `canonical: false`. There are no chain deployment records (`chains: {}`). The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet.
+> **Status.** glaux is an unaudited reference implementation. Release `v0.7.0` is an unbroadcast candidate for the local test bench only, keeping `src/` contracts, `codehash.lock`, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`). The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet.
 
 This page is the technical reference for `@glaux-eth/sdk`, the TypeScript client library in [sdk/](../sdk/README.md). It covers the public interface exported from `sdk/src/index.ts`, the embedded testnet candidate manifest, the runnable multi-network example, and the CI job that guards the package. For the operational rules every wallet must follow, read [client guidance](client-guidance.md) first. This page describes the tools, and that page defines how to use them safely.
 
 ## Package
 
-The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.6.0` (an earlier alpha was published to npm under the `alpha` tag for `v0.4.0`). The examples and addresses on this page describe the `v0.6.0` SDK interface. See the [v0.6.0 specification](spec/README.md) for the candidate wire formats. See [Development](#development).
+The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.7.0` (an earlier alpha was published to npm under the `alpha` tag for `v0.4.0`). The examples and addresses on this page describe the `0.7.0` SDK interface over the frozen `v0.6.0` contract baseline. See the [specification](spec/README.md) for the candidate wire formats. See [Development](#development).
 
 ```bash
 npm --prefix sdk run build
@@ -14,7 +14,7 @@ npm --prefix sdk run build
 
 | Property | Value |
 | --- | --- |
-| Name and version | `@glaux-eth/sdk` `0.6.0` (MIT) |
+| Name and version | `@glaux-eth/sdk` `0.7.0` (MIT) |
 | Runtime | Node.js 20 or later, or any modern bundler. ESM (`dist/esm`), CommonJS (`dist/cjs`), and declarations (`dist/types`). `sideEffects: false`. |
 | Runtime dependencies | `@noble/hashes` and `@noble/curves` only |
 | Compiler settings | `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `verbatimModuleSyntax`, target ES2022, `NodeNext` modules |
@@ -55,7 +55,7 @@ The two outcomes have distinct static types. A call without options returns `Can
 
 The [v0.6.0 deployment manifest](../deploy/glaux-k1-testnet-candidate.json) is pre-canonical and has no `chains` entries. Load it explicitly with `loadDeploymentManifest(raw, { allowNonCanonical: true })`. Its pins are `CHECKS_HASH = 0xb08ebf8c79fb1ce79dd4013face5b96bc148674ab6a6b3a09df7d916bb5ec351`, `COLD_HASH = 0x52d43c7c23cb019b86bef9188ba50fcb8cdc098f630e9a5214e6647b273a4cba`, `P256_SOFT_HASH = 0x861fcab33b8882c3e9d109fdeaf29d2c8b62a06079561b1c0b106c1ce04575f4`, `SLH_VERIFIER_HASH = 0xe12f569992d5fe0c2c122e12f661ee1af45c14df882f3c4f37258f42b4207039`.
 
-`TESTNET_CANDIDATE_K1_MANIFEST` has type `NonCanonicalDeploymentManifest` and contains the v0.6.0 pins with `canonical: false` and `chains: {}`. Use `TESTNET_CANDIDATE_MANIFESTS["0.5.0"]` for the historical v0.5.0 candidate DAG and `TESTNET_CANDIDATE_MANIFESTS["0.4.0"]` for the historical v0.4.0 DAG and the 2026-12-10 deployments on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia. [Historical receipts and checks](evidence.md#public-testnet-candidate-deployment-canonical-false)
+`TESTNET_CANDIDATE_MANIFESTS["0.6.0"]` is the same `NonCanonicalDeploymentManifest` as `TESTNET_CANDIDATE_K1_MANIFEST`. It contains the frozen v0.6.0 pins with `canonical: false` and `chains: {}`. Use `TESTNET_CANDIDATE_MANIFESTS["0.5.0"]` for the historical v0.5.0 candidate DAG and `TESTNET_CANDIDATE_MANIFESTS["0.4.0"]` for the historical v0.4.0 DAG and the 2026-12-10 deployments on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia. The historical implementations support classical birth. Native `n = 0` PQ birth requires a compatible implementation family such as the frozen v0.6.0 baseline. [Historical receipts and checks](evidence.md#public-testnet-candidate-deployment-canonical-false)
 
 `deploymentInitHash(manifest)` derives the clone creation hash for the supplied manifest. For v0.6.0, `I` is `0x91cc8B13A3860F6b35DDb2E6860825E833b0dC06` and `initHash(I)` is `0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6`.
 
@@ -138,7 +138,7 @@ Every call in a signed batch carries a `minCallGas` budget that the keys sign. `
 
 ## ERC-4337
 
-The SDK targets EntryPoint v0.7 (`ENTRYPOINT`) ([Specification §7.2](spec/spec-part-03.md#72-erc-4337-spending)):
+The frozen Glaux core contracts pin `ENTRYPOINT_V07` (also exported as `ENTRYPOINT`). The Glaux user operation builder and signer target that version. [Specification §7.2](spec/spec-part-03.md#72-erc-4337-spending)
 
 | Function | Purpose |
 | --- | --- |
@@ -152,6 +152,21 @@ The SDK targets EntryPoint v0.7 (`ENTRYPOINT`) ([Specification §7.2](spec/spec-
 | `recoverFromAA10` | After an `AA10` ("sender already constructed") rejection, classify the account as `undeployed`, `deployed_unanchored`, `anchored`, or `blocked_state` and rebuild the operation accordingly |
 
 Only an account with no post-quantum fingerprint (`m = 0`) can be created by a user operation. Any other birth is refused with `CommitmentError` and must be created through the entry contract in a native transaction.
+
+### EntryPoint v0.8 and v0.9 hashing
+
+These helpers support off-chain tooling and future deployments:
+
+| Function | Purpose |
+| --- | --- |
+| `userOpHashForVersion(op, chainId, version, options?)` | Select `"0.7"`, `"0.8"`, or `"0.9"` explicitly. Set `options.entryPoint` for a custom deployment, including custom v0.9 deployments. |
+| `userOpHashV08(op, chainId, entryPoint?, options?)` | Compute the EIP-712 digest with `ENTRYPOINT_V08` by default. Passing the canonical `ENTRYPOINT_V09` address selects the v0.9 paymaster rules. |
+| `entryPointDomainSeparator(entryPoint, chainId)` | Compute the EIP-712 domain separator using name `ERC4337`, version `1`, the chain ID and the EntryPoint address. |
+| `packedUserOpStructHash(op, options?)` | Compute the v0.8 EIP-712 struct hash, which covers all of `paymasterAndData` and omits the account signature. |
+
+For v0.8 and v0.9 operations with the EIP-7702 `initCode` marker, supply the sender's nonzero delegate at execution time in `options.eip7702Delegate`. The hash uses that address in the marker's place.
+
+For a v0.9 operation that will carry a paymaster signature, hash it with a non-empty placeholder signature followed by its matching two-byte length and the magic suffix `0x22e325a297439656`. The v0.9 hash omits the non-empty signature and its length but includes the magic. A zero-length placeholder leaves the length word in the hash and changes the digest when a real signature replaces it. [Reference encoder tests](../sdk/test/erc4337-v08.test.ts)
 
 ## ERC-1271 and ERC-6492
 
@@ -174,7 +189,7 @@ Import `FileJournalStore` from `@glaux-eth/sdk/node` with ESM or CommonJS. The m
 
 Each reservation takes an exclusive `<path>.lock`, reloads the file and replays its records through the SDK's reservation rules. A new upgrade takes `max(currentEpoch, highestReserved) + 1`. Only the highest epoch can renew, with a strictly later `validUntil` and unchanged account, target, code hash and PQ root. A write returns the pre-write `previousUpgrade` checkpoint or `null` for the first reservation. Identical retries return `existing` and the current maximum for upgrades.
 
-The store writes records and upgrade checkpoints together to a private temporary file in the same directory, syncs the file, renames it over the journal and syncs the directory. An identical retry also syncs the directory in case a previous sync failed after rename. A failed signature leaves its reservation intact. `get(key)` and `highestUpgradeEpoch(account)` reload the last published snapshot.
+The store commits records and upgrade checkpoints atomically and durably. It writes them together to a private temporary file in the same directory, syncs the file, renames it over the journal and syncs the directory. An identical retry also syncs the directory in case a previous sync failed after rename. A failed signature leaves its reservation intact. `get(key)` and `highestUpgradeEpoch(account)` reload the last published snapshot.
 
 Only a missing journal starts empty. Malformed records, duplicate reservations, inconsistent checkpoints and checksum failures stop signing. The checksum detects accidental damage. Protect the file against deletion, tampering and rollback separately. Contention fails immediately. After a crash, stop all writers, verify the journal and remove only the abandoned lock before retrying. The lock records a PID for diagnosis. Its age or PID alone cannot prove the writer has stopped.
 
@@ -209,6 +224,20 @@ Only the source EOA may be delegated. Inspect `EoaSweepPlan.source` (type `Sweep
 For `source.kind === "eip7702"`, `source.delegate` is the lowercase address from the designator. A zero delegate, malformed designator or any other nonempty source bytecode raises `CommitmentError`. Without a provider, the caller must verify chain state, including any source delegation.
 
 **Show `DELEGATED_SOURCE` before signing.** The delegation remains active and can authorize other asset movements until revoked. The planner adds no calls to the delegate, authorization lists or revocations. The sweep transfers assets to the clone without granting the delegate any Glaux authority.
+
+## Personal vault workflows
+
+`GlauxVault` coordinates birth, migration from an EOA, and multichain catch-up. The caller submits transactions and verifies receipts.
+
+1. Call `GlauxVault.connect(options)` with a chain ID, deployment manifest, and an EIP-1193 wallet provider or the `rpc`, `account`, and `signer` combination. For the pre-canonical manifest, set `allowNonCanonical: true`. Supply `VaultPersistence` for durable descriptor storage and a shared durable `JournalStore` for signed fanout history.
+2. Call `prepare(policy)` to gather birth proofs and return a `PreparedVault` with the predicted address, commitment, birth record, recovery descriptor, and PQ status. Set `mode: "classical"` for curve seats with an optional PQ reserve, or `mode: "pq"` with the connected funding account as `sourceAccount` and at least two distinct SLH-DSA signers for native `n = 0` birth. The historical `0.4.0` and `0.5.0` implementation families are rejected for native PQ birth.
+3. Call `verify(prepared)` to verify the descriptor and CREATE2 address and check any existing clone runtime. Call `persist(prepared)` before planning. It checks an independent read back from `VaultPersistence` before setting `birthPersisted`. After reconnecting, use `restore(address)` to reload and verify the stored birth without collecting new proofs.
+
+Call `planSweep(params)` to plan token transfers and optionally sweep the remaining native balance last. Supply `native.maxFeePerGasWei` to reserve execution fees against the planned gas limits. Set `native.extraReserveWei` to a total allowance in wei for the remaining transactions' extra fees, such as OP Stack or other rollup L1 data fees. The planner includes this allowance once in `gasReserveWei`. Use `confirmSweep(plan)` immediately before signing. It rechecks the wallet connection and reads the source delegation, destination clone and module, token contracts, and any native sweep balance and gas budget at a freshly pinned block. A failed check invalidates the plan.
+
+Call `planFanout({ targets, descriptor })` with observed target states. The optional descriptor must retain the exact birth and can carry newer signed history. The vault checks it against its deployment manifest and records the history in the journal before returning the plan. Bootstrapping on an unanchored chain goes through the pinned `GlauxEntry` deployment. Check its code on the target network before sending and verify the resulting state or applicable events before recording completion. [Multichain catch-up](#multichain-catch-up)
+
+Use `resume({ plan, completed })` with the current vault's plan and step IDs from independently verified successful receipts. Each fanout step covers all actions for one target. After reconnecting, restore the birth and rebuild the plan from the same intent and fresh state. For a sweep, pass `completed` to `planSweep` so it estimates the budget for the pending transfers.
 
 ## Recovery
 
@@ -259,11 +288,13 @@ Set `MultichainCopyStatus.commitmentHigh` to `bytesToHex(uintToBytes(decodeState
 
 For a classical copy, the planner combines the slots and salt at the reported update nonce with the reserve at the reported PQ epoch. A migrated copy freezes the classical commitment before migration, so an earlier installed reserve can also match. Native PQ birth and unanchored copies require a zero word when supplied.
 
+Supply `module`, `moduleCodeHash`, `moduleEpoch`, and `initPolicyHash` for a copy with module history, including after revocation. The planner checks these against the signed history at the reported update nonce. An observed `upgraded` copy, or one with an upgrade recorded in the descriptor for that chain, is reported as divergent.
+
 | Target status | Meaning |
 | --- | --- |
-| `catch_up` | Send the listed actions in order. Each has a `kind`, an account address in `to` and compact `calldata`. An unanchored copy starts with `initialize`; the caller supplies the clone on that chain. |
+| `catch_up` | Send the listed actions in order using each action's `to` and `calldata`. An untouched or otherwise unanchored target starts with an `initialize` action addressed to the pinned `GlauxEntry`, which can deploy and anchor the clone in one transaction. Subsequent `config` and `pq_cert` actions go to the account. |
 | `synced` | The copy has all applicable updates and certificates. A migrated copy retains its classical update nonce. |
-| `diverged` | The reported commitment, root, counters or mode conflict with the history. The plan includes a reason and zero actions. |
+| `diverged` | The target's observed state, including module state, cannot be reconciled with the signed history or the target has an upgraded core. The plan includes a reason and zero actions. |
 
 Each ordinary configuration update retains its signed fields. Its transport opening changes when the target received certificates in a different order. `INIT_RESERVE` advances the update nonce and reserve epoch together. Each `pq_cert` action carries at most four consecutive certificates. Classical copies need current slot hashes and salt in the opening, while migrated copies use the reserve opening stored in the descriptor. The planner performs no RPC reads, sends no transactions and never schedules a migration.
 

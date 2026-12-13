@@ -1,6 +1,6 @@
 # PQ-AA compatibility matrix
 
-> **Status.** Release `v0.6.0` is an unbroadcast candidate for the local test bench only.
+> **Status.** Release `v0.7.0` is an unbroadcast candidate for the local test bench only (`src/` frozen at `v0.6.0` `d7dfcb46`).
 > Do not use the candidate to hold real funds. The public Sepolia deployments
 > in the deployment record are `v0.4.0`. [Deployment evidence](evidence.md)
 
@@ -117,7 +117,7 @@ source. Use separate inputs for each release, provider, or run.
 
 | Provenance | Required evidence |
 | --- | --- |
-| `v0.6.0-candidate` | `source: "local-measured"` with a reproducible reference and local measurements, or `source: "live-probe"` with checked-chain probe data once the candidate is deployed. |
+| `v0.6.0-candidate` | Identifies the frozen `v0.6.0` contract baseline carried into `v0.7.0`. Use `source: "local-measured"` with a reproducible reference and local measurements, or `source: "live-probe"` with checked-chain probe data once the candidate is deployed. |
 | `historical-v0.4.0` | The same source rules, with evidence from `v0.4.0`. Historical observations leave candidate coverage pending. |
 | `local-simulation` | `source: "local-measured"` with a bench reference and local measurements. An optional `release` records the tested version. |
 | `pending-live-run` | `status: "pending-live-run"` with optional structural measurements or a dry-run payload list. |

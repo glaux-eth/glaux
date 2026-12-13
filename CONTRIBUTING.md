@@ -29,11 +29,11 @@ Commands currently specified in the project documentation:
 
 ```sh
 forge build --sizes
-forge test --isolate
+FOUNDRY_CONFIG=foundry.osaka.toml forge test --isolate --out out-osaka --cache-path cache/osaka --code-size-limit 300000
 ```
 
 - `forge build --sizes` builds the contracts and reports creation and runtime bytecode sizes ([Specification §11.5](docs/spec/spec-part-04.md#115-gas)).
-- `forge test --isolate` runs isolated Foundry tests under Foundry `1.7.1` with Osaka execution rules ([Specification §4.1](docs/spec/spec-part-01.md#41-measurement-method), [§11.5](docs/spec/spec-part-04.md#115-gas)).
+- `FOUNDRY_CONFIG=foundry.osaka.toml` selects Osaka execution rules for the isolated tests under Foundry `1.7.1`. The default `foundry.toml` uses Prague. The raised size limit accommodates larger test contracts. The build guide gives the separate strict size check. [BUILDING.md](BUILDING.md), [Specification §4.1](docs/spec/spec-part-01.md#41-measurement-method), [§11.5](docs/spec/spec-part-04.md#115-gas)
 
 Follow [BUILDING.md](BUILDING.md) for clean-checkout setup, builds, and tests, including the Python oracle and parity checks. The [CI workflow](.github/workflows/ci.yml) defines the automated setup and verification steps.
 

@@ -46,7 +46,11 @@ import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, NamedTuple, Sequence
+
+from eth_abi import decode, encode
+from eth_abi.exceptions import DecodingError
+from eth_utils import keccak
 
 from scripts.tools.rpc_url import redact, redact_and_truncate, validate_rpc_url
 
@@ -58,6 +62,7 @@ NATIVE_ESTIMATE_METHOD = "eth_estimateGas"
 SEND_METHOD = "eth_sendUserOperation"
 USEROP_RECEIPT_METHOD = "eth_getUserOperationReceipt"
 TX_RECEIPT_METHOD = "eth_getTransactionReceipt"
+TX_METHOD = "eth_getTransactionByHash"
 CHAIN_ID_METHOD = "eth_chainId"
 CHAIN_IDS = {
     1: "ethereum", 11155111: "ethereum",
@@ -72,6 +77,9 @@ USEROP_SIZE_EXCEEDED = "userop_size_exceeded"
 SIGNATURE_ERROR = "signature_error"
 AA_VALIDATION = "aa_validation_error"
 RPC_OR_TRANSPORT = "rpc_or_transport_error"
+BUNDLER_OUTCOME_CATEGORIES = (
+    ACCEPTED, PRECOMPILE_REJECTED, GAS_EXCEEDED, USEROP_SIZE_EXCEEDED, SIGNATURE_ERROR, AA_VALIDATION, RPC_OR_TRANSPORT,
+)
 
 OPCODE_VALIDATION_CODE = -32502  # ERC-4337 JSON-RPC: rejected by the ERC-7562 opcode validation
 EXECUTION_REVERTED_CODE = -32521  # ERC-4337 JSON-RPC: reverted during the execution phase
@@ -125,6 +133,13 @@ _USEROP_SIZE = re.compile(
 _LIM_060 = re.compile(r"\bLIM[ _-]?060\b|\bMAX[ _-]VERIFICATION[ _-]GAS\b", re.IGNORECASE)
 _HEX_BYTES = re.compile(r"0x(?:[A-Fa-f0-9]{2})*")
 _HASH = re.compile(r"0x[A-Fa-f0-9]{64}")
+_PACKED_USEROP_TYPES = ("address", "uint256", "bytes", "bytes", "bytes32", "uint256", "bytes32", "bytes", "bytes")
+_PACKED_USEROP_ABI = "(" + ",".join(_PACKED_USEROP_TYPES) + ")"
+_USEROP_HASH_TYPES = ("address", "uint256", "bytes32", "bytes32", "bytes32", "uint256", "bytes32", "bytes32")
+_HANDLE_OPS_ABI = (_PACKED_USEROP_ABI + "[]", "address")
+_HANDLE_AGGREGATED_OPS_ABI = (f"({_PACKED_USEROP_ABI}[],address,bytes)[]", "address")
+_HANDLE_OPS = keccak(text=f"handleOps({','.join(_HANDLE_OPS_ABI)})")[:4]
+_HANDLE_AGGREGATED_OPS = keccak(text=f"handleAggregatedOps({','.join(_HANDLE_AGGREGATED_OPS_ABI)})")[:4]
 
 #: A transport sends one JSON-RPC call and returns the decoded response object.
 Transport = Callable[[str, list[Any]], dict[str, Any]]
@@ -189,10 +204,11 @@ class ProfileResult:
     paymaster_verification_gas_limit: int | None = None
     simulation_method: str | None = None
     native_estimate_gas: int | None = None
+    userop_evidence: dict[str, Any] | None = None
 
     @property
     def bundler_admission(self) -> str | None:
-        return None if self.submission_outcome is None else _verdict(self.submission_outcome)
+        return None if self.submission_outcome is None else bundler_verdict(self.submission_outcome)
 
 
 @dataclass(frozen=True)
@@ -445,6 +461,131 @@ def operation_metrics(operation: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+class PackedUserOperation(NamedTuple):
+    sender: str
+    nonce: int
+    init_code: bytes
+    call_data: bytes
+    account_gas_limits: bytes
+    pre_verification_gas: int
+    gas_fees: bytes
+    paymaster_and_data: bytes
+    signature: bytes
+
+
+def _data(value: Any, field: str, *, size: int | None = None) -> bytes:
+    length = _hex_bytes(value)
+    if length is None or (size is not None and length != size):
+        raise ValueError(f"{field} must be valid hex bytes")
+    return bytes.fromhex(value[2:])
+
+
+def _uint(operation: dict[str, Any], field: str, size: int) -> int:
+    value = _parse_quantity(operation.get(field))
+    if value is None or value.bit_length() > size * 8:
+        raise ValueError(f"{field} must fit in uint{size * 8}")
+    return value
+
+
+def _uint_pair(operation: dict[str, Any], high: str, low: str) -> bytes:
+    return _uint(operation, high, 16).to_bytes(16, "big") + _uint(operation, low, 16).to_bytes(16, "big")
+
+
+def _pack_pair(operation: dict[str, Any], packed: str, high: str, low: str) -> bytes:
+    if packed in operation:
+        return _data(operation[packed], packed, size=32)
+    return _uint_pair(operation, high, low)
+
+
+def _pack_userop(operation: dict[str, Any]) -> PackedUserOperation:
+    sender = _data(operation.get("sender"), "sender", size=20)
+    init_code = _data(operation.get("initCode", "0x"), "initCode")
+    if "initCode" not in operation and operation.get("factory") is not None:
+        init_code = _data(operation["factory"], "factory", size=20) + _data(
+            operation.get("factoryData", "0x"), "factoryData",
+        )
+    elif "initCode" not in operation and operation.get("factoryData") not in (None, "0x"):
+        raise ValueError("factoryData requires a factory")
+    paymaster = _data(operation.get("paymasterAndData", "0x"), "paymasterAndData")
+    if "paymasterAndData" not in operation and operation.get("paymaster") is not None:
+        paymaster = _data(operation["paymaster"], "paymaster", size=20) + _uint_pair(
+            operation, "paymasterVerificationGasLimit", "paymasterPostOpGasLimit",
+        ) + _data(operation.get("paymasterData", "0x"), "paymasterData")
+    elif "paymasterAndData" not in operation and (
+        operation.get("paymasterData") not in (None, "0x")
+        or operation.get("paymasterVerificationGasLimit") is not None
+        or operation.get("paymasterPostOpGasLimit") is not None
+    ):
+        raise ValueError("paymaster fields require a paymaster")
+    signature = _data(operation.get("signature"), "signature")
+    if not signature:
+        raise ValueError("a signed operation requires non-empty signature bytes")
+    return PackedUserOperation(
+        "0x" + sender.hex(), _uint(operation, "nonce", 32), init_code, _data(operation.get("callData"), "callData"),
+        _pack_pair(operation, "accountGasLimits", "verificationGasLimit", "callGasLimit"),
+        _uint(operation, "preVerificationGas", 32),
+        _pack_pair(operation, "gasFees", "maxPriorityFeePerGas", "maxFeePerGas"),
+        paymaster, signature,
+    )
+
+
+def _userop_hash(operation: PackedUserOperation, chain_id: int, entrypoint: str) -> str:
+    inner = keccak(encode(_USEROP_HASH_TYPES, (
+        operation.sender, operation.nonce, keccak(operation.init_code), keccak(operation.call_data),
+        operation.account_gas_limits, operation.pre_verification_gas, operation.gas_fees,
+        keccak(operation.paymaster_and_data),
+    )))
+    return "0x" + keccak(encode(("bytes32", "address", "uint256"), (inner, entrypoint, chain_id))).hex()
+
+
+def _packed_metrics(operation: PackedUserOperation) -> dict[str, Any]:
+    return operation_metrics({
+        field: "0x" + value.hex()
+        for field, value in (
+            ("initCode", operation.init_code), ("callData", operation.call_data),
+            ("accountGasLimits", operation.account_gas_limits),
+            ("paymasterAndData", operation.paymaster_and_data), ("signature", operation.signature),
+        )
+    })
+
+
+def verify_userop_inclusion(
+    evidence: Any, identifier: str, chain_id: int, entrypoint: str,
+) -> dict[str, Any]:
+    """Recheck the measured operation against the EntryPoint v0.7 bundle input."""
+    if not isinstance(evidence, dict):
+        raise ValueError("UserOperation inclusion requires operation and transaction input bytes")
+    status = _parse_quantity(evidence.get("transaction_status"))
+    if status != 1:
+        raise ValueError("transaction status must be successful for UserOperation inclusion")
+    encoded_op = _data(evidence.get("packed_userop"), "packed UserOperation")
+    tx_input = _data(evidence.get("transaction_input"), "transaction input")
+    try:
+        operation = PackedUserOperation(*decode((_PACKED_USEROP_ABI,), encoded_op)[0])
+        selector, args = tx_input[:4], tx_input[4:]
+        if selector == _HANDLE_OPS:
+            operations, _ = decode(_HANDLE_OPS_ABI, args)
+        elif selector == _HANDLE_AGGREGATED_OPS:
+            groups, _ = decode(_HANDLE_AGGREGATED_OPS_ABI, args)
+            operations = (op for group, _, _ in groups for op in group)
+        else:
+            raise ValueError("transaction input is not an EntryPoint v0.7 bundle")
+    except DecodingError:
+        raise ValueError("invalid ABI encoding in UserOperation inclusion evidence") from None
+    if not operation.signature or encode((_PACKED_USEROP_ABI,), (operation,)) != encoded_op:
+        raise ValueError("invalid packed signed UserOperation encoding")
+    if _userop_hash(operation, chain_id, entrypoint) != identifier.lower():
+        raise ValueError("UserOperation hash does not match the measured operation")
+    if "sender" in evidence and evidence["sender"] != operation.sender:
+        raise ValueError("receipt sender does not match the measured operation")
+    if "nonce" in evidence and _parse_quantity(evidence["nonce"]) != operation.nonce:
+        raise ValueError("receipt nonce does not match the measured operation")
+    matches = [op[-1] for op in operations if op[:-1] == operation[:-1]]
+    if matches != [operation.signature]:
+        raise ValueError("transaction input does not contain exactly one matching operation and signature")
+    return _packed_metrics(operation)
+
+
 def classify_estimate_response(response: Any, *, rpc_url: str = "") -> Outcome:
     """Classify one `eth_estimateUserOperationGas` response object."""
     if not isinstance(response, dict):
@@ -560,7 +701,7 @@ def _rpc_outcome(response: Any, rpc_url: str) -> Outcome | None:
     return None
 
 
-def _verdict(outcome: Outcome) -> str | None:
+def bundler_verdict(outcome: Outcome) -> str | None:
     if outcome.category == ACCEPTED:
         return ACCEPTED
     if outcome.category != RPC_OR_TRANSPORT or outcome.rejection_rule or (
@@ -592,8 +733,9 @@ def is_hash(value: Any) -> bool:
 
 
 def _read_receipt(
-    result: ProfileResult, call: Transport, rpc_url: str, chain_id: int, *, native: bool = False
+    result: ProfileResult, call: Transport, rpc_url: str, chain_id: int, operation: PackedUserOperation | None = None,
 ) -> ProfileResult:
+    native = operation is None
     method = TX_RECEIPT_METHOD if native else USEROP_RECEIPT_METHOD
     identifier = result.transaction_hash if native else result.userop_hash
     response = _safe_call(call, method, [identifier], rpc_url)
@@ -604,7 +746,7 @@ def _read_receipt(
         return result
     receipt = value if native else value.get("receipt") if isinstance(value, dict) else None
     if not isinstance(receipt, dict) or (
-        not native and str(value.get("userOpHash")).lower() != identifier
+        not native and (not is_hash(value.get("userOpHash")) or value["userOpHash"].lower() != identifier)
     ):
         return replace(result, receipt_error="receipt does not match the requested hash")
     tx_hash = receipt.get("transactionHash")
@@ -617,6 +759,15 @@ def _read_receipt(
         or (not native and type(value.get("success")) is not bool)
     ):
         return replace(result, receipt_error="receipt is missing inclusion evidence")
+    evidence = None
+    if operation is not None:
+        try:
+            evidence = _read_userop_evidence(
+                call, rpc_url, operation, value, tx_hash, block_number, status,
+            )
+            verify_userop_inclusion(evidence, identifier, chain_id, ENTRYPOINT_V07)
+        except ValueError as exc:
+            return replace(result, receipt_error=str(exc))
     fee = None
     if CHAIN_IDS[chain_id] == "base":
         fee = _parse_quantity(receipt.get("l1Fee"))
@@ -629,15 +780,52 @@ def _read_receipt(
         result, transaction_hash=tx_hash.lower(), block_number=block_number,
         onchain_inclusion_gas=gas, l1_data_fee_wei=fee,
         onchain_success=bool(status) if native else value["success"],
+        userop_evidence=evidence,
     )
 
 
+def _read_userop_evidence(
+    call: Transport, rpc_url: str, operation: PackedUserOperation, receipt: dict[str, Any],
+    tx_hash: str, block_number: int, status: int,
+) -> dict[str, Any]:
+    if status != 1:
+        raise ValueError("transaction status must be successful for UserOperation inclusion")
+    if "entryPoint" in receipt and str(receipt["entryPoint"]).lower() != ENTRYPOINT_V07.lower():
+        raise ValueError("receipt does not match EntryPoint v0.7")
+    response = _safe_call(call, TX_METHOD, [tx_hash.lower()], rpc_url)
+    if failure := _rpc_outcome(response, rpc_url):
+        raise ValueError(failure.message or "transaction lookup failed")
+    tx = response["result"]
+    block_hash = receipt["receipt"].get("blockHash")
+    if (
+        not isinstance(tx, dict) or str(tx.get("hash")).lower() != tx_hash.lower()
+        or str(tx.get("to")).lower() != ENTRYPOINT_V07.lower()
+        or _parse_quantity(tx.get("blockNumber")) != block_number
+        or (block_hash is not None and (
+            not is_hash(block_hash) or str(tx.get("blockHash")).lower() != block_hash.lower()
+        ))
+    ):
+        raise ValueError("transaction lookup did not match the EntryPoint v0.7 receipt")
+    evidence = {
+        "packed_userop": "0x" + encode((_PACKED_USEROP_ABI,), (operation,)).hex(),
+        "transaction_input": tx.get("input"),
+        "transaction_status": status,
+    }
+    if "sender" in receipt:
+        evidence["sender"] = "0x" + _data(receipt["sender"], "receipt sender", size=20).hex()
+    if "nonce" in receipt:
+        evidence["nonce"] = _parse_quantity(receipt["nonce"])
+    return evidence
+
+
 def _submit_operation(
-    result: ProfileResult, operation: dict[str, Any], call: Transport, rpc_url: str, chain_id: int
+    result: ProfileResult, operation: dict[str, Any], packed: PackedUserOperation,
+    call: Transport, rpc_url: str, chain_id: int,
 ) -> ProfileResult:
+    expected_hash = _userop_hash(packed, chain_id, ENTRYPOINT_V07)
     response = _safe_call(call, SEND_METHOD, [operation, ENTRYPOINT_V07], rpc_url)
     if failure := _rpc_outcome(response, rpc_url):
-        verdict = _verdict(failure)
+        verdict = bundler_verdict(failure)
         return replace(
             result, submission_outcome=failure,
             rejection_reason=_rejection_reason(failure) if verdict == "rejected" else result.rejection_reason,
@@ -646,8 +834,11 @@ def _submit_operation(
     if not is_hash(op_hash):
         failure = Outcome(RPC_OR_TRANSPORT, message=f"{SEND_METHOD} returned no valid UserOperation hash")
         return replace(result, submission_outcome=failure)
-    result = replace(result, submission_outcome=Outcome(ACCEPTED), userop_hash=op_hash.lower())
-    return _read_receipt(result, call, rpc_url, chain_id)
+    if op_hash.lower() != expected_hash:
+        failure = Outcome(RPC_OR_TRANSPORT, message="submission hash does not match the measured operation")
+        return replace(result, submission_outcome=failure)
+    result = replace(result, submission_outcome=Outcome(ACCEPTED), userop_hash=expected_hash)
+    return _read_receipt(result, call, rpc_url, chain_id, packed)
 
 
 def _estimate_native(transaction: dict[str, Any], call: Transport, rpc_url: str) -> ProfileResult:
@@ -659,7 +850,7 @@ def _estimate_native(transaction: dict[str, Any], call: Transport, rpc_url: str)
         if gas is None:
             failure = Outcome(RPC_OR_TRANSPORT, message="result has no numeric gas estimate")
     outcome = failure if failure is not None else Outcome(ACCEPTED)
-    verdict = _verdict(outcome)
+    verdict = bundler_verdict(outcome)
     if failure and (
         failure.error_code in (3, EXECUTION_REVERTED_CODE) or "execution reverted" in failure.message.lower()
     ):
@@ -692,7 +883,7 @@ def probe_bundler(
     sequence of `(profile, phase, operation)`, those operations are estimated instead and `profiles` is not read:
     real signed UserOperations of a deployed or counterfactual account reach its signature validation.
     """
-    if chain_id is not None and chain_id not in CHAIN_IDS:
+    if chain_id is not None and (type(chain_id) is not int or chain_id not in CHAIN_IDS):
         raise ValueError("unsupported chain ID")
     native = transaction_hash is not None or native_transaction is not None
     modes = (submit, userop_hash is not None, transaction_hash is not None, native_transaction is not None)
@@ -715,6 +906,7 @@ def probe_bundler(
         raise ValueError("native probes do not take --ops-json")
     if native_transaction is not None and (not isinstance(native_transaction, dict) or not native_transaction):
         raise ValueError("native estimation requires a non-empty transaction object")
+    packed_operations = [_pack_userop(op) for _, _, op in operations] if submit or userop_hash else []
     call = transport if transport is not None else http_transport(rpc_url, allow_insecure_rpc=allow_insecure_rpc)
     checked_chain_id = _checked_chain(call, rpc_url, chain_id)
     kind = "signed" if custom_operations is not None else "placeholder"
@@ -723,15 +915,19 @@ def probe_bundler(
         return ProbeReport(False, [], results=[result], chain_id=checked_chain_id, operation_kind="native")
     if transaction_hash:
         result = ProfileResult("native", "receipt", Outcome(ACCEPTED), transaction_hash=transaction_hash.lower())
-        result = _read_receipt(result, call, rpc_url, chain_id, native=True)
+        result = _read_receipt(result, call, rpc_url, checked_chain_id)
         return ProbeReport(False, [], results=[result], chain_id=checked_chain_id, operation_kind="native")
     if userop_hash:
-        name, phase, operation = operations[0]
+        name, phase, _ = operations[0]
+        packed = packed_operations[0]
+        expected_hash = _userop_hash(packed, checked_chain_id, ENTRYPOINT_V07)
+        if expected_hash != userop_hash.lower():
+            raise ValueError("lookup hash does not match the measured operation")
         result = ProfileResult(
             redact(name, rpc_url), redact(phase, rpc_url), Outcome(ACCEPTED),
-            userop_hash=userop_hash.lower(), **operation_metrics(operation),
+            userop_hash=expected_hash, **_packed_metrics(packed),
         )
-        result = _read_receipt(result, call, rpc_url, chain_id)
+        result = _read_receipt(result, call, rpc_url, checked_chain_id, packed)
         return ProbeReport(False, [], results=[result], chain_id=checked_chain_id, operation_kind=kind)
     entrypoints, error = _supported_entrypoints(call, rpc_url)
     supported = ENTRYPOINT_V07.lower() in {entry.lower() for entry in entrypoints}
@@ -743,19 +939,19 @@ def probe_bundler(
             chain_id=checked_chain_id, operation_kind=kind,
         )
     results = []
-    for name, phase, operation in operations:
+    for index, (name, phase, operation) in enumerate(operations):
         response = _safe_call(call, ESTIMATE_METHOD, [operation, ENTRYPOINT_V07], rpc_url)
         outcome = response if isinstance(response, Outcome) else classify_estimate_response(response, rpc_url=rpc_url)
-        verdict = _verdict(outcome)
+        verdict = bundler_verdict(outcome)
         result = ProfileResult(
             redact(name, rpc_url), redact(phase, rpc_url), outcome,
             simulation_verdict=verdict,
             simulation_method=ESTIMATE_METHOD,
             rejection_reason=_rejection_reason(outcome) if verdict == "rejected" else None,
-            **operation_metrics(operation),
+            **(_packed_metrics(packed_operations[index]) if submit else operation_metrics(operation)),
         )
         if submit:
-            result = _submit_operation(result, operation, call, rpc_url, chain_id)
+            result = _submit_operation(result, operation, packed_operations[index], call, rpc_url, checked_chain_id)
         results.append(result)
     return ProbeReport(True, entrypoints, results=results, chain_id=checked_chain_id, operation_kind=kind)
 
@@ -900,6 +1096,10 @@ def main(argv: list[str] | None = None) -> int:
                 failures.extend(
                     f"{result.profile}/{result.phase}: submission {result.bundler_admission or 'unconfirmed'}"
                     for result in report.results if result.bundler_admission != ACCEPTED
+                )
+                failures.extend(
+                    f"{result.profile}/{result.phase}: {result.receipt_error}"
+                    for result in report.results if result.receipt_error
                 )
         for failure in failures:
             print(f"probe_bundler: FAILED {redact(failure, args.rpc_url)}", file=sys.stderr)

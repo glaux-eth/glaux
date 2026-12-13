@@ -385,6 +385,8 @@ jobs:
           for (const path of [
             "package.json", "LICENSE", "README.md", "dist/esm/index.js",
             "dist/cjs/index.js", "dist/cjs/package.json", "dist/cjs/index.d.ts", "dist/types/index.d.ts",
+            "dist/esm/node/fileJournal.js", "dist/cjs/node/fileJournal.js",
+            "dist/types/node/fileJournal.d.ts", "dist/cjs/node/fileJournal.d.ts", "dist/esm/cli/main.js",
           ]) {
             assert.ok(paths.has(path), `missing packed file ${path}`);
           }
@@ -398,15 +400,25 @@ jobs:
           mv "$consumer_dir/package" "$consumer_dir/node_modules/@glaux-eth/sdk"
           cp -R node_modules/@noble "$consumer_dir/node_modules/"
           cd "$consumer_dir"
+          cli=node_modules/@glaux-eth/sdk/dist/esm/cli/main.js
+          test -x "$cli"
+          "./$cli" --help
 
           node --input-type=module <<'NODE'
           import assert from "node:assert/strict";
           import {
             checksumAddress, loadDeploymentManifest, TESTNET_CANDIDATE_K1_MANIFEST, deploymentInitHash,
           } from "@glaux-eth/sdk";
+          import { FileJournalStore } from "@glaux-eth/sdk/node";
           const manifest = loadDeploymentManifest(TESTNET_CANDIDATE_K1_MANIFEST, { allowNonCanonical: true });
           assert.equal(checksumAddress(manifest.addresses.Entry), "0x1338667649bBfb818ee6d9F938CF34C3f722b79f");
           assert.equal(deploymentInitHash(manifest), "0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6");
+          const journal = new FileJournalStore("esm-journal.json");
+          const record = {
+            kind: "update", account: manifest.addresses.Entry, updateNonce: 1, payloadHash: deploymentInitHash(manifest),
+          };
+          assert.equal(journal.reserveOrVerify(record).status, "reserved");
+          assert.equal(new FileJournalStore("esm-journal.json").reserveOrVerify(record).status, "existing");
           NODE
 
           node -e '
@@ -414,9 +426,18 @@ jobs:
             const {
               checksumAddress, loadDeploymentManifest, TESTNET_CANDIDATE_K1_MANIFEST, deploymentInitHash,
             } = require("@glaux-eth/sdk");
+            const { FileJournalStore } = require("@glaux-eth/sdk/node");
+            const { bin } = require("@glaux-eth/sdk/package.json");
+            assert.equal(bin?.["glaux-sdk"], "./dist/esm/cli/main.js");
             const manifest = loadDeploymentManifest(TESTNET_CANDIDATE_K1_MANIFEST, { allowNonCanonical: true });
             assert.equal(checksumAddress(manifest.addresses.Entry), "0x1338667649bBfb818ee6d9F938CF34C3f722b79f");
             assert.equal(deploymentInitHash(manifest), "0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6");
+            const journal = new FileJournalStore("cjs-journal.json");
+            const record = {
+              kind: "update", account: manifest.addresses.Entry, updateNonce: 1, payloadHash: deploymentInitHash(manifest),
+            };
+            assert.equal(journal.reserveOrVerify(record).status, "reserved");
+            assert.equal(new FileJournalStore("cjs-journal.json").reserveOrVerify(record).status, "existing");
           '
 
   checks:

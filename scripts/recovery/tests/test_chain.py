@@ -75,6 +75,16 @@ def _deployment() -> descriptor.DeploymentRef:
     )
 
 
+def _candidate(implementation: str) -> descriptor.DeploymentRef:
+    impl = bytes.fromhex(implementation)
+    return dataclasses.replace(_deployment(), implementation=impl, init_hash=crypto.init_hash(impl))
+
+
+V040 = _candidate("196fea1ab1653a28e51f38ce4cc0d2eabc3b9689")
+V050 = _candidate("00f477c6169b84121a27a1e79c17ba127f370576")
+PINNED_LEGACY_DEPLOYMENTS = [("0.4.0", V040), ("0.5.0", V050)]
+
+
 def _configured_log_data(
     n: int,
     slot_hashes: Sequence[bytes],
@@ -601,6 +611,41 @@ def test_decode_state_word_and_read_live_state_checks_clone_and_lengths() -> Non
     rpc.calls[(fx["account"], crypto.ABI_PQ_ROOT)] = crypto.ZERO_WORD
     with pytest.raises(chain.ChainError, match="32 bytes"):
         chain.read_live_state(rpc, fx["account"], fx["deployment"])
+
+
+def _classical_account(dep: descriptor.DeploymentRef) -> tuple[FakeRpcClient, bytes, codec.HashOpening]:
+    rpc = FakeRpcClient()
+    keys = [(s.kind, s.public_key) for s in (SIGNER_A, SIGNER_C, SIGNER_D)]
+    account, opening = _seed_born_account(rpc, dep, keys, block_number=10, tx_hash=b"T" * 32)
+    return rpc, account, opening
+
+
+@pytest.mark.parametrize("version,dep", PINNED_LEGACY_DEPLOYMENTS)
+def test_pinned_classical_recovery(version: str, dep: descriptor.DeploymentRef) -> None:
+    rpc, account, opening = _classical_account(dep)
+    view = chain.reconstruct_chain_state(rpc, account, dep)
+    assert view.birth is not None and view.birth.commitment == opening.c
+    result = chain.discover_accounts_by_topic0(rpc, dep, candidate_slot_hashes=[SIGNER_A.slot_hash])
+    assert [candidate.account for candidate in result.candidates] == [account]
+
+    state = signers._start_state(view, dep, None, classical=True)
+    assert state.legacy_protocol and state.commitment == opening.c
+    block, _ = signers.build_update_block(
+        state,
+        op=crypto.OP_REPLACE,
+        index=0,
+        new_signer=SIGNER_E,
+        new_salt=SALT_1,
+        voter0=(1, SIGNER_C),
+        voter1=(2, SIGNER_D),
+    )
+    (tx,) = signers.build_catchup_transactions(view, deployment=dep, updates=(block,))
+    assert tx.to == account and codec.parse_config_calldata(tx.calldata) == block
+
+    exported = signers.export_descriptor_from_view(view, deployment=dep)
+    assert exported.protocol_version == version
+    with pytest.raises(descriptor.DescriptorError, match="protocol_version must match deployment"):
+        signers.export_descriptor_from_view(view, deployment=dep, protocol_version="0.6.0")
 
 
 def test_reconstruct_chain_state_undeployed_untouched_network() -> None:

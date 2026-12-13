@@ -1,11 +1,3 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/glaux-pixel-hero-dark-transparent.png" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/glaux-pixel-hero-light-transparent.png" />
-    <img alt="glaux: personal 2-of-3/4 EVM smart account" src="docs/assets/glaux-pixel-hero-light-transparent.png" width="780" />
-  </picture>
-</p>
-
 # glaux
 
 [![ci](https://github.com/glaux-eth/glaux/actions/workflows/ci.yml/badge.svg)](https://github.com/glaux-eth/glaux/actions/workflows/ci.yml)
@@ -22,7 +14,7 @@ Holders concerned about the timeline of quantum threats to the 256-bit curves `s
 
 ## Status
 
-**Unaudited reference implementation.** Release `v0.6.0` is an unbroadcast candidate for the local test bench only. The computed manifest in `deploy/glaux-k1-testnet-candidate.json` and the pins in `codehash.lock` are marked `canonical: false`. There are no chain deployment records (`chains: {}`). The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. Per-network qualification, real-device verification, live bundler acceptance, and an external security audit remain open.
+**Unaudited reference implementation.** Release `v0.7.0` is an unbroadcast candidate for the local test bench only. The core `src/` contracts, runtime and initcode hashes in `codehash.lock`, and constructor pins and deterministic addresses in `deploy/glaux-k1-testnet-candidate.json` remain frozen at the unaudited `v0.6.0` (`d7dfcb46`) baseline. The candidate is marked `canonical: false` with empty chain deployment records (`chains: {}`). The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. Per-network qualification, real-device verification, live bundler acceptance, and an external security audit remain open.
 
 Formal quantum random oracle model (QROM) analysis remains open. [Post-quantum design](docs/post-quantum.md)
 
@@ -81,7 +73,7 @@ In the canonical deployment design, every shared component deploys via `CREATE2`
 | `P256SoftVerifier` | Vendored MIT software P-256 verifier pinned by `P256_SOFT_HASH` and called only when precompile `0x100` rejects a signature and fails the two-vector presence probe (known valid vector accepted and bit-flipped digest rejected) ([Specification §5.1](docs/spec/spec-part-02.md#51-components-and-addresses), [§5.2](docs/spec/spec-part-02.md#52-key-types)). |
 | `GlauxSlhVerifier` | Stateless verifier for Pure SLH-DSA-SHA2-128s (FIPS 205, empty context, 32-byte digest), relying only on the SHA-256 precompile ([Specification §5.1](docs/spec/spec-part-02.md#51-components-and-addresses), [§6.1](docs/spec/spec-part-02.md#61-reserve-at-creation)). |
 | `Glaux7579Adapter` *(optional)* | ERC-7579 singleton adapter for validators, executors, and hooks. Its code is included in the candidate and pinned in `codehash.lock` alongside `FalconSessionValidator`. It sits outside the six-node core deployment manifest and requires separate qualification. |
-| `CompactModule v2` *(external companion)* | Falcon-512 singleton for daily post-quantum spending via ERC-4337 v0.7, with optional paymasters. Publication and qualification are pending. Local tests in this repository exercise the module interface with mocks and fixtures. |
+| [`CompactModule v2`](https://github.com/glaux-eth/pq-compact-module) *(external companion)* | Experimental, unaudited Falcon-512 singleton (off by default) for daily post-quantum spending via ERC-4337 v0.7, with optional paymasters. Lives in the separate [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module) repository; local tests here exercise the module interface with mocks and fixtures. |
 
 For the full mechanism catalogue, guarantees, limits, and prior-art classification, see [docs/primitives.md](docs/primitives.md). For the architectural walkthrough, see [docs/overview.md](docs/overview.md).
 
@@ -128,7 +120,7 @@ python3 -I -S scripts/tools/verify_address.py --proofs all \
 
 Set `GLAUX_INIT_HASH` to the independently verified clone initcode hash for the target deployment.
 
-Follow [BUILDING.md](BUILDING.md) to build and test a clean checkout. The [CI workflow](.github/workflows/ci.yml) records the automated checks, including [`.github/tools/check_docs_consistency.py`](.github/tools/check_docs_consistency.py) for status versions, links, anchors, factual regressions, and internal-leak boundaries. Note that the main CI test steps for `v0.6.0` exclude 543 Solidity test methods on Prague and 618 on Osaka (including 132 `PqbProps` negative mutation tests / 3,262 cases, whose former fixture-address collision is resolved locally but which stay excluded because the PQB corpus is untracked, 13 `-vvv` trace tests, of which the 2 return-guard tests run in a dedicated `-vvv` step, and the Solidity-to-oracle parity writer). CI also checks `CHECKS_HASH` with `check_checks_hash.py --pre-canonical`, Prague/Osaka bytecode identity against `codehash.lock`, and strict Osaka EIP-170 sizes (`test/size/GlauxSize.t.sol`), scans the tracked tree with `tree_scan.py`, and scans the tracked release tree with `gitleaks` (in addition to fixture checks). See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution requirements.
+Follow [BUILDING.md](BUILDING.md) to build and test a clean checkout. The [CI workflow](.github/workflows/ci.yml) records the automated checks, including [`.github/tools/check_docs_consistency.py`](.github/tools/check_docs_consistency.py) for status versions, links, anchors, factual regressions, and internal-leak boundaries. Note that the main CI test steps for `v0.7.0` exclude 543 Solidity test methods on Prague and 618 on Osaka (including 132 `PqbProps` negative mutation tests / 3,262 cases, whose former fixture-address collision is resolved locally but which stay excluded because the PQB corpus is untracked, 13 `-vvv` trace tests, of which the 2 return-guard tests run in a dedicated `-vvv` step, and the Solidity-to-oracle parity writer). CI also checks `CHECKS_HASH` with `check_checks_hash.py --pre-canonical`, Prague/Osaka bytecode identity against `codehash.lock`, and strict Osaka EIP-170 sizes (`test/size/GlauxSize.t.sol`), scans the tracked tree with `tree_scan.py`, and scans the tracked release tree with `gitleaks` (in addition to fixture checks). See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution requirements.
 
 ## Documentation
 
@@ -150,7 +142,7 @@ The English normative specification lives in [docs/spec/](docs/spec/README.md).
 - [docs/post-quantum.md](docs/post-quantum.md) — post-quantum reserve, certificates, MIGRA, `n = 0` PQ-only birth, post-migration modules, and declared risks.
 - [docs/threat-model.md](docs/threat-model.md) — assets, adversaries, guarantees, declared limits, and open proof obligations.
 - [docs/client-guidance.md](docs/client-guidance.md) — safeguards, optional Independent Exit Profile, recovery descriptor, opt-in ERC-7579, `n = 0` PQ birth, offline address verification, and operational rules for wallets integrating glaux.
-- [docs/sdk.md](docs/sdk.md) — technical reference for the TypeScript client SDK `@glaux-eth/sdk` (`0.6.0`, [`sdk/`](sdk/README.md)).
+- [docs/sdk.md](docs/sdk.md) — technical reference for the TypeScript client SDK `@glaux-eth/sdk` (`0.7.0`, [`sdk/`](sdk/README.md)).
 - [docs/comparison.md](docs/comparison.md) — personal wallet signing and recovery models, smart-account comparisons (Safe, ZeroDev Kernel, Coinbase Smart Wallet, Biconomy Nexus, EIP-7702), untouched-network architecture comparisons, and the release fee measurement method.
 - [docs/whitepaper.md](docs/whitepaper.md) — technical whitepaper.
 - [docs/milestones.md](docs/milestones.md) — public roadmap, release phases, open items after `v0.1.0`, and open problems.
@@ -171,7 +163,7 @@ No patent review has been performed; this is not legal advice.
 
 ## Contributing
 
-The repository is [`github.com/glaux-eth/glaux`](https://github.com/glaux-eth/glaux), with initial release `v0.1.0` and current reference release `v0.6.0`. Contributions are welcome through [issues](https://github.com/glaux-eth/glaux/issues) and [pull requests](https://github.com/glaux-eth/glaux/pulls); pull requests are reviewed and merged by the repository owner. See [CONTRIBUTING.md](CONTRIBUTING.md) for repository constraints and [SECURITY.md](SECURITY.md) for vulnerability reporting.
+The repository is [`github.com/glaux-eth/glaux`](https://github.com/glaux-eth/glaux), with initial release `v0.1.0` and current reference release `v0.7.0` (frozen `v0.6.0` contract baseline). Contributions are welcome through [issues](https://github.com/glaux-eth/glaux/issues) and [pull requests](https://github.com/glaux-eth/glaux/pulls); pull requests are reviewed and merged by the repository owner. See [CONTRIBUTING.md](CONTRIBUTING.md) for repository constraints and [SECURITY.md](SECURITY.md) for vulnerability reporting.
 
 ## Contact
 

@@ -83,6 +83,27 @@ test("atomic replacement preserves the previous open snapshot and cleans up the 
   assert.deepEqual(readdirSync(join(path, "..")), ["journal.json"]);
 });
 
+test("temporary file cleanup cannot mask the original rename failure", t => {
+  const path = journalPath(t);
+  const failure = new Error("rename failed");
+  const unlinkSyncOriginal = fs.unlinkSync;
+  const rename = t.mock.method(fs, "renameSync", () => { throw failure; });
+  const unlink = t.mock.method(fs, "unlinkSync", (file: string) => {
+    if (file.endsWith(".tmp")) throw new Error("cleanup failed");
+    unlinkSyncOriginal(file);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => new FileJournalStore(path).reserveOrVerify(update), error => error === failure);
+    assert.equal(unlink.mock.callCount(), 2);
+    assert.ok(!existsSync(path + ".lock"));
+  } finally {
+    rename.mock.restore();
+    unlink.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 test("sync failures before and after rename block signing and leave a retryable snapshot", async t => {
   const path = journalPath(t);
   const store = new FileJournalStore(path);

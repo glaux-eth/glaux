@@ -34,10 +34,12 @@ import {
 import { birthCommitment, type BirthSegment, decodeBirthSegment, encodeBirthSegment } from "./codec/operations.js";
 import { type Encodable } from "./codec/primitives.js";
 import {
+  checkModuleCode,
   create2Address,
   decodeStateWord,
 } from "./commitment.js";
 import { ABI_MODULE, ABI_STATE, ZERO_ADDRESS, ZERO_WORD } from "./constants.js";
+import { requireBirthProtocol } from "./deployments.js";
 import { birthpqDigest } from "./digests.js";
 import { CodecError, CommitmentError, GlauxError } from "./errors.js";
 import { verifyPqSig } from "./signers/index.js";
@@ -419,16 +421,32 @@ function classifySweepSource(code: Hex): SweepSource {
   return { kind: "eip7702", delegate, warnings: Object.freeze(["DELEGATED_SOURCE"] as const) };
 }
 
+async function inspectModule(provider: Eip1193Provider, address: Address, hash: Hex32, blockTag: string): Promise<void> {
+  if (address === ZERO_ADDRESS) {
+    if (hash !== ZERO_WORD) throw new CommitmentError("An absent module must have a zero code hash");
+    return;
+  }
+  const code = await codeWithoutDelegation(provider, address, blockTag, "the module of params.targetClone");
+  if (checkModuleCode(code) !== hash) throw new CommitmentError("Module runtime code hash mismatch");
+}
+
 /** Read what stands at the address of the clone and refuse anything that is not the clone or the place for it. */
 async function inspectClone(
   provider: Eip1193Provider,
   clone: Address,
   initHashValue: Hex32,
+  opening: BirthSegment["opening"],
   blockTag: string,
 ): Promise<EoaSweepCloneStatus> {
+  async function pending(status: "undeployed" | "deployed_unanchored") {
+    if ("initialModule" in opening) {
+      await inspectModule(provider, opening.initialModule, opening.initialModuleCodeHash, blockTag);
+    }
+    return status;
+  }
   const code = await codeWithoutDelegation(provider, clone, blockTag, "params.targetClone");
   if (code === "0x") {
-    return "undeployed";
+    return pending("undeployed");
   }
   if (!matchesClone(code, initHashValue)) {
     throw new CommitmentError("the code at params.targetClone is not the clone of the account implementation");
@@ -439,7 +457,7 @@ async function inspectClone(
     throw new GlauxError("params.targetClone did not answer state() with one word");
   }
   if (stateAnswer.data === ZERO_WORD) {
-    return "deployed_unanchored";
+    return pending("deployed_unanchored");
   }
   const state = decodeStateWord(stateAnswer.data);
   // A locked account, an upgraded one and one with a reserved bit set are not accounts that spend normally.
@@ -451,16 +469,33 @@ async function inspectClone(
   if (!moduleAnswer.ok || moduleAnswer.data.length !== MODULE_ANSWER_HEX_LENGTH) {
     throw new GlauxError("params.targetClone did not answer module() with three words");
   }
-  const moduleWord = hexToBytes(moduleAnswer.data, "module").subarray(0, WORD_LENGTH);
+  const moduleData = hexToBytes(moduleAnswer.data, "module");
+  const moduleWord = moduleData.subarray(0, WORD_LENGTH);
   const padding = moduleWord.subarray(0, WORD_LENGTH - ADDRESS_LENGTH);
   if (padding.some((byte) => byte !== 0)) {
     throw new GlauxError("params.targetClone did not answer module() with an address");
   }
   const moduleAddress = bytesToHex(moduleWord.subarray(WORD_LENGTH - ADDRESS_LENGTH));
-  if (moduleAddress !== ZERO_ADDRESS) {
-    await codeWithoutDelegation(provider, moduleAddress, blockTag, "the module of params.targetClone");
-  }
+  const moduleHash = bytesToHex(moduleData.subarray(2 * WORD_LENGTH));
+  await inspectModule(provider, moduleAddress, moduleHash, blockTag);
   return "anchored";
+}
+
+/** Structural checks shared by planning and confirmation at one pinned block. */
+export async function inspectSweep(
+  provider: Eip1193Provider, blockTag: string, opening: BirthSegment["opening"],
+  { eoa, targetClone, initHash, transactions }: Pick<EoaSweepPlan, "eoa" | "targetClone" | "initHash" | "transactions">,
+) {
+  const source = classifySweepSource(await readCode(provider, eoa, blockTag));
+  const cloneStatus = await inspectClone(provider, targetClone, initHash, opening, blockTag);
+  const checked = new Set<Address>();
+  for (const { to } of transactions) {
+    if (to === targetClone || checked.has(to)) continue;
+    checked.add(to);
+    const code = await codeWithoutDelegation(provider, to, blockTag, "token");
+    if (code === "0x") throw new CommitmentError(`Token ${to} has no code: a transfer would succeed and move nothing`);
+  }
+  return { source, cloneStatus };
 }
 
 /**
@@ -493,6 +528,7 @@ async function inspectClone(
  *   - `eoa` has nonempty code other than an exact EIP-7702 designator with a nonzero delegate;
  *   - `targetClone` has code that is not the clone of the implementation, or a state that is neither untouched nor
  *     that of an initialized account that is not locked and not upgraded;
+ *   - the active module or a pending native PQ birth module has empty code or a different runtime hash;
  *   - a token contract has no code: a call to it would succeed and move nothing.
  *
  * A delegated source carries the `DELEGATED_SOURCE` warning. The delegation remains active and can authorize
@@ -584,30 +620,12 @@ export async function planEoaSweep(params: PlanEoaSweepParams): Promise<EoaSweep
   const birth = decodeBirthSegment(
     encodeBirthSegment(requireRecord(fields["birth"], "params.birth") as unknown as Encodable<BirthSegment>),
   );
+  requireBirthProtocol(initHashValue, birth.opening.n === 0);
   const commitment = birthCommitment(birth);
   if (create2Address(commitment, initHashValue) !== targetClone) {
     throw new CommitmentError("params.targetClone is not the address that the commitment of params.birth gives");
   }
   const pqFingerprints = requireAcceptedBirth(targetClone, birth, commitment);
-
-  let source: SweepSource = { kind: "unchecked", warnings: Object.freeze([] as const) };
-  let cloneStatus: EoaSweepCloneStatus | undefined;
-  if (provider !== undefined) {
-    const blockTag = await pinBlockTag(provider, requestedTag);
-    source = classifySweepSource(await readCode(provider, eoa, blockTag));
-    cloneStatus = await inspectClone(provider, targetClone, initHashValue, blockTag);
-    const checkedTokens = new Set<Address>();
-    for (const item of [...erc20, ...erc721, ...erc1155]) {
-      if (checkedTokens.has(item.token)) {
-        continue;
-      }
-      checkedTokens.add(item.token);
-      const tokenCode = await codeWithoutDelegation(provider, item.token, blockTag, `${item.name}.token`);
-      if (tokenCode === "0x") {
-        throw new CommitmentError(`${item.name}.token has no code: a transfer would succeed and move nothing`);
-      }
-    }
-  }
 
   const transactions: EoaSweepTransaction[] = [];
   for (const item of erc20) {
@@ -631,6 +649,15 @@ export async function planEoaSweep(params: PlanEoaSweepParams): Promise<EoaSweep
   }
   if (nativeValueWei !== 0n) {
     transactions.push({ from: eoa, to: targetClone, value: nativeValueWei, data: "0x" });
+  }
+
+  let source: SweepSource = { kind: "unchecked", warnings: Object.freeze([] as const) };
+  let cloneStatus: EoaSweepCloneStatus | undefined;
+  if (provider !== undefined) {
+    const blockTag = await pinBlockTag(provider, requestedTag);
+    ({ source, cloneStatus } = await inspectSweep(provider, blockTag, birth.opening, {
+      eoa, targetClone, initHash: initHashValue, transactions,
+    }));
   }
 
   const plan: Mutable<EoaSweepPlan> = {

@@ -33,10 +33,12 @@ import {
   OP_INIT_RESERVE,
   OP_REMOVE,
   OP_REPLACE,
+  OP_SET_MODULE,
   P256RawSigner,
   Secp256k1Eip712Signer,
   Secp256k1RawSigner,
   TESTNET_CANDIDATE_K1_MANIFEST,
+  TESTNET_CANDIDATE_MANIFESTS,
   WebAuthnP256Signer,
   ZERO_ADDRESS,
   ZERO_WORD,
@@ -46,6 +48,7 @@ import {
   bytesToHex,
   commitC,
   commitX,
+  computePqBirthCommitment,
   configBallot,
   configDigest,
   configStructHash,
@@ -62,6 +65,7 @@ import {
   keyId,
   loadDeploymentManifest,
   migraDigest,
+  moduleConfigBallot,
   pqRoot,
   pqcertDigest,
   pqcertkeyDigest,
@@ -85,8 +89,10 @@ import {
   serializeRecoveryDescriptor,
   validateDeployment,
   validateRecoveryDescriptor,
+  validatedRecoveryTimeline,
 } from "../src/recovery/descriptor.js";
 
+import { classicalBirth } from "./fixtures/classical-birth.js";
 import { PQ_PAIR_HEX_LENGTH } from "./fixtures/module-wire.js";
 
 const HERE: string = import.meta.dirname ?? path.join(process.cwd(), "test");
@@ -144,16 +150,16 @@ function slhSeed48(tag: number): Uint8Array {
 
 const TRUSTED_MANIFEST = loadDeploymentManifest(TESTNET_CANDIDATE_K1_MANIFEST, { allowNonCanonical: true });
 
-function manifestDeployment(): DeploymentRef {
+function manifestDeployment(manifest = TRUSTED_MANIFEST): DeploymentRef {
   return {
-    deployer: TRUSTED_MANIFEST.nick_dag.deployer,
-    implementation: TRUSTED_MANIFEST.addresses.I,
-    entry: TRUSTED_MANIFEST.addresses.Entry,
-    p256_soft: TRUSTED_MANIFEST.addresses.F,
-    slh_verifier: TRUSTED_MANIFEST.addresses.V,
-    checks: TRUSTED_MANIFEST.addresses.C,
-    cold: TRUSTED_MANIFEST.addresses.R,
-    init_hash: deploymentInitHash(TRUSTED_MANIFEST),
+    deployer: manifest.nick_dag.deployer,
+    implementation: manifest.addresses.I,
+    entry: manifest.addresses.Entry,
+    p256_soft: manifest.addresses.F,
+    slh_verifier: manifest.addresses.V,
+    checks: manifest.addresses.C,
+    cold: manifest.addresses.R,
+    init_hash: deploymentInitHash(manifest),
   };
 }
 
@@ -213,8 +219,8 @@ interface BuiltHistory {
   readonly certificate: PqCertificate;
 }
 
-async function buildSignedHistories(): Promise<BuiltHistory> {
-  const deployment = manifestDeployment();
+async function buildSignedHistories(version: keyof typeof TESTNET_CANDIDATE_MANIFESTS = DEFAULT_PROTOCOL_VERSION): Promise<BuiltHistory> {
+  const deployment = manifestDeployment(TESTNET_CANDIDATE_MANIFESTS[version]);
   const s0 = new P256RawSigner(seed(1));
   const s1 = new WebAuthnP256Signer(seed(2));
   const s2 = new Secp256k1RawSigner(seed(3));
@@ -378,7 +384,7 @@ async function buildSignedHistories(): Promise<BuiltHistory> {
 
   const classicalDescriptor: RecoveryDescriptor = {
     schema: DESCRIPTOR_SCHEMA,
-    protocol_version: DEFAULT_PROTOCOL_VERSION,
+    protocol_version: version,
     account,
     deployment,
     birth: {
@@ -582,6 +588,69 @@ function refusedWith(kind: typeof CodecError | typeof CommitmentError, pattern: 
   return (error: unknown): boolean => error instanceof kind && pattern.test(error.message);
 }
 
+describe("Recovery Descriptor protocol rules", () => {
+  function custom(implementation: Address): DeploymentRef {
+    return { ...manifestDeployment(), implementation, init_hash: initHash(implementation) };
+  }
+  const legacy = [
+    ["0.3.0", custom("0x000000000000000000000000000000000000a001")],
+    ["0.4.0", manifestDeployment(TESTNET_CANDIDATE_MANIFESTS["0.4.0"])],
+    ["0.5.0", manifestDeployment(TESTNET_CANDIDATE_MANIFESTS["0.5.0"])],
+    // The pre-0.4.0 implementation stays legacy even with a modern version label.
+    ["0.6.0", custom("0x1a999ba7d65eb904f8ff6769dbab16c02bcb27b7")],
+  ] as const;
+  const current = manifestDeployment();
+
+  it("checks the birth protocol before signatures, including when verification is disabled", () => {
+    const pks = [seed(1), seed(2)].map(bytesToHex);
+    const opening = { n: 0 as const, slotHashes: [], pqEpoch: 1, salt: ZERO_WORD,
+      keyIds: [keyId(pks[0]!), keyId(pks[1]!), ZERO_WORD, ZERO_WORD],
+      initialModule: ZERO_ADDRESS, initialModuleCodeHash: ZERO_WORD, initPolicyHash: ZERO_WORD };
+    const commitment = computePqBirthCommitment(opening);
+    const pqProofs = pks.map((pk, index) => ({ index, pk, sig: bytesToHex(new Uint8Array(7856)) }));
+    const segment_bytes = bytesToHex(encodeBirthSegment({ opening, curveProofs: [], pqProofs }));
+    for (const [protocol_version, deployment] of [...legacy, ["0.5.0", current]] as const) {
+      const desc: RecoveryDescriptor = {
+        schema: DESCRIPTOR_SCHEMA, protocol_version, deployment, account: create2Address(commitment, deployment.init_hash),
+        birth: { commitment, segment_bytes, anchor: null }, updates: [], pq_changes: [], snapshots: [],
+      };
+      const reason = deployment === current ? /protocol_version must match deployment 0\.6\.0/ : /does not support native PQ birth/;
+      for (const verifySignatures of [true, false]) {
+        assert.throws(() => validateRecoveryDescriptor(desc, { verifySignatures }), refusedWith(CommitmentError, reason));
+      }
+    }
+  });
+
+  it("rejects signed SET_MODULE updates on legacy histories and replays them on 0.6.0", async () => {
+    for (const [protocol_version, deployment] of [...legacy, ["0.6.0", current]] as const) {
+      const { account, commitment, birthSegment, slotHashes, signers, curveProofs } = await classicalBirth(deployment.init_hash);
+      const fields = { module: deployment.checks, moduleCodeHash: slotHashes[0]!, initPolicyHash: ZERO_WORD };
+      const newSalt = slotHashes[2]!;
+      const ballot = moduleConfigBallot(account, 1, fields, newSalt);
+      const block = encodeUpdateBlock({
+        op: OP_SET_MODULE, index: 0, ...fields, pqRoot: ZERO_WORD, oldSalt: ZERO_WORD, newSalt,
+        opening: { n: 3, slotHashes, i0: 0, i1: 1, x: commitX(ZERO_WORD, ZERO_WORD),
+          key0: curveProofs[0]!.key, key1: curveProofs[1]!.key },
+        sig0: await signers[0]!.signVote(ballot, 0, slotHashes[0]!),
+        sig1: await signers[1]!.signVote(ballot, 1, slotHashes[1]!),
+      });
+      const desc: RecoveryDescriptor = {
+        schema: DESCRIPTOR_SCHEMA, protocol_version, deployment, account,
+        birth: { commitment, segment_bytes: birthSegment, anchor: null }, pq_changes: [], snapshots: [],
+        updates: [{ update_nonce: 1, op: "SET_MODULE", block_bytes: bytesToHex(block), published_on: [] }],
+      };
+      const refused = refusedWith(CommitmentError, /update_nonce=1: OP_SET_MODULE is not supported on legacy protocol/);
+      for (const verifySignatures of [true, false]) {
+        const replay = () => validateRecoveryDescriptor(desc, { verifySignatures });
+        if (deployment === current) assert.equal(replay().module, fields.module);
+        else assert.throws(replay, refused);
+      }
+      if (deployment === current) assert.equal(validatedRecoveryTimeline(desc).timeline[1]!.state.module, fields.module);
+      else assert.throws(() => validatedRecoveryTimeline(desc), refused);
+    }
+  });
+});
+
 describe("Recovery Descriptor (v1) parse, serialize, validate, merge", () => {
   it("matches Python scripts/recovery/descriptor.py byte-for-byte with uint256/uint64 precision", async () => {
     const { classicalDescriptor, pqReserveDescriptor } = await getHistory();
@@ -607,17 +676,18 @@ describe("Recovery Descriptor (v1) parse, serialize, validate, merge", () => {
   });
 
   it("round-trips historical, base, migrated, upgraded and accumulated SDK snapshots through Python", async () => {
-    const { classicalDescriptor, pqReserveDescriptor, migration, legacyMigration } = await getHistory();
-    const base = { ...pqReserveDescriptor.snapshots[1]!, upgrade: null };
+    const { pqReserveDescriptor, migration } = await getHistory();
+    const { classicalDescriptor } = await buildSignedHistories("0.4.0");
+    const { pqReserveDescriptor: historical, legacyMigration } = await buildSignedHistories("0.5.0");
+    const base = { ...historical.snapshots[1]!, upgrade: null };
     const migrated = { ...base, block_number: base.block_number + 1n, mode_pq: true, migra: legacyMigration };
     const upgraded = {
       ...migrated, block_number: migrated.block_number + 1n,
-      upgrade: { epoch: 1, target: pqReserveDescriptor.deployment.cold, code_hash: base.block_hash,
+      upgrade: { epoch: 1, target: historical.deployment.cold, code_hash: base.block_hash,
         scheme: ZERO_ADDRESS, scheme_epoch: 0, scheme_code_hash: ZERO_WORD, publication_key: base.pq_root },
     };
-    const historical = { ...pqReserveDescriptor, protocol_version: "0.5.0" };
     for (const desc of [
-      { ...classicalDescriptor, protocol_version: "0.4.0" },
+      classicalDescriptor,
       { ...historical, snapshots: [base] },
       { ...historical, snapshots: [migrated], migra: legacyMigration },
       { ...historical, snapshots: [upgraded] },

@@ -2,7 +2,7 @@
 
 This is the collection and verification procedure for [issue #46](https://github.com/glaux-eth/glaux/issues/46). A funded testnet run supplies the public bundle separately. This page contains no broadcast results. The [recovery walkthrough](recovery-walkthrough.md) describes the account lifetime and failure boundaries.
 
-> **Status** — Release `v0.6.0` is an unaudited, unbroadcast candidate for the local test bench only. Do not use it to hold real funds. The procedure below is for a separate funded testnet run with an explicitly pinned candidate.
+> **Status** — Release `v0.7.0` is an unaudited, unbroadcast candidate for the local test bench only (`src/` frozen at `v0.6.0` `d7dfcb46`). Do not use it to hold real funds. The procedure below is for a separate funded testnet run with an explicitly pinned candidate.
 
 ## Verify a published bundle
 

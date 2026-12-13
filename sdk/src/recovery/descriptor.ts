@@ -72,7 +72,10 @@ import {
   ZERO_ADDRESS,
   ZERO_WORD,
 } from "../constants.js";
-import { type DeploymentManifest, type DeploymentRole, DEPLOYMENT_MANIFEST_SCHEMA } from "../deployments.js";
+import {
+  type DeploymentManifest, type DeploymentRole, DEPLOYMENT_MANIFEST_SCHEMA, PRE_V040_CANDIDATE_INIT_HASH,
+  isLegacyProtocol, requireBirthProtocol,
+} from "../deployments.js";
 import {
   birthStructHash,
   birthpqDigest,
@@ -99,7 +102,7 @@ import { verifyCurveSig, verifyPqSig } from "../signers/index.js";
 /** The only descriptor schema this module reads and writes. */
 export const DESCRIPTOR_SCHEMA = "glaux.recovery-descriptor.v1";
 /** Protocol version written into a descriptor that is built without an explicit one. */
-export const DEFAULT_PROTOCOL_VERSION = "0.6.0";
+export { DEFAULT_PROTOCOL_VERSION } from "../deployments.js";
 
 /** Name of the operation of an update block, as a descriptor writes it. */
 export type UpdateOpName = "REPLACE" | "ADD" | "REMOVE" | "INIT_RESERVE" | "SET_MODULE";
@@ -233,6 +236,11 @@ export interface DerivedHistoryState {
   readonly pqRoot: Hex32;
   readonly salt: Hex32;
   readonly commitment: Hex32;
+  /** Present after a module installation or revocation, independently of the classical commitment. */
+  readonly module?: Address;
+  readonly moduleCodeHash?: Hex32;
+  readonly moduleEpoch?: number;
+  readonly initPolicyHash?: Hex32;
   /** The `update_nonce` of the last update, 0 for a history without one. */
   readonly updateNonce: number;
 }
@@ -1233,6 +1241,7 @@ function replayBirth(descriptor: RecoveryDescriptor, verifySignatures: boolean):
   const { account, birth, deployment } = descriptor;
   const segment = decodeField("birth.segment_bytes", () => decodeBirthSegment(birth.segment_bytes));
   const opening = segment.opening;
+  requireBirthProtocol(deployment.init_hash, opening.n === 0, descriptor.protocol_version);
   const commitment = birthCommitment(segment);
   if (commitment !== birth.commitment) {
     throw new CommitmentError("birth.commitment is not the commitment that the birth segment opens");
@@ -1301,6 +1310,10 @@ function replayBirth(descriptor: RecoveryDescriptor, verifySignatures: boolean):
     pqRoot: pqRoot(opening.pqEpoch, opening.keyIds),
     salt: opening.salt,
     commitment,
+    ...("initialModule" in opening && opening.initialModule !== ZERO_ADDRESS ? {
+      module: opening.initialModule, moduleCodeHash: opening.initialModuleCodeHash,
+      moduleEpoch: 1, initPolicyHash: opening.initPolicyHash,
+    } : {}),
     updateNonce: 0,
   });
 }
@@ -1402,11 +1415,16 @@ function verifyUpdateSignatures(
   }
 }
 
+function usesLegacyProtocol(descriptor: RecoveryDescriptor): boolean {
+  return descriptor.deployment.init_hash === PRE_V040_CANDIDATE_INIT_HASH || isLegacyProtocol(descriptor.protocol_version);
+}
+
 /** The state after one update block, once the block opens `state` and every rule of its operation holds. */
 function applyUpdate(
   state: DerivedHistoryState,
   record: UpdateRecord,
   verifySignatures: boolean,
+  legacyProtocol: boolean,
 ): DerivedHistoryState {
   const label = `update_nonce=${record.update_nonce}`;
   const block = decodeRecordBlock(record);
@@ -1459,6 +1477,9 @@ function applyUpdate(
     slotHashes.pop();
     n = 3;
   } else if (block.op === OP_SET_MODULE) {
+    if (legacyProtocol) {
+      throw new CommitmentError(`${label}: OP_SET_MODULE is not supported on legacy protocol`);
+    }
     subject = moduleConfigSubject(block);
   } else {
     const newKeyIds = block.newKeyIds;
@@ -1508,7 +1529,11 @@ function applyUpdate(
   }
 
   return deepFreeze({
-    account: state.account,
+    ...state,
+    ...(block.op === OP_SET_MODULE ? {
+      module: block.module, moduleCodeHash: block.moduleCodeHash,
+      moduleEpoch: (state.moduleEpoch ?? 0) + 1, initPolicyHash: block.initPolicyHash,
+    } : {}),
     n,
     slotHashes,
     pqEpoch,
@@ -1654,15 +1679,11 @@ function applyPqChange(
     }
   }
   return deepFreeze({
-    account: state.account,
-    n: state.n,
-    slotHashes: state.slotHashes,
+    ...state,
     pqEpoch: change.pq_epoch,
     keyIds: [...change.key_ids],
     pqRoot: root,
-    salt: state.salt,
     commitment: state.n === 0 ? state.commitment : commitC(state.n, state.slotHashes, commitX(root, state.salt)),
-    updateNonce: state.updateNonce,
   });
 }
 
@@ -1813,6 +1834,11 @@ function checkSnapshotPair(left: NetworkSnapshot, right: NetworkSnapshot): void 
 /** The states the account went through at one `update_nonce`, by `pq_epoch`: a certificate moves the epoch alone. */
 type StateHistory = Map<number, Map<number, DerivedHistoryState>>;
 
+/** @internal Decode the module and reserve signed by a preserved migration in this protocol family. */
+export function decodeDescriptorMigration(version: string, payload: Hex) {
+  return isLegacyProtocol(version) ? decodeLegacyMigra(payload) : decodeMigraCalldata(payload);
+}
+
 /** A preserved migration can start at any signed reserve in the history. Check its certificate prefix and tail. */
 function checkMigrations(descriptor: RecoveryDescriptor, history: StateHistory, signatures: boolean): void {
   const payloads = new Set<Hex>();
@@ -1826,9 +1852,9 @@ function checkMigrations(descriptor: RecoveryDescriptor, history: StateHistory, 
   for (const states of history.values()) {
     for (const [epoch, state] of states) reserves.set(epoch, state);
   }
-  const legacy = ["0.3.0", "0.4.0", "0.5.0"].includes(descriptor.protocol_version);
+  const legacy = isLegacyProtocol(descriptor.protocol_version);
   for (const payload of payloads) {
-    const migration = legacy ? decodeLegacyMigra(payload) : decodeMigraCalldata(payload);
+    const migration = decodeDescriptorMigration(descriptor.protocol_version, payload);
     let epoch = migration.opening.pqEpoch - migration.certificates.length;
     for (const certificate of migration.certificates) {
       const current = reserves.get(epoch);
@@ -1917,6 +1943,7 @@ function replayDescriptor(
   checkPqChangePositions(changes, descriptor.updates.length);
 
   let state = replayBirth(descriptor, options.verifySignatures);
+  const legacyProtocol = usesLegacyProtocol(descriptor);
   visit?.(state, null);
   const history: StateHistory = new Map();
   let nextChange = 0;
@@ -1963,7 +1990,7 @@ function replayDescriptor(
       }
       chains.add(anchor.chain_id);
     }
-    state = applyUpdate(state, record, options.verifySignatures);
+    state = applyUpdate(state, record, options.verifySignatures, legacyProtocol);
     visit?.(state, record);
     settle(expected);
   });
@@ -2126,6 +2153,7 @@ function chooseVariants(
     const changes = skeleton.pq_changes;
     let nextChange = 0;
     let state = replayBirth(skeleton, false);
+    const legacyProtocol = usesLegacyProtocol(skeleton);
     const settle = (updateNonce: number): void => {
       for (;;) {
         const change = changes[nextChange];
@@ -2141,7 +2169,7 @@ function chooseVariants(
       let next: DerivedHistoryState | undefined;
       for (const variant of (merged.get(nonce) as MergedUpdate).variants) {
         try {
-          next = applyUpdate(state, variant, false);
+          next = applyUpdate(state, variant, false, legacyProtocol);
         } catch (error) {
           if (!(error instanceof GlauxError)) {
             throw error;

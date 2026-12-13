@@ -50,7 +50,7 @@ The hash of a contract's deployed code, used to check that a contract is exactly
 
 ### CompactModule v2
 
-An optional external Falcon-512 singleton for day-to-day post-quantum spending through ERC-4337 v0.7. A holder can commit it at native PQ birth or authorize it through `MIGRA` or `SEL_PQ_MODULE`. See the [architecture overview](overview.md#components).
+An optional external Falcon-512 singleton for day-to-day post-quantum spending through ERC-4337 v0.7, published in the separate experimental [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module) repository (unaudited, off by default). A holder can commit it at native PQ birth or authorize it through `MIGRA` or `SEL_PQ_MODULE`. See the [architecture overview](overview.md#components).
 
 ### Configuration
 
@@ -264,7 +264,7 @@ A non-secret, versioned public record (protocol version, deployment manifest ref
 
 ### Reference implementation
 
-Code published to show and test the design. The `v0.4.0` deployments on three Sepolia testnets are historical. The unaudited v0.6.0 candidate is computed and unbroadcast. Do not use real funds.
+Code published to show and test the design. The `v0.4.0` deployments on three Sepolia testnets are historical. Release `v0.7.0` (with `src/` frozen at the unaudited `v0.6.0` baseline `d7dfcb46`) is computed and unbroadcast. Do not use real funds.
 
 ### Relayer
 

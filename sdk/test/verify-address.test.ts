@@ -14,6 +14,7 @@ import {
 } from "../src/index.js";
 import { KNOWN_TEST_INIT_HASHES, TEST_CANDIDATE_IDENTIFIERS } from "../src/deployments.js";
 import { verifyAddressClaim, AddressVerificationError } from "../src/verifyAddress.js";
+import { classicalBirth } from "./fixtures/classical-birth.js";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const sdk = join(root, "sdk");
@@ -326,20 +327,24 @@ test("Python and the SDK bind every chain and enforce full manifest encodings", 
   reject({ implementation: full.addresses.I }, /canonical must be a boolean/);
 });
 
-test("the Python verifier rejects the same superseded test candidates as the SDK", { skip: missingPython }, () => {
+test("the Python verifier rejects the same superseded test candidates as the SDK", { skip: missingPython }, async () => {
   const refused = (py: ReturnType<typeof pyVerify>, name: string) => {
     assert.notEqual(py.status, 0, `${name}: ${py.stdout}`);
     assert.match(JSON.parse(py.stdout).error, /KNOWN_TEST_DEPLOYMENT/, name);
   };
   for (const pins of supersededPins) {
     const known = "implementation" in pins ? initHash(pins.implementation) : pins.init_hash;
-    const birth = nativeBirth(undefined, known);
+    const birth = known === KNOWN_TEST_HASHES[4] ? await classicalBirth(known) : nativeBirth(undefined, known);
     const name = JSON.stringify(pins);
     refused(pyVerify({ canonical: true, ...pins }, birth.birthSegment), name);
     refused(pyVerify({ canonical: true, ...pins }, birth.birthSegment, "--allow-non-canonical"), name);
     // Control: the same minimal shape is accepted when the manifest is a candidate, so only the label is at fault.
-    const accepted = pyVerify({ canonical: false, ...pins }, birth.birthSegment, "--allow-non-canonical");
+    const candidate = { canonical: false, ...pins };
+    const cert = verifyAddressClaim(birth.birthSegment, { manifest: candidate, allowNonCanonical: true });
+    const accepted = pyVerify(candidate, birth.birthSegment, "--allow-non-canonical");
     assert.equal(accepted.status, 0, `${name}: ${accepted.stderr || accepted.stdout}`);
+    assert.equal(JSON.parse(accepted.stdout).status, cert.status);
+    assert.equal(JSON.parse(accepted.stdout).n, cert.n);
   }
   const control = syntheticManifest(true, freshRuntime);
   const birth = nativeBirth(undefined, initHash(control.addresses.I));
@@ -366,6 +371,39 @@ test("CLI accepts binary, hex and JSON on stdin and preserves full, partial and 
   assert.equal(wrong.status, 1);
   assert.equal(JSON.parse(wrong.stdout).error, "INIT_HASH_MISMATCH");
   assert.equal(tsCli("{}", "--json").status, 2);
+});
+
+test("Python and the SDK reject legacy native births and invalid descriptor projections", { skip: missingPython }, () => {
+  function reject(input: string, init_hash: Hex, reason: RegExp) {
+    const candidate = { canonical: false, init_hash };
+    assert.throws(() => verifyAddressClaim(input, { manifest: candidate, allowNonCanonical: true }),
+      (error: unknown) => error instanceof AddressVerificationError && error.code === "BAD_INPUT" &&
+        error.exitCode === 2 && reason.test(error.message));
+    const py = pyVerify(candidate, input, "--allow-non-canonical");
+    assert.equal(py.status, 2, py.stderr || py.stdout);
+    const result = JSON.parse(py.stdout);
+    assert.equal(result.status, "ERROR");
+    assert.match(result.error, reason);
+  }
+  for (const legacy of KNOWN_TEST_HASHES.slice(2)) {
+    reject(nativeBirth(undefined, legacy).birthSegment, legacy, /^This deployment does not support native PQ birth \(n = 0\)$/);
+  }
+  const implementation = TESTNET_CANDIDATE_MANIFESTS["0.6.0"].addresses.I;
+  const init_hash = initHash(implementation);
+  const birth = nativeBirth(undefined, init_hash);
+  const base = { schema: "glaux.recovery-descriptor.v1", account: birth.address,
+    birth: { segment_bytes: birth.birthSegment, commitment: birth.commitment },
+    deployment: { implementation, init_hash, deployer: NICK }, updates: [], snapshots: [] };
+  const valid = { ...base, protocol_version: "0.6.0" };
+  reject(JSON.stringify({ ...base, protocol_version: "0.5.0" }), init_hash, /protocol_version must match deployment 0\.6\.0/);
+  for (const invalid of [base, { ...base, protocol_version: 6 }]) {
+    reject(JSON.stringify(invalid), init_hash, /descriptor requires protocol_version/);
+  }
+  for (const invalid of [
+    { ...valid, extra: true },
+    { ...valid, birth: { ...base.birth, extra: true } },
+    { ...valid, deployment: { ...base.deployment, extra: true } },
+  ]) reject(JSON.stringify(invalid), init_hash, /unknown (field|member) in/);
 });
 
 test("the Python verifier agrees on a full deployment manifest, its descriptor roles and a corrupt DAG", { skip: missingPython }, () => {

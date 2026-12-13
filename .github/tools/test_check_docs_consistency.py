@@ -10,6 +10,15 @@ from pathlib import Path
 import check_docs_consistency as gate
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+CHANGELOG_FOOTER = (
+    "[Unreleased]: https://example.com/glaux/compare/v0.1.1...HEAD\n"
+    "[0.1.1]: https://example.com/glaux/releases/tag/v0.1.1\n"
+)
+
+
+def _append_release_notes(path: Path, notes: str) -> None:
+    body, footer = path.read_text(encoding="utf-8").split("[Unreleased]:", 1)
+    path.write_text(body + notes + "\n[Unreleased]:" + footer, encoding="utf-8")
 
 
 def _write_clean_fixture(root: Path) -> None:
@@ -17,7 +26,8 @@ def _write_clean_fixture(root: Path) -> None:
     (root / "docs" / "spec").mkdir(parents=True)
     (root / "CHANGELOG.md").write_text(
         "# Changelog\n\n## [0.1.1] - 2026-12-03\n\n"
-        "Aligned [Specification §5.1](docs/spec/spec-part-01.md#12-requirements).\n",
+        "Aligned [Specification §5.1](docs/spec/spec-part-01.md#12-requirements).\n\n"
+        + CHANGELOG_FOOTER,
         encoding="utf-8",
     )
     (root / "codehash.lock").write_text(
@@ -87,6 +97,47 @@ class DocsConsistencyGateTests(unittest.TestCase):
             root = Path(tmp)
             _write_clean_fixture(root)
             self.assertEqual(gate.check_repo(root), [])
+
+    def test_changelog_requires_https_release_links_in_footer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_clean_fixture(root)
+            path = root / "CHANGELOG.md"
+            body = path.read_text(encoding="utf-8").removesuffix(CHANGELOG_FOOTER)
+            body += "## [0.1.0] - 2026-12-01\n\nEarlier release notes.\n\n"
+            old_ref = "[0.1.0]: https://example.com/glaux/releases/tag/v0.1.0\n"
+            for prefix, suffix in (
+                ("", ""),
+                ("", old_ref.replace("https:", "http:")),
+                (old_ref + "\n", ""),
+                ("", "```md\n" + old_ref + "```\n"),
+                ("", old_ref + "\nMore notes after the footer.\n"),
+                (old_ref + "\n", old_ref),
+            ):
+                with self.subTest(prefix=prefix, suffix=suffix):
+                    path.write_text(prefix + body + CHANGELOG_FOOTER + suffix, encoding="utf-8")
+                    findings = gate.check_repo(root)
+                    self.assertEqual([(f.code, f.path) for f in findings], [("CHANGELOG_LINKS", "CHANGELOG.md")])
+                    self.assertIn("[0.1.0]", findings[0].message)
+            path.write_text(body + CHANGELOG_FOOTER + old_ref, encoding="utf-8")
+            self.assertEqual(gate.check_repo(root), [])
+
+    def test_changelog_unreleased_must_compare_latest_release_to_head(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_clean_fixture(root)
+            path = root / "CHANGELOG.md"
+            original = path.read_text(encoding="utf-8")
+            expected = "compare/v0.1.1...HEAD"
+            for target in ("compare/v0.1.0...HEAD", "compare/v0.1.1...main", "tags/v0.1.1", "tags?next=" + expected):
+                with self.subTest(target=target):
+                    path.write_text(original.replace(expected, target), encoding="utf-8")
+                    findings = gate.check_repo(root)
+                    self.assertEqual([(f.code, f.path) for f in findings], [("CHANGELOG_LINKS", "CHANGELOG.md")])
+                    self.assertIn(expected, findings[0].message)
+            lines = original.splitlines(keepends=True)
+            path.write_text("".join(line for line in lines if not line.startswith("[Unreleased]:")), encoding="utf-8")
+            self.assertEqual([f.code for f in gate.check_repo(root)], ["CHANGELOG_LINKS"])
 
     def test_rejects_stale_version_in_status_block(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -388,7 +439,8 @@ class DocsConsistencyGateTests(unittest.TestCase):
             root = Path(tmp)
             _write_clean_fixture(root)
             (root / "CHANGELOG.md").write_text(
-                "# Changelog\n\n## [0.1.2] - 2026-12-06\n\nRelease notes.\n",
+                "# Changelog\n\n## [0.1.2] - 2026-12-06\n\nRelease notes.\n\n"
+                + CHANGELOG_FOOTER.replace("0.1.1", "0.1.2"),
                 encoding="utf-8",
             )
             for rel in gate.STATUS_DOCS:
@@ -468,6 +520,25 @@ class DocsConsistencyGateTests(unittest.TestCase):
             )
             findings = [f for f in gate.check_repo(root) if f.code == "BROKEN_CODE_PATH"]
             self.assertEqual([(f.path, f.line) for f in findings], [("BUILDING.md", 4), ("BUILDING.md", 5)])
+
+    def test_checks_sdk_and_deploy_paths_in_prose_and_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_clean_fixture(root)
+            for rel in ("sdk/src/index.ts", "deploy/glaux-candidate.json"):
+                path = root / rel
+                path.parent.mkdir(parents=True)
+                path.touch()
+            page = root / "BUILDING.md"
+            text = "# Building\n\nSee `sdk/src/index.ts` and run `tool --manifest deploy/glaux-candidate.json`.\n"
+            page.write_text(text, encoding="utf-8")
+            self.assertEqual(gate.check_repo(root), [])
+            broken = text.replace("index.ts", "missing.ts").replace("candidate.json", "missing.json")
+            page.write_text(broken, encoding="utf-8")
+            findings = gate.check_repo(root)
+            self.assertEqual([(f.code, f.path, f.line) for f in findings], [("BROKEN_CODE_PATH", "BUILDING.md", 3)] * 2)
+            self.assertIn("sdk/src/missing.ts", findings[0].message)
+            self.assertIn("deploy/glaux-missing.json", findings[1].message)
 
     def test_rejects_building_ci_filter_drift(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -585,10 +656,13 @@ class DocsConsistencyGateTests(unittest.TestCase):
             root = Path(tmp)
             _write_clean_fixture(root)
             changelog = root / "CHANGELOG.md"
+            _append_release_notes(
+                changelog,
+                "## [0.1.0] - 2026-12-01\n\nThe code-update channel is inactive in `v0.1.0`. "
+                "`UPGRADED` stays reserved-zero.\n",
+            )
             changelog.write_text(
-                changelog.read_text(encoding="utf-8")
-                + "\n## [0.1.0] - 2026-12-01\n\n"
-                + "The code-update channel is inactive in `v0.1.0`. `UPGRADED` stays reserved-zero.\n",
+                changelog.read_text(encoding="utf-8") + "[0.1.0]: https://example.com/glaux/releases/tag/v0.1.0\n",
                 encoding="utf-8",
             )
             page = root / "docs/faq.md"
@@ -675,14 +749,15 @@ class DocsConsistencyGateTests(unittest.TestCase):
             }
             for rel, text in additions.items():
                 page = root / rel
-                page.write_text(page.read_text(encoding="utf-8") + "\n" + text, encoding="utf-8")
+                if rel == "CHANGELOG.md":
+                    _append_release_notes(page, text)
+                else:
+                    page.write_text(page.read_text(encoding="utf-8") + "\n" + text, encoding="utf-8")
             self.assertEqual(gate.check_repo(root), [])
 
             # CHANGELOG.md is exempt from specific historical claims, with other stale-claim rules still active.
             changelog = root / "CHANGELOG.md"
-            changelog.write_text(
-                changelog.read_text(encoding="utf-8") + "\nERC-6492 is not yet tested end to end.\n", encoding="utf-8"
-            )
+            _append_release_notes(changelog, "ERC-6492 is not yet tested end to end.\n")
             self.assertEqual([(f.code, f.path) for f in gate.check_repo(root)], [("STALE_CLAIM", "CHANGELOG.md")])
 
     def test_rejects_stale_initcode_in_current_evidence_sections(self) -> None:
@@ -786,13 +861,13 @@ class DocsConsistencyGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _write_clean_fixture(root)
+            (root / "deploy").mkdir()
+            (root / "deploy/glaux-k1-testnet-candidate.json").touch()
             page = root / "docs/evidence.md"
             clean = page.read_text(encoding="utf-8") + "\n" + allowed
             page.write_text(clean, encoding="utf-8")
             changelog = root / "CHANGELOG.md"
-            changelog.write_text(
-                changelog.read_text(encoding="utf-8") + "\nNotes for the unreleased `v0.1.1` tree.\n", encoding="utf-8"
-            )
+            _append_release_notes(changelog, "Notes for the unreleased `v0.1.1` tree.\n")
             self.assertEqual(gate.check_repo(root), [])
             for line in rejected:
                 with self.subTest(line=line):
@@ -826,9 +901,7 @@ class DocsConsistencyGateTests(unittest.TestCase):
                     page = root / "docs/milestones.md"
                     page.write_text(page.read_text(encoding="utf-8") + "\n" + claim + "\n", encoding="utf-8")
                     changelog = root / "CHANGELOG.md"
-                    changelog.write_text(
-                        changelog.read_text(encoding="utf-8") + "\n- " + claim + "\n", encoding="utf-8"
-                    )
+                    _append_release_notes(changelog, "- " + claim + "\n")
                     self.assertEqual(gate.check_repo(root), [])
 
                     (root / "sdk").mkdir()
@@ -904,8 +977,9 @@ class DocsConsistencyGateTests(unittest.TestCase):
             self.assertIn(("STALE_CLAIM", "docs/whitepaper.md"), findings)
             self.assertIn(("STALE_CLAIM", "docs/sdk.md"), findings)
 
-    def test_live_repository_passes_docs_consistency_gate(self) -> None:
-        findings = gate.check_repo(REPO_ROOT)
+    def test_live_repository_passes_document_content_checks(self) -> None:
+        # Release reference integrity is tested with fixtures and enforced by the docs CLI in CI.
+        findings = [f for f in gate.check_repo(REPO_ROOT) if f.code != "CHANGELOG_LINKS"]
         self.assertEqual(findings, [], "\n".join(f.format() for f in findings))
 
 

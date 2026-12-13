@@ -11,9 +11,10 @@ import {
   type Ballot, type Hex, type PqChangeRecord, type RecoveryDescriptor,
   CodecError, CommitmentError, DEFAULT_PROTOCOL_VERSION, DESCRIPTOR_SCHEMA,
   InMemorySlhCounterStore, LocalSlhSigner, NonCanonicalManifestError, OP_INIT_RESERVE,
+  OP_SET_MODULE, moduleConfigBallot, cloneRuntime, checkModuleCode, decodeBirthSegment, planEoaSweep,
   OP_REMOVE, Secp256k1RawSigner, TESTNET_CANDIDATE_K1_MANIFEST, ZERO_WORD,
   birthDigest, birthpqDigest, bytesToHex, commitX, computePqBirthCommitment, configBallot, create2Address, decodeConfigCalldata,
-  decodeInitializeCalldata, decodePqCertCalldata, deploymentInitHash, encodeBirthSegment,
+  decodeGlauxEntryCalldata, decodePqCertCalldata, deploymentInitHash, encodeBirthSegment,
   encodePqBirthSegment, encodePqCertificate, encodeUpdateBlock, hashOpeningCommitment, pqRoot, pqcertDigest,
   pqreservekeyDigest, reserveConfigBallot, slhKeygen, commitC, uintToBytes,
 } from "../src/index.js";
@@ -54,8 +55,10 @@ test("unanchored copies initialize with the signed birth, anchored copies at bir
   assert.equal(targets[0]!.actions.length, 1);
   const initialize = targets[0]!.actions[0]!;
   assert.equal(initialize.kind, "initialize");
-  assert.equal(initialize.to, descriptor.account);
-  assert.deepEqual(decodeInitializeCalldata(initialize.calldata).birth, segment);
+  assert.equal(initialize.to, descriptor.deployment.entry);
+  assert.deepEqual(decodeGlauxEntryCalldata(initialize.calldata), {
+    c: descriptor.birth.commitment, birth: segment, accountCallData: "0x",
+  });
   assert.equal(targets[1]!.status, "synced");
   assert.deepEqual(targets[1]!.actions, []);
 });
@@ -94,6 +97,50 @@ test("fanout distinguishes two signed histories at the same nonce, epoch and roo
   for (const plan of targets.filter(t => t.status === "diverged")) {
     assert.match(plan.reason, /classical configuration commitment/);
     assert.deepEqual(plan.actions, []);
+  }
+});
+
+test("signed module forks share the classical commitment but require distinct observations", async () => {
+  const { descriptor, signers, segment } = await signedBirth();
+  const { slotHashes } = segment.opening;
+  const triple = { module: deployment.checks, moduleCodeHash: checkModuleCode("0x6000"), initPolicyHash: slotHashes[3]! };
+  const revoked = { module: ZERO_ADDRESS, moduleCodeHash: ZERO_WORD, initPolicyHash: ZERO_WORD };
+  async function change(previous: RecoveryDescriptor, fields: typeof triple): Promise<RecoveryDescriptor> {
+    const { salt, updateNonce } = validateRecoveryDescriptor(previous);
+    const nonce = updateNonce + 1;
+    const newSalt = slotHashes[nonce]!;
+    const ballot = moduleConfigBallot(descriptor.account, nonce, fields, newSalt);
+    const block = encodeUpdateBlock({
+      op: OP_SET_MODULE, index: 0, ...fields, pqRoot: ZERO_WORD, oldSalt: salt, newSalt,
+      opening: { n: 4, slotHashes, i0: 0, i1: 1, x: commitX(ZERO_WORD, salt),
+        key0: segment.curveProofs[0]!.key, key1: segment.curveProofs[1]!.key },
+      sig0: await signers[0]!.signVote(ballot, 0, slotHashes[0]!),
+      sig1: await signers[1]!.signVote(ballot, 1, slotHashes[1]!),
+    });
+    return { ...previous, updates: [...previous.updates,
+      { update_nonce: nonce, op: "SET_MODULE", block_bytes: bytesToHex(block), published_on: [] }] };
+  }
+  const history = await change(descriptor, triple);
+  const fork = { ...triple, initPolicyHash: ZERO_WORD };
+  const commitmentHigh = validateRecoveryDescriptor(history).commitment;
+  assert.equal(validateRecoveryDescriptor(await change(descriptor, fork)).commitment, commitmentHigh);
+  const copy = { ...anchored, updateNonce: 1, commitmentHigh };
+  const observed = { ...copy, ...triple, moduleEpoch: 1 };
+  const { targets } = planMultichainFanout(history, [
+    anchored, observed, copy, { ...observed, ...fork }, { ...observed, moduleEpoch: 2 },
+    { ...observed, module: deployment.entry }, { ...observed, moduleCodeHash: ZERO_WORD },
+    { ...copy, ...triple }, { ...observed, upgraded: true }, { ...anchored, ...triple },
+  ]);
+  assert.deepEqual(targets.map(t => t.status), ["catch_up", "synced", ...Array(8).fill("diverged")]);
+  assert.ok(targets.slice(2).every(t => t.actions.length === 0));
+  const cleared = await change(history, revoked);
+  const after = { ...anchored, updateNonce: 2 };
+  assert.deepEqual(planMultichainFanout(cleared, [observed, after, { ...after, ...revoked, moduleEpoch: 2 }])
+    .targets.map(t => t.status), ["catch_up", "diverged", "synced"]);
+
+  for (const bad of [{ module: ZERO_WORD }, { moduleCodeHash: "0x" }, { initPolicyHash: "0x01" },
+    { moduleEpoch: -1 }, { moduleEpoch: 2 ** 32 }, { moduleEpoch: 1n }, { moduleEpoch: 0.1 }, { upgraded: 1 }]) {
+    assert.throws(() => planMultichainFanout(descriptor, [{ ...anchored, ...bad } as MultichainCopyStatus]), CodecError);
   }
 });
 
@@ -188,6 +235,17 @@ test("fanout replays INIT_RESERVE, an intervening certificate, REMOVE, then batc
   assert.equal(validateRecoveryDescriptor(archived).pqRoot, root(7));
   const modified = encodeMigraCalldata({ ...migration, opening: { pqEpoch: 3, keyIds: ids } });
   assert.throws(() => validateRecoveryDescriptor({ ...archived, migra: bytesToHex(modified) }), CommitmentError);
+  const migrated = { ...anchored, updateNonce: 2, pqEpoch: 7, currentRoot: root(7), modePq: true };
+  const module = deployment.cold;
+  const moduleCodeHash = checkModuleCode("0x6000");
+  const withModule = migraDigest(account, root(2), module, moduleCodeHash, ZERO_WORD);
+  const independent = bytesToHex(encodeMigraCalldata({
+    ...migration, module, moduleCodeHash,
+    pair: { a: await reserve[0]!.signPqLeg(0, withModule), b: await reserve[1]!.signPqLeg(1, withModule) },
+  }));
+  assert.equal(planMultichainFanout(archived, [migrated]).targets[0]!.status, "synced");
+  const branches = planMultichainFanout({ ...history, migra: independent }, [migrated, { ...migrated, modePq: false }]);
+  assert.deepEqual(branches.targets.map(t => t.status), ["diverged", "synced"]);
   const afterRemove = (epoch: number) => commitC(3, voters.slotHashes.slice(0, 3), commitX(root(epoch), salt2));
   const { targets } = planMultichainFanout(history, [
     { ...anchored, anchored: false },
@@ -259,13 +317,15 @@ test("fanout replays INIT_RESERVE, an intervening certificate, REMOVE, then batc
   assert.deepEqual(decodePqCertCalldata(targets[10]!.actions[0]!.calldata, false).certificates.map(c => c.opening.pqEpoch), [5, 6]);
 });
 
-async function signedNativePqHistory() {
+async function signedNativePqHistory(initial = {
+  initialModule: ZERO_ADDRESS, initialModuleCodeHash: ZERO_WORD, initPolicyHash: ZERO_WORD,
+}) {
   const reserve = [0x61, 0x62].map(tag => new LocalSlhSigner(slhKeygen(new Uint8Array(48).fill(tag)).sk, {
     counterStore: new InMemorySlhCounterStore(), deterministic: true,
   }));
   const ids = [reserve[0]!.keyId, reserve[1]!.keyId, ZERO_WORD, ZERO_WORD];
   const opening = { n: 0 as const, slotHashes: [] as Hex[], pqEpoch: 1, keyIds: ids, salt: ZERO_WORD,
-    initialModule: ZERO_ADDRESS, initialModuleCodeHash: ZERO_WORD, initPolicyHash: ZERO_WORD };
+    ...initial };
   const commitment = computePqBirthCommitment(opening);
   const account = create2Address(commitment, deployment.init_hash);
   const pqProofs = await Promise.all(reserve.map((s, i) => s.signPqLeg(i, birthpqDigest(account, commitment, i, s.keyId))));
@@ -282,13 +342,57 @@ async function signedNativePqHistory() {
   return { descriptor, certificate, birthRoot: pqRoot(1, ids) };
 }
 
+test("native PQ module pins survive certificates and protect funding before anchoring", async () => {
+  const module = deployment.cold;
+  const moduleCodeHash = checkModuleCode("0x6000");
+  const initPolicyHash = checkModuleCode("0x6001");
+  const { descriptor, birthRoot } = await signedNativePqHistory({
+    initialModule: module, initialModuleCodeHash: moduleCodeHash, initPolicyHash,
+  });
+  const head = validateRecoveryDescriptor(descriptor);
+  assert.equal(head.module, module);
+  assert.equal(head.moduleEpoch, 1);
+  const observed = { module, moduleCodeHash, moduleEpoch: 1, initPolicyHash };
+  const copy = { ...anchored, modePq: true, pqEpoch: 1, currentRoot: birthRoot };
+  const { targets } = planMultichainFanout(descriptor, [
+    { ...anchored, anchored: false }, copy, { ...copy, ...observed },
+    { ...copy, ...observed, pqEpoch: 2, currentRoot: head.pqRoot },
+    { ...copy, ...observed, moduleEpoch: 2 },
+  ]);
+  assert.deepEqual(targets.map(t => t.status), ["catch_up", "diverged", "catch_up", "synced", "diverged"]);
+  const birth = decodeBirthSegment(descriptor.birth.segment_bytes);
+  for (const clone of ["0x", bytesToHex(cloneRuntime(deployment.implementation))]) {
+    const plan = (code: string) => planEoaSweep({
+      eoa: deployment.checks, targetClone: descriptor.account, initHash: deployment.init_hash,
+      nativeValueWei: 1n, birthConfirmedPersisted: true, birth, provider: {
+        async request({ method, params = [] }) {
+          if (method === "eth_getBlockByNumber") return { number: "0x2a" };
+          assert.equal(params[1], "0x2a");
+          if (method === "eth_call") return ZERO_WORD;
+          assert.equal(method, "eth_getCode");
+          return params[0] === descriptor.account ? clone : params[0] === module ? code : "0x";
+        },
+      },
+    });
+    assert.equal((await plan("0x6000")).cloneStatus, clone === "0x" ? "undeployed" : "deployed_unanchored");
+    await assert.rejects(plan("0x"), /module code is empty/);
+    await assert.rejects(plan("0x6001"), /runtime code hash/);
+    await assert.rejects(plan(`0xef0100${deployment.entry.slice(2)}`), /delegation/);
+  }
+});
+
 test("an unanchored native PQ copy initializes and replays pending certificates in PQ mode", async () => {
   const { descriptor, certificate } = await signedNativePqHistory();
   const { targets } = planMultichainFanout(descriptor, [{ ...anchored, anchored: false }]);
   const plan = targets[0]!;
   assert.equal(plan.status, "catch_up");
   assert.deepEqual(plan.actions.map(a => a.kind), ["initialize", "pq_cert"]);
-  const initialized = decodeInitializeCalldata(plan.actions[0]!.calldata).birth;
+  assert.equal(plan.actions[0]!.to, descriptor.deployment.entry);
+  assert.equal(plan.actions[1]!.to, descriptor.account);
+  const { c, birth: initialized, accountCallData } = decodeGlauxEntryCalldata(plan.actions[0]!.calldata);
+  assert.equal(c, descriptor.birth.commitment);
+  assert.equal(accountCallData, "0x");
+  assert.ok(initialized);
   assert.equal(initialized.opening.n, 0);
   assert.ok("initialModule" in initialized.opening);
   const batch = decodePqCertCalldata(plan.actions[1]!.calldata, true);

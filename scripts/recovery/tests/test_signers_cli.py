@@ -19,8 +19,10 @@ from scripts.recovery.tests.test_chain import (
     HASH_A,
     HASH_C,
     HASH_E,
+    PINNED_LEGACY_DEPLOYMENTS,
     FakeRpcClient,
     _build_three_step_account,
+    _classical_account,
     _configured_log_data,
     _deployment,
     _discover_log,
@@ -921,6 +923,21 @@ def _deployment_json(dep: descriptor.DeploymentRef, *extra: tuple[str, object]) 
     items: list[tuple[str, object]] = [(name, "0x" + getattr(dep, name).hex()) for name in cli._DEPLOYMENT_FIELDS]
     items.extend(extra)
     return "{" + ", ".join(f"{json.dumps(key)}: {json.dumps(value)}" for key, value in items) + "}"
+
+
+@pytest.mark.parametrize("version,dep", PINNED_LEGACY_DEPLOYMENTS)
+def test_cli_export_pinned_classical_account(tmp_path: Path, version: str, dep: descriptor.DeploymentRef) -> None:
+    rpc, account, _ = _classical_account(dep)
+    dep_path = tmp_path / "deployment.json"
+    dep_path.write_text(_deployment_json(dep), encoding="utf-8")
+    out = tmp_path / "descriptor.json"
+    args = [
+        "export-descriptor", "--rpc", "http://chain", "--account", "0x" + account.hex(),
+        "--deployment", str(dep_path), "--out", str(out),
+    ]
+    assert cli.main(args, rpc_factory=lambda _: rpc) == 0
+    assert descriptor.load_descriptor_json(out.read_text(encoding="utf-8")).protocol_version == version
+    assert cli.main([*args, "--protocol-version", "0.6.0"], rpc_factory=lambda _: rpc) == 2
 
 
 @pytest.mark.parametrize("replace_fails", [False, True])

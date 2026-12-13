@@ -1,6 +1,6 @@
 # `@glaux-eth/sdk`
 
-> **Unaudited, non-production release (`0.6.0`). Do not use it to hold real funds.** The embedded `TESTNET_CANDIDATE_K1_MANIFEST` describes the unbroadcast Glaux v0.6.0 candidate. Loading it with `loadDeploymentManifest` requires `{ allowNonCanonical: true }`.
+> **Unaudited, non-production release (`0.7.0`). Do not use it to hold real funds.** The embedded `TESTNET_CANDIDATE_K1_MANIFEST` describes the unbroadcast Glaux `v0.6.0` frozen contract candidate (`src/` unchanged in `v0.7.0`). Loading it with `loadDeploymentManifest` requires `{ allowNonCanonical: true }`.
 
 TypeScript client SDK for [glaux](https://github.com/glaux-eth/glaux), a 2-of-3 / 2-of-4 EVM smart account with a dormant post-quantum reserve. The SDK computes everything a wallet needs off chain: the account address, the signing digests, the compact calldata and the ERC-4337, ERC-1271, ERC-6492 and EIP-5792 wire formats. It holds no keys of its own and sends nothing unless you hand it a provider and a sender.
 
@@ -8,7 +8,7 @@ The full technical reference is in [docs/sdk.md](https://github.com/glaux-eth/gl
 
 ## Installation
 
-Build the SDK from the matching repository checkout for the Glaux v0.6.0 interfaces and candidate pins. The MIT-licensed npm alpha was originally published for Glaux v0.4.0.
+Build the SDK from the matching repository checkout for the Glaux `v0.7.0` SDK interfaces (`GlauxVault`, EntryPoint `v0.8`/`v0.9` `userOpHash` helpers, EIP-7702 sweep source planning, and `FileJournalStore`) and frozen `v0.6.0` candidate contract pins. The MIT-licensed npm alpha was originally published for Glaux v0.4.0.
 
 ```bash
 npm --prefix sdk run build
@@ -59,10 +59,10 @@ await vault.confirmSweep(plan);
 The candidate manifest requires explicit `allowNonCanonical: true` for local tests. Verification checks the signed birth, CREATE2 address and any existing clone runtime. It does not qualify a network or establish current control of an already anchored account.
 
 - `prepare` requests possession proofs from all signers. A classical birth uses three or four independent seats including the wallet. Two to four distinct SLH-DSA signers give `pq-reserve`, dormant until migration. Omitting them gives `classical-only` unless `requirePqAuthority` is true. A single fingerprint is always refused.
-- For `pq-active`, use `{ mode: "pq", sourceAccount: vault.walletAddress, pqSigners: [a, b] }`. This creates a native PQ birth with no initial module. The wallet funds it and has no signing seat. Status describes birth only.
+- For `pq-active`, use `{ mode: "pq", sourceAccount: vault.walletAddress, pqSigners: [a, b] }`. This creates a native PQ birth with no initial module. The historical `0.4.0` and `0.5.0` implementations require classical seats and cannot initialize a native PQ birth. The wallet funds it and has no signing seat. Status describes birth only.
 - Implement `persistence.save(address, text)` and `load(address)` with durable storage such as IndexedDB. Resolve writes only after commit. Return the exact stored text, or `undefined` or `null` on a miss. Keep a separate backup. The optional signing journal defaults to memory. Inject a shared durable `JournalStore` such as Node's `FileJournalStore` for conflict detection across restarts.
-- Sweep planning reserves the sum of RPC gas estimates times the supplied fee cap. Sign transaction `i` with `gas` set to `plan.gasLimits[i]` and `maxFeePerGas` at or below `plan.maxFeePerGasWei`. A wallet that pads the limit or raises the fee makes the final transfer fail. Network-specific fees such as L1 data fees are not reserved. Confirm immediately before execution. Confirmation rejects a live estimate above a planned limit. A failed confirmation invalidates the plan. The facade never sends or signs sweep transactions.
-- `await vault.planFanout({ targets, descriptor })` checks signed history against the same birth and journal. It plans initialization, configuration updates and PQ certificates supported by `planMultichainFanout`. Supply fresh target observations including `commitmentHigh` when available.
+- Sweep planning reserves the sum of RPC gas estimates times the supplied fee cap plus `native.extraReserveWei` (default `0n`). On rollups such as OP Stack, pass an L1 data-fee buffer via `extraReserveWei`. For example, sum `GasPriceOracle.getL1Fee` estimates for every transaction and add headroom. `resume` keeps the full buffer while the native transfer is pending. Sign transaction `i` with `gas` set to `plan.gasLimits[i]` and `maxFeePerGas` at or below `plan.maxFeePerGasWei`. A wallet that pads the limit or raises the fee makes the final transfer fail. Confirm immediately before execution. Confirmation checks the source, clone, active or pending module and remaining token contracts at a fresh pinned block and rejects a live estimate above a planned limit. State and fees can still change before inclusion. A failed confirmation invalidates the plan. The facade never sends or signs sweep transactions.
+- `await vault.planFanout({ targets, descriptor })` checks signed history against the same birth and journal. It plans initialization, configuration updates and PQ certificates supported by `planMultichainFanout`. Supply fresh target observations including `commitmentHigh` when available. For unanchored copies, verify non-empty `GlauxEntry` code on the target chain before sending the initialization there. Confirm the expected `Configured`, `KeyChanged` and `PqChanged` logs or read `state()` and `pqRoot()` before advancing. Receipt status alone is insufficient.
 - Record each `plan.stepIds[i]` only after confirming the corresponding transaction or entire target chain succeeded. Call `vault.resume({ plan, completed })` with those IDs, then confirm the remaining sweep before signing. After reconnecting, call `await vault.restore(address)` with an independently retained address and rebuild from the original inputs. Pass `completed` to `planSweep` to skip settled transfers before estimating gas. Keep receipts scoped to one migration and reconcile pending or reorganized transactions independently.
 
 ## Sweeping an EOA
@@ -91,6 +91,8 @@ The EIP-5792 adapter checks the clone at a pinned block on discovery and submiss
 ## Checking copies and reserving signatures
 
 Read each copy at one block. Pass `commitmentHigh: bytesToHex(uintToBytes(decodeStateWord(word).commitmentHigh, 32))` to `planMultichainFanout`. This encodes the high 192 bits as a left-padded word. A known full 32-byte configuration commitment also works. Omitting the field skips this check. Unanchored and native PQ copies report zero. A migrated copy retains the value from before migration, even as its reserve advances.
+
+After a module installation or revocation, supply `module`, `moduleCodeHash`, `moduleEpoch` and `initPolicyHash` for the target nonce. The classical commitment omits these fields. Report `upgraded` from the state word because an upgraded core has separate routing. The planner reports divergence for upgraded cores and for migrated copies whose signed migration selects a different module from the update history.
 
 On Node.js, import the synchronous reference store from the separate `@glaux-eth/sdk/node` entry point. The main entry point stays free of filesystem imports.
 
@@ -154,7 +156,7 @@ const initCode = buildGlauxInitCode(manifest.addresses.Entry, birth, account);
 
 With CommonJS, use `const { loadDeploymentManifest } = require("@glaux-eth/sdk");`.
 
-From the repository’s `sdk/` directory, install the development dependencies and build the package to run the multichain demo. The v0.6.0 candidate has empty `manifest.chains`, so the demo uses simulated network records to exercise ERC-6492 signatures, codecs, sweep planning and EIP-5792 capabilities offline. [Demo source](https://github.com/glaux-eth/glaux/blob/main/sdk/examples/multi-testnet-demo.ts)
+From the repository’s `sdk/` directory, install the development dependencies and build the package to run the multichain demo. The frozen `v0.6.0` candidate manifest has empty `manifest.chains`, so the demo uses simulated network records to exercise ERC-6492 signatures, codecs, sweep planning and EIP-5792 capabilities offline. [Demo source](https://github.com/glaux-eth/glaux/blob/main/sdk/examples/multi-testnet-demo.ts)
 
 ```bash
 npm ci --ignore-scripts
@@ -183,7 +185,7 @@ Use `validatePqSeedEnvelope` to parse a stored envelope, `unsealPqSeed` to recov
 
 ## Security and status
 
-- **Unbroadcast candidate.** The v0.6.0 manifest records zero deployments, including on Sepolia. EIP-5792 requires a manifest with a deployment record for the configured network.
+- **Unbroadcast candidate.** The `v0.6.0` frozen candidate manifest records zero deployments, including on Sepolia. EIP-5792 requires a manifest with a deployment record for the configured network.
 - **SLH-DSA counter uniqueness.** `LocalSlhSigner` counts every signature in a `SlhCounterStore` and persists the new count before it uses the key. Never copy an SLH-DSA secret key or its counter state to a second device, process or backup that can sign on its own. Never restore an older copy of the counter store. Treat the key and its count like one-time-signature (OTS/WOTS+) state: two copies that sign independently lose track of the key's cumulative use. `InMemorySlhCounterStore` is for tests only.
 - **Journal before signing.** Route every configuration change, post-quantum certificate, MIGRA, post-quantum module change and core upgrade through `guardBeforeSign` with a durable `JournalStore`. Two different authorizations for the same counter or root fork the account across networks.
 - **Message signatures are authorizations.** An ERC-1271 or ERC-6492 signature leaves no nonce on chain and stays valid until its `validUntil`. Keep expiries short and show the user what they sign.

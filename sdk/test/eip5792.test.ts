@@ -792,7 +792,8 @@ describe("EOA migration sweep and EIP-7702 checks", () => {
               concatBytes(
                 new Uint8Array(12),
                 hexToBytes(moduleAddr),
-                new Uint8Array(64),
+                uintToBytes(1n, 32),
+                keccak_256(hexToBytes("0x6000")),
               ),
             );
           }

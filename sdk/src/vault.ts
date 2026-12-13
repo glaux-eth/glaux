@@ -11,16 +11,16 @@ import {
   predictPqBirthAddress, slotHash,
 } from "./commitment.js";
 import { KIND_SECP256K1_EIP712, OP_INIT_RESERVE, OP_SET_MODULE, PQ_SLOTS, ZERO_ADDRESS, ZERO_WORD } from "./constants.js";
-import { type DeploymentManifest, deploymentInitHash, loadDeploymentManifest } from "./deployments.js";
+import { type DeploymentManifest, deploymentInitHash, loadDeploymentManifest, requireBirthProtocol } from "./deployments.js";
 import { birthStructHash, birthpqDigest, configDigest, pqcertDigest } from "./digests.js";
 import { CodecError, CommitmentError, GlauxError } from "./errors.js";
 import { assertNoCorrelatedRpIds } from "./guards/rpId.js";
 import { type JournalStore, InMemoryJournalStore, guardBeforeSign } from "./journal.js";
 import {
-  type EoaSweepPlan, type EoaSweepTransaction, type PlanEoaSweepParams, EIP7702_DELEGATION_PREFIX, planEoaSweep,
+  type EoaSweepPlan, type EoaSweepTransaction, type PlanEoaSweepParams, inspectSweep, planEoaSweep,
 } from "./migration.js";
 import {
-  type BirthRecord, type RecoveryDescriptor, DEFAULT_PROTOCOL_VERSION, DESCRIPTOR_SCHEMA,
+  type BirthRecord, type RecoveryDescriptor, DESCRIPTOR_SCHEMA,
   parseRecoveryDescriptor, serializeRecoveryDescriptor, validateRecoveryDescriptor, validatedRecoveryTimeline,
 } from "./recovery/descriptor.js";
 import { type MultichainCopyStatus, type MultichainFanoutPlan, planMultichainFanout } from "./recovery/fanout.js";
@@ -66,7 +66,11 @@ export interface PreparedVault {
 
 export interface VaultSweepParams extends Pick<PlanEoaSweepParams, "erc20Transfers" | "erc721Transfers" | "erc1155Transfers"> {
   /** Sweep the remaining balance last, reserving gas for every transaction at this fee cap. */
-  readonly native?: { readonly maxFeePerGasWei: UintLike };
+  readonly native?: {
+    readonly maxFeePerGasWei: UintLike;
+    /** Total additional reserve across the remaining transactions, including rollup L1 data fees. */
+    readonly extraReserveWei?: UintLike;
+  };
   /** After reconnecting, exclude successful steps before estimating the remaining gas. */
   readonly completed?: readonly Hex32[];
 }
@@ -76,6 +80,8 @@ export interface VaultSweepPlan extends EoaSweepPlan {
   readonly chainId: bigint;
   readonly sourceFingerprint: Hex32;
   readonly gasReserveWei: bigint;
+  /** Fixed buffer included once in the gas reserve while the native transfer is pending. */
+  readonly extraReserveWei: bigint;
   /** Fee cap behind the reserve. Sign every transaction with `maxFeePerGas` at or below it. */
   readonly maxFeePerGasWei: bigint;
   /** Gas limit for each transaction, parallel to `transactions`. Empty when no native remainder is swept. */
@@ -100,7 +106,11 @@ type Plan = VaultSweepPlan | VaultFanoutPlan;
 export interface VaultSavedState<T extends Plan = Plan> {
   /** Use the original plan or rebuild it from the same intent after reconnecting. */
   readonly plan: T;
-  /** Stable step IDs from independently confirmed successful receipts. */
+  /**
+   * Record a fanout step only after checking every action. For unanchored copies confirm non-empty
+   * GlauxEntry code before initialization. Verify Configured, KeyChanged or PqChanged logs as applicable
+   * or read state() and pqRoot() after execution. Receipt status 1 alone is insufficient.
+   */
   readonly completed: readonly Hex32[];
 }
 
@@ -158,12 +168,12 @@ function checkSeats(keys: readonly { kind: number; key: Address }[], account: Ad
 }
 
 async function nativeBudget(
-  provider: Eip1193Provider, transactions: readonly EoaSweepTransaction[], cap: bigint, block: string,
+  provider: Eip1193Provider, transactions: readonly EoaSweepTransaction[], cap: bigint, extraReserveWei: bigint, block: string,
 ) {
   const price = rpcQuantity(await rpcRead(provider, "eth_gasPrice", []), "eth_gasPrice");
   if (cap === 0n || cap < price) throw new GlauxError("Gas fee cap below current gas price or zero");
   const balance = rpcQuantity(await rpcRead(provider, "eth_getBalance", [transactions[0]!.from, block]), "eth_getBalance");
-  let reserve = 0n;
+  let reserve = extraReserveWei;
   const gas: bigint[] = [];
   for (const tx of transactions) {
     const call = { ...tx, value: toQuantity(tx.value) };
@@ -173,7 +183,7 @@ async function nativeBudget(
     reserve += estimate * cap;
   }
   if (balance <= reserve) throw new GlauxError("Insufficient balance after gas reserve");
-  return { reserve, available: balance - reserve, gas };
+  return { reserve, balance, available: balance - reserve, gas };
 }
 
 /** Bind signed history to journal positions independently of transport encoding. */
@@ -199,7 +209,11 @@ async function bindHistory(journal: JournalStore, descriptor: RecoveryDescriptor
   }
 }
 
-/** One active birth per connection. Only prepare requests signatures. No method submits transactions. */
+/**
+ * One active birth per connection. Only prepare requests signatures. No method submits transactions.
+ * On rollups such as OP Stack, pass an L1 data-fee buffer in native.extraReserveWei for the entire sweep,
+ * for example the sum of GasPriceOracle.getL1Fee estimates with headroom.
+ */
 export class GlauxVault {
   readonly #provider: Eip1193Provider;
   readonly #wallet: boolean;
@@ -263,6 +277,8 @@ export class GlauxVault {
     if (native && addressOf(policy.sourceAccount) !== this.walletAddress) {
       throw new CommitmentError("PQ funding account differs from connected wallet");
     }
+    const init_hash = deploymentInitHash(this.#manifest);
+    const protocol_version = requireBirthProtocol(init_hash, native);
     const seats = native ? [] : policy.seats;
     const pq = policy.pqSigners === undefined ? [] : policy.pqSigners;
     if (!Array.isArray(seats) || !Array.isArray(pq) || pq.length > PQ_SLOTS) throw new CodecError("Invalid signer list");
@@ -282,7 +298,6 @@ export class GlauxVault {
     if (native || keys.length || policy.requirePqAuthority) assertPqBirthKeyIds(keyIds);
     const base = { keyIds, salt: ZERO_WORD, pqEpoch: keys.length ? 1 : 0 };
     const { addresses, deployer } = this.#manifest;
-    const init_hash = deploymentInitHash(this.#manifest);
     const pqOpening: PqBirthOpening = { ...base, n: 0, slotHashes: [], initialModule: ZERO_ADDRESS,
       initialModuleCodeHash: ZERO_WORD, initPolicyHash: ZERO_WORD };
     const opening = native ? pqOpening : { ...base, n: curves.length, slotHashes: curves.map(s => s.subject) };
@@ -303,7 +318,7 @@ export class GlauxVault {
     }
     const segment_bytes = bytesToHex(encodeBirthSegment({ opening, curveProofs, pqProofs }));
     return this.#install({
-      schema: DESCRIPTOR_SCHEMA, protocol_version: DEFAULT_PROTOCOL_VERSION, account,
+      schema: DESCRIPTOR_SCHEMA, protocol_version, account,
       deployment: { deployer, init_hash, implementation: addresses.I, entry: addresses.Entry,
         p256_soft: addresses.F, slh_verifier: addresses.V, checks: addresses.C, cold: addresses.R },
       birth: { commitment, segment_bytes, anchor: null }, updates: [], pq_changes: [], snapshots: [],
@@ -391,7 +406,15 @@ export class GlauxVault {
     requireKnownFields(requireRecord(params, "params"), ["erc20Transfers", "erc721Transfers", "erc1155Transfers", "native", "completed"],
       "params", "a vault sweep");
     const { native, completed = [], ...transfers } = params;
-    const cap = native === undefined ? 0n : toUint(native.maxFeePerGasWei, 256, "maxFeePerGasWei");
+    let cap = 0n;
+    let extraReserveWei = 0n;
+    if (native !== undefined) {
+      const nativeObj = requireRecord(native, "params.native");
+      requireKnownFields(nativeObj, ["maxFeePerGasWei", "extraReserveWei"], "params.native", "native sweep options");
+      cap = toUint(nativeObj.maxFeePerGasWei, 256, "params.native.maxFeePerGasWei");
+      const extra = nativeObj.extraReserveWei;
+      if (extra !== undefined) extraReserveWei = toUint(extra, 256, "params.native.extraReserveWei");
+    }
     const generation = this.#plans;
     const prepared = await this.#ready();
     const blockTag = await pinBlockTag(this.#provider, "latest");
@@ -414,7 +437,7 @@ export class GlauxVault {
     let gasReserveWei = 0n;
     let gasLimits: readonly bigint[] = [];
     if (transactions.at(-1)?.value === 1n) {
-      const budget = await nativeBudget(this.#provider, transactions, cap, blockTag);
+      const budget = await nativeBudget(this.#provider, transactions, cap, extraReserveWei, blockTag);
       gasReserveWei = budget.reserve;
       gasLimits = budget.gas;
       const last = transactions.length - 1;
@@ -423,30 +446,36 @@ export class GlauxVault {
     await this.#checkConnection();
     if (generation !== this.#plans) throw new GlauxError("Vault changed during planning");
     const plan = freeze<VaultSweepPlan>({ ...sweep, transactions, kind: "sweep", chainId: this.chainId,
-      sourceFingerprint, gasReserveWei, maxFeePerGasWei: cap, gasLimits, stepIds });
+      sourceFingerprint, gasReserveWei, extraReserveWei, maxFeePerGasWei: cap, gasLimits, stepIds });
     this.#plans.set(plan, cap);
     return plan;
   }
 
-  /** Recheck immediately before the wallet signs. Any failure permanently invalidates this plan. */
+  /**
+   * Recheck immediately before the wallet signs. Any failure permanently invalidates this plan.
+   * Code, state, balances and fees can still change between the pinned confirmation block and inclusion.
+   */
   async confirmSweep(plan: VaultSweepPlan): Promise<void> {
     const cap = this.#plans.get(plan);
     if (cap === undefined || plan.kind !== "sweep") throw new CommitmentError("Unknown or invalidated sweep plan");
     try {
-      await this.#ready();
+      const prepared = await this.#ready();
+      const blockTag = await pinBlockTag(this.#provider, "latest");
+      const { opening } = decodeBirthSegment(prepared.birthRecord.segment_bytes);
+      const { source } = await inspectSweep(this.#provider, blockTag, opening, plan);
+      if (source.kind !== plan.source.kind || (source.kind === "eip7702" &&
+          plan.source.kind === "eip7702" && source.delegate !== plan.source.delegate)) {
+        throw new CommitmentError("Sweep source or delegate changed");
+      }
       const last = plan.transactions.at(-1);
       if (last && last.value > 0n) {
-        const { reserve, available, gas } = await nativeBudget(this.#provider, plan.transactions, cap, "latest");
+        const { balance, gas } = await nativeBudget(this.#provider, plan.transactions, cap, plan.extraReserveWei, blockTag);
         // The wallet signs the planned limits, so a higher live estimate would make a transaction fail.
         if (gas.length !== plan.gasLimits.length || gas.some((g, i) => g > plan.gasLimits[i]!)) {
           throw new GlauxError("Gas estimate exceeds the planned limit");
         }
-        const planned = plan.gasLimits.reduce((sum, g) => sum + g * cap, 0n);
-        if (last.value + planned > available + reserve) throw new GlauxError("Insufficient balance after gas reserve");
+        if (last.value + plan.gasReserveWei > balance) throw new GlauxError("Insufficient balance after gas reserve");
       }
-      const code = await readCode(this.#provider, this.walletAddress, "latest");
-      const expected = plan.source.kind === "eip7702" ? EIP7702_DELEGATION_PREFIX + plan.source.delegate.slice(2) : "0x";
-      if (code !== expected) throw new CommitmentError("Sweep source or delegate changed");
       await this.#checkConnection();
       if (!this.#plans.has(plan)) throw new CommitmentError("Sweep plan invalidated");
     } catch (error) {
@@ -455,6 +484,11 @@ export class GlauxVault {
     }
   }
 
+  /**
+   * Unanchored targets initialize through GlauxEntry. Check for non-empty GlauxEntry code on each network
+   * first. Verify Configured, KeyChanged and PqChanged logs as applicable or the resulting state() and
+   * pqRoot() before recording completion. A receipt with status 1 alone cannot establish success.
+   */
   async planFanout({ targets, descriptor }: VaultFanoutParams): Promise<VaultFanoutPlan> {
     const generation = this.#plans;
     const prepared = await this.#ready();
@@ -487,8 +521,10 @@ export class GlauxVault {
     let remaining: Plan;
     if (plan.kind === "sweep") {
       const gasLimits = plan.gasLimits.length ? plan.gasLimits.filter(pending) : [];
-      remaining = freeze<VaultSweepPlan>({ ...plan, stepIds, transactions: plan.transactions.filter(pending), gasLimits,
-        gasReserveWei: gasLimits.reduce((sum, gas) => sum + gas * cap, 0n) });
+      const transactions = plan.transactions.filter(pending);
+      const buffer = transactions.at(-1)?.value ? plan.extraReserveWei : 0n;
+      remaining = freeze<VaultSweepPlan>({ ...plan, stepIds, transactions, gasLimits,
+        gasReserveWei: gasLimits.reduce((sum, gas) => sum + gas * cap, buffer) });
     } else {
       remaining = freeze<VaultFanoutPlan>({ ...plan, stepIds, targets: plan.targets.filter(pending) });
     }
