@@ -819,7 +819,8 @@ export type StarkMalformedReason = 1 | 2 | 3 | 4 | 5 | 6 | 7;
 
 type RawSignature =
   | { readonly ok: true; readonly signature: StarkPerOpSignature }
-  | { readonly ok: false; readonly reason: StarkMalformedReason };
+  | { readonly ok: false; readonly error: "MalformedSignature"; readonly reason: StarkMalformedReason }
+  | { readonly ok: false; readonly error: "InvalidKeySet" | "InvalidPathLength" };
 
 /** The options of a reader of `userOp.signature`. */
 export interface StarkSignatureOptions {
@@ -838,7 +839,7 @@ function prefixOption(options: unknown): number {
  * Reason 1 covers a signature shorter than the envelope and the static head together.
  */
 function decodeRawSignature(full: Uint8Array, prefix: number): RawSignature {
-  const fail = (reason: StarkMalformedReason): RawSignature => ({ ok: false, reason });
+  const fail = (reason: StarkMalformedReason): RawSignature => ({ ok: false, error: "MalformedSignature", reason });
   if (full.length < prefix + STARK_SIGNATURE_HEAD_LENGTH) return fail(1);
   const bytes = full.subarray(prefix);
   const reader = new AbiReader(bytes, "signature");
@@ -859,6 +860,9 @@ function decodeRawSignature(full: Uint8Array, prefix: number): RawSignature {
   const schemeId = word(64n);
   const validUntil = word(96n);
   if (leafIndex >> 32n !== 0n || schemeId >> 8n !== 0n || validUntil >> 48n !== 0n) return fail(7);
+  // Solidity checks both counts after framing and before allocating either array.
+  if (keyCount === 0n || keyCount > BigInt(STARK_MAX_SIGNERS)) return { ok: false, error: "InvalidKeySet" };
+  if (pathCount > BigInt(STARK_MAX_TREE_DEPTH)) return { ok: false, error: "InvalidPathLength" };
   const words = (start: bigint, count: bigint): Hex32[] =>
     Array.from({ length: Number(count) }, (_, index) => reader.bytes32(Number(start) + WORD_LENGTH * index));
   return {
@@ -885,7 +889,11 @@ function decodeRawSignature(full: Uint8Array, prefix: number): RawSignature {
 export function decodeStarkPerOpSignature(signature: BytesLike, options?: StarkSignatureOptions): StarkPerOpSignature {
   const raw = decodeRawSignature(requireBytes(signature, "signature"), prefixOption(options));
   if (!raw.ok) {
-    throw new CodecError(`signature is not canonically encoded (MalformedSignature(${raw.reason}))`);
+    if (raw.error === "MalformedSignature") {
+      throw new CodecError(`signature is not canonically encoded (MalformedSignature(${raw.reason}))`);
+    }
+    if (raw.error === "InvalidKeySet") throw new CommitmentError("signature must have one or two key ids (InvalidKeySet)");
+    throw new CommitmentError("signature path exceeds the maximum depth (InvalidPathLength)");
   }
   return checkSignatureRules(raw.signature, "signature");
 }
@@ -996,11 +1004,9 @@ export function verifyStarkPerOp(params: VerifyStarkPerOpParams): StarkPerOpVeri
   const prefix = record["sigPrefixLength"] === undefined ? 0 : requireSmallUint(record["sigPrefixLength"], 16, "params.sigPrefixLength");
 
   const raw = decodeRawSignature(requireBytes(userOp.signature, "params.userOp.signature"), prefix);
-  if (!raw.ok) return { ok: false, error: "MalformedSignature", reason: raw.reason };
+  if (!raw.ok) return raw;
   const s = raw.signature;
   const keyCount = s.keyIds.length;
-  if (keyCount === 0 || keyCount > STARK_MAX_SIGNERS) return { ok: false, error: "InvalidKeySet" };
-  if (s.path.length > STARK_MAX_TREE_DEPTH) return { ok: false, error: "InvalidPathLength" };
   if (expected !== undefined && s.headerHash !== expected) return { ok: false, error: "HeaderHashMismatch" };
   if (stored.opCount === 0) return { ok: false, error: "UnknownBatch" };
   if (s.validUntil !== stored.validUntil) return { ok: false, error: "ValidUntilMismatch" };
@@ -1025,8 +1031,11 @@ function readBatchRecord(value: unknown, name: string): StarkBatchRecord {
     opCount: requireSmallUint(record["opCount"], UINT32_BITS, `${name}.opCount`),
     validUntil: toUint(record["validUntil"], UINT48_BITS, `${name}.validUntil`),
   };
-  if (stored.opCount !== 0 && stored.validUntil === 0n) {
-    throw new CommitmentError(`${name} is not a registered record: submitBatch never stores a zero validUntil`);
+  if (stored.opCount !== 0) {
+    requireOpCount(stored.opCount, `${name}.opCount`);
+    if (stored.validUntil === 0n || stored.merkleBatchRoot === ZERO_WORD) {
+      throw new CommitmentError(`${name} is not a registered record: submitBatch requires a nonzero root and validUntil`);
+    }
   }
   return stored;
 }
@@ -1040,23 +1049,30 @@ const NONCE_SEQUENCE_MASK = (1n << 64n) - 1n;
 /**
  * Check one execution group of `handleAggregatedOps` before it is sent, and return its common header hash.
  *
- * The group must not be empty; every signature must decode canonically; every operation must reference the same
- * header (`HeaderHashMismatch` otherwise); no `(sender, nonce)` may repeat, so no user operation hash repeats; and
- * operations that share a `(sender, nonceKey)` must carry consecutive sequence numbers in group order, as the
- * EntryPoint requires (`AA25`). Violations are `CommitmentError`. `aggregateSignatures` verifies the first operation
- * unbound and binds every later one to its header hash, then returns `abi.encode(headerHash)`.
+ * Each operation must occupy a distinct leaf of the same batch, with a common expiry and path depth.
+ * Operations sharing a `(sender, nonceKey)` must have consecutive sequence numbers in group order.
+ * Use `verifyStarkPerOp` with the registered record to check membership and the exact batch bounds.
  */
 export function checkStarkExecutionGroup(userOps: readonly PackedUserOperation[], options?: StarkSignatureOptions): Hex32 {
-  const ops = readOps(userOps, "userOps");
-  const prefix = prefixOption(options);
-  let headerHash: Hex32 | undefined;
+  return checkGroup(readOps(userOps, "userOps"), prefixOption(options));
+}
+
+/** Check the same canonical operations that the calldata encoders will serialize. */
+function checkGroup(ops: readonly PackedUserOperation[], prefix: number): Hex32 {
+  let first: StarkPerOpSignature | undefined;
+  const positions = new Set<number>();
   const lastSequence = new Map<string, bigint>();
-  ops.forEach((op, index) => {
+  for (const [index, op] of ops.entries()) {
     const signature = decodeStarkPerOpSignature(op.signature, { sigPrefixLength: prefix });
-    if (headerHash === undefined) {
-      headerHash = signature.headerHash;
-    } else if (signature.headerHash !== headerHash) {
+    first ??= signature;
+    if (signature.headerHash !== first.headerHash) {
       throw new CommitmentError(`userOps[${index}] references another header than userOps[0] (HeaderHashMismatch)`);
+    }
+    if (signature.validUntil !== first.validUntil) {
+      throw new CommitmentError(`userOps[${index}] has a different expiry (ValidUntilMismatch)`);
+    }
+    if (signature.path.length !== first.path.length) {
+      throw new CommitmentError(`userOps[${index}] has a different tree depth (InvalidPathLength)`);
     }
     const key = `${op.sender}:${(op.nonce >> 64n).toString(16)}`;
     const sequence = op.nonce & NONCE_SEQUENCE_MASK;
@@ -1070,15 +1086,17 @@ export function checkStarkExecutionGroup(userOps: readonly PackedUserOperation[]
       }
     }
     lastSequence.set(key, sequence);
-  });
-  return headerHash as Hex32;
+    if (positions.has(signature.leafIndex)) {
+      throw new CommitmentError(`userOps[${index}] repeats leaf index ${signature.leafIndex}`);
+    }
+    positions.add(signature.leafIndex);
+  }
+  if (first === undefined) throw new CommitmentError("userOps must not be empty (EmptyUserOps)");
+  return first.headerHash;
 }
 
 function readOps(value: unknown, name: string): readonly PackedUserOperation[] {
   const items = readPlainArray(value, name, STARK_MAX_BATCH_SIZE);
-  if (items.length === 0) {
-    throw new CommitmentError(`${name} must not be empty (EmptyUserOps)`);
-  }
   return items.map((item, index) => readUserOperation(item, `${name}[${index}]`));
 }
 
@@ -1264,13 +1282,17 @@ function userOpTuple(op: PackedUserOperation): Uint8Array {
 
 /** An ABI array of dynamic tuples: its length, the offsets of its elements, then the elements. */
 function tupleArray(tuples: readonly Uint8Array[]): Uint8Array {
-  const offsets: Uint8Array[] = [];
-  let offset = WORD_LENGTH * tuples.length;
-  for (const tuple of tuples) {
-    offsets.push(uintWord(offset));
-    offset += tuple.length;
+  // A full batch has more offsets and tuples than can be passed as function arguments.
+  const headLength = WORD_LENGTH * (1 + tuples.length);
+  const out = new Uint8Array(tuples.reduce((size, tuple) => size + tuple.length, headLength));
+  out.set(uintWord(tuples.length));
+  let cursor = headLength;
+  for (const [index, tuple] of tuples.entries()) {
+    out.set(uintWord(cursor - WORD_LENGTH), WORD_LENGTH * (1 + index));
+    out.set(tuple, cursor);
+    cursor += tuple.length;
   }
-  return concatBytes(uintWord(tuples.length), ...offsets, ...tuples);
+  return out;
 }
 
 /**
@@ -1285,8 +1307,8 @@ export function encodeStarkValidateUserOpSignatureCalldata(userOp: PackedUserOpe
 
 /** `aggregateSignatures(userOps)` of one execution group that passes `checkStarkExecutionGroup`. */
 export function encodeStarkAggregateSignaturesCalldata(userOps: readonly PackedUserOperation[], options?: StarkSignatureOptions): Hex {
-  checkStarkExecutionGroup(userOps, options);
   const ops = readOps(userOps, "userOps");
+  checkGroup(ops, prefixOption(options));
   return bytesToHex(
     concatBytes(selectorBytes(STARK_AGGREGATE_SIGNATURES_SELECTOR), uintWord(WORD_LENGTH), tupleArray(ops.map(userOpTuple))),
   );
@@ -1297,8 +1319,8 @@ export function encodeStarkAggregateSignaturesCalldata(userOps: readonly PackedU
  * `checkStarkExecutionGroup`; the aggregated signature is derived from the group.
  */
 export function encodeStarkValidateSignaturesCalldata(userOps: readonly PackedUserOperation[], options?: StarkSignatureOptions): Hex {
-  const headerHash = checkStarkExecutionGroup(userOps, options);
   const ops = readOps(userOps, "userOps");
+  const headerHash = checkGroup(ops, prefixOption(options));
   const array = tupleArray(ops.map(userOpTuple));
   return bytesToHex(
     concatBytes(

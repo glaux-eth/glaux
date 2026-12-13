@@ -36,6 +36,14 @@ import { CodecError } from "./errors.js";
 /** A plain snapshot of the fields of an object, read once each. Its prototype is `null`. */
 export type Snapshot = Readonly<Record<string, unknown>>;
 
+function isArray(value: unknown, name: string): boolean {
+  try {
+    return Array.isArray(value);
+  } catch (cause) {
+    throw new CodecError(`${name} could not be inspected`, { cause });
+  }
+}
+
 function ownDescriptor(value: object, key: string | number, name: string): PropertyDescriptor {
   let descriptor: PropertyDescriptor | undefined;
   try {
@@ -57,7 +65,7 @@ function ownDescriptor(value: object, key: string | number, name: string): Prope
  * with `CodecError` without being invoked.
  */
 export function readPlainObject(value: unknown, allowed: readonly string[], name: string, owner: string): Snapshot {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+  if (typeof value !== "object" || value === null || isArray(value, name) || ArrayBuffer.isView(value)) {
     throw new CodecError(`${name} must be a plain object`);
   }
   let prototype: unknown;
@@ -90,8 +98,15 @@ export function readPlainObject(value: unknown, allowed: readonly string[], name
  * `maxLength` is checked before any element is read.
  */
 export function readPlainArray(value: unknown, name: string, maxLength?: number): readonly unknown[] {
-  if (!Array.isArray(value)) {
+  if (typeof value !== "object" || value === null || !isArray(value, name)) {
     throw new CodecError(`${name} must be an array`);
+  }
+  const length: unknown = ownDescriptor(value, "length", `${name}.length`).value;
+  if (typeof length !== "number" || !Number.isInteger(length) || length < 0 || length > 0xffff_ffff) {
+    throw new CodecError(`${name} must have a valid array length`);
+  }
+  if (maxLength !== undefined && length > maxLength) {
+    throw new CodecError(`${name} must have at most ${maxLength} entries, got ${length}`);
   }
   let prototype: unknown;
   let keys: (string | symbol)[];
@@ -103,10 +118,6 @@ export function readPlainArray(value: unknown, name: string, maxLength?: number)
   }
   if (prototype !== Array.prototype) {
     throw new CodecError(`${name} must be a plain array`);
-  }
-  const length = ownDescriptor(value, "length", `${name}.length`).value as number;
-  if (maxLength !== undefined && length > maxLength) {
-    throw new CodecError(`${name} must have at most ${maxLength} entries, got ${length}`);
   }
   if (keys.length !== length + 1) {
     throw new CodecError(`${name} must be a dense array with no extra properties`);

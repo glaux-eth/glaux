@@ -197,6 +197,11 @@ function op(sender: Address, nonce: bigint, signature: Hex = "0x"): PackedUserOp
 /** Builds the tree of `n` operations, its header and each canonical signature. Even leaves use one key, odd two. */
 function registerBatch(n: number, salt = 0, header: Partial<StarkBatchHeaderParams> = {}) {
   const ops = Array.from({ length: n }, (_, i) => op(senderOf(0x1000 + salt + i), 7n + BigInt(i)));
+  return batchFor(ops, header);
+}
+
+function batchFor(ops: readonly PackedUserOperation[], header: Partial<StarkBatchHeaderParams> = {}) {
+  const n = ops.length;
   const keySets: Hex[][] = ops.map((_, i) => (i % 2 === 0 ? [SIGNER_ID_0] : [SIGNER_ID_0, SIGNER_ID_1]));
   const leaves = ops.map((o, i) => buildStarkOpLeaf({ userOp: o, chainId: 1, keyIds: keySets[i]! }));
   const tree = buildStarkMerkleTree(leaves.map((leaf) => leaf.opLeaf));
@@ -468,6 +473,33 @@ test("header input must be a plain object with only data properties", () => {
   // A null-prototype object is plain.
   const bare = Object.assign(Object.create(null) as object, golden) as StarkBatchHeaderParams;
   assert.equal(hashStarkBatchHeader(bare), HEADER_HASH_V);
+});
+
+test("strict readers use canonical bytes and dense arrays of data properties", () => {
+  for (const text of ["0X00", "0xa", "0xAA", "0x00\n", "0x 0", "00"]) {
+    assert.throws(() => hashStarkKeyId(text as Hex), CodecError);
+  }
+  const bytes = new Uint8Array(32).fill(0x11);
+  Object.defineProperty(bytes, "length", { get: () => assert.fail("read own length") });
+  Object.defineProperty(bytes, Symbol.iterator, { get: () => assert.fail("read own iterator") });
+  assert.equal(hashStarkKeyId(bytes), SIGNER_ID_0);
+  const wrongKind = new Uint16Array(16);
+  Object.defineProperty(wrongKind, Symbol.toStringTag, { value: "Uint8Array" });
+  assert.throws(() => hashStarkKeyId(wrongKind as never), CodecError);
+  const ids = [SIGNER_ID_0];
+  Object.defineProperty(ids, "0", { get: () => assert.fail("read accessor") });
+  assert.throws(() => hashStarkKeySet(ids), CodecError);
+});
+
+test("strict readers report inaccessible objects and arrays as codec errors", () => {
+  const header = Proxy.revocable(golden, {});
+  const keys = Proxy.revocable([SIGNER_ID_0], {});
+  header.revoke();
+  keys.revoke();
+  assert.throws(() => validateStarkBatchHeader(header.proxy), CodecError);
+  assert.throws(() => hashStarkKeySet(keys.proxy), CodecError);
+  const view = Object.assign(Object.setPrototypeOf(new Uint8Array(0), null), golden);
+  assert.throws(() => validateStarkBatchHeader(view), CodecError);
 });
 
 test("a field polluted onto Object.prototype is never read", () => {
@@ -799,6 +831,24 @@ test("buildStarkOpLeaf recomputes the EntryPoint v0.7 hash and every commitment"
   assert.throws(() => buildStarkOpLeaf({ userOp: o, chainId: 0, keyIds: [SIGNER_ID_0] }), CodecError);
 });
 
+test("userOpHash follows the eight v0.7 ABI words with nonempty dynamic fields and full-width integers", () => {
+  const max = (1n << 256n) - 1n;
+  const userOp: PackedUserOperation = {
+    ...op(G_SENDER, max),
+    initCode: "0x0102",
+    paymasterAndData: "0xabcd",
+    preVerificationGas: max - 1n,
+    signature: "0x3344",
+  };
+  const packed = keccakHex(
+    A(G_SENDER) + W(max) + D(keccakHex("0102")) + D(keccakHex(D(userOp.callData))) +
+    D(userOp.accountGasLimits) + W(max - 1n) + D(userOp.gasFees) + D(keccakHex("abcd")),
+  );
+  const chainId = (1n << 64n) - 1n;
+  const built = buildStarkOpLeaf({ userOp, chainId, entryPoint: AGG, keyIds: [SIGNER_ID_0] });
+  assert.equal(built.userOpHash, keccakHex(D(packed) + A(AGG) + W(chainId)));
+});
+
 test("the operation commitment refuses an unsupported scheme or signer count", () => {
   const commitment = { userOpHash: REPEAT_AA, sender: G_SENDER, nonce: 7, schemeId: 1, signerCount: 2, keySetHash: SIGNER_SET_HASH };
   assert.throws(() => hashStarkOpLeaf({ ...commitment, schemeId: 2 }), CommitmentError);
@@ -885,6 +935,12 @@ test("_decode bounds the key set and the path before the header binding and the 
   assert.deepEqual(run(rawSig(h, 0, 1, VALID_UNTIL, three, path)), { ok: false, error: "InvalidKeySet" });
   const deep = Array.from({ length: 17 }, () => ZERO32);
   assert.deepEqual(run(rawSig(h, 0, 1, VALID_UNTIL, [SIGNER_ID_0], deep)), { ok: false, error: "InvalidPathLength" });
+  const badKeys = rawSig(ZERO32, 0, 2, 0, three, deep);
+  const badPath = rawSig(ZERO32, 0, 2, 0, [SIGNER_ID_0], deep);
+  assert.throws(() => decodeStarkPerOpSignature(badKeys), /InvalidKeySet/);
+  assert.throws(() => decodeStarkPerOpSignature(badPath), /InvalidPathLength/);
+  assert.throws(() => decodeStarkPerOpSignature(withByte(badKeys, 32, 1)), malformed(7));
+  assert.throws(() => decodeStarkPerOpSignature(`${badPath}00`), malformed(6));
   // Unsorted keys are judged after the record, so the header binding wins.
   assert.deepEqual(run(rawSig(h, 0, 1, VALID_UNTIL, [SIGNER_ID_1, SIGNER_ID_0], path)), { ok: false, error: "HeaderHashMismatch" });
   // The record is unknown exactly when opCount is zero; a record that submitBatch cannot store is refused.
@@ -892,6 +948,12 @@ test("_decode bounds the key set and the path before the header binding and the 
     () => verifyStarkPerOp({ userOp: signed, chainId: 1, record: { ...batch.record, validUntil: 0 } }),
     CommitmentError,
   );
+  for (const record of [
+    { ...batch.record, merkleBatchRoot: ZERO32 },
+    { ...batch.record, opCount: STARK_MAX_BATCH_SIZE + 1 },
+  ]) {
+    assert.throws(() => verifyStarkPerOp({ userOp: signed, chainId: 1, record }), CommitmentError);
+  }
 });
 
 test("an account envelope of SIG_PREFIX_LENGTH bytes is skipped, kept in the returned signature and never hashed", () => {
@@ -928,6 +990,18 @@ test("an account envelope of SIG_PREFIX_LENGTH bytes is skipped, kept in the ret
   assert.doesNotThrow(() => encodeStarkValidateSignaturesCalldata(wrapped, options));
   assert.throws(() => decodeStarkPerOpSignature(wrapped[0]!.signature, { sigPrefixLength: 2 ** 16 }), CodecError);
   assert.throws(() => decodeStarkPerOpSignature(wrapped[0]!.signature, { prefix: 60 } as never), CodecError);
+});
+
+test("the envelope length supports the complete uint16 range", () => {
+  const batch = registerBatch(1);
+  const signed = batch.ops[0]!;
+  const inner = decodeStarkPerOpSignature(signed.signature);
+  const sigPrefixLength = STARK_MAX_SIG_PREFIX_LENGTH;
+  const signature = encodeStarkUserOpSignature(new Uint8Array(sigPrefixLength), inner);
+  assert.deepEqual(decodeStarkPerOpSignature(signature, { sigPrefixLength }), inner);
+  assert.throws(() => encodeStarkUserOpSignature(new Uint8Array(sigPrefixLength + 1), inner), CodecError);
+  const result = verifyStarkPerOp({ userOp: { ...signed, signature }, chainId: 1, record: batch.record, sigPrefixLength });
+  assert.ok(result.ok && result.replacementSignature === signature);
 });
 
 test("verifyStarkPerOp binds every hashed field of the operation and the chain", () => {
@@ -975,18 +1049,35 @@ test("an execution group shares one header; subsets and reorderings of independe
   assert.throws(() => checkStarkExecutionGroup([{ ...o0, signature: withByte(o0.signature, 64, 0x80) }]), CodecError);
 });
 
-test("an execution group refuses duplicate and out-of-order nonces of one sender and nonce key", () => {
+test("a group needs distinct positions, one expiry and one depth even with a common header hash", () => {
   const batch = registerBatch(3);
-  const template = batch.ops[0]!;
-  const at = (nonce: bigint, sender: Address = G_SENDER): PackedUserOperation => ({ ...template, sender, nonce });
+  const a = batch.ops[0]!;
+  const b = batch.ops[1]!;
+  const sig = decodeStarkPerOpSignature(b.signature);
+  for (const [patch, reason] of [
+    [{ leafIndex: 0 }, /leaf index/],
+    [{ validUntil: sig.validUntil - 1n }, /ValidUntilMismatch/],
+    [{ path: sig.path.slice(0, 1) }, /InvalidPathLength/],
+  ] as const) {
+    const group = [a, { ...b, signature: encodeStarkPerOpSignature({ ...sig, ...patch }) }];
+    assert.throws(() => checkStarkExecutionGroup(group), reason);
+    assert.throws(() => encodeStarkAggregateSignaturesCalldata(group), reason);
+    assert.throws(() => encodeStarkValidateSignaturesCalldata(group), reason);
+  }
+});
+
+test("an execution group refuses duplicate and out-of-order nonces of one sender and nonce key", () => {
   const key = 42n << 64n;
-  assert.equal(checkStarkExecutionGroup([at(7n), at(8n), at(9n)]), batch.headerHash);
-  assert.equal(checkStarkExecutionGroup([at(7n), at(key | 3n), at(8n), at(key | 4n)]), batch.headerHash);
-  assert.equal(checkStarkExecutionGroup([at(8n, AGG as Address), at(7n)]), batch.headerHash);
-  assert.throws(() => checkStarkExecutionGroup([at(7n), at(7n)]), CommitmentError, "duplicate");
-  assert.throws(() => checkStarkExecutionGroup([at(8n), at(7n)]), CommitmentError, "descending");
-  assert.throws(() => checkStarkExecutionGroup([at(7n), at(9n)]), CommitmentError, "gap");
-  assert.throws(() => checkStarkExecutionGroup([at(7n), at(8n), at(7n)]), CommitmentError, "repeat after");
+  const batch = batchFor([op(G_SENDER, 7n), op(G_SENDER, 8n), op(G_SENDER, 9n),
+    op(G_SENDER, key | 3n), op(G_SENDER, key | 4n), op(AGG, 8n)]);
+  const group = (...indices: number[]) => checkStarkExecutionGroup(indices.map((i) => batch.ops[i]!));
+  assert.equal(group(0, 1, 2), batch.headerHash);
+  assert.equal(group(0, 3, 1, 4), batch.headerHash);
+  assert.equal(group(5, 0), batch.headerHash);
+  assert.throws(() => group(0, 0), /repeats the \(sender, nonce\)/);
+  assert.throws(() => group(1, 0), /nonce order/);
+  assert.throws(() => group(0, 2), /nonce order/);
+  assert.throws(() => group(0, 1, 0), /nonce order/);
 });
 
 test("the aggregated signature is exactly one non-zero word", () => {
@@ -1090,6 +1181,21 @@ function tupleHex(o: PackedUserOperation): string {
     D(o.gasFees) + W(offsets[2]!) + W(offsets[3]!) + tails.join("")
   );
 }
+
+test("group calldata reads the caller's operations once", () => {
+  const batch = registerBatch(2);
+  for (const encode of [encodeStarkAggregateSignaturesCalldata, encodeStarkValidateSignaturesCalldata]) {
+    let reads = 0;
+    const ops = new Proxy(batch.ops, {
+      getOwnPropertyDescriptor(target, key) {
+        if (key === "0") reads++;
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    });
+    assert.equal(encode(ops), encode(batch.ops));
+    assert.equal(reads, 1);
+  }
+});
 
 test("IAggregator calldata encodes the packed user operations as ABI tuples", () => {
   const batch = registerBatch(2);

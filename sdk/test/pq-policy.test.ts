@@ -9,6 +9,8 @@ import {
   ABI_VALIDATE_USER_OP,
   CodecError,
   CommitmentError,
+  ERR_NO_MODULE,
+  ERR_OVERFLOW,
   GlauxError,
   PQ_POLICY_ACTION_SELECTORS,
   PQ_POLICY_ACTION_SIGNATURES,
@@ -281,6 +283,7 @@ test("the actions, entry points, views, verifier, errors and events have their c
     "Unauthorized", "InvalidPolicy", "InvalidOperation", "UnsupportedAction", "Frozen", "NotConfigured",
     "FeeCapExceeded", "InvalidTicket", "InvalidCalls", "UnsupportedCall", "NotAllowed", "ApprovalOutstanding",
     "WindowCapExceeded", "WindowFull", "UnknownSpend", "NotExecutable", "CallFailed", "InvalidAuthority",
+    "Overflow", "NoModule",
   ]);
   assert.equal(PQ_POLICY_ERROR_SIGNATURES.CallFailed, "CallFailed(uint256)");
   for (const [name, signature] of Object.entries(PQ_POLICY_ERROR_SIGNATURES)) {
@@ -357,9 +360,11 @@ test("a rule table that the constructor refuses is a CommitmentError (InvalidPol
   assert.doesNotThrow(() => validatePqPolicyRules([{ ...nativeAll, dailyCap: (1n << 192n) - 1n }]));
 });
 
-test("every asset of the table needs its aggregate row, or every capped spend of it reverts NotAllowed", () => {
+test("deployment checks require aggregate rows after validating the constructor ordering", () => {
   const [nativeAll, , , tokenPayee] = rules as [PqPolicyRuleParams, PqPolicyRuleParams, PqPolicyRuleParams, PqPolicyRuleParams];
   assert.throws(() => validatePqPolicyRules([nativeAll, tokenPayee]), refusal("NotAllowed"));
+  assert.throws(() => buildPqPolicyDeployment({ config, rules: [tokenPayee] }), refusal("NotAllowed"));
+  assert.throws(() => validatePqPolicyRules([tokenPayee, nativeAll]), refusal("InvalidPolicy"));
   assert.throws(() => validatePqPolicyRules([{ asset: ZERO_ADDR, counterparty: PAYEE, dailyCap: 1n }]), refusal("NotAllowed"));
   // An aggregate row alone is accepted.
   assert.doesNotThrow(() => validatePqPolicyRules([nativeAll]));
@@ -647,6 +652,17 @@ test("buildPqPolicyOperation refuses what can never validate", () => {
   assert.throws(() => buildPqPolicyOperation({ ...base, validUntil: 0 }), CommitmentError, "no expiry");
   assert.throws(() => buildPqPolicyOperation({ ...base, callData: encodePqPolicySpendCalldata([pay]) }), CodecError, "not wrapped");
   assert.throws(() => buildPqPolicyOperation({ ...base, extra: 1 } as never), CodecError, "unknown field");
+  for (const action of [
+    encodePqPolicySpendCalldata([nat(1n, ACCOUNT)]),
+    encodePqPolicyProposeLargeSpendCalldata([xfer(1n, PAYEE, ACCOUNT)]),
+    encodePqPolicyExecuteLargeSpendCalldata(0, [nat(0n, ACCOUNT)]),
+  ]) {
+    const callData = encodePqPolicyUserOpCallData(action);
+    assert.throws(() => buildPqPolicyOperation({ ...base, callData }), refusal("UnsupportedCall"));
+    assert.doesNotThrow(() => buildPqPolicyOperation({ ...base, account: OTHER, callData }));
+  }
+  const toAccount = encodePqPolicyUserOpCallData(encodePqPolicySpendCalldata([xfer(1n, ACCOUNT)]));
+  assert.doesNotThrow(() => buildPqPolicyOperation({ ...base, callData: toAccount }));
 });
 
 test("the view calldata of operationDigest and hashPolicyOperation", () => {
@@ -821,6 +837,19 @@ test("the validation data intersects the signed interval with the queue window o
 // The delay queue, the views and the revert data.
 // ---------------------------------------------------------------------------------------------------------------
 
+test("the entire queue interval fits uint48 even when the signature ends before eta", () => {
+  const eta = UINT48_MAX - 1n;
+  const params = { action: "executeLargeSpend", validUntil: UINT48_MAX, eta, expiry: 1 } as const;
+  assert.equal(pqPolicyValidationData(params).validationData, (eta << 208n) | (UINT48_MAX << 160n));
+  assert.deepEqual(pqPolicyValidationData({ ...params, validUntil: 1 }), {
+    validAfter: eta, validUntil: 1n, validationData: (eta << 208n) | (1n << 160n),
+  });
+  assert.throws(() => pqPolicyValidationData({ ...params, eta: 1n << 48n }), CodecError);
+  assert.throws(() => pqPolicyValidationData({ ...params, expiry: 2 }), refusal("Overflow"));
+  assert.throws(() => pqLargeSpendStatus({ eta, expiry: 2, now: 1 }), refusal("Overflow"));
+  assert.equal(pqLargeSpendStatus({ eta, expiry: 1, now: UINT48_MAX }), "executable");
+});
+
 test("a proposal is executable from eta = now + DELAY through eta + EXPIRY, inclusive", () => {
   assert.equal(pqPolicyLargeSpendEta({ now: NOW, delay: DELAY, expiry: EXPIRY }), BigInt(NOW + DELAY));
   const latest = UINT48_MAX - BigInt(DELAY) - BigInt(EXPIRY);
@@ -851,6 +880,8 @@ test("policyState, largeSpend and the revert data decode canonically", () => {
   assert.equal(encodePqPolicyLargeSpendQueryCalldata(7), `0x${D(selector("largeSpend(uint256)"))}${W(7)}`);
 
   assert.deepEqual(decodePqPolicyRevert(PQ_POLICY_ERROR_SELECTORS.Frozen), { error: "Frozen" });
+  assert.deepEqual(decodePqPolicyRevert(ERR_OVERFLOW), { error: "Overflow" });
+  assert.deepEqual(decodePqPolicyRevert(ERR_NO_MODULE), { error: "NoModule" });
   assert.deepEqual(decodePqPolicyRevert(`0x${D(selector("CallFailed(uint256)"))}${W(2)}`), { error: "CallFailed", index: 2n });
   assert.equal(decodePqPolicyRevert(selector("CallFailed(uint256)")), undefined);
   assert.equal(decodePqPolicyRevert(`${PQ_POLICY_ERROR_SELECTORS.Frozen}00` as Hex), undefined);
@@ -906,13 +937,24 @@ const sim = (
 ): PqPolicySimulation => simulatePqPolicyCalls({ rules, action: "spend", calls, state, account: ACCOUNT, ...extra });
 
 function okOf(result: PqPolicySimulation): Extract<PqPolicySimulation, { ok: true }> {
-  if (!result.ok) assert.fail(`expected success, got ${result.error} at ${String(result.index)}`);
-  return result;
+  if (result.ok) return result;
+  return assert.fail(`expected success, got ${result.error} at ${String(result.index)}`);
 }
 
 function windowOf(result: PqPolicySimulation, asset: Address, counterparty: Address) {
   return okOf(result).windows.find((window) => window.asset === asset && window.counterparty === counterparty);
 }
+
+test("an installed table can lack an aggregate row without blocking unrelated calls or revocations", () => {
+  const table = [rules[0]!, rules[1]!, rules[4]!];
+  const encoded = encodePqPolicyRules(table);
+  assert.deepEqual(decodePqPolicyRules(encoded), table);
+  assert.deepEqual(decodePqPolicyRulesCode(`0x00${D(encoded)}`), table);
+  assert.equal(sim([pay, appr(0n)], { now: NOW }, { rules: table }).ok, true);
+  assert.deepEqual(sim([appr(1n)], { now: NOW }, { rules: table }), { ok: false, error: "NotAllowed", index: 0 });
+  const queue = { callsHash: hashPqPolicyCalls([appr(1n)]), eta: NOW, expiry: EXPIRY };
+  assert.equal(sim([appr(1n)], { now: NOW }, { rules: table, action: "executeLargeSpend", queue }).ok, true);
+});
 
 test("a capped spend debits the aggregate row, then the counterparty row, in the highest free slot", () => {
   const one = sim([pay]);
@@ -1016,12 +1058,32 @@ test("a revocation converts the reservation in place and charges it for a full w
   });
 });
 
+test("revocation uses the two distinct reservation indices even in full rings", () => {
+  const first = okOf(sim([xfer(1n), appr(5n)]));
+  const location = 1n + 6n * 8n + 7n;
+  assert.equal(windowOf(first, TOKEN, SPENDER)?.reservation, location);
+  const now = NOW + WINDOW;
+  const payments = Array.from({ length: 7 }, () => xfer(1n, SPENDER));
+  const full = okOf(sim(payments, { now, windows: first.windows, allowances: first.allowances }));
+  const state = { now: now + 1, windows: full.windows, allowances: full.allowances };
+  assert.deepEqual(sim([xfer(1n, SPENDER)], state), { ok: false, error: "WindowFull", index: 0 });
+  const result = okOf(sim([appr(0n)], state));
+  const expected = (index: number) => Array.from({ length: 8 }, (_, i) => i === index ? stamp(now + 1, 5n) : stamp(now, 1n));
+  assert.deepEqual(windowOf(result, TOKEN, ZERO_ADDR)?.ring, expected(6));
+  assert.deepEqual(windowOf(result, TOKEN, SPENDER)?.ring, expected(7));
+  assert.equal(windowOf(result, TOKEN, SPENDER)?.reservation, 0n);
+});
+
 test("a queued large spend runs uncapped within [eta, eta + EXPIRY] and only with its exact calls", () => {
   const big = [nat(5n * ETH), appr(5_000n)];
   const queue = { callsHash: hashPqPolicyCalls(big), eta: NOW, expiry: EXPIRY };
   const execute = (now: number, calls: readonly PqPolicyCallParams[] = big, frozen = false) =>
     simulatePqPolicyCalls({ rules, action: "executeLargeSpend", calls, state: { now, frozen }, queue });
   const done = okOf(execute(NOW));
+  const atEta = (eta: bigint) => sim(big, { now: 1 }, { action: "executeLargeSpend", queue: { ...queue, eta } });
+  assert.deepEqual(atEta(0n), { ok: false, error: "UnknownSpend" });
+  assert.throws(() => atEta(UINT48_MAX), refusal("Overflow"));
+  assert.throws(() => atEta(UINT48_MAX + 1n), CodecError);
   assert.deepEqual(done.windows, [], "an uncapped run writes no window and no reservation");
   assert.deepEqual(done.allowances, [{ asset: TOKEN, spender: SPENDER, amount: 5_000n }]);
   assert.equal(execute(NOW + EXPIRY).ok, true);

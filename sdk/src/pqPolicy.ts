@@ -223,6 +223,8 @@ export const PQ_POLICY_ERROR_SIGNATURES = Object.freeze({
   NotExecutable: "NotExecutable()",
   CallFailed: "CallFailed(uint256)",
   InvalidAuthority: "InvalidAuthority()",
+  Overflow: "Overflow()",
+  NoModule: "NoModule()",
 } as const);
 
 /** The name of a custom error of `GlauxPqPolicyModule`. */
@@ -353,11 +355,7 @@ function ruleKey(rule: PqPolicyRule): string {
   return `${rule.asset}${rule.counterparty.slice(2)}`;
 }
 
-/**
- * The rules of the constructor, plus one of the SDK: the first row of every asset is its aggregate row. `_charge`
- * reads the aggregate row before the counterparty row, so an asset without one reverts `NotAllowed` at every capped
- * spend; the constructor accepts such a table, the SDK refuses it.
- */
+/** The constructor accepts a table without an aggregate row. Only a capped debit needs that row. */
 function checkRules(rules: readonly PqPolicyRule[], name: string): readonly PqPolicyRule[] {
   if (rules.length === 0 || rules.length > PQ_POLICY_MAX_RULES) {
     refuse(`${name} must have 1 to ${PQ_POLICY_MAX_RULES} rules, got ${rules.length}`, "InvalidPolicy");
@@ -367,12 +365,9 @@ function checkRules(rules: readonly PqPolicyRule[], name: string): readonly PqPo
     if (rule.dailyCap === 0n || rule.dailyCap > PQ_POLICY_MAX_CAP) {
       refuse(`${label}.dailyCap must be 1 to 2^192 - 1`, "InvalidPolicy");
     }
-    const previous = rules[index - 1];
+    const previous = index === 0 ? undefined : rules[index - 1];
     if (previous !== undefined && ruleKey(previous) >= ruleKey(rule)) {
       refuse(`${name} must be strictly ascending by (asset, counterparty): ${label} is out of order or a duplicate`, "InvalidPolicy");
-    }
-    if ((previous === undefined || previous.asset !== rule.asset) && rule.counterparty !== ZERO_ADDRESS) {
-      refuse(`${label}: asset ${rule.asset} has no aggregate row (counterparty 0), so every capped spend of it reverts`, "NotAllowed");
     }
   });
   return rules;
@@ -392,16 +387,27 @@ function readRules(value: unknown, name: string): readonly PqPolicyRule[] {
   return checkRules(rules, name);
 }
 
+/** For new deployments, also require a usable aggregate cap for every asset. */
+function deploymentRules(value: unknown, name: string): readonly PqPolicyRule[] {
+  const rules = readRules(value, name);
+  rules.forEach((rule, index) => {
+    if ((index === 0 || rules[index - 1]?.asset !== rule.asset) && rule.counterparty !== ZERO_ADDRESS) {
+      refuse(`${name}[${index}]: asset ${rule.asset} has no aggregate row (counterparty 0), so every capped spend of it reverts`, "NotAllowed");
+    }
+  });
+  return rules;
+}
+
 /**
- * The canonical form of a rule table.
+ * The canonical form of a rule table for deployment.
  *
  * Refused with `CommitmentError`: no rule or more than `PQ_POLICY_MAX_RULES` (`InvalidPolicy`); a cap of zero or above
  * `2^192 - 1` (`InvalidPolicy`); rows that are not strictly ascending by `(asset, counterparty)` (`InvalidPolicy`); an
- * asset whose first row is not its aggregate row. The constructor also requires every token asset to have code,
- * which only the chain can tell.
+ * asset whose first row is not its aggregate row. This last check is specific to SDK deployment. The constructor
+ * also requires every token asset to have code, which only the chain can tell.
  */
 export function validatePqPolicyRules(rules: readonly PqPolicyRuleParams[]): readonly PqPolicyRule[] {
-  return readRules(rules, "rules");
+  return deploymentRules(rules, "rules");
 }
 
 /** The deployment parameters of a policy module, as given by a caller. */
@@ -457,7 +463,7 @@ function rulesArray(rules: readonly PqPolicyRule[]): Uint8Array {
   );
 }
 
-/** `abi.encode(PolicyRule[] rules)` of a valid rule table: the answer of `installedRules()`. */
+/** Encode the answer of `installedRules()`, including tables without aggregate rows. */
 export function encodePqPolicyRules(rules: readonly PqPolicyRuleParams[]): Hex {
   return bytesToHex(concatBytes(uintWord(WORD_LENGTH), rulesArray(readRules(rules, "rules"))));
 }
@@ -486,7 +492,7 @@ export interface PqPolicyDeployment {
 export function buildPqPolicyDeployment(params: PqPolicyDeploymentParams): PqPolicyDeployment {
   const record = readPlainObject(params, ["config", "rules"], "params", "a policy deployment");
   const config = readConfig(record["config"], "params.config");
-  const rules = readRules(record["rules"], "params.rules");
+  const rules = deploymentRules(record["rules"], "params.rules");
   const array = rulesArray(rules);
   const rulesEncoding = concatBytes(uintWord(WORD_LENGTH), array);
   const rulesCode = concatBytes(new Uint8Array([0x00]), rulesEncoding);
@@ -955,8 +961,8 @@ export interface PqPolicyOperationBuild {
 
 /**
  * The digest that the operating key signs for a policy operation, as `operationDigest` computes it under the live
- * epoch and generation. The call data must decode as a canonical policy action; a zero chain id, generation or
- * `validUntil` is refused with `CommitmentError`.
+ * epoch and generation. The call data must decode as a canonical policy action for the given account.
+ * Self-targeted calls and a zero chain id, generation or `validUntil` are refused with `CommitmentError`.
  */
 export function buildPqPolicyOperation(params: BuildPqPolicyOperationParams): PqPolicyOperationBuild {
   const record = readPlainObject(
@@ -966,7 +972,6 @@ export function buildPqPolicyOperation(params: BuildPqPolicyOperationParams): Pq
     "a policy operation",
   );
   const callData = requireBytes(record["callData"], "params.callData");
-  const action = decodePqPolicyUserOpCallData(callData);
   const operation = readOperation(
     {
       account: record["account"],
@@ -979,6 +984,7 @@ export function buildPqPolicyOperation(params: BuildPqPolicyOperationParams): Pq
     },
     "params",
   );
+  const action = decodePqPolicyUserOpCallData(callData, { account: operation.account });
   if (operation.chainId === 0n) {
     throw new CommitmentError("params.chainId must be at least 1");
   }
@@ -1234,7 +1240,8 @@ export interface PqPolicyValidationData {
  *
  * For `executeLargeSpend` the EntryPoint enforces the intersection of the signed interval and the queue window:
  * `validAfter = eta` and `validUntil = min(validUntil, eta + EXPIRY)`. An unknown spend (`eta = 0`) reverts
- * `UnknownSpend`. Every other action has `validAfter = 0` and the signed `validUntil`.
+ * `UnknownSpend`. The queue must satisfy the proposal bound `eta + EXPIRY <= 2^48 - 1`. A signature ending
+ * before `eta` still packs both values as written. Every other action has `validAfter = 0` and the signed `validUntil`.
  */
 export function pqPolicyValidationData(params: PqPolicyValidationParams): PqPolicyValidationData {
   const record = readPlainObject(params, ["action", "validUntil", "eta", "expiry"], "params", "the validation data");
@@ -1248,11 +1255,11 @@ export function pqPolicyValidationData(params: PqPolicyValidationParams): PqPoli
     if (record["eta"] === undefined || record["expiry"] === undefined) {
       throw new CodecError("params.eta and params.expiry are required for executeLargeSpend");
     }
-    validAfter = toUint(record["eta"], 256, "params.eta");
+    validAfter = toUint(record["eta"], UINT48_BITS, "params.eta");
     if (validAfter === 0n) {
       refuse("params.eta is zero: no spend is queued under this id", "UnknownSpend");
     }
-    const end = validAfter + requirePeriod(record["expiry"], "params.expiry");
+    const end = queueEnd(validAfter, requirePeriod(record["expiry"], "params.expiry"));
     if (end < validUntil) validUntil = end;
   } else if (record["eta"] !== undefined || record["expiry"] !== undefined) {
     throw new CodecError("params.eta and params.expiry apply to executeLargeSpend only");
@@ -1263,6 +1270,15 @@ export function pqPolicyValidationData(params: PqPolicyValidationParams): PqPoli
 // ---------------------------------------------------------------------------------------------------------------
 // The delay queue.
 // ---------------------------------------------------------------------------------------------------------------
+
+/** Every stored queue interval must fit both time fields of EntryPoint validation data. */
+function queueEnd(eta: bigint, expiry: bigint): bigint {
+  const end = eta + expiry;
+  if (end > UINT48_MAX) {
+    refuse("eta + EXPIRY must fit a uint48", "Overflow");
+  }
+  return end;
+}
 
 /** The inputs of `pqPolicyLargeSpendEta`. */
 export interface PqPolicyLargeSpendEtaParams {
@@ -1278,10 +1294,9 @@ export function pqPolicyLargeSpendEta(params: PqPolicyLargeSpendEtaParams): bigi
   const now = toUint(record["now"], 256, "params.now");
   const delay = requirePeriod(record["delay"], "params.delay");
   const expiry = requirePeriod(record["expiry"], "params.expiry");
-  if (now > UINT48_MAX - delay - expiry) {
-    throw new CommitmentError("params.now is too late for eta + EXPIRY to fit a uint48 (Overflow)");
-  }
-  return now + delay;
+  const eta = now + delay;
+  queueEnd(eta, expiry);
+  return eta;
 }
 
 /** The state of a queued spend at a given time. */
@@ -1290,12 +1305,13 @@ export type PqLargeSpendStatus = "none" | "pending" | "executable" | "expired";
 /** `none` when `eta` is zero, `pending` before `eta`, `executable` while `eta <= now <= eta + EXPIRY`, then `expired`. */
 export function pqLargeSpendStatus(params: { readonly eta: UintLike; readonly expiry: UintLike; readonly now: UintLike }): PqLargeSpendStatus {
   const record = readPlainObject(params, ["eta", "expiry", "now"], "params", "a queued spend");
-  const eta = toUint(record["eta"], 256, "params.eta");
+  const eta = toUint(record["eta"], UINT48_BITS, "params.eta");
   const expiry = requirePeriod(record["expiry"], "params.expiry");
   const now = toUint(record["now"], 256, "params.now");
   if (eta === 0n) return "none";
+  const end = queueEnd(eta, expiry);
   if (now < eta) return "pending";
-  return now <= eta + expiry ? "executable" : "expired";
+  return now <= end ? "executable" : "expired";
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1773,7 +1789,7 @@ export function simulatePqPolicyCalls(params: SimulatePqPolicyCallsParams): PqPo
     const entry = readPlainObject(record["queue"], ["callsHash", "eta", "expiry"], "params.queue", "a queued spend");
     queue = {
       callsHash: requireWord(entry["callsHash"], "params.queue.callsHash"),
-      eta: toUint(entry["eta"], 256, "params.queue.eta"),
+      eta: toUint(entry["eta"], UINT48_BITS, "params.queue.eta"),
       expiry: requirePeriod(entry["expiry"], "params.queue.expiry"),
     };
   } else if (record["queue"] !== undefined) {
@@ -1784,8 +1800,9 @@ export function simulatePqPolicyCalls(params: SimulatePqPolicyCallsParams): PqPo
   if (queue === undefined) {
     if (calls.length === 0 || calls.length > PQ_POLICY_MAX_CALLS) return { ok: false, error: "InvalidCalls" };
   } else {
-    if (queue.callsHash !== hashBytes(callsEncoding(calls))) return { ok: false, error: "UnknownSpend" };
-    if (state.now < queue.eta || state.now > queue.eta + queue.expiry) return { ok: false, error: "NotExecutable" };
+    if (queue.eta === 0n || queue.callsHash !== hashBytes(callsEncoding(calls))) return { ok: false, error: "UnknownSpend" };
+    const end = queueEnd(queue.eta, queue.expiry);
+    if (state.now < queue.eta || state.now > end) return { ok: false, error: "NotExecutable" };
   }
 
   const capped = action === "spend";
