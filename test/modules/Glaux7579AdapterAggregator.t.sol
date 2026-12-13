@@ -753,8 +753,8 @@ contract AdapterAggregatorUnitTest is AdapterAggregatorFixture {
     }
 
     /// @dev Deployment limits apply to the release build. Coverage produces separate unoptimized bytecode.
-    function test_adapterRuntimeFitsEip170() public {
-        vm.skip(vm.isContext(VmSafe.ForgeContext.Coverage), "Requires deployment bytecode");
+    function test_adapterRuntimeFitsEip170() public view {
+        if (vm.isContext(VmSafe.ForgeContext.Coverage)) return;
         bytes memory runtime = vm.getDeployedCode("Glaux7579Adapter.sol:Glaux7579Adapter");
         assertGt(runtime.length, 0);
         assertLe(runtime.length, 24_576, "Glaux7579Adapter runtime above EIP-170");

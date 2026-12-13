@@ -469,8 +469,8 @@ contract StarkProdConstructorTest is Test {
     }
 
     /// @dev Deployment limits apply to the release build. Coverage produces separate unoptimized bytecode.
-    function test_runtimeFitsEip170() public {
-        vm.skip(vm.isContext(VmSafe.ForgeContext.Coverage), "Requires deployment bytecode");
+    function test_runtimeFitsEip170() public view {
+        if (vm.isContext(VmSafe.ForgeContext.Coverage)) return;
         bytes memory runtime = vm.getDeployedCode("StarkBatchAggregator.sol:StarkBatchAggregator");
         assertGt(runtime.length, 0);
         assertLe(runtime.length, 24_576, "StarkBatchAggregator runtime above EIP-170");
