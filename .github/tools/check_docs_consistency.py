@@ -8,6 +8,7 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 STATUS_DOCS = (
     "README.md",
@@ -59,6 +60,7 @@ LINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 SPEC_REF_RE = re.compile(r"§\d+(?:\.\d+)?(?:-bis)?")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 CHANGELOG_VERSION_RE = re.compile(r"^##\s+\[(\d+\.\d+\.\d+)\]")
+REFERENCE_DEFINITION_RE = re.compile(r"^ {0,3}\[([^\]]+)\]:\s*(\S+)\s*$")
 STATUS_VERSION = r"\d+\.\d+\.\d+(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?"
 STATUS_PHRASE_VERSION_RE = re.compile(
     rf"(?:Release\s+`?v({STATUS_VERSION})`?(?:\s*\([^)]*\))?"
@@ -91,7 +93,8 @@ AUTHOR_VOICE_RE = re.compile(r"\b(?:we|our|ours|ourselves)\b", re.IGNORECASE)
 URL_RE = re.compile(r"https?://\S+")
 MARKDOWN_LINK_TEXT_RE = re.compile(r"\[([^\]]*)\]\(([^)]*)\)")
 CODE_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_./-])((?:src|scripts|test|docs|\.github)/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)(?![A-Za-z0-9_./-])"
+    r"(?<![A-Za-z0-9_./-])((?:src|scripts|test|docs|sdk|deploy|\.github)/"
+    r"[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)(?![A-Za-z0-9_./-])"
 )
 CI_NO_MATCH_RE = re.compile(
     r"(--no-match-(?:path|contract|test))(?:\s+|=)(?:'([^']+)'|\"([^\"]+)\"|([^\s'\"`]+))"
@@ -327,11 +330,54 @@ def _latest_changelog_version(repo_root: Path) -> str | None:
     changelog = repo_root / "CHANGELOG.md"
     if not changelog.is_file():
         return None
-    for line in changelog.read_text(encoding="utf-8").splitlines():
+    for _, line in _strip_fences(changelog.read_text(encoding="utf-8").splitlines()):
         match = CHANGELOG_VERSION_RE.match(line)
         if match:
             return match.group(1)
     return None
+
+
+def _check_changelog_links(repo_root: Path, latest_version: str | None) -> list[Finding]:
+    if latest_version is None:
+        return []
+    path = repo_root / "CHANGELOG.md"
+    lines = _strip_fences(path.read_text(encoding="utf-8").splitlines())
+    releases = {match[1] for _, line in lines if (match := CHANGELOG_VERSION_RE.match(line))}
+    counts: dict[str, int] = {}
+    for _, line in lines:
+        if match := REFERENCE_DEFINITION_RE.fullmatch(line):
+            label = match[1].casefold()
+            counts[label] = counts.get(label, 0) + 1
+    definitions: dict[str, list[tuple[int, str]]] = {}
+    for line_no, line in reversed(lines):
+        if not line.strip():
+            continue
+        match = REFERENCE_DEFINITION_RE.fullmatch(line)
+        if match is None:
+            break
+        definitions.setdefault(match[1].casefold(), []).append((line_no, match[2]))
+
+    def https_path(label: str) -> str | None:
+        entries = definitions.get(label, [])
+        if len(entries) != 1 or counts[label] != 1:
+            return None
+        try:
+            url = urlsplit(entries[0][1])
+        except ValueError:
+            return None
+        return url.path if url.scheme == "https" and url.netloc else None
+
+    problems = []
+    missing = sorted(f"[{version}]" for version in releases if https_path(version) is None)
+    if missing:
+        problems.append(f"expected one HTTPS reference definition for {', '.join(missing)}")
+    expected = f"/compare/v{latest_version}...HEAD"
+    if not (https_path("unreleased") or "").endswith(expected):
+        problems.append(f"[Unreleased] must link to {expected}")
+    if not problems:
+        return []
+    footer = definitions.get("unreleased") or [entry for entries in definitions.values() for entry in entries]
+    return [Finding("CHANGELOG_LINKS", path.name, min((line for line, _ in footer), default=1), ". ".join(problems))]
 
 
 def _has_non_canonical_lock(repo_root: Path) -> bool:
@@ -940,6 +986,7 @@ def check_repo(repo_root: Path) -> list[Finding]:
     findings.extend(_check_status_blocks(root, md_files, latest_version, require_bench))
     findings.extend(_check_glossary(root))
     findings.extend(_check_links_and_spec_refs(root, md_files))
+    findings.extend(_check_changelog_links(root, latest_version))
     findings.extend(_check_code_paths(root, md_files))
     findings.extend(_check_ci_doc_sync(root))
     findings.extend(_check_leaks(root, md_files))

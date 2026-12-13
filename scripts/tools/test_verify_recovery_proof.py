@@ -317,6 +317,7 @@ class RecoveryTests(unittest.TestCase):
         self.use(copy.deepcopy(self.example))
         self.calls = []
         self.fault = None
+        self.replay_error = None
 
     def use(self, bundle):
         self.bundle = bundle
@@ -619,6 +620,8 @@ class RecoveryTests(unittest.TestCase):
             elif call["data"] == chain["negative"]["input"] and block == chain["negative"]["blockNumber"]:
                 if self.fault == "accepted" or (self.fault == "accepted_lagging" and side == "lagging"):
                     return {"result": "0x"}
+                if self.replay_error is not None:
+                    return {"error": self.replay_error}
                 data = "0x07cc321c" if self.fault != "wrong_revert" else "0xdeadbeef"
                 return {"error": {"code": 3, "message": "execution reverted", "data": data}}
             else:
@@ -661,6 +664,22 @@ class RecoveryTests(unittest.TestCase):
                 with self.subTest(fault=fault):
                     self.fault = fault
                     self.check_cli("rpc." + check, live=True)
+
+    def test_rpc_replay_error_codes_require_exact_bad_config_data(self):
+        cases = (
+            ({"code": -32000, "data": "0x07cc321c"}, True),
+            ({"code": -32015, "data": "0x07cc321c"}, True),
+            ({"code": -32000}, False),
+            ({"code": -32000, "data": "0x"}, False),
+            ({"code": -32000, "data": "0xdeadbeef"}, False),
+            ({"code": -32015, "data": "0x07cc321c00"}, False),
+            ({"code": -32001, "data": "0x07cc321c"}, False),
+        )
+        with mock_server(self.answer):
+            for error, accepted in cases:
+                with self.subTest(error=error):
+                    self.replay_error = {"message": "execution reverted", **error}
+                    self.check_cli(None if accepted else "rpc.origin.negative.revert", live=True)
 
 
 @functools.cache

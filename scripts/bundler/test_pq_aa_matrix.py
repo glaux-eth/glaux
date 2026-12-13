@@ -1,6 +1,7 @@
 """Offline tests for the PQ-AA study, including scripted RPC responses."""
 
 import contextlib
+import copy
 import io
 import json
 import tempfile
@@ -9,6 +10,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from eth_abi import encode
+from eth_utils import keccak
+
 from scripts.bundler import pq_aa_matrix as matrix
 from scripts.bundler import probe_bundler as probe
 
@@ -16,6 +20,8 @@ ENDPOINT = "https://provider.invalid/rpc/example-credential?apiKey=example-query
 OP_HASH = "0x" + "12" * 32
 TX_HASH = "0x" + "34" * 32
 SCENARIO = "commercial-bundler-admission"
+CHAIN_ID = 84532
+USEROP_ABI = "(address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes)"
 
 
 def operation(signature_bytes, gas, *, profile="example", **fields):
@@ -28,6 +34,60 @@ def receipt(**fields):
     return {
         "transactionHash": TX_HASH, "blockNumber": "0x11", "gasUsed": "0x5555", "status": "0x1", **fields,
     }
+
+
+def bundle_fixture(signed, *, signature=None, aggregated=False):
+    _, _, op = signed
+
+    def pair(high, low):
+        return int(op[high], 16).to_bytes(16, "big") + int(op[low], 16).to_bytes(16, "big")
+
+    init = bytes.fromhex(op["factory"][2:] + op["factoryData"][2:]) if "factory" in op else b""
+    paymaster = (
+        bytes.fromhex(op["paymaster"][2:]) + pair("paymasterVerificationGasLimit", "paymasterPostOpGasLimit")
+        + bytes.fromhex(op["paymasterData"][2:])
+    ) if "paymaster" in op else b""
+    packed = (
+        op["sender"], int(op["nonce"], 16), init, bytes.fromhex(op["callData"][2:]),
+        pair("verificationGasLimit", "callGasLimit"), int(op["preVerificationGas"], 16),
+        pair("maxPriorityFeePerGas", "maxFeePerGas"), paymaster, bytes.fromhex(op["signature"][2:]),
+    )
+    sender, nonce, init, call, gas, pre, fees, paymaster, sig = packed
+    # Compute the expected hash directly from the Solidity ABI words.
+    inner = keccak(
+        bytes.fromhex(sender[2:]).rjust(32, b"\0") + nonce.to_bytes(32, "big") + keccak(init) + keccak(call)
+        + gas + pre.to_bytes(32, "big") + fees + keccak(paymaster)
+    )
+    entrypoint = probe.ENTRYPOINT_V07
+    op_hash = "0x" + keccak(
+        inner + bytes.fromhex(entrypoint[2:]).rjust(32, b"\0") + CHAIN_ID.to_bytes(32, "big")
+    ).hex()
+    included = packed[:-1] + (sig if signature is None else signature,)
+    beneficiary = "0x" + "44" * 20
+    if aggregated:
+        args = (f"({USEROP_ABI}[],address,bytes)[]", "address")
+        values = ([([included], beneficiary, b"aggregate")], beneficiary)
+        method = "handleAggregatedOps"
+    else:
+        args = (f"{USEROP_ABI}[]", "address")
+        values = ([included], beneficiary)
+        method = "handleOps"
+    selector = keccak(text=f"{method}({','.join(args)})")[:4]
+    return op_hash, {
+        "hash": TX_HASH, "blockNumber": "0x11", "to": entrypoint,
+        "input": "0x" + (selector + encode(args, values)).hex(),
+    }
+
+
+def included_receipt(op_hash, **fields):
+    return {"userOpHash": op_hash, "actualGasUsed": "0x99", "success": True, "receipt": receipt(), **fields}
+
+
+def read_inclusion(signed, tx, op_hash, userop_receipt):
+    transport = Mock(side_effect=[{"result": hex(CHAIN_ID)}, {"result": userop_receipt}, {"result": tx}])
+    return probe.probe_bundler(
+        ENDPOINT, [], transport=transport, custom_operations=[signed], chain_id=CHAIN_ID, userop_hash=op_hash,
+    )
 
 
 def cell(result, chain, scenario=SCENARIO):
@@ -142,30 +202,107 @@ class ProbeMetricsTest(unittest.TestCase):
 
     def test_bundler_receipt_keeps_op_gas_separate_from_transaction_fee(self):
         signed = operation(65, 150_000)
+        op_hash, tx = bundle_fixture(signed)
         transport = Mock(side_effect=[
-            {"result": hex(84532)}, {"result": [probe.ENTRYPOINT_V07]},
+            {"result": hex(CHAIN_ID)}, {"result": [probe.ENTRYPOINT_V07]},
             {"result": {"verificationGasLimit": "0x2"}},
-            {"result": OP_HASH},
-            {"result": {
-                "userOpHash": OP_HASH, "actualGasUsed": "0x99", "success": False, "receipt": receipt(l1Fee="0x42"),
-            }},
+            {"result": op_hash},
+            {"result": included_receipt(op_hash, success=False, receipt=receipt(l1Fee="0x42"))},
+            {"result": tx},
         ])
         result = probe.probe_bundler(
-            ENDPOINT, [], transport=transport, custom_operations=[signed], chain_id=84532, submit=True,
+            ENDPOINT, [], transport=transport, custom_operations=[signed], chain_id=CHAIN_ID, submit=True,
         ).results[0]
         self.assertEqual((result.onchain_inclusion_gas, result.l1_data_fee_wei), (0x99, 0x42))
         self.assertFalse(result.onchain_success)
-        transport.assert_called_with(probe.USEROP_RECEIPT_METHOD, [OP_HASH])
+        transport.assert_any_call(probe.USEROP_RECEIPT_METHOD, [op_hash])
+        transport.assert_called_with(probe.TX_METHOD, [TX_HASH])
 
     def test_receipt_lookup_does_not_resubmit_or_reestimate(self):
         signed = operation(65, 150_000)
-        transport = Mock(side_effect=[{"result": hex(84532)}, {"result": None}])
+        op_hash, _ = bundle_fixture(signed)
+        transport = Mock(side_effect=[{"result": hex(CHAIN_ID)}, {"result": None}])
         result = probe.probe_bundler(
-            ENDPOINT, [], transport=transport, custom_operations=[signed], chain_id=84532, userop_hash=OP_HASH,
+            ENDPOINT, [], transport=transport, custom_operations=[signed], chain_id=CHAIN_ID, userop_hash=op_hash,
         ).results[0]
         self.assertIsNone(result.bundler_admission)
         self.assertIsNone(result.onchain_inclusion_gas)
         self.assertEqual(transport.call_count, 2)
+
+    def test_lookup_rejects_hash_for_different_operation_even_if_receipt_would_echo_it(self):
+        signed = operation(65, 150_000)
+        transport = Mock(side_effect=[{"result": hex(CHAIN_ID)}, {"result": included_receipt(OP_HASH)}])
+        with self.assertRaisesRegex(ValueError, "lookup hash does not match"):
+            probe.probe_bundler(
+                ENDPOINT, [], transport=transport, custom_operations=[signed], chain_id=CHAIN_ID, userop_hash=OP_HASH,
+            )
+        transport.assert_called_once_with(probe.CHAIN_ID_METHOD, [])
+
+    def test_submission_rejects_returned_hash_for_different_operation(self):
+        signed = operation(65, 150_000)
+        transport = Mock(side_effect=[
+            {"result": hex(CHAIN_ID)}, {"result": [probe.ENTRYPOINT_V07]},
+            {"result": {"verificationGasLimit": "0x2"}}, {"result": OP_HASH},
+        ])
+        result = probe.probe_bundler(
+            ENDPOINT, [], transport=transport, custom_operations=[signed], chain_id=CHAIN_ID, submit=True,
+        ).results[0]
+        self.assertIsNone(result.bundler_admission)
+        self.assertIsNone(result.userop_hash)
+        self.assertIn("hash does not match", result.submission_outcome.message)
+        transport.assert_called_with(probe.SEND_METHOD, [signed[2], probe.ENTRYPOINT_V07])
+
+    def test_receipt_rejects_mismatched_hash_sender_nonce_and_reverted_transaction(self):
+        signed = operation(65, 150_000)
+        op_hash, tx = bundle_fixture(signed)
+        for fields, message in (
+            ({"userOpHash": OP_HASH}, "requested hash"),
+            ({"sender": "0x" + "12" * 20}, "sender"),
+            ({"nonce": "0x2"}, "nonce"),
+            ({"receipt": receipt(status="0x0")}, "transaction status"),
+            ({"receipt": receipt(status=0), "success": False}, "transaction status"),
+        ):
+            with self.subTest(fields=fields):
+                result = read_inclusion(signed, tx, op_hash, included_receipt(op_hash, **fields)).results[0]
+                self.assertIn(message, result.receipt_error)
+                self.assertIsNone(result.onchain_inclusion_gas)
+                self.assertIsNone(result.onchain_success)
+
+    def test_receipt_rejects_wrong_signature_even_when_hash_and_padded_size_match(self):
+        signed = operation(65, 150_000)
+        for signature in (b"\xab" * 66, b"\xff" * 65):
+            with self.subTest(signature_bytes=len(signature)):
+                op_hash, tx = bundle_fixture(signed, signature=signature)
+                result = read_inclusion(signed, tx, op_hash, included_receipt(op_hash)).results[0]
+                self.assertIn("operation and signature", result.receipt_error)
+                self.assertIsNone(result.onchain_inclusion_gas)
+
+    def test_aggregated_bundle_can_prove_inclusion(self):
+        signed = operation(65, 150_000)
+        op_hash, tx = bundle_fixture(signed, aggregated=True)
+        result = read_inclusion(
+            signed, tx, op_hash, included_receipt(op_hash, sender=signed[2]["sender"], nonce="0x1"),
+        ).results[0]
+        self.assertIsNone(result.receipt_error)
+        self.assertTrue(result.onchain_success)
+
+    def test_hash_covers_factory_paymaster_and_nonzero_gas_fees_for_packed_and_expanded_input(self):
+        signed = operation(
+            65, 150_000, factory="0x" + "12" * 20, factoryData="0x1234", callData="0x5678",
+            paymaster="0x" + "34" * 20, paymasterData="0x9876", paymasterVerificationGasLimit="0x1388",
+            paymasterPostOpGasLimit="0x1234", maxPriorityFeePerGas="0x20", maxFeePerGas="0x50",
+        )
+        op_hash, tx = bundle_fixture(signed)
+        packed = {
+            "sender": signed[2]["sender"], "nonce": "0x1", "initCode": "0x" + "12" * 20 + "1234", "callData": "0x5678",
+            "accountGasLimits": f"0x{150_000:032x}{100_000:032x}", "preVerificationGas": hex(100_000),
+            "gasFees": f"0x{32:032x}{80:032x}", "paymasterAndData": "0x" + "34" * 20 + f"{5000:032x}{4660:032x}9876",
+            "signature": signed[2]["signature"],
+        }
+        for request in (signed, (*signed[:2], packed)):
+            result = read_inclusion(request, tx, op_hash, included_receipt(op_hash)).results[0]
+            self.assertTrue(result.onchain_success, result.receipt_error)
+            self.assertEqual(result.paymaster_verification_gas_limit, 5000)
 
     def test_native_receipt_and_chain_id_gate(self):
         transport = Mock(side_effect=[
@@ -206,6 +343,7 @@ class MatrixTest(unittest.TestCase):
         report = probe.probe_bundler(ENDPOINT, [], transport=transport, chain_id=421614, transaction_hash=TX_HASH)
         historical = envelope(
             "arbitrum", "historical-v0.4.0", source="live-probe", probe=probe.report_document(report),
+            scenario="migra",
         )
         documents = [pending, local, historical]
         with tempfile.TemporaryDirectory() as directory:
@@ -226,7 +364,7 @@ class MatrixTest(unittest.TestCase):
         self.assertEqual(len(result["cells"]), 18)
         self.assertTrue(cell(result, "ethereum")["observations"][0]["exceeds_erc7562_size_limit"])
         self.assertEqual(cell(result, "base")["observations"][0]["local_minimum_verification_gas"], 502_000)
-        arbitrum = cell(result, "arbitrum")
+        arbitrum = cell(result, "arbitrum", "migra")
         self.assertEqual(arbitrum["status"], "pending-live-run")
         self.assertEqual(arbitrum["live_provenance"], ["historical-v0.4.0"])
         self.assertEqual(arbitrum["observations"][0]["l1_data_fee_wei"], 14)
@@ -272,6 +410,10 @@ class MatrixTest(unittest.TestCase):
         self.assertEqual(row["simulation_verdict"], "rejected")
         self.assertEqual(row["rejection_reason"], "MAX_USEROP_SIZE")
         self.assertIsNone(row["bundler_admission"])
+        self.assertEqual(cell(result, "base")["status"], matrix.PENDING)
+        self.assertEqual(cell(result, "base")["live_stages"], {
+            "estimation": ["v0.6.0-candidate"], "admission": [], "inclusion": [],
+        })
         for text in (json.dumps(result), matrix.render_markdown(result)):
             self.assertNotIn("provider.invalid", text)
             self.assertNotIn("example-credential", text)
@@ -279,6 +421,81 @@ class MatrixTest(unittest.TestCase):
         document["probe"]["results"][0]["onchain_inclusion_gas"] = 100
         with self.assertRaisesRegex(ValueError, "receipt evidence"):
             matrix.build_matrix([document])
+
+    def test_native_estimate_does_not_qualify_for_bundler_admission_or_native_inclusion(self):
+        tx = {"to": "0x" + "12" * 20, "data": "0x1234"}
+        transport = Mock(side_effect=[{"result": "0x1"}, {"result": "0x1234"}])
+        report = probe.probe_bundler(ENDPOINT, [], transport=transport, chain_id=1, native_transaction=tx)
+        document = envelope("ethereum", "v0.6.0-candidate", source="live-probe", probe=probe.report_document(report))
+        with self.assertRaisesRegex(ValueError, "commercial-bundler-admission does not accept native"):
+            matrix.build_matrix([document])
+        document["scenario"] = "migra"
+        native_cell = cell(matrix.build_matrix([document]), "ethereum", "migra")
+        self.assertEqual(native_cell["status"], matrix.PENDING)
+        self.assertEqual(native_cell["live_stages"]["estimation"], ["v0.6.0-candidate"])
+        self.assertEqual(native_cell["live_stages"]["inclusion"], [])
+
+    def test_explicit_rejected_submission_qualifies_as_admission_evidence(self):
+        transport = Mock(side_effect=[
+            {"result": hex(CHAIN_ID)}, {"result": [probe.ENTRYPOINT_V07]},
+            {"result": {"verificationGasLimit": "0x2"}}, {"error": {"code": -32500, "message": "LIM-060"}},
+        ])
+        report = probe.probe_bundler(
+            ENDPOINT, [], transport=transport, chain_id=CHAIN_ID, custom_operations=[operation(65, 500_000)],
+            submit=True,
+        )
+        document = envelope(
+            "base", "v0.6.0-candidate", source="live-probe", probe=probe.report_document(report), provider="Example",
+        )
+        bundler_cell = cell(matrix.build_matrix([document]), "base")
+        self.assertEqual(bundler_cell["status"], "live-observed")
+        self.assertEqual(bundler_cell["live_stages"]["admission"], ["v0.6.0-candidate"])
+        self.assertEqual(bundler_cell["live_stages"]["inclusion"], [])
+
+    def test_transport_failure_cannot_qualify_as_a_bundler_rejection(self):
+        transport = Mock(side_effect=[
+            {"result": hex(CHAIN_ID)}, {"result": [probe.ENTRYPOINT_V07]},
+            {"result": {"verificationGasLimit": "0x2"}}, probe.TransportError("gateway timeout"),
+        ])
+        report = probe.probe_bundler(
+            ENDPOINT, [], transport=transport, chain_id=CHAIN_ID, custom_operations=[operation(65, 150_000)],
+            submit=True,
+        )
+        document = envelope(
+            "base", "v0.6.0-candidate", source="live-probe", probe=probe.report_document(report), provider="Example",
+        )
+        self.assertEqual(cell(matrix.build_matrix([document]), "base")["status"], matrix.PENDING)
+        document["probe"]["results"][0].update(bundler_admission="rejected", rejection_reason="gateway timeout")
+        with self.assertRaisesRegex(ValueError, "matching probe outcomes"):
+            matrix.build_matrix([document])
+
+    def test_matrix_rechecks_operation_hash_transaction_input_and_status(self):
+        signed = operation(65, 150_000)
+        op_hash, tx = bundle_fixture(signed)
+        report = read_inclusion(signed, tx, op_hash, included_receipt(op_hash))
+        document = envelope(
+            "base", "v0.6.0-candidate", source="live-probe", probe=probe.report_document(report), provider="Example",
+        )
+        observed = cell(matrix.build_matrix([document]), "base")
+        self.assertEqual(observed["status"], "live-observed")
+        self.assertEqual(observed["live_stages"]["inclusion"], ["v0.6.0-candidate"])
+        self.assertEqual(observed["live_stages"]["admission"], [])
+
+        _, wrong_tx = bundle_fixture(signed, signature=b"\xab" * 66)
+        for field, value, message in (
+            ("userop_hash", OP_HASH, "hash does not match"),
+            ("userop_evidence", None, "requires operation and transaction input bytes"),
+            ("transaction_input", wrong_tx["input"], "operation and signature"),
+            ("transaction_status", "0x0", "transaction status"),
+            ("serialized_bytes", 480, "metrics do not match"),
+        ):
+            with self.subTest(field=field):
+                changed = copy.deepcopy(document)
+                row = changed["probe"]["results"][0]
+                target = row["userop_evidence"] if field.startswith("transaction_") else row
+                target[field] = value
+                with self.assertRaisesRegex(ValueError, message):
+                    matrix.build_matrix([changed])
 
     def test_cli_rejects_duplicate_provenance_keys(self):
         with tempfile.TemporaryDirectory() as directory:

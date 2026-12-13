@@ -41,6 +41,19 @@ SCENARIOS = {
         "Check packed size, account and paymaster validation gas and the actual bundler verdict.",
     ),
 }
+SCENARIO_EVIDENCE = {
+    "single-slh-verifier": (("native",), ("inclusion",)),
+    "hybrid-birth": (("native",), ("inclusion",)),
+    "migra": (("native",), ("inclusion",)),
+    "pq-only-birth": (("native",), ("inclusion",)),
+    "pq-spend-vs-session": (("native", "signed"), ("inclusion",)),
+    "commercial-bundler-admission": (("signed",), ("admission", "inclusion")),
+}
+LIVE_STAGES = {
+    "estimation": "simulation_verdict",
+    "admission": "bundler_admission",
+    "inclusion": "onchain_inclusion_gas",
+}
 PENDING = "pending-live-run"
 RELEASES = {"v0.6.0-candidate": "v0.6.0", "historical-v0.4.0": "v0.4.0"}
 LOCAL_SIMULATION = "local-simulation"
@@ -130,7 +143,22 @@ def _dry_rows(report: Any, rpc_url: str) -> list[dict[str, Any]]:
     return rows
 
 
-def _live_row(row: Any, rpc_url: str, chain: str, kind: str) -> dict[str, Any]:
+def _submission_verdict(submission: Any) -> str | None:
+    if submission is None:
+        return None
+    if not isinstance(submission, dict):
+        raise ValueError("invalid submission outcome")
+    category, code, rule = (submission.get(field) for field in ("category", "error_code", "rejection_rule"))
+    if (
+        category not in probe.BUNDLER_OUTCOME_CATEGORIES
+        or (code is not None and type(code) is not int)
+        or rule not in (None, "LIM-060", "MAX_USEROP_SIZE")
+    ):
+        raise ValueError("invalid submission outcome")
+    return probe.bundler_verdict(probe.Outcome(category, error_code=code, rejection_rule=rule))
+
+
+def _live_row(row: Any, rpc_url: str, chain: str, kind: str, chain_id: int, entrypoint: str) -> dict[str, Any]:
     if not isinstance(row, dict) or row.get("measurement_origin") != LIVE:
         raise ValueError("live observations require live-probe result rows")
     simulation, admission = row.get("simulation_verdict"), row.get("bundler_admission")
@@ -138,8 +166,7 @@ def _live_row(row: Any, rpc_url: str, chain: str, kind: str) -> dict[str, Any]:
     if (
         simulation not in VERDICTS or admission not in VERDICTS or not isinstance(outcome, dict)
         or (simulation is not None and (outcome.get("category") == probe.ACCEPTED) != (simulation == "accepted"))
-        or (admission is not None and not isinstance(submission, dict))
-        or (admission is not None and (submission.get("category") == probe.ACCEPTED) != (admission == "accepted"))
+        or admission != _submission_verdict(submission)
     ):
         raise ValueError("live verdicts require matching probe outcomes")
     userop_hash, tx_hash = row.get("userop_hash"), row.get("transaction_hash")
@@ -147,7 +174,7 @@ def _live_row(row: Any, rpc_url: str, chain: str, kind: str) -> dict[str, Any]:
     expected_method = probe.NATIVE_ESTIMATE_METHOD if kind == "native" else probe.ESTIMATE_METHOD
     if method not in (None, expected_method) or (simulation is not None and method is None):
         raise ValueError("simulation verdict requires its RPC estimation method")
-    if kind == "native" and (admission is not None or userop_hash is not None):
+    if kind == "native" and (submission is not None or userop_hash is not None):
         raise ValueError("native probes cannot carry bundler admission or UserOperation hashes")
     native_estimate = _number(row, "native_estimate_gas")
     estimated_verification = _number(outcome, "verification_gas_limit")
@@ -163,17 +190,26 @@ def _live_row(row: Any, rpc_url: str, chain: str, kind: str) -> dict[str, Any]:
     block, success = _number(row, "block_number"), row.get("onchain_success")
     if gas is not None and (
         tx_hash is None or block is None or type(success) is not bool or (kind == "signed" and userop_hash is None)
+        or row.get("receipt_error") is not None or admission == "rejected"
     ):
         raise ValueError("inclusion gas requires receipt evidence")
     if gas is None and (block is not None or success is not None):
         raise ValueError("inclusion metadata requires receipt gas")
     if fee is not None and (gas is None or chain == "ethereum"):
         raise ValueError("a separate L1 data fee requires a rollup receipt")
+    evidence = row.get("userop_evidence")
+    structural = _structural(row)
+    if kind == "signed" and gas is not None:
+        measured = probe.verify_userop_inclusion(evidence, userop_hash, chain_id, entrypoint)
+        if structural != measured:
+            raise ValueError("reported UserOperation metrics do not match the measured operation bytes")
+    elif evidence is not None:
+        raise ValueError("UserOperation receipt evidence requires signed inclusion")
     reason = _text(row.get("rejection_reason"), "rejection_reason", rpc_url)
     if (reason is not None) != ("rejected" in (simulation, admission)):
         raise ValueError("each rejected observation requires a rejection reason")
     return {
-        **_structural(row), **_labels(row, rpc_url), "measurement_origin": LIVE, "operation_kind": kind,
+        **structural, **_labels(row, rpc_url), "measurement_origin": LIVE, "operation_kind": kind,
         "simulation_verdict": simulation, "simulation_method": method,
         "bundler_admission": admission, "rejection_reason": reason,
         "estimate_message": _text(outcome.get("message") or None, "estimate message", rpc_url),
@@ -188,19 +224,26 @@ def _live_row(row: Any, rpc_url: str, chain: str, kind: str) -> dict[str, Any]:
     }
 
 
-def _live_rows(report: Any, rpc_url: str, chain: str, provider: str | None) -> tuple[int, list[dict[str, Any]]]:
+def _live_rows(
+    report: Any, rpc_url: str, chain: str, scenario: str, provider: str | None,
+) -> tuple[int, list[dict[str, Any]]]:
     if not isinstance(report, dict):
         raise ValueError("live inputs require a probe report")
     chain_id, kind = report.get("chain_id"), report.get("operation_kind")
     if type(chain_id) is not int or probe.CHAIN_IDS.get(chain_id) != chain or kind not in ("signed", "native"):
         raise ValueError("live inputs require a matching checked chain ID and signed or native evidence")
+    if kind not in SCENARIO_EVIDENCE[scenario][0]:
+        raise ValueError(f"{scenario} does not accept {kind} probe evidence")
+    entrypoint = report.get("entrypoint")
+    if kind == "signed" and (not isinstance(entrypoint, str) or entrypoint.lower() != probe.ENTRYPOINT_V07.lower()):
+        raise ValueError("live bundler inputs require EntryPoint v0.7")
     if kind == "signed" and not provider:
         raise ValueError("live bundler inputs require a public provider label")
     results = report.get("results")
     if not isinstance(results, list):
         raise ValueError("live input has no probe results list")
     if results:
-        return chain_id, [_live_row(row, rpc_url, chain, kind) for row in results]
+        return chain_id, [_live_row(row, rpc_url, chain, kind, chain_id, entrypoint) for row in results]
     error = _text(report.get("entrypoint_error") or None, "EntryPoint error", rpc_url)
     if report.get("entrypoint_supported") is not False or error is None:
         raise ValueError("empty probe results require an EntryPoint failure")
@@ -228,7 +271,7 @@ def _observations(document: Any) -> tuple[str, str, list[dict[str, Any]]]:
     provider = _text(document.get("provider"), "provider", rpc_url)
     chain_id = None
     if source == LIVE and provenance in RELEASES and "measurements" not in document:
-        chain_id, rows = _live_rows(document.get("probe"), rpc_url, chain, provider)
+        chain_id, rows = _live_rows(document.get("probe"), rpc_url, chain, scenario, provider)
     elif source == LOCAL and provenance != PENDING:
         measurements = document.get("measurements")
         if not reference or "probe" in document or not isinstance(measurements, list) or not measurements:
@@ -262,16 +305,17 @@ def build_matrix(documents: list[Any]) -> dict[str, Any]:
     cells = []
     for (chain, scenario), rows in observations.items():
         name, transport, structural = SCENARIOS[scenario]
-        observed = {
-            row["provenance"] for row in rows if any(row[key] is not None for key in (
-                "simulation_verdict", "bundler_admission", "onchain_inclusion_gas",
-            ))
+        stages = {
+            stage: sorted({row["provenance"] for row in rows if row[key] is not None})
+            for stage, key in LIVE_STAGES.items()
         }
+        qualifying = {provenance for stage in SCENARIO_EVIDENCE[scenario][1] for provenance in stages[stage]}
         cells.append({
             "chain": chain, "scenario": scenario, "name": name, "transport": transport,
             "structural_assessment": structural, "l1_data_component": CHAINS[chain][1],
-            "status": "live-observed" if "v0.6.0-candidate" in observed else PENDING,
-            "live_provenance": sorted(observed),
+            "status": "live-observed" if "v0.6.0-candidate" in qualifying else PENDING,
+            "live_provenance": sorted({provenance for observed in stages.values() for provenance in observed}),
+            "live_stages": stages,
             "observations": sorted(rows, key=lambda row: json.dumps(row, sort_keys=True)),
         })
     return {

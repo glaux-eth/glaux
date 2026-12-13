@@ -367,6 +367,8 @@ CONFIGURED = tag("Configured(uint8,bytes32[4],uint32,bytes32[4],bytes32)")
 CHANGED = tag("KeyChanged(uint16,uint8,uint8,bytes32,bytes32)")
 DISCOVER = tag("Discover(bytes32)")
 BAD_CONFIG = hx(tag("BadConfig()")[:4])
+# Providers report an eth_call revert as code 3 or as a server error with revert data.
+REVERT_ERROR_CODES = (3, -32000, -32015)
 Event = tuple[list[bytes], bytes]
 
 
@@ -653,7 +655,8 @@ def rpc(url: str, method: str, params: list, check: str, *, replay: bool = False
         require(
             "result" not in response
             and isinstance(error, dict)
-            and error.get("code") == 3
+            and type(error.get("code")) is int
+            and error["code"] in REVERT_ERROR_CODES
             and error.get("data") == BAD_CONFIG,
             check + ".revert",
         )
