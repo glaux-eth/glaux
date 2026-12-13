@@ -77,6 +77,10 @@ interface IDailyPqVerifier {
     ) external view returns (bytes4);
 }
 
+interface IDailyAllowance {
+    function allowance(address owner, address spender) external view returns (uint256);
+}
+
 /// @notice Inert rule table: its runtime code is `0x00 || abi.encode(DailyRule[])`. The leading STOP makes any call
 /// a no-op, and the table is read with EXTCODECOPY, not from storage.
 contract PqDailyRulesCode {
@@ -128,6 +132,7 @@ contract GlauxPqDailyModule {
     bytes32 private constant ROOT_TAG = keccak256("glaux.pqDaily.signerSetRoot");
     bytes32 private constant GENERATION_TAG = keccak256("glaux.pqDaily.authorityGeneration");
     bytes32 private constant SPENT_TAG = keccak256("glaux.pqDaily.spent");
+    bytes32 private constant APPROVAL_TAG = keccak256("glaux.pqDaily.approval");
     bytes32 private constant TICKET_TAG = keccak256("glaux.pqDaily.ticket");
     bytes32 private constant POLICY_TAG = keccak256("glaux.pqDaily.policy.v1");
 
@@ -157,11 +162,13 @@ contract GlauxPqDailyModule {
     error LimitExceeded();
     error InvalidTicket();
     error PeriodLimitExceeded();
+    error ApprovalOutstanding();
     error CallFailed(uint256 index);
     error InvalidSignerSet();
 
     /// @param config Verifier and optional aggregator (both pinned by code hash), scheme, quorum, period, fee cap.
-    /// @param rules At most `MAX_RULES` rules, strictly ascending by (token, action, counterparty).
+    /// @param rules At most `MAX_RULES` rules, strictly ascending by (token, action, counterparty). All rows for
+    /// the same token must specify the same period cap.
     constructor(DailyConfig memory config, DailyRule[] memory rules) {
         address verifier = config.verifier;
         address aggregator = config.aggregator;
@@ -172,7 +179,16 @@ contract GlauxPqDailyModule {
                 || config.maxFeeWei == 0 || rules.length == 0 || rules.length > MAX_RULES
         ) revert InvalidPolicy();
         for (uint256 i; i < rules.length; ++i) {
-            if (!_ruleOk(rules[i]) || (i != 0 && !_ruleBefore(rules[i - 1], rules[i]))) revert InvalidPolicy();
+            if (!_ruleOk(rules[i])) revert InvalidPolicy();
+            if (i != 0) {
+                DailyRule memory prev = rules[i - 1];
+                if (
+                    !_ruleBefore(prev, rules[i])
+                        || (prev.token == rules[i].token && prev.periodCap != rules[i].periodCap)
+                ) {
+                    revert InvalidPolicy();
+                }
+            }
         }
         bytes memory table = abi.encode(rules);
         SELF = address(this);
@@ -235,6 +251,12 @@ contract GlauxPqDailyModule {
         }
         for (uint256 i; i < n; ++i) {
             DailyCall memory item = p.calls[i];
+            if (bytes4(item.data) == APPROVE) {
+                Leg memory leg = _classify(item);
+                if (leg.amount != 0 && IDailyAllowance(leg.token).allowance(address(this), leg.counterparty) != 0) {
+                    revert ApprovalOutstanding();
+                }
+            }
             (bool ok, bytes memory ret) = item.target.call{value: item.value}(item.data);
             if (!ok || (item.data.length != 0 && (ret.length != 32 || uint256(bytes32(ret)) != 1))) {
                 revert CallFailed(i);
@@ -308,11 +330,15 @@ contract GlauxPqDailyModule {
         ) revert InvalidOperation();
         c.root = _load(_slot(ROOT_TAG, c.epoch));
         if (c.root == bytes32(0)) revert NotConfigured();
-        // (verificationGasLimit + callGasLimit + preVerificationGas) * maxFeePerGas, checked arithmetic.
-        uint256 gasLimits = uint256(op.accountGasLimits);
-        uint256 maxCost =
-            ((gasLimits >> 128) + uint128(gasLimits) + op.preVerificationGas) * uint128(uint256(op.gasFees));
-        if (p.maxFeeWei > MAX_FEE_WEI || maxCost > p.maxFeeWei) revert FeeCapExceeded();
+        if (p.maxFeeWei > MAX_FEE_WEI) revert FeeCapExceeded();
+        uint256 price = uint128(uint256(op.gasFees));
+        if (price != 0) {
+            // Compare in gas units so neither the sum nor the product can overflow.
+            uint256 budget = p.maxFeeWei / price;
+            uint256 limits = uint256(op.accountGasLimits);
+            uint256 gas = (limits >> 128) + uint128(limits);
+            if (gas > budget || op.preVerificationGas > budget - gas) revert FeeCapExceeded();
+        }
         _checkLimits(p.calls, p.limits);
         _digestOf(c, p);
     }
@@ -351,10 +377,13 @@ contract GlauxPqDailyModule {
         for (uint256 i; i < calls.length; ++i) {
             Leg memory leg = _classify(calls[i]);
             uint256 s = _findLimit(limits, leg);
-            used[s] += leg.amount;
-            if (used[s] > limits[s].maxAmount || used[s] > table[_findRule(table, leg)].maxAmount) {
+            if (
+                leg.amount > limits[s].maxAmount - used[s]
+                    || leg.amount > table[_findRule(table, leg)].maxAmount - used[s]
+            ) {
                 revert LimitExceeded();
             }
+            used[s] += leg.amount;
         }
     }
 
@@ -401,17 +430,25 @@ contract GlauxPqDailyModule {
 
     // ------------------------------------------------------------------------------------------ execution
 
-    /// @dev Fixed windows of PERIOD seconds per token. Transfers and approvals share the budget of their token.
+    /// @dev A new period starts with the outstanding approvals already charged. Revoking removes the carry
+    /// into future periods, but the full amount remains charged in the period of revocation.
     function _debit(uint32 epoch, Leg memory leg, uint256 cap) private {
         bytes32 base = keccak256(abi.encode(SPENT_TAG, epoch, leg.token));
         bytes32 next = bytes32(uint256(base) + 1);
         uint256 window = block.timestamp / PERIOD;
-        uint256 spent;
-        if (uint256(_load(base)) == window) spent = uint256(_load(next));
-        spent += leg.amount;
-        if (spent > cap) revert PeriodLimitExceeded();
+        bytes32 reservedSlot = bytes32(uint256(base) + 2);
+        uint256 reserved = uint256(_load(reservedSlot));
+        uint256 spent = uint256(_load(base)) == window ? uint256(_load(next)) : reserved;
+        if (leg.amount > cap - spent) revert PeriodLimitExceeded();
+        if (leg.action == APPROVE) {
+            bytes32 pair = keccak256(abi.encode(APPROVAL_TAG, epoch, leg.token, leg.counterparty));
+            uint256 previous = uint256(_load(pair));
+            if (previous != 0 && leg.amount != 0) revert ApprovalOutstanding();
+            _store(pair, bytes32(leg.amount));
+            _store(reservedSlot, bytes32(reserved - previous + leg.amount));
+        }
         _store(base, bytes32(window));
-        _store(next, bytes32(spent));
+        _store(next, bytes32(spent + leg.amount));
     }
 
     // ------------------------------------------------------------------------------------------ commitments

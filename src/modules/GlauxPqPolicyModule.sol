@@ -79,7 +79,8 @@ contract PolicyVaultRulesCode {
 /// Validation leaves a one-use transient ticket over (account, moduleEpoch, authorityGeneration, nonce,
 /// keccak256(callData)), which only the EntryPoint can consume. Execution then enforces:
 /// - rolling 24-hour caps per asset and per allowlisted counterparty, over ring buffers of `RING` entries;
-/// - zero-first ERC-20 approvals (`ApprovalOutstanding`), with approvals debited like transfers;
+/// - zero-first ERC-20 approvals (`ApprovalOutstanding`), with capped approvals reserved until explicitly revoked
+///   and charged for a full window from revocation;
 /// - a delay queue for spends above the caps, executable between `eta` and `eta + EXPIRY`;
 /// - `emergencyFreeze`, which blocks every spend until the reserve lifts it.
 /// The reserve keeps its own routes: SEL_PQ_SPEND and SEL_PQ_MODULE are compact selectors that the core executes
@@ -96,6 +97,7 @@ contract GlauxPqPolicyModule {
     }
 
     uint256 public constant WINDOW = 86_400;
+    uint256 private constant RESERVED_TIMESTAMP = type(uint64).max;
     uint256 public constant RING = 8;
     uint256 public constant MAX_RULES = 32;
     uint256 public constant MAX_CALLS = 8;
@@ -183,7 +185,8 @@ contract GlauxPqPolicyModule {
     // ------------------------------------------------------------------------------------------ ERC-4337
 
     /// @notice Validate a policy operation. Malformed or frozen operations revert; a failed signature returns 1.
-    /// @dev Signature: validUntil (6 bytes, nonzero) || proof. Reads only the account's own storage.
+    /// @dev Signature: validUntil (6 bytes, nonzero) || proof. For a queued execution the EntryPoint checks
+    /// the intersection of the signed validity interval and the queue window.
     function validateUserOp(PackedUserOperation calldata op, bytes32, uint256 missingAccountFunds)
         external
         returns (uint256 validationData)
@@ -296,7 +299,7 @@ contract GlauxPqPolicyModule {
 
     function _validate(PackedUserOperation calldata op) private returns (uint256) {
         uint32 epoch = _epoch();
-        _checkOperation(op, epoch);
+        uint256 kind = _checkOperation(op, epoch);
         bytes32 authority = _load(_slot(AUTHORITY_TAG, epoch));
         if (authority == bytes32(0)) revert NotConfigured();
         if (op.signature.length < 6) return 1;
@@ -304,21 +307,32 @@ contract GlauxPqPolicyModule {
         bytes32 callDataHash = keccak256(op.callData);
         bytes32 digest = _digest(epoch, op.nonce, callDataHash, validUntil);
         if (validUntil == 0 || !_verify(digest, authority, op.signature[6:])) return 1;
+        uint256 validAfter;
+        if (kind == EXECUTE) {
+            uint256 id = abi.decode(op.callData[8:], (uint256));
+            bytes32 base = _queue(epoch, id);
+            validAfter = uint256(_load(_next(base)));
+            if (validAfter == 0) revert UnknownSpend();
+            uint256 end = validAfter + EXPIRY;
+            if (end < validUntil) validUntil = uint48(end);
+        }
         _tstore(_ticket(epoch, op.nonce, callDataHash), 1);
-        return uint256(validUntil) << 160;
+        return (validAfter << 208) | (uint256(validUntil) << 160);
     }
 
-    function _checkOperation(PackedUserOperation calldata op, uint32 epoch) private view {
+    function _checkOperation(PackedUserOperation calldata op, uint32 epoch) private view returns (uint256 kind) {
         if (
             op.sender != address(this) || op.initCode.length != 0 || op.paymasterAndData.length != 0
                 || bytes4(op.callData) != GlauxPqPolicyModule.executeUserOp.selector
         ) revert InvalidOperation();
-        _admit(epoch, op.callData[4:]);
-        // (verificationGasLimit + callGasLimit + preVerificationGas) * maxFeePerGas, checked arithmetic.
-        uint256 gasLimits = uint256(op.accountGasLimits);
-        uint256 maxCost =
-            ((gasLimits >> 128) + uint128(gasLimits) + op.preVerificationGas) * uint128(uint256(op.gasFees));
-        if (maxCost > MAX_FEE_WEI) revert FeeCapExceeded();
+        kind = _admit(epoch, op.callData[4:]);
+        uint256 price = uint128(uint256(op.gasFees));
+        if (price != 0) {
+            uint256 budget = MAX_FEE_WEI / price;
+            uint256 limits = uint256(op.accountGasLimits);
+            uint256 gas = (limits >> 128) + uint128(limits);
+            if (gas > budget || op.preVerificationGas > budget - gas) revert FeeCapExceeded();
+        }
     }
 
     /// @dev The kind of the action. A freeze and a cancellation stay open while frozen; every spend does not.
@@ -356,11 +370,16 @@ contract GlauxPqPolicyModule {
         for (uint256 i; i < calls.length; ++i) {
             PolicyCall memory item = calls[i];
             Leg memory leg = _classify(item);
-            if (
-                leg.approval && leg.amount != 0
-                    && IERC20Allowance(leg.asset).allowance(address(this), leg.counterparty) != 0
-            ) revert ApprovalOutstanding();
-            if (capped && !(leg.approval && leg.amount == 0)) _charge(epoch, table, leg);
+            if (leg.approval && leg.amount == 0) {
+                _revoke(epoch, leg);
+            } else {
+                if (
+                    leg.approval
+                        && (_reservation(epoch, leg) != 0
+                            || IERC20Allowance(leg.asset).allowance(address(this), leg.counterparty) != 0)
+                ) revert ApprovalOutstanding();
+                if (capped) _charge(epoch, table, leg);
+            }
             (bool ok, bytes memory ret) = item.target.call{value: item.value}(item.data);
             if (!ok || (item.data.length != 0 && (ret.length != 32 || uint256(bytes32(ret)) != 1))) {
                 revert CallFailed(i);
@@ -375,6 +394,7 @@ contract GlauxPqPolicyModule {
             _classify(calls[i]);
         }
         bytes32 callsHash = keccak256(abi.encode(calls));
+        if (block.timestamp > type(uint48).max - DELAY - EXPIRY) revert G.Overflow();
         uint256 eta = block.timestamp + DELAY;
         bytes32 base = _queue(epoch, id);
         _store(base, callsHash);
@@ -439,27 +459,51 @@ contract GlauxPqPolicyModule {
     // ------------------------------------------------------------------------------------------ windows
 
     function _charge(uint32 epoch, PolicyRule[] memory table, Leg memory leg) private {
-        _debit(_window(epoch, leg.asset, address(0)), table[_find(table, leg.asset, address(0))].dailyCap, leg.amount);
-        _debit(
-            _window(epoch, leg.asset, leg.counterparty),
-            table[_find(table, leg.asset, leg.counterparty)].dailyCap,
-            leg.amount
-        );
+        uint256 aggregate = _window(epoch, leg.asset, address(0));
+        uint256 pair = _window(epoch, leg.asset, leg.counterparty);
+        uint256 a = _debit(aggregate, table[_find(table, leg.asset, address(0))].dailyCap, leg);
+        uint256 b = _debit(pair, table[_find(table, leg.asset, leg.counterparty)].dailyCap, leg);
+        // The extra word after the pair ring holds both indices. Zero denotes no reservation.
+        if (leg.approval) _store(bytes32(pair + RING), bytes32(1 + a * RING + b));
     }
 
-    /// @dev Exact rolling window: an entry `(timestamp << 192) | amount` is live for WINDOW seconds. The sum of the
-    /// live entries and the new amount stays within the cap, and the new entry takes an expired or empty slot.
-    function _debit(uint256 base, uint256 cap, uint256 amount) private {
-        uint256 total = amount;
-        uint256 free = RING;
+    function _reservation(uint32 epoch, Leg memory leg) private view returns (uint256) {
+        return uint256(_load(bytes32(_window(epoch, leg.asset, leg.counterparty) + RING)));
+    }
+
+    /// @dev Convert both reservations in place, even when both rings are full. The spender could have drawn
+    /// the entire allowance just before revocation, so the charge starts now.
+    function _revoke(uint32 epoch, Leg memory leg) private {
+        uint256 location = _reservation(epoch, leg);
+        if (location == 0) return;
+        uint256 pair = _window(epoch, leg.asset, leg.counterparty);
+        bytes32 local = bytes32(pair + (location - 1) % RING);
+        bytes32 aggregate = bytes32(_window(epoch, leg.asset, address(0)) + (location - 1) / RING);
+        bytes32 entry = bytes32((block.timestamp << 192) | uint192(uint256(_load(local))));
+        _store(local, entry);
+        _store(aggregate, entry);
+        _store(bytes32(pair + RING), bytes32(0));
+    }
+
+    /// @dev The high 64 bits hold a timestamp or a reservation. The cap bounds the new amount to 192 bits
+    /// before summing it with up to RING equally bounded entries.
+    function _debit(uint256 base, uint256 cap, Leg memory leg) private returns (uint256 free) {
+        if (leg.amount > cap) revert WindowCapExceeded();
+        uint256 total = leg.amount;
+        free = RING;
         for (uint256 i; i < RING; ++i) {
             uint256 entry = uint256(_load(bytes32(base + i)));
-            if (entry != 0 && (entry >> 192) + WINDOW > block.timestamp) total += uint192(entry);
-            else free = i;
+            uint256 timestamp = entry >> 192;
+            if (entry != 0 && (timestamp == RESERVED_TIMESTAMP || timestamp + WINDOW > block.timestamp)) {
+                total += uint192(entry);
+            } else {
+                free = i;
+            }
         }
         if (total > cap) revert WindowCapExceeded();
         if (free == RING) revert WindowFull();
-        _store(bytes32(base + free), bytes32((block.timestamp << 192) | amount));
+        uint256 stamp = leg.approval ? RESERVED_TIMESTAMP : block.timestamp;
+        _store(bytes32(base + free), bytes32((stamp << 192) | leg.amount));
     }
 
     function _find(PolicyRule[] memory table, address asset, address counterparty) private pure returns (uint256) {
