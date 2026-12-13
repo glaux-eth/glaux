@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 pragma solidity =0.8.28;
 
-import {Photo, UpgradedKit} from "../account/UpgradedKit.sol";
-import {IGlauxAccount} from "../base/IGlauxAccount.sol";
+import {ChainCode} from "../base/ChainCode.sol";
+import {GlauxCommit} from "../../src/lib/GlauxCommit.sol";
+import "../../src/lib/GlauxConstants.sol" as G;
 import {GlauxState} from "../../src/lib/GlauxState.sol";
 import {IAggregator} from "account-abstraction/interfaces/IAggregator.sol";
 import {IEntryPoint} from "account-abstraction/interfaces/IEntryPoint.sol";
 import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
+import {Test} from "forge-std/Test.sol";
 import {IERC20} from "forge-std/interfaces/IERC20.sol";
 
 /*//////////////////////////////////////////////////////////////
@@ -562,7 +564,30 @@ interface IDailyAccount {
                               TESTS
 //////////////////////////////////////////////////////////////*/
 
-contract GlauxPqDailyModuleTest is UpgradedKit {
+/// @dev Loads the canonical EntryPoint code without embedding it in each test contract.
+contract DailyEntryPointCode {
+    function runtime() external pure returns (bytes memory) {
+        return ChainCode.ENTRYPOINT_V07_RUNTIME;
+    }
+}
+
+/// @dev Keeps module creation code in a deployable fixture and preserves constructor reverts.
+contract DailyModuleDeployer {
+    function deploy(DailyModuleConfig memory cfg, AssetLimit[] memory limits) external returns (GlauxPqDailyModule) {
+        return new GlauxPqDailyModule(cfg, limits);
+    }
+}
+
+abstract contract DailyModuleTestBase is Test {
+    address internal constant ENTRYPOINT = G.ENTRYPOINT;
+    address internal constant IMPL_ADDR = address(0xA001);
+    address internal constant P256_SOFT_ADDR = 0xA8Aa7d6525aB427D1A4a51cE2a4b2ad7D97d6EF3;
+    address internal constant SLH_VERIFIER_ADDR = 0x8E54Ce06A80620061bf0c54251F5F888b800CAf9;
+    address internal constant CHECKS_ADDR = 0xD09dfd9DAEF8A1c6b89b54c759351913917D3a2d;
+    address internal constant COLD_ADDR = 0x3b7A0Ba150d21F5081Ad382E325D26a9536882da;
+    address internal constant ORIGIN = address(0xB001);
+    address internal constant COINBASE = address(0xB002);
+    address internal constant RECIPIENT = address(0xB003);
     bytes32 internal constant KEY_A = bytes32(uint256(0xA1));
     bytes32 internal constant KEY_B = bytes32(uint256(0xB2));
     bytes32 internal constant KEY_C = bytes32(uint256(0xC3));
@@ -588,8 +613,6 @@ contract GlauxPqDailyModuleTest is UpgradedKit {
     address internal constant SPENDER = address(uint160(uint256(keccak256("glaux.test.pq-daily.spender"))));
 
     IEntryPoint internal ep4337;
-    address internal epAddr;
-    IGlauxAccount internal gAccount;
     address internal dAccount;
     MockDailyToken internal dToken;
     MockPqDirectVerifier internal dVerifier;
@@ -607,17 +630,46 @@ contract GlauxPqDailyModuleTest is UpgradedKit {
                               FIXTURE
     ////////////////////////////////////////////////////////////*/
 
-    function _dailyBoot(uint8 threshold, bytes32[] memory keys) internal {
-        ep4337 = IEntryPoint(address(ENTRYPOINT));
-        epAddr = address(ENTRYPOINT);
-        dToken = new MockDailyToken();
-        dVerifier = new MockPqDirectVerifier();
-        dAggregator = new MockDailyAggregator();
-        dModule = new GlauxPqDailyModule(_dailyConfig(threshold), _dailyLimits());
+    function setUp() public {
+        vm.etch(G.NICK, ChainCode.NICK_RUNTIME);
+        vm.setNonce(ENTRYPOINT, 1);
+        DailyEntryPointCode entryPointCode =
+            DailyEntryPointCode(vm.deployCode("GlauxPqDailyModule.t.sol:DailyEntryPointCode"));
+        vm.etch(ENTRYPOINT, entryPointCode.runtime());
+        assertEq(ENTRYPOINT.codehash, ChainCode.ENTRYPOINT_V07_RUNTIME_KECCAK);
 
-        dAccount = migratedAccount();
-        gAccount = IGlauxAccount(dAccount);
-        installModule(dAccount, address(dModule), EPOCH);
+        deployCodeTo("GlauxSlhVerifier.sol:GlauxSlhVerifier", SLH_VERIFIER_ADDR);
+        deployCodeTo("P256Verifier.sol:P256Verifier", P256_SOFT_ADDR);
+        deployCodeTo("GlauxChecks.sol:GlauxChecks", abi.encode(P256_SOFT_ADDR, SLH_VERIFIER_ADDR), CHECKS_ADDR);
+        deployCodeTo("GlauxCold.sol:GlauxCold", abi.encode(P256_SOFT_ADDR, CHECKS_ADDR), COLD_ADDR);
+        deployCodeTo("GlauxAccount.sol:GlauxAccount", abi.encode(P256_SOFT_ADDR, COLD_ADDR, CHECKS_ADDR), IMPL_ADDR);
+    }
+
+    function test_RuntimeFitsOsaka() public view {
+        assertLe(address(this).code.length, 24_576);
+    }
+
+    function _dailyBoot(uint8 threshold, bytes32[] memory keys) internal {
+        ep4337 = IEntryPoint(ENTRYPOINT);
+        dToken = MockDailyToken(vm.deployCode("GlauxPqDailyModule.t.sol:MockDailyToken"));
+        dVerifier = MockPqDirectVerifier(vm.deployCode("GlauxPqDailyModule.t.sol:MockPqDirectVerifier"));
+        dAggregator = MockDailyAggregator(vm.deployCode("GlauxPqDailyModule.t.sol:MockDailyAggregator"));
+        bytes memory moduleArgs = abi.encode(_dailyConfig(threshold), _dailyLimits());
+        dModule = GlauxPqDailyModule(vm.deployCode("GlauxPqDailyModule.t.sol:GlauxPqDailyModule", moduleArgs));
+
+        // Start from an anchored PQ clone with the module installed.
+        bytes32 commitment = keccak256("glaux.test.pq-daily.account");
+        bytes memory cloneInit = GlauxCommit.cloneInitCode(IMPL_ADDR);
+        (bool ok, bytes memory result) = G.NICK.call(abi.encodePacked(commitment, cloneInit));
+        assertTrue(ok);
+        assertEq(result.length, 20);
+        dAccount = address(bytes20(result));
+        bytes32 state = bytes32(GlauxCommit.withCommitment(G.ANCHORED | G.MODE_PQ, commitment));
+        vm.store(dAccount, bytes32(G.STATE_SLOT), state);
+        vm.store(dAccount, bytes32(G.PQ_ROOT_SLOT), keccak256("glaux.test.pq-daily.reserve"));
+        bytes32 moduleWord = bytes32(uint256(uint160(address(dModule))) | (uint256(EPOCH) << 160));
+        vm.store(dAccount, bytes32(G.MODULE_SLOT), moduleWord);
+        vm.store(dAccount, bytes32(G.MODULE_HASH_SLOT), address(dModule).codehash);
 
         signerSlot = dModule.SIGNER_SLOT();
         generationSlot = dModule.GENERATION_SLOT();
@@ -625,7 +677,6 @@ contract GlauxPqDailyModuleTest is UpgradedKit {
         policyHash = dModule.POLICY_HASH();
         limitsHash = dModule.ASSET_LIMITS_HASH();
 
-        delete dSignerSet;
         for (uint256 i; i < keys.length; ++i) {
             dSignerSet.push(keys[i]);
         }
@@ -681,10 +732,6 @@ contract GlauxPqDailyModuleTest is UpgradedKit {
 
     function _pack(uint256 hi, uint256 lo) internal pure returns (bytes32) {
         return bytes32((hi << 128) | lo);
-    }
-
-    function _rep(uint8 b) internal pure returns (bytes32) {
-        return bytes32(uint256(b) * (type(uint256).max / 255));
     }
 
     function _dailyOp(AuthorizedCall[] memory calls, uint40 validUntil)
@@ -785,18 +832,40 @@ contract GlauxPqDailyModuleTest is UpgradedKit {
     }
 
     function _validateAsEntryPoint(PackedUserOperation memory op) internal returns (uint256) {
-        vm.prank(epAddr);
+        vm.prank(ENTRYPOINT);
         return IDailyAccount(dAccount).validateUserOp(op, bytes32(0), 0);
     }
 
     function _executeAsEntryPoint(AuthorizedCall[] memory calls, uint64 nonce, uint40 validUntil) internal {
-        vm.prank(epAddr);
+        vm.prank(ENTRYPOINT);
         IDailyAccount(dAccount).executeDaily(calls, nonce, validUntil);
     }
 
-    function _accountPhotoHash() internal returns (bytes32) {
-        Photo memory p = photo(dAccount);
-        return keccak256(abi.encode(p));
+    function _coreStorageHash() internal view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                vm.load(dAccount, bytes32(G.STATE_SLOT)),
+                vm.load(dAccount, bytes32(G.PQ_ROOT_SLOT)),
+                vm.load(dAccount, bytes32(G.MODULE_SLOT)),
+                vm.load(dAccount, bytes32(G.MODULE_HASH_SLOT)),
+                vm.load(dAccount, bytes32(G.PQ_SCHEME_SLOT)),
+                vm.load(dAccount, bytes32(G.PQ_SCHEME_HASH_SLOT)),
+                vm.load(dAccount, bytes32(G.PUBLISHED_SLOT)),
+                vm.load(dAccount, bytes32(G.INIT_POLICY_SLOT))
+            )
+        );
+    }
+
+    function _accountPhotoHash() internal view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                _coreStorageHash(),
+                dAccount.balance,
+                ENTRYPOINT.balance,
+                ep4337.balanceOf(dAccount),
+                ep4337.getNonce(dAccount, 0)
+            )
+        );
     }
 
     function _assertStandardEffects(uint256 payeeBefore, uint256 recipientTokenBefore) internal view {
@@ -804,12 +873,18 @@ contract GlauxPqDailyModuleTest is UpgradedKit {
         assertEq(dToken.balanceOf(address(RECIPIENT)), recipientTokenBefore + TRANSFER_AMOUNT, "transfer");
         assertEq(dToken.allowance(dAccount, SPENDER), APPROVE_AMOUNT, "approve");
     }
+}
 
+contract GlauxPqDailyModuleTest is Test {
     /*////////////////////////////////////////////////////////////
                              EIP-712
     ////////////////////////////////////////////////////////////*/
 
-    function test_Eip712GoldenVector() public {
+    function _rep(uint8 b) private pure returns (bytes32) {
+        return bytes32(uint256(b) * (type(uint256).max / 255));
+    }
+
+    function test_Eip712GoldenVector() public pure {
         DailyAuthorization memory a = DailyAuthorization({
             account: 0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed,
             chainId: 8453,
@@ -840,10 +915,21 @@ contract GlauxPqDailyModuleTest is UpgradedKit {
             dailyAuthorizationDigest(a),
             "flat digest"
         );
-        assertEq(keccak256(bytes(DAILY_AUTHORIZATION_DOMAIN_NAME)), keccak256("GlauxDailyAuthorization"));
-        assertEq(keccak256(bytes(DAILY_AUTHORIZATION_VERSION)), keccak256("1"));
+        assertEq(
+            keccak256(
+                abi.encode(
+                    keccak256("EIP712Domain(string name,string version)"),
+                    keccak256(bytes(DAILY_AUTHORIZATION_DOMAIN_NAME)),
+                    keccak256(bytes(DAILY_AUTHORIZATION_VERSION))
+                )
+            ),
+            DAILY_AUTHORIZATION_DOMAIN_SEPARATOR,
+            "domain separator"
+        );
     }
+}
 
+contract GlauxPqDailyPolicyTest is DailyModuleTestBase {
     function test_ModuleDigestAndSignerRootHelpersMatch() public {
         _dailyBoot(2, _keys(KEY_A, KEY_B, KEY_C));
         PackedUserOperation memory op = _dailyOp(_standardCalls(), 1_800_000_000);
@@ -861,6 +947,8 @@ contract GlauxPqDailyModuleTest is UpgradedKit {
 
     function test_ConstructorRejectsMalformedPolicy() public {
         _dailyBoot(1, _keys(KEY_A, KEY_B));
+        address deployerAddress = vm.deployCode("GlauxPqDailyModule.t.sol:DailyModuleDeployer");
+        DailyModuleDeployer deployer = DailyModuleDeployer(deployerAddress);
         DailyModuleConfig memory cfg = _dailyConfig(1);
         AssetLimit[] memory limits;
 
@@ -868,46 +956,64 @@ contract GlauxPqDailyModuleTest is UpgradedKit {
         limits = _dailyLimits();
         (limits[1], limits[2]) = (limits[2], limits[1]);
         vm.expectRevert(GlauxPqDailyModule.InvalidPolicy.selector);
-        new GlauxPqDailyModule(cfg, limits);
+        deployer.deploy(cfg, limits);
 
         // Duplicate key.
         limits = _dailyLimits();
         limits[2] = AssetLimit(limits[1].token, limits[1].action, limits[1].counterparty, 1);
         vm.expectRevert(GlauxPqDailyModule.InvalidPolicy.selector);
-        new GlauxPqDailyModule(cfg, limits);
+        deployer.deploy(cfg, limits);
 
         // Unsupported ERC-20 selector.
         limits = _dailyLimits();
         limits[2].action = IERC20.transferFrom.selector;
         vm.expectRevert(GlauxPqDailyModule.InvalidPolicy.selector);
-        new GlauxPqDailyModule(cfg, limits);
+        deployer.deploy(cfg, limits);
 
         // Native limit with a non-zero action.
         limits = _dailyLimits();
         limits[0].action = IERC20.transfer.selector;
         vm.expectRevert(GlauxPqDailyModule.InvalidPolicy.selector);
-        new GlauxPqDailyModule(cfg, limits);
+        deployer.deploy(cfg, limits);
 
         // Empty limits.
         vm.expectRevert(GlauxPqDailyModule.InvalidPolicy.selector);
-        new GlauxPqDailyModule(cfg, new AssetLimit[](0));
+        deployer.deploy(cfg, new AssetLimit[](0));
 
         // Threshold outside {1, 2}.
         limits = _dailyLimits();
         cfg.threshold = 0;
         vm.expectRevert(GlauxPqDailyModule.InvalidPolicy.selector);
-        new GlauxPqDailyModule(cfg, limits);
+        deployer.deploy(cfg, limits);
         cfg.threshold = 3;
         vm.expectRevert(GlauxPqDailyModule.InvalidPolicy.selector);
-        new GlauxPqDailyModule(cfg, limits);
+        deployer.deploy(cfg, limits);
 
         // Codeless verifier.
         cfg = _dailyConfig(1);
         cfg.directVerifier = address(0xdead);
         vm.expectRevert(GlauxPqDailyModule.InvalidPolicy.selector);
-        new GlauxPqDailyModule(cfg, limits);
+        deployer.deploy(cfg, limits);
     }
 
+    function test_PolicyPinsAssetLimitsAndVerifierIdentities() public {
+        _dailyBoot(1, _keys(KEY_A, KEY_B));
+        DailyModuleConfig memory cfg = _dailyConfig(1);
+        bytes memory encodedLimits = abi.encode(_dailyLimits());
+        bytes memory pointerCode = dModule.ASSET_LIMITS_POINTER().code;
+        bytes32 expectedLimitsHash = keccak256(encodedLimits);
+
+        assertEq(pointerCode, abi.encodePacked(hex"00", encodedLimits));
+        assertEq(limitsHash, expectedLimitsHash);
+        bytes32 aggregatorHash = cfg.aggregator.codehash;
+        bytes32 verifierHash = cfg.directVerifier.codehash;
+        bytes32 expectedPolicyHash =
+            keccak256(abi.encode(dModule.POLICY_TAG(), cfg, aggregatorHash, verifierHash, expectedLimitsHash));
+        assertEq(policyHash, expectedPolicyHash);
+    }
+}
+
+contract GlauxPqDailyValidationTest is DailyModuleTestBase {
     /*////////////////////////////////////////////////////////////
                        DIRECT PATH (handleOps)
     ////////////////////////////////////////////////////////////*/
@@ -922,8 +1028,10 @@ contract GlauxPqDailyModuleTest is UpgradedKit {
 
         uint256 payeeBefore = PAYEE.balance;
         uint256 tokenBefore = dToken.balanceOf(address(RECIPIENT));
+        bytes32 coreBefore = _coreStorageHash();
         _handle(ops);
         _assertStandardEffects(payeeBefore, tokenBefore);
+        assertEq(_coreStorageHash(), coreBefore, "core storage");
         assertEq(ep4337.getNonce(dAccount, 0), 1);
 
         // Replay is rejected by the EntryPoint nonce.
@@ -959,11 +1067,25 @@ contract GlauxPqDailyModuleTest is UpgradedKit {
         op.signature = _directSignatureWith(a, _keys(KEY_A, KEY_X), _keys(KEY_A));
         assertEq(_validateAsEntryPoint(op), 1, "wrong signer set");
 
-        op.signature = _directSignatureWith(a, _keys(KEY_B, KEY_A), _keys(KEY_A));
-        assertEq(_validateAsEntryPoint(op), 1, "unsorted signer set");
-
         op.signature = _directSignature(a, _keys(KEY_A));
         assertEq(_validateAsEntryPoint(op), uint256(validUntil) << 160, "valid");
+    }
+
+    function test_RejectsCommittedUnsortedAndDuplicateSignerSets() public {
+        _dailyBoot(1, _keys(KEY_A, KEY_B));
+        AuthorizedCall[] memory calls = _standardCalls();
+        uint40 validUntil = uint40(block.timestamp + 1 days);
+        PackedUserOperation memory op = _dailyOp(calls, validUntil);
+
+        bytes32[] memory set = _keys(KEY_B, KEY_A);
+        vm.store(dAccount, signerSlot, keccak256(abi.encode(set)));
+        op.signature = _directSignatureWith(_dailyAuth(op, calls, validUntil, MAX_FEE), set, _keys(KEY_A));
+        assertEq(_validateAsEntryPoint(op), 1, "unsorted signer set");
+
+        set = _keys(KEY_A, KEY_A);
+        vm.store(dAccount, signerSlot, keccak256(abi.encode(set)));
+        op.signature = _directSignatureWith(_dailyAuth(op, calls, validUntil, MAX_FEE), set, _keys(KEY_A));
+        assertEq(_validateAsEntryPoint(op), 1, "duplicate signer set");
     }
 
     function test_TwoOfThree_RejectsUnsortedDuplicateAndWrongKeys() public {
@@ -1013,10 +1135,19 @@ contract GlauxPqDailyModuleTest is UpgradedKit {
         vm.expectRevert(GlauxPqDailyModule.NotEntryPoint.selector);
         dModule.validateUserOp(op, bytes32(0), 0);
     }
+}
 
+contract GlauxPqDailyAggregationTest is DailyModuleTestBase {
     /*////////////////////////////////////////////////////////////
                    AGGREGATED PATH (handleAggregatedOps)
     ////////////////////////////////////////////////////////////*/
+
+    function test_AggregatedValidationPacksAuthorizerAndExpiry() public {
+        _dailyBoot(2, _keys(KEY_A, KEY_B, KEY_C));
+        uint40 validUntil = uint40(block.timestamp + 1 days);
+        PackedUserOperation memory op = _aggregatedOp(_standardCalls(), validUntil);
+        assertEq(_validateAsEntryPoint(op), (uint256(validUntil) << 160) | uint160(address(dAggregator)));
+    }
 
     function test_AggregatedHandleOps() public {
         _dailyBoot(2, _keys(KEY_A, KEY_B, KEY_C));
@@ -1042,6 +1173,23 @@ contract GlauxPqDailyModuleTest is UpgradedKit {
         _handle(ops);
     }
 
+    function test_TamperedAggregatorFailsClosed() public {
+        _dailyBoot(2, _keys(KEY_A, KEY_B, KEY_C));
+        PackedUserOperation[] memory ops = _one(_aggregatedOp(_standardCalls(), uint40(block.timestamp + 1 days)));
+
+        vm.etch(address(dAggregator), vm.getDeployedCode("GlauxPqDailyModule.t.sol:PermissiveDailyAggregator"));
+        assertEq(_validateAsEntryPoint(ops[0]), 1, "tampered aggregator");
+        _expectFailedOp("AA24 signature error");
+        _handleAggregated(ops, address(dAggregator), "");
+
+        vm.etch(address(dAggregator), "");
+        assertEq(_validateAsEntryPoint(ops[0]), 1, "empty aggregator");
+        vm.expectRevert();
+        _handleAggregated(ops, address(dAggregator), "");
+    }
+}
+
+contract GlauxPqDailyInvalidationTest is DailyModuleTestBase {
     /*////////////////////////////////////////////////////////////
                          EXPIRY + INVALIDATION
     ////////////////////////////////////////////////////////////*/
@@ -1119,7 +1267,9 @@ contract GlauxPqDailyModuleTest is UpgradedKit {
         _executeAsEntryPoint(calls, uint64(op.nonce), validUntil);
         _assertStandardEffects(payeeBefore, tokenBefore);
     }
+}
 
+contract GlauxPqDailyFeeTest is DailyModuleTestBase {
     /*////////////////////////////////////////////////////////////
                               FEE CAP
     ////////////////////////////////////////////////////////////*/
@@ -1183,17 +1333,12 @@ contract GlauxPqDailyModuleTest is UpgradedKit {
         _validateAsEntryPoint(op);
     }
 
-    /*////////////////////////////////////////////////////////////
-                            FAIL-CLOSED
-    ////////////////////////////////////////////////////////////*/
-
     function test_TamperedVerifierFailsClosed() public {
         _dailyBoot(1, _keys(KEY_A, KEY_B));
         PackedUserOperation memory op =
             _signedDirectOp(_standardCalls(), uint40(block.timestamp + 1 days), _keys(KEY_A));
 
-        PermissivePqVerifier permissive = new PermissivePqVerifier();
-        vm.etch(address(dVerifier), address(permissive).code);
+        vm.etch(address(dVerifier), vm.getDeployedCode("GlauxPqDailyModule.t.sol:PermissivePqVerifier"));
         assertEq(_validateAsEntryPoint(op), 1, "tampered verifier");
 
         _expectFailedOp("AA24 signature error");
@@ -1202,23 +1347,9 @@ contract GlauxPqDailyModuleTest is UpgradedKit {
         vm.etch(address(dVerifier), "");
         assertEq(_validateAsEntryPoint(op), 1, "empty verifier");
     }
+}
 
-    function test_TamperedAggregatorFailsClosed() public {
-        _dailyBoot(2, _keys(KEY_A, KEY_B, KEY_C));
-        PackedUserOperation[] memory ops = _one(_aggregatedOp(_standardCalls(), uint40(block.timestamp + 1 days)));
-
-        PermissiveDailyAggregator permissive = new PermissiveDailyAggregator();
-        vm.etch(address(dAggregator), address(permissive).code);
-        assertEq(_validateAsEntryPoint(ops[0]), 1, "tampered aggregator");
-        _expectFailedOp("AA24 signature error");
-        _handleAggregated(ops, address(dAggregator), "");
-
-        vm.etch(address(dAggregator), "");
-        assertEq(_validateAsEntryPoint(ops[0]), 1, "empty aggregator");
-        vm.expectRevert();
-        _handleAggregated(ops, address(dAggregator), "");
-    }
-
+contract GlauxPqDailyExecutionTest is DailyModuleTestBase {
     /*////////////////////////////////////////////////////////////
                  TRANSIENT TICKETS (isolate = true)
     ////////////////////////////////////////////////////////////*/
