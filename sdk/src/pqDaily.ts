@@ -23,14 +23,88 @@ import {
   bytesToHex,
   concatBytes,
   hexToBytes,
-  toHex,
+  isBytes,
   toUint,
   uintToBytes,
   utf8ToBytes,
 } from "./bytes.js";
 import { checksumAddress } from "./deployments.js";
 import { CodecError, GlauxError } from "./errors.js";
-import { requireChainId, requireKnownFields, requireRecord, requireValidUntil } from "./support.js";
+import { requireChainId, requireRecord, requireValidUntil } from "./support.js";
+
+// ---------------------------------------------------------------------------------------------------------------
+// Strict argument reading.
+// ---------------------------------------------------------------------------------------------------------------
+
+/** The largest `uint256`. */
+const UINT256_MAX = (1n << 256n) - 1n;
+
+/**
+ * Read an object that has exactly the fields of `allowed`, each at most once.
+ *
+ * Every own key counts, whatever its value or its enumerability: a key that is not in `allowed` is refused even when
+ * its value is `undefined` or when it is not enumerable, and so is any symbol key. Each allowed field is read once
+ * into a plain snapshot, so a getter cannot answer one value to the check and another to the encoding.
+ */
+function readExactFields(params: unknown, allowed: readonly string[], name: string, owner: string): Readonly<Record<string, unknown>> {
+  const record = requireRecord(params, name);
+  for (const key of Reflect.ownKeys(record)) {
+    if (typeof key === "symbol") {
+      throw new CodecError(`${name} must not have a symbol key`);
+    }
+    if (!allowed.includes(key)) {
+      throw new CodecError(`${name}.${key} is not a field of ${owner}`);
+    }
+  }
+  const snapshot: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const field of allowed) {
+    snapshot[field] = record[field];
+  }
+  return snapshot;
+}
+
+/** The getter behind `length` of every typed array, taken once: an own `length` of a value cannot replace it. */
+const typedArrayLength = (
+  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype) as object, "length") as {
+    readonly get: (this: unknown) => number;
+  }
+).get;
+
+/**
+ * A fresh 32-byte word from canonical hex text or from a `Uint8Array`.
+ *
+ * A `Uint8Array` is read by index and by the intrinsic length only. Its `Symbol.iterator`, its own `length`, its
+ * `constructor` and its methods are never consulted, so a value that overrides them cannot change the bytes that
+ * are committed to. The copy is encoded to hex and the text must be exactly `0x` and 64 digits.
+ */
+function requireWord(value: unknown, name: string): Uint8Array {
+  if (typeof value === "string") {
+    return hexToBytes(value, name, WORD_LENGTH);
+  }
+  if (!isBytes(value)) {
+    throw new CodecError(`${name} must be hex text or a Uint8Array`);
+  }
+  let size: number;
+  try {
+    size = typedArrayLength.call(value);
+  } catch {
+    throw new CodecError(`${name} must be a Uint8Array`);
+  }
+  if (size !== WORD_LENGTH) {
+    throw new CodecError(`${name} must be ${WORD_LENGTH} bytes, got ${size}`);
+  }
+  const copy = new Uint8Array(WORD_LENGTH);
+  let text = "0x";
+  for (let index = 0; index < WORD_LENGTH; index++) {
+    const byte = value[index] as number;
+    copy[index] = byte;
+    text += (byte >> 4).toString(16) + (byte & 0x0f).toString(16);
+  }
+  if (text.length !== 2 + 2 * WORD_LENGTH) {
+    throw new CodecError(`${name} must encode to 0x followed by ${2 * WORD_LENGTH} hex digits`);
+  }
+  return copy;
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // The daily authorization.
@@ -133,12 +207,11 @@ function word(value: bigint, name: string): Uint8Array {
 }
 
 function readDailyAuthorization(params: unknown): readonly Uint8Array[] {
-  const record = requireRecord(params, "params");
-  requireKnownFields(record, DAILY_AUTHORIZATION_FIELDS, "params", "a daily authorization");
+  const record = readExactFields(params, DAILY_AUTHORIZATION_FIELDS, "params", "a daily authorization");
   const account = hexToBytes(requireAccount(record["account"], "params.account"), "params.account", ADDRESS_LENGTH);
   const accountWord = new Uint8Array(WORD_LENGTH);
   accountWord.set(account, WORD_LENGTH - ADDRESS_LENGTH);
-  const bytes32 = (field: string): Uint8Array => hexToBytes(toHex(record[field], `params.${field}`, WORD_LENGTH));
+  const bytes32 = (field: string): Uint8Array => requireWord(record[field], `params.${field}`);
   return [
     hexToBytes(DAILY_AUTHORIZATION_TYPEHASH),
     accountWord,
@@ -290,10 +363,17 @@ function ceilDiv(numerator: bigint, denominator: bigint): bigint {
  *
  * All the arithmetic is on integers: the estimate is rounded up and the ceiling is rounded down, each to a whole
  * wei, so a fee is never allowed by a rounding error. Equal inputs always give an equal answer.
+ *
+ * A field that the fee test does not have is refused, whatever its value. A ceiling whose value in wei is above the
+ * largest `uint256` is refused, so the `maxFeeWei` of every answer is accepted by `encodeDailyAuthorization`.
  */
 export function evaluateFeeCap(params: FeeCapParams): FeeCapEvaluation {
-  const record = requireRecord(params, "params");
-  requireKnownFields(record, ["maxFeeUsd", "ethUsd", "executionGas", "gasPriceGwei", "l1DataFeeWei"], "params", "the fee test");
+  const record = readExactFields(
+    params,
+    ["maxFeeUsd", "ethUsd", "executionGas", "gasPriceGwei", "l1DataFeeWei"],
+    "params",
+    "the fee test",
+  );
   const maxFeeUsd = requirePositive(record["maxFeeUsd"] === undefined ? DEFAULT_MAX_FEE_USD : record["maxFeeUsd"], "params.maxFeeUsd");
   const ethUsd = requirePositive(record["ethUsd"], "params.ethUsd");
   const executionGas = requireWholeNumber(record["executionGas"], "params.executionGas");
@@ -303,6 +383,9 @@ export function evaluateFeeCap(params: FeeCapParams): FeeCapEvaluation {
   const executionFeeWei = ceilDiv(executionGas * gasPriceGwei.num * WEI_PER_GWEI, gasPriceGwei.den);
   const estimatedFeeWei = executionFeeWei + l1DataFeeWei;
   const maxFeeWei = (maxFeeUsd.num * WEI_PER_ETH * ethUsd.den) / (maxFeeUsd.den * ethUsd.num);
+  if (maxFeeWei > UINT256_MAX) {
+    throw new GlauxError("params.maxFeeUsd is too large at this price of ether: its ceiling in wei does not fit a uint256");
+  }
 
   // The fee in units of 10^-18 US dollar, rounded up: one wei at one dollar per ether is exactly one unit.
   const attoUsd = ceilDiv(estimatedFeeWei * ethUsd.num, ethUsd.den);
