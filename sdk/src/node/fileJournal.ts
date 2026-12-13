@@ -118,6 +118,7 @@ export class FileJournalStore implements JournalStore {
       // Never steal a possibly live writer's lock based on age or PID reuse.
       throw new GlauxError(`Cannot acquire journal lock ${lock}. Check for an active writer or a stale lock.`, { cause });
     }
+    let completed = false;
     try {
       try {
         writeFileSync(fd, String(pid) + "\n");
@@ -129,9 +130,15 @@ export class FileJournalStore implements JournalStore {
       if (result.status === "reserved") replace(this.#path, snapshot.encode());
       // An earlier rename can be visible even if its directory sync failed. Retry that sync on identical calls.
       syncDirectory(this.#path);
+      completed = true;
       return result;
     } finally {
-      unlinkSync(lock);
+      try {
+        unlinkSync(lock);
+      } catch (cause) {
+        // Preserve the reservation failure if cleanup also fails.
+        if (completed) throw cause;
+      }
     }
   }
 

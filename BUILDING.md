@@ -131,6 +131,19 @@ test "$(gitleaks version)" = '8.30.1'
 .venv/bin/ruff check scripts
 ```
 
+## Build and test the TypeScript SDK
+
+The SDK requires Node.js 20 or later. Run these commands from the repository root after installing the locked Python dependencies above.
+
+```sh
+npm --prefix sdk ci --ignore-scripts
+npm --prefix sdk run typecheck
+npm --prefix sdk run build
+GLAUX_PYTHON="$PWD/.venv/bin/python" npm --prefix sdk test
+```
+
+`typecheck` checks the SDK and its tests. `build` emits ESM, CommonJS, and TypeScript declarations. Run it before `npm test` so the tests can load both package formats. The cross-language tests use the Python interpreter set by `GLAUX_PYTHON`.
+
 ## Verify vendored copies offline
 
 Use the dependency inventory to identify the upstream revision and any documented omissions. To verify offline, obtain the pinned upstream tree before disconnecting and use the documented recursive comparison against that local copy. The comparison runs offline once both trees are available. The compiler pin check above also checks the pinned P-256 source hashes offline. See [lib/VENDORED.md](lib/VENDORED.md).

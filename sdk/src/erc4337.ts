@@ -697,9 +697,9 @@ const BUILD_FIELDS = [
  * computed, is refused with `CommitmentError`: even an empty batch needs positive gas.
  *
  * With `birth`, the operation creates the account: `initCode` is `buildGlauxInitCode(entry, birth, sender)`. The
- * birth must have no post-quantum fingerprint, its commitment must be `expectedConfig`, `expectedUpdateNonce` must
- * be 0 and, when `initHash` or `impl` is given, the commitment must give the address `sender`. Each of these is a
- * `CommitmentError`. Without `initHash` and `impl` nothing ties the birth to `sender` but its proofs of possession.
+ * birth must have no post-quantum fingerprint, its commitment must be `expectedConfig`, and `expectedUpdateNonce`
+ * must be 0. The builder checks the proofs of possession for `sender` and checks its CREATE2 address only when
+ * the caller provides `initHash` or `impl`. A failed check throws `CommitmentError`.
  *
  * `params` must be an object and every field one of `BuildUserOperationParams`: `null`, an array and an unknown
  * field are refused with `CodecError`.
@@ -956,7 +956,7 @@ export type Aa10Status = "undeployed" | "deployed_unanchored" | "anchored" | "bl
 export interface RecoverFromAa10Options {
   /** The birth of the account, used when neither the signature nor the `initCode` of the operation carries one. */
   readonly birth?: Encodable<BirthSegment>;
-  /** The creation hash of the clones of the account implementation: it ties the birth to the account. */
+  /** Trusted clone creation hash used to pin deployed clone code and check the birth address. */
   readonly initHash?: BytesLike;
   /** The account implementation, from which the creation hash is computed. */
   readonly impl?: BytesLike;
