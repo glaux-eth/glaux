@@ -16,6 +16,17 @@ from . import codec, crypto, signatures
 DESCRIPTOR_SCHEMA: Final = "glaux.recovery-descriptor.v1"
 # Protocol version written into a descriptor that is built without an explicit one.
 DEFAULT_PROTOCOL_VERSION: Final = "0.6.0"
+CANDIDATE_INIT_HASH = bytes.fromhex("bd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6")
+V060_DRAFT_CANDIDATE_INIT_HASH = bytes.fromhex("1d5c6df05a9a8e4d1cc106e752f92a7f1b0a1289804033a861ee312b9c440da3")
+V050_CANDIDATE_INIT_HASH = bytes.fromhex("e7aa4c93f7865c4eabfa5d1c7c58b2daea3024f58bb060142f3e83c6b274bd7a")
+V040_CANDIDATE_INIT_HASH = bytes.fromhex("e69d9c52a1a0b2399091e19a04441cd563c78e1dba278dd28cebdb5b5e428952")
+PRE_V040_CANDIDATE_INIT_HASH = bytes.fromhex("8447dabf3bee9808548b9786b3c393767b54c849979d11fe8a23300f36d0efe9")
+KNOWN_PROTOCOL_VERSIONS = {
+    V040_CANDIDATE_INIT_HASH: "0.4.0",
+    V050_CANDIDATE_INIT_HASH: "0.5.0",
+    V060_DRAFT_CANDIDATE_INIT_HASH: DEFAULT_PROTOCOL_VERSION,
+    CANDIDATE_INIT_HASH: DEFAULT_PROTOCOL_VERSION,
+}
 # Schema of the deployment manifest a release publishes: the CREATE2 addresses and runtime code hashes of its
 # components.
 RELEASE_MANIFEST_SCHEMA: Final = "create2-dag-manifest/1"
@@ -66,6 +77,21 @@ _SNAPSHOT_KEYS: Final = frozenset(
 
 class DescriptorError(ValueError):
     """Raised when a Recovery Descriptor fails schema or cryptographic validation."""
+
+
+def is_legacy_protocol(version: str) -> bool:
+    return version in ("0.3.0", "0.4.0", "0.5.0")
+
+
+def require_birth_protocol(init_hash: bytes, native_pq: bool, declared: str | None = None) -> str:
+    """Known deployments pin the protocol. Custom deployments may declare their version."""
+    pinned = KNOWN_PROTOCOL_VERSIONS.get(init_hash)
+    version = pinned if pinned is not None else (declared if declared is not None else DEFAULT_PROTOCOL_VERSION)
+    if native_pq and (init_hash == PRE_V040_CANDIDATE_INIT_HASH or is_legacy_protocol(version)):
+        raise DescriptorError("This deployment does not support native PQ birth (n = 0)")
+    if declared is not None and declared != version:
+        raise DescriptorError(f"protocol_version must match deployment {version}")
+    return version
 
 
 class EquivocationError(DescriptorError):
@@ -215,6 +241,7 @@ class DerivedAccountState:
     update_nonce: int
     module_config: crypto.ModuleConfig = crypto.ModuleConfig()
     module_epoch: int = 0
+    legacy_protocol: bool = False
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -953,6 +980,7 @@ def _validate_birth(descriptor: RecoveryDescriptor, *, verify_signatures: bool) 
         raise DescriptorError("BirthSegment contains trailing bytes")
 
     opening = birth_seg.opening
+    version = require_birth_protocol(descriptor.deployment.init_hash, opening.n == 0, descriptor.protocol_version)
     if opening.c != descriptor.birth.commitment:
         raise DescriptorError("birth.commitment disagrees with parsed BirthSegment.opening.c")
     if opening.salt != crypto.ZERO_WORD:
@@ -992,6 +1020,7 @@ def _validate_birth(descriptor: RecoveryDescriptor, *, verify_signatures: bool) 
         update_nonce=0,
         module_config=birth_seg.module_config,
         module_epoch=int(birth_seg.module_config.module != crypto.ZERO_ADDRESS),
+        legacy_protocol=descriptor.deployment.init_hash == PRE_V040_CANDIDATE_INIT_HASH or is_legacy_protocol(version),
     )
 
 
@@ -1037,6 +1066,8 @@ def _apply_update_record(
             raise DescriptorError(f"REMOVE requires n=4 and index=3 at update_nonce={record.update_nonce}")
         new_n = 3
         new_hashes = new_hashes[:3]
+    elif block.op == crypto.OP_SET_MODULE and state.legacy_protocol:
+        raise DescriptorError(f"update_nonce={record.update_nonce} OP_SET_MODULE is not supported on legacy protocol")
     elif block.op == crypto.OP_INIT_RESERVE:
         if block.old_pq_opening is None:
             raise DescriptorError("INIT_RESERVE missing old_pq_opening")

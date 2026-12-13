@@ -250,18 +250,21 @@ BIRTH = keccak256(b"GlauxBirth(bytes32 config,uint8 index,bytes32 subject)")
 BIRTHPQ = keccak256(b"GlauxBirthPq(bytes32 config,uint8 index,bytes32 subject)")
 DOMAIN = keccak256(b"EIP712Domain(string name,string version,address verifyingContract)")
 DOMAIN_PREFIX = DOMAIN + keccak256(b"Glaux") + keccak256(b"1")
+DEFAULT_PROTOCOL_VERSION = "0.6.0"
+CANDIDATE_INIT_HASH = bytes.fromhex("bd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6")
+V060_DRAFT_CANDIDATE_INIT_HASH = bytes.fromhex("1d5c6df05a9a8e4d1cc106e752f92a7f1b0a1289804033a861ee312b9c440da3")
+V050_CANDIDATE_INIT_HASH = bytes.fromhex("e7aa4c93f7865c4eabfa5d1c7c58b2daea3024f58bb060142f3e83c6b274bd7a")
+V040_CANDIDATE_INIT_HASH = bytes.fromhex("e69d9c52a1a0b2399091e19a04441cd563c78e1dba278dd28cebdb5b5e428952")
+PRE_V040_CANDIDATE_INIT_HASH = bytes.fromhex("8447dabf3bee9808548b9786b3c393767b54c849979d11fe8a23300f36d0efe9")
+KNOWN_PROTOCOL_VERSIONS = {
+    V040_CANDIDATE_INIT_HASH: "0.4.0",
+    V050_CANDIDATE_INIT_HASH: "0.5.0",
+    V060_DRAFT_CANDIDATE_INIT_HASH: DEFAULT_PROTOCOL_VERSION,
+    CANDIDATE_INIT_HASH: DEFAULT_PROTOCOL_VERSION,
+}
 # Clone init hashes of every published test deployment (SDK `KNOWN_TEST_INIT_HASHES`). Never canonical, and a
 # superseded candidate stays on this list when a newer one replaces it.
-KNOWN_TEST_INIT_HASHES = frozenset(
-    bytes.fromhex(value)
-    for value in (
-        "bd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6",  # testnet candidate (v0.6.0)
-        "1d5c6df05a9a8e4d1cc106e752f92a7f1b0a1289804033a861ee312b9c440da3",  # superseded v0.6.0 draft (a31ce15)
-        "e7aa4c93f7865c4eabfa5d1c7c58b2daea3024f58bb060142f3e83c6b274bd7a",  # v0.5.0 candidate
-        "e69d9c52a1a0b2399091e19a04441cd563c78e1dba278dd28cebdb5b5e428952",  # v0.4.0 Sepolia candidate
-        "8447dabf3bee9808548b9786b3c393767b54c849979d11fe8a23300f36d0efe9",  # pre-v0.4.0 Sepolia candidate
-    )
-)
+KNOWN_TEST_INIT_HASHES = frozenset((*KNOWN_PROTOCOL_VERSIONS, PRE_V040_CANDIDATE_INIT_HASH))
 # Addresses and runtime code hashes of every known test deployment (SDK `TEST_CANDIDATE_IDENTIFIERS`): `I`, `Entry`,
 # and the runtime hashes of `C`, `R` and `I`. A canonical full manifest carrying any of them is refused.
 KNOWN_TEST_IDENTIFIERS = frozenset(
@@ -489,7 +492,22 @@ def hx(data):
     return "0x" + data.hex()
 
 
-def verify_birth(segment, init_hash, mode):
+def is_legacy_protocol(version: str) -> bool:
+    return version in ("0.3.0", "0.4.0", "0.5.0")
+
+
+def require_birth_protocol(init_hash: bytes, native_pq: bool, declared: str | None = None) -> str:
+    """Known deployments pin the protocol. Custom deployments may declare their version."""
+    pinned = KNOWN_PROTOCOL_VERSIONS.get(init_hash)
+    version = pinned if pinned is not None else (declared if declared is not None else DEFAULT_PROTOCOL_VERSION)
+    if native_pq and (init_hash == PRE_V040_CANDIDATE_INIT_HASH or is_legacy_protocol(version)):
+        raise ValueError("This deployment does not support native PQ birth (n = 0)")
+    if declared is not None and declared != version:
+        raise ValueError(f"protocol_version must match deployment {version}")
+    return version
+
+
+def verify_birth(segment, init_hash, mode, declared_protocol=None):
     reader = Reader(segment)
     n = reader.uint(1)
     require(n in (0, 3, 4), "BAD_ENCODING: invalid curve seat count")
@@ -516,28 +534,34 @@ def verify_birth(segment, init_hash, mode):
         seats = module + code + policy
     commitment = keccak256(bytes((0x10, n)) + seats + x)
     account = keccak256(b"\xff" + NICK + commitment + init_hash)[12:]
-    curves = []
+    curve_proofs = []
+    pq_proofs = []
     pq_keys = [None] * 4
     for i, slot in enumerate(slots):
         proof = CurveProof.read(reader)
         require(keccak256(bytes([proof.kind]) + proof.key) == slot, f"SLOT_HASH_MISMATCH[{i}]")
-        require(all(proof.key != key for _, key in curves), "DUPLICATE_KEY")
+        require(all(proof.key != other.key for other in curve_proofs), "DUPLICATE_KEY")
         valid_key = p256_point(proof.key) is not None if proof.kind <= 2 else proof.key != bytes(20)
         require(valid_key, f"INVALID_KEY[{i}]")
-        if mode == "all":
-            struct_hash = keccak256(BIRTH + commitment + word(i) + slot)
-            require(proof.verify(account, struct_hash), f"BIRTH_PROOF_INVALID[{i}]")
-        curves.append((proof.kind, proof.key))
+        curve_proofs.append(proof)
     for i in occupied:
         require(reader.uint(1) == i, "PQ_PROOF_ORDER")
         pk, signature = reader.take(PK_LEN), reader.take(SIG_LEN)
         require(keccak256(pk) == ids[i], f"KEY_ID_MISMATCH[{i}]")
         pq_keys[i] = hx(pk)
-        if mode != "none":
+        pq_proofs.append((i, pk, signature))
+    require(reader.offset == len(segment), "BAD_ENCODING: trailing birth segment bytes")
+
+    require_birth_protocol(init_hash, n == 0, declared_protocol)
+    if mode == "all":
+        for i, proof in enumerate(curve_proofs):
+            struct_hash = keccak256(BIRTH + commitment + word(i) + slots[i])
+            require(proof.verify(account, struct_hash), f"BIRTH_PROOF_INVALID[{i}]")
+    if mode != "none":
+        for i, pk, signature in pq_proofs:
             struct_hash = keccak256(BIRTHPQ + commitment + word(i) + ids[i])
             digest = keccak256(b"\x19\x00" + account + struct_hash)
             require(slh_verify(pk, digest, signature), f"BIRTHPQ_PROOF_INVALID[{i}]")
-    require(reader.offset == len(segment), "BAD_ENCODING: trailing birth segment bytes")
     return {
         "n": n,
         "m": m,
@@ -548,7 +572,7 @@ def verify_birth(segment, init_hash, mode):
         "initialModule": hx(module),
         "initialModuleCodeHash": hx(code),
         "initPolicyHash": hx(policy),
-        "curveKeys": [{"kind": kind, "key": hx(key)} for kind, key in curves],
+        "curveKeys": [{"kind": proof.kind, "key": hx(proof.key)} for proof in curve_proofs],
         "slotHashes": [hx(s) for s in slots],
         "keyIds": [hx(key_id) for key_id in ids],
         "pqPublicKeys": pq_keys,
@@ -647,6 +671,7 @@ class Bindings:
     }
 
     def __init__(self):
+        self.protocol_version = None
         self.values = {"deployer": NICK}
         self.curve_keys = []
         self.pq_keys = []
@@ -735,8 +760,30 @@ def read_claim(raw, bindings):
     data = document(stripped)
     if data.get("schema") == "glaux.recovery-descriptor.v1":
         # A birth certificate only projects these fields. Later history and snapshots have a different scope.
-        birth = obj(data["birth"], "birth")
-        deployment = obj(data["deployment"], "deployment")
+        obj(
+            data,
+            "descriptor",
+            (
+                "schema",
+                "protocol_version",
+                "account",
+                "birth",
+                "deployment",
+                "updates",
+                "pq_changes",
+                "snapshots",
+                "migra",
+            ),
+        )
+        birth = obj(data["birth"], "birth", ("commitment", "segment_bytes", "anchor"))
+        deployment = obj(
+            data["deployment"],
+            "deployment",
+            ("deployer", "implementation", "init_hash", "entry", "cold", "checks", "p256_soft", "slh_verifier"),
+        )
+        if not isinstance(data.get("protocol_version"), str):
+            raise ValueError("descriptor requires protocol_version")
+        bindings.protocol_version = data["protocol_version"]
         bindings.bind("account", data["account"])
         bindings.bind("commitment", birth["commitment"])
         bindings.bind("implementation", deployment["implementation"])
@@ -1059,7 +1106,7 @@ def run(args):
         bindings.bind_bytes("init_hash", clone_hash(bindings.values["implementation"]))
     if "init_hash" not in bindings.values:
         raise ValueError("supply --init-hash, --account-impl, or a trusted --manifest")
-    cert = verify_birth(segment, bindings.values["init_hash"], args.proofs)
+    cert = verify_birth(segment, bindings.values["init_hash"], args.proofs, bindings.protocol_version)
     bindings.check_result(cert)
     skipped = []
     if args.proofs != "all":

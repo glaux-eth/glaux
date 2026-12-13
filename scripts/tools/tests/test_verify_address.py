@@ -600,7 +600,8 @@ def test_every_superseded_test_candidate_stays_on_the_permanent_lists():
 )
 def test_minimal_manifest_cannot_label_a_superseded_candidate_canonical(known, pin, tmp_path):
     init_hash, impl = known
-    claim = write_claim(tmp_path, native().segment)
+    segment = hybrid("n3-mask0000").segment if known == PRE_V040 else native().segment
+    claim = write_claim(tmp_path, segment)
     manifest = {"canonical": True, pin: "0x" + (impl if pin == "implementation" else init_hash)}
     path = tmp_path / "manifest.json"
     path.write_text(json.dumps(manifest))
@@ -613,6 +614,52 @@ def test_minimal_manifest_cannot_label_a_superseded_candidate_canonical(known, p
     path.write_text(json.dumps(manifest))
     result = run_cli("--claim", claim, "--manifest", path, "--allow-non-canonical", "--proofs", "none", "--json")
     assert result.returncode == 0, result
+
+
+@pytest.mark.parametrize("init_hash", KNOWN_INIT_HASHES[2:], ids=["v050", "v040", "pre-v040"])
+def test_legacy_manifest_allows_classical_birth_only(init_hash, tmp_path):
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"canonical": False, "init_hash": "0x" + init_hash}))
+    args = ("--manifest", manifest, "--allow-non-canonical", "--json")
+    path = write_claim(tmp_path, native().segment)
+    for mode in ("all", "none"):
+        result = run_cli("--claim", path, *args, "--proofs", mode)
+        assert result.returncode == 2
+        assert json.loads(result.stdout)["error"] == "This deployment does not support native PQ birth (n = 0)"
+    for malformed in (native().segment[:-1], native().segment + b"\0"):
+        result = run_cli("--claim", write_claim(tmp_path, malformed), *args)
+        assert result.returncode == 1
+        assert "BAD_ENCODING" in result.stdout
+    # The corpus signatures are bound to a different account. Check the classical wire format only.
+    path = write_claim(tmp_path, hybrid("n3-mask0000").segment)
+    result = run_cli("--claim", path, *args, "--proofs", "none")
+    assert result.returncode == 0, result
+    assert json.loads(result.stdout)["n"] == 3
+
+
+@pytest.mark.parametrize("version", ["0.5.0", None, 6])
+def test_descriptor_requires_matching_string_version(version, tmp_path):
+    doc = native().descriptor()
+    if version is None:
+        del doc["protocol_version"]
+    else:
+        doc["protocol_version"] = version
+    result = run_cli("--claim", write_claim(tmp_path, doc), "--json")
+    assert result.returncode == 2
+    expected = (
+        "protocol_version must match deployment 0.6.0" if version == "0.5.0" else "descriptor requires protocol_version"
+    )
+    assert json.loads(result.stdout)["error"] == expected
+
+
+@pytest.mark.parametrize("field", ["descriptor", "birth", "deployment"])
+def test_descriptor_rejects_unknown_keys(field, tmp_path):
+    doc = native().descriptor()
+    target = doc if field == "descriptor" else doc[field]
+    target["unexpected"] = True
+    result = run_cli("--claim", write_claim(tmp_path, doc), "--json")
+    assert result.returncode == 2
+    assert json.loads(result.stdout)["error"] == f"unknown member in {field}"
 
 
 def synthetic_manifest(canonical, **runtime):

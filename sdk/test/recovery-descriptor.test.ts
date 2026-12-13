@@ -33,6 +33,7 @@ import {
   OP_INIT_RESERVE,
   OP_REMOVE,
   OP_REPLACE,
+  OP_SET_MODULE,
   P256RawSigner,
   Secp256k1Eip712Signer,
   Secp256k1RawSigner,
@@ -47,6 +48,7 @@ import {
   bytesToHex,
   commitC,
   commitX,
+  computePqBirthCommitment,
   configBallot,
   configDigest,
   configStructHash,
@@ -63,6 +65,7 @@ import {
   keyId,
   loadDeploymentManifest,
   migraDigest,
+  moduleConfigBallot,
   pqRoot,
   pqcertDigest,
   pqcertkeyDigest,
@@ -86,8 +89,10 @@ import {
   serializeRecoveryDescriptor,
   validateDeployment,
   validateRecoveryDescriptor,
+  validatedRecoveryTimeline,
 } from "../src/recovery/descriptor.js";
 
+import { classicalBirth } from "./fixtures/classical-birth.js";
 import { PQ_PAIR_HEX_LENGTH } from "./fixtures/module-wire.js";
 
 const HERE: string = import.meta.dirname ?? path.join(process.cwd(), "test");
@@ -582,6 +587,69 @@ function swapPairSignatures(certificate: PqCertificate): PqCertificate {
 function refusedWith(kind: typeof CodecError | typeof CommitmentError, pattern: RegExp) {
   return (error: unknown): boolean => error instanceof kind && pattern.test(error.message);
 }
+
+describe("Recovery Descriptor protocol rules", () => {
+  function custom(implementation: Address): DeploymentRef {
+    return { ...manifestDeployment(), implementation, init_hash: initHash(implementation) };
+  }
+  const legacy = [
+    ["0.3.0", custom("0x000000000000000000000000000000000000a001")],
+    ["0.4.0", manifestDeployment(TESTNET_CANDIDATE_MANIFESTS["0.4.0"])],
+    ["0.5.0", manifestDeployment(TESTNET_CANDIDATE_MANIFESTS["0.5.0"])],
+    // The pre-0.4.0 implementation stays legacy even with a modern version label.
+    ["0.6.0", custom("0x1a999ba7d65eb904f8ff6769dbab16c02bcb27b7")],
+  ] as const;
+  const current = manifestDeployment();
+
+  it("checks the birth protocol before signatures, including when verification is disabled", () => {
+    const pks = [seed(1), seed(2)].map(bytesToHex);
+    const opening = { n: 0 as const, slotHashes: [], pqEpoch: 1, salt: ZERO_WORD,
+      keyIds: [keyId(pks[0]!), keyId(pks[1]!), ZERO_WORD, ZERO_WORD],
+      initialModule: ZERO_ADDRESS, initialModuleCodeHash: ZERO_WORD, initPolicyHash: ZERO_WORD };
+    const commitment = computePqBirthCommitment(opening);
+    const pqProofs = pks.map((pk, index) => ({ index, pk, sig: bytesToHex(new Uint8Array(7856)) }));
+    const segment_bytes = bytesToHex(encodeBirthSegment({ opening, curveProofs: [], pqProofs }));
+    for (const [protocol_version, deployment] of [...legacy, ["0.5.0", current]] as const) {
+      const desc: RecoveryDescriptor = {
+        schema: DESCRIPTOR_SCHEMA, protocol_version, deployment, account: create2Address(commitment, deployment.init_hash),
+        birth: { commitment, segment_bytes, anchor: null }, updates: [], pq_changes: [], snapshots: [],
+      };
+      const reason = deployment === current ? /protocol_version must match deployment 0\.6\.0/ : /does not support native PQ birth/;
+      for (const verifySignatures of [true, false]) {
+        assert.throws(() => validateRecoveryDescriptor(desc, { verifySignatures }), refusedWith(CommitmentError, reason));
+      }
+    }
+  });
+
+  it("rejects signed SET_MODULE updates on legacy histories and replays them on 0.6.0", async () => {
+    for (const [protocol_version, deployment] of [...legacy, ["0.6.0", current]] as const) {
+      const { account, commitment, birthSegment, slotHashes, signers, curveProofs } = await classicalBirth(deployment.init_hash);
+      const fields = { module: deployment.checks, moduleCodeHash: slotHashes[0]!, initPolicyHash: ZERO_WORD };
+      const newSalt = slotHashes[2]!;
+      const ballot = moduleConfigBallot(account, 1, fields, newSalt);
+      const block = encodeUpdateBlock({
+        op: OP_SET_MODULE, index: 0, ...fields, pqRoot: ZERO_WORD, oldSalt: ZERO_WORD, newSalt,
+        opening: { n: 3, slotHashes, i0: 0, i1: 1, x: commitX(ZERO_WORD, ZERO_WORD),
+          key0: curveProofs[0]!.key, key1: curveProofs[1]!.key },
+        sig0: await signers[0]!.signVote(ballot, 0, slotHashes[0]!),
+        sig1: await signers[1]!.signVote(ballot, 1, slotHashes[1]!),
+      });
+      const desc: RecoveryDescriptor = {
+        schema: DESCRIPTOR_SCHEMA, protocol_version, deployment, account,
+        birth: { commitment, segment_bytes: birthSegment, anchor: null }, pq_changes: [], snapshots: [],
+        updates: [{ update_nonce: 1, op: "SET_MODULE", block_bytes: bytesToHex(block), published_on: [] }],
+      };
+      const refused = refusedWith(CommitmentError, /update_nonce=1: OP_SET_MODULE is not supported on legacy protocol/);
+      for (const verifySignatures of [true, false]) {
+        const replay = () => validateRecoveryDescriptor(desc, { verifySignatures });
+        if (deployment === current) assert.equal(replay().module, fields.module);
+        else assert.throws(replay, refused);
+      }
+      if (deployment === current) assert.equal(validatedRecoveryTimeline(desc).timeline[1]!.state.module, fields.module);
+      else assert.throws(() => validatedRecoveryTimeline(desc), refused);
+    }
+  });
+});
 
 describe("Recovery Descriptor (v1) parse, serialize, validate, merge", () => {
   it("matches Python scripts/recovery/descriptor.py byte-for-byte with uint256/uint64 precision", async () => {

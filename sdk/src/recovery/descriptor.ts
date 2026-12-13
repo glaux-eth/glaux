@@ -73,7 +73,8 @@ import {
   ZERO_WORD,
 } from "../constants.js";
 import {
-  type DeploymentManifest, type DeploymentRole, DEPLOYMENT_MANIFEST_SCHEMA, isLegacyProtocol, requireBirthProtocol,
+  type DeploymentManifest, type DeploymentRole, DEPLOYMENT_MANIFEST_SCHEMA, PRE_V040_CANDIDATE_INIT_HASH,
+  isLegacyProtocol, requireBirthProtocol,
 } from "../deployments.js";
 import {
   birthStructHash,
@@ -1414,11 +1415,16 @@ function verifyUpdateSignatures(
   }
 }
 
+function usesLegacyProtocol(descriptor: RecoveryDescriptor): boolean {
+  return descriptor.deployment.init_hash === PRE_V040_CANDIDATE_INIT_HASH || isLegacyProtocol(descriptor.protocol_version);
+}
+
 /** The state after one update block, once the block opens `state` and every rule of its operation holds. */
 function applyUpdate(
   state: DerivedHistoryState,
   record: UpdateRecord,
   verifySignatures: boolean,
+  legacyProtocol: boolean,
 ): DerivedHistoryState {
   const label = `update_nonce=${record.update_nonce}`;
   const block = decodeRecordBlock(record);
@@ -1471,6 +1477,9 @@ function applyUpdate(
     slotHashes.pop();
     n = 3;
   } else if (block.op === OP_SET_MODULE) {
+    if (legacyProtocol) {
+      throw new CommitmentError(`${label}: OP_SET_MODULE is not supported on legacy protocol`);
+    }
     subject = moduleConfigSubject(block);
   } else {
     const newKeyIds = block.newKeyIds;
@@ -1934,6 +1943,7 @@ function replayDescriptor(
   checkPqChangePositions(changes, descriptor.updates.length);
 
   let state = replayBirth(descriptor, options.verifySignatures);
+  const legacyProtocol = usesLegacyProtocol(descriptor);
   visit?.(state, null);
   const history: StateHistory = new Map();
   let nextChange = 0;
@@ -1980,7 +1990,7 @@ function replayDescriptor(
       }
       chains.add(anchor.chain_id);
     }
-    state = applyUpdate(state, record, options.verifySignatures);
+    state = applyUpdate(state, record, options.verifySignatures, legacyProtocol);
     visit?.(state, record);
     settle(expected);
   });
@@ -2143,6 +2153,7 @@ function chooseVariants(
     const changes = skeleton.pq_changes;
     let nextChange = 0;
     let state = replayBirth(skeleton, false);
+    const legacyProtocol = usesLegacyProtocol(skeleton);
     const settle = (updateNonce: number): void => {
       for (;;) {
         const change = changes[nextChange];
@@ -2158,7 +2169,7 @@ function chooseVariants(
       let next: DerivedHistoryState | undefined;
       for (const variant of (merged.get(nonce) as MergedUpdate).variants) {
         try {
-          next = applyUpdate(state, variant, false);
+          next = applyUpdate(state, variant, false, legacyProtocol);
         } catch (error) {
           if (!(error instanceof GlauxError)) {
             throw error;
