@@ -143,7 +143,9 @@ contract GlauxPqSubAccountTest is UpgradedKit {
     function _assertVaultRefusesDailyAuthority(address vault, address daily, bytes memory funding) private {
         _assertNoAllowance(vault, daily);
         _assertNoVaultModule(vault);
-        assertFalse(_forgedReserveSpend(vault), "forged reserve opening accepted");
+        (bool forgedOk, bytes memory forgedRet) = _forgedReserveSpend(vault);
+        assertFalse(forgedOk, "forged reserve opening accepted");
+        assertEq(forgedRet, errBadConfig(), "forged reserve revert");
         // The reserve's funding authorization was single-use: its nonce is spent.
         (bool ok,) = vault.call(funding);
         assertFalse(ok, "funding authorization replayed");
@@ -174,7 +176,7 @@ contract GlauxPqSubAccountTest is UpgradedKit {
     }
 
     /// @dev Keys outside the reserve root try to open a PQ spend of every vault asset.
-    function _forgedReserveSpend(address vault) private returns (bool ok) {
+    function _forgedReserveSpend(address vault) private returns (bool ok, bytes memory ret) {
         EPqOpening memory forged;
         forged.pqEpoch = RESERVE_EPOCH;
         forged.keyIds[0] = keccak256(abi.encodePacked(_attackerKey(0)));
@@ -182,7 +184,7 @@ contract GlauxPqSubAccountTest is UpgradedKit {
         bytes memory wire = GlauxEncoder.opPqSpend(
             uint40(block.timestamp + 1 days), forged, _attackerSig(0), _attackerSig(1), _stealCalls(vault)
         );
-        (ok,) = vault.call(wire);
+        (ok, ret) = vault.call(wire);
     }
 
     function _stealCalls(address vault) private view returns (ECall[] memory cs) {

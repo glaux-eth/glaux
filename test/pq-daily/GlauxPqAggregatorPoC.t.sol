@@ -484,6 +484,29 @@ contract GlauxPqAggregatorPoCTest is UpgradedKit {
         bytes memory aggregatorCode = address(aggregator).code;
         uint256 balance = account.balance;
 
+        // Run refused validation and execution probe in one external call so transient tickets survive `isolate = true`.
+        this.runRefusedAggregatorNoTicketCheck(account, op, opHash, balance);
+
+        // The direct path does not depend on the aggregator.
+        op.signature = _witness(op, PqDailyFixtures.DIRECT);
+        vm.prank(ENTRYPOINT);
+        assertEq(IGlauxAccount(account).validateUserOp(op, opHash, 0), 0, "direct path");
+
+        vm.etch(address(aggregator), aggregatorCode);
+        op.signature = hex"01";
+        vm.prank(ENTRYPOINT);
+        assertEq(
+            IGlauxAccount(account).validateUserOp(op, opHash, 0), uint256(uint160(address(aggregator))), "restored"
+        );
+    }
+
+    function runRefusedAggregatorNoTicketCheck(
+        address account,
+        PackedUserOperation memory op,
+        bytes32 opHash,
+        uint256 balance
+    ) external {
+        require(msg.sender == address(this), "self only");
         vm.etch(address(aggregator), hex"00");
         vm.prank(ENTRYPOINT);
         assertEq(IGlauxAccount(account).validateUserOp(op, opHash, 1 wei), 1, "changed aggregator code");
@@ -497,18 +520,6 @@ contract GlauxPqAggregatorPoCTest is UpgradedKit {
         (bool ok, bytes memory ret) = account.call(op.callData);
         assertFalse(ok, "a refused validation issued a ticket");
         assertEq(ret, abi.encodeWithSelector(GlauxPqDailyModulePoC.InvalidDailyOperation.selector));
-
-        // The direct path does not depend on the aggregator.
-        op.signature = _witness(op, PqDailyFixtures.DIRECT);
-        vm.prank(ENTRYPOINT);
-        assertEq(IGlauxAccount(account).validateUserOp(op, opHash, 0), 0, "direct path");
-
-        vm.etch(address(aggregator), aggregatorCode);
-        op.signature = hex"01";
-        vm.prank(ENTRYPOINT);
-        assertEq(
-            IGlauxAccount(account).validateUserOp(op, opHash, 0), uint256(uint160(address(aggregator))), "restored"
-        );
     }
 
     function test_executionTicketBindsAccountEpochGenerationNonceAndCalls() public {
