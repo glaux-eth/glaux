@@ -8,7 +8,7 @@ import {
 } from "./codec/index.js";
 import { commitX, create2Address, initHash, keyId, pqRoot, slotHash, slotMaterialLength } from "./commitment.js";
 import { EMPTY_CODE_HASH, KIND_SECP256K1_EIP712, NICK, ZERO_ADDRESS, ZERO_WORD } from "./constants.js";
-import { KNOWN_TEST_INIT_HASHES, loadDeploymentManifest } from "./deployments.js";
+import { KNOWN_TEST_INIT_HASHES, loadDeploymentManifest, requireBirthProtocol } from "./deployments.js";
 import { birthStructHash, birthpqDigest, wrap } from "./digests.js";
 import { NonCanonicalManifestError } from "./errors.js";
 import { DESCRIPTOR_SCHEMA, JsonScanner } from "./recovery/descriptor.js";
@@ -90,6 +90,7 @@ interface Claim {
   deployment?: Fields;
   expect?: unknown;
   descriptor?: Fields;
+  protocolVersion?: string;
 }
 function claimInput(input: unknown): Claim {
   if (isBytes(input)) return { segment: bytesToHex(input) };
@@ -103,7 +104,8 @@ function claimInput(input: unknown): Claim {
     record(doc, "descriptor", ["schema", "protocol_version", "account", "birth", "deployment", "updates", "pq_changes", "snapshots", "migra"]);
     const d = record(doc.deployment, "deployment", ["deployer", "implementation", "init_hash", "entry", "cold", "checks", "p256_soft", "slh_verifier"]);
     const b = record(doc.birth, "birth", ["commitment", "segment_bytes", "anchor"]);
-    return { address: hexValue(doc.account, "account", 20), segment: hexValue(b.segment_bytes, "segment_bytes"),
+    if (typeof doc.protocol_version !== "string") bad("descriptor requires protocol_version");
+    return { protocolVersion: doc.protocol_version, address: hexValue(doc.account, "account", 20), segment: hexValue(b.segment_bytes, "segment_bytes"),
       commitment: hexValue(b.commitment, "commitment", 32), descriptor: d,
       deployment: { accountImpl: hexValue(d.implementation, "implementation", 20), initHash: hexValue(d.init_hash, "init_hash", 32), deployer: d.deployer } };
   }
@@ -219,6 +221,7 @@ function verify(input: unknown, options: VerifyAddressOptions) {
   const expectedAddress = agree("ACCOUNT_MISMATCH", claim.address, optionalHex(options.address, "address", 20));
   const segment = decodeBirth(claim.segment);
   const opening = segment.opening;
+  requireBirthProtocol(hash, opening.n === 0, claim.protocolVersion);
   const c = birthCommitment(segment);
   const address = create2Address(c, hash);
   const root = pqRoot(opening.pqEpoch, opening.keyIds);

@@ -35,7 +35,7 @@ import {
 } from "./bytes.js";
 import { create2Address, initHash } from "./commitment.js";
 import { NICK } from "./constants.js";
-import { CodecError, NonCanonicalManifestError } from "./errors.js";
+import { CodecError, CommitmentError, NonCanonicalManifestError } from "./errors.js";
 
 /** The only manifest schema this module reads. */
 export const DEPLOYMENT_MANIFEST_SCHEMA = "create2-dag-manifest/1";
@@ -595,6 +595,37 @@ export function deploymentInitHash(manifest: DeploymentManifest): Hex32 {
 export const CANDIDATE_INIT_HASH: Hex32 = "0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6";
 export const V050_CANDIDATE_INIT_HASH: Hex32 = "0xe7aa4c93f7865c4eabfa5d1c7c58b2daea3024f58bb060142f3e83c6b274bd7a";
 export const V040_CANDIDATE_INIT_HASH: Hex32 = "0xe69d9c52a1a0b2399091e19a04441cd563c78e1dba278dd28cebdb5b5e428952";
+
+export const DEFAULT_PROTOCOL_VERSION = "0.6.0";
+
+/** Use the clone creation hash derived from the implementation, never a caller's version label, to identify known families. */
+export function deploymentProtocolVersion(hash: Hex32): string | undefined {
+  switch (hash) {
+    case V040_CANDIDATE_INIT_HASH: return "0.4.0";
+    case V050_CANDIDATE_INIT_HASH: return "0.5.0";
+    case V060_DRAFT_CANDIDATE_INIT_HASH:
+    case CANDIDATE_INIT_HASH: return DEFAULT_PROTOCOL_VERSION;
+    default: return undefined;
+  }
+}
+
+/** These versions predate native PQ births and the policy word in MIGRA. */
+export function isLegacyProtocol(version: string): boolean {
+  return version === "0.3.0" || version === "0.4.0" || version === "0.5.0";
+}
+
+/** Custom deployments retain their caller-supplied protocol version. Known implementations pin it. */
+export function requireBirthProtocol(hash: Hex32, nativePq: boolean, declared?: string): string {
+  const pinned = deploymentProtocolVersion(hash);
+  const version = pinned ?? declared ?? DEFAULT_PROTOCOL_VERSION;
+  if (nativePq && (hash === PRE_V040_CANDIDATE_INIT_HASH || isLegacyProtocol(version))) {
+    throw new CommitmentError("This deployment does not support native PQ birth (n = 0)");
+  }
+  if (declared !== undefined && declared !== version) {
+    throw new CommitmentError(`protocol_version must match deployment ${version}`);
+  }
+  return version;
+}
 
 const salts = {
   F: "0x83d22f6b5c5e9c371e2ca7c73bccdb546d8efd2a387853838f2675af6a98f045",

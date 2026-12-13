@@ -33,6 +33,8 @@ import {
   CommitmentError,
   EMPTY_CODE_HASH,
   ENTRYPOINT,
+  ENTRYPOINT_V08,
+  ENTRYPOINT_V09,
   EPOCH_MAX,
   ERC1271_INVALID,
   ERC1271_MAGIC,
@@ -668,6 +670,14 @@ describe("ERC-4337 operations and AA10 recovery", () => {
         }),
       CommitmentError,
     );
+
+    for (const entryPoint of [ENTRYPOINT_V08, ENTRYPOINT_V09]) {
+      assert.throws(() => buildUserOperation({ ...params, entryPoint }), /EntryPoint v0\.7/);
+      await assert.rejects(signUserOperation({
+        userOp: built.userOp, chainId: CHAIN_ID, validUntil: VALID_UNTIL, entryPoint,
+        opening: openingFor(fixture, 0, 1), signer0: fixture.signers[0]!, signer1: fixture.signers[1]!,
+      }), /EntryPoint v0\.7/);
+    }
 
     // Sign with pairs covering all 4 kinds: (0,1) P256Raw + WebAuthn, (2,3) SecpRaw + SecpEip712.
     for (const [i0, i1] of [

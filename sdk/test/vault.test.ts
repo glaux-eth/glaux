@@ -6,10 +6,12 @@ import test from "node:test";
 import { secp256k1 } from "@noble/curves/secp256k1";
 import {
   type Address, type Eip1193Provider, type Hex, type SlhSigner, type VaultPersistence,
+  ABI_MODULE, ABI_STATE, ANCHORED, UPGRADED, CodecError, TESTNET_CANDIDATE_MANIFESTS,
+  checkModuleCode, planEoaSweep, serializeRecoveryDescriptor, uintToBytes, verifyAddressClaim,
   CommitmentError, Eip1193TypedDataSigner, EquivocationError, GlauxError, GlauxVault, InMemoryJournalStore,
   LocalSlhSigner, OP_REMOVE, Secp256k1Eip712Signer, Secp256k1RawSigner, TESTNET_CANDIDATE_K1_MANIFEST,
   ZERO_ADDRESS, ZERO_WORD, bytesToHex, checksumAddress, cloneRuntime, commitX, computePqBirthCommitment,
-  configBallot, configDigest, create2Address, decodeBirthSegment, decodeInitializeCalldata, deploymentInitHash,
+  configBallot, configDigest, create2Address, decodeBirthSegment, decodeGlauxEntryCalldata, deploymentInitHash,
   eip712SigningDigest, encodePqCertificate, encodeUpdateBlock, hexToBytes, journalPositionKey, keyId,
   parseRecoveryDescriptor, pqRoot, pqcertDigest, predictPqBirthAddress, slhKeygen, validateRecoveryDescriptor,
 } from "../src/index.js";
@@ -35,6 +37,11 @@ class Wallet implements Eip1193Provider {
   refuse = false;
   code = "0x";
   destination = "0x";
+  tokenCode = "0xab";
+  moduleCode = "0x6000";
+  block = "0x2a";
+  state = ZERO_WORD;
+  reads: unknown[] = [];
   balance = 1_000_000n;
   extraGas = 0n;
   methods: string[] = [];
@@ -44,8 +51,19 @@ class Wallet implements Eip1193Provider {
       case "eth_chainId": return this.chain;
       case "eth_accounts": return this.accounts;
       case "eth_requestAccounts": return this.accounts = this.grant ? [account] : [];
-      case "eth_getBlockByNumber": return { number: "0x2a" };
-      case "eth_getCode": return params[0] === account ? this.code : params[0] === token ? "0xab" : this.destination;
+      case "eth_getBlockByNumber": return { number: this.block };
+      case "eth_getCode":
+        this.reads.push(params[1]);
+        if (params[0] === second.key) return this.moduleCode;
+        return params[0] === account ? this.code : params[0] === token ? this.tokenCode : this.destination;
+      case "eth_call": {
+        this.reads.push(params[1]);
+        const { data } = params[0] as { data: Hex };
+        if (data === ABI_STATE) return this.state;
+        assert.equal(data, ABI_MODULE);
+        return second.key.replace("0x", "0x" + "00".repeat(12)) +
+          bytesToHex(uintToBytes(1, 32)).slice(2) + checkModuleCode("0x6000").slice(2);
+      }
       case "eth_getBalance": return quantity(this.balance);
       case "eth_gasPrice": return "0x2";
       case "eth_estimateGas":
@@ -158,6 +176,25 @@ test("PQ authority requires two distinct, correctly derived nonzero fingerprints
   await assert.rejects(vault.prepare({ mode: "pq", sourceAccount: account, pqSigners: [one, two] }), GlauxError);
 });
 
+test("historical implementations refuse native PQ before signing and pin the classical descriptor version", async () => {
+  let signatures = 0;
+  const pqSigners = [5, 6].map(i => {
+    const pk = bytesToHex(new Uint8Array(32).fill(i));
+    return { pk, keyId: keyId(pk), async signDigest() { signatures++; return ZERO_WORD; } };
+  });
+  for (const version of ["0.4.0", "0.5.0"] as const) {
+    const historical = TESTNET_CANDIDATE_MANIFESTS[version];
+    const provider = new Wallet();
+    const vault = await GlauxVault.connect({ ...options, manifest: historical, provider });
+    await assert.rejects(vault.prepare({ mode: "pq", sourceAccount: account, pqSigners }), /does not support native PQ/);
+    assert.equal(signatures, 0);
+    assert.ok(!provider.methods.some(m => /sign/.test(m)));
+    const classical = await vault.prepare(policy);
+    assert.equal(classical.descriptor.protocol_version, version);
+    assert.throws(() => validateRecoveryDescriptor({ ...classical.descriptor, protocol_version: "0.6.0" }), /protocol_version/);
+  }
+});
+
 test("signed reserve and native PQ birth commit the same two independent keys in different modes", async () => {
   const pqSigners = [5, 6].map(i => new LocalSlhSigner(slhKeygen(new Uint8Array(48).fill(i)).sk, { deterministic: true }));
   const provider = new Wallet();
@@ -180,6 +217,31 @@ test("signed reserve and native PQ birth commit the same two independent keys in
   await vault.persist(active);
   assert.equal((await vault.planSweep({})).pqFingerprints, 2);
   assert.ok(!provider.methods.includes("eth_signTypedData_v4"));
+
+  // Rebinding these bytes to an older family must fail even with signature checks disabled.
+  for (const version of ["0.4.0", "0.5.0"] as const) {
+    const historical = TESTNET_CANDIDATE_MANIFESTS[version];
+    const initHash = deploymentInitHash(historical);
+    const targetClone = create2Address(active.commitment, initHash);
+    const birth = decodeBirthSegment(active.birthRecord.segment_bytes);
+    const refusal = /does not support native PQ/;
+    const persistence = new Storage();
+    const old = await GlauxVault.connect({ ...options, manifest: historical, provider, persistence });
+    const { deployment } = (await old.prepare(policy)).descriptor;
+    const descriptor = { ...active.descriptor, account: targetClone, deployment, protocol_version: version };
+    assert.throws(() => validateRecoveryDescriptor(descriptor, { verifySignatures: false }), refusal);
+    assert.throws(() => validateRecoveryDescriptor({ ...descriptor, protocol_version: "0.6.0" }), refusal);
+    persistence.text = serializeRecoveryDescriptor(descriptor);
+    provider.methods.length = 0;
+    await assert.rejects(old.restore(targetClone), refusal);
+    await assert.rejects(old.planSweep({ native }), /Verify and persist/);
+    assert.throws(() => verifyAddressClaim(descriptor, { manifest: historical, allowNonCanonical: true, proofs: "none" }), refusal);
+    assert.throws(() => verifyAddressClaim(active.birthRecord.segment_bytes, { initHash }), refusal);
+    await assert.rejects(planEoaSweep({
+      eoa: account, targetClone, birth, initHash, birthConfirmedPersisted: true, nativeValueWei: 1n, provider,
+    }), refusal);
+    assert.deepEqual(provider.methods, []);
+  }
 });
 
 test("verify refuses substituted values, invalidates prior plans and checks the full clone runtime", async () => {
@@ -259,6 +321,34 @@ test("plain EOA sweeps are immutable unsigned transactions bound to this connect
   await assert.rejects(vault.confirmSweep(plan), /delegate changed/);
 });
 
+test("token-only confirmation pins fresh clone, module and token reads and invalidates unsafe plans", async () => {
+  const { vault, provider } = await ready();
+  provider.destination = bytesToHex(cloneRuntime(manifest.addresses.I));
+  provider.state = bytesToHex(uintToBytes(ANCHORED, 32));
+  const params = { erc20Transfers: [transfer] };
+  const plan = await vault.planSweep(params);
+  provider.block = "0x2b";
+  provider.reads = [];
+  await vault.confirmSweep(plan);
+  assert.deepEqual(provider.reads, Array(6).fill(provider.block));
+
+  for (const [field, value, reason] of [
+    ["state", bytesToHex(uintToBytes(ANCHORED | UPGRADED, 32)), /state of params.targetClone/],
+    ["destination", "0x6000", /not the clone/],
+    ["moduleCode", "0x6001", /runtime code hash/],
+    ["moduleCode", designator(third.key), /delegation/],
+    ["tokenCode", designator(third.key), /delegation/],
+    ["tokenCode", "0x", /no code/],
+  ] as const) {
+    const next = await vault.planSweep(params);
+    const original = provider[field];
+    Object.assign(provider, { [field]: value });
+    await assert.rejects(vault.confirmSweep(next), reason);
+    Object.assign(provider, { [field]: original });
+    await assert.rejects(vault.confirmSweep(next), /invalidated/);
+  }
+});
+
 test("delegated sources keep their warning and a delegate switch permanently invalidates the plan", async () => {
   const { vault, provider } = await ready();
   provider.code = designator(second.key);
@@ -293,6 +383,39 @@ test("chain and first account are checked at planning and confirmation without f
     provider.accounts = [account];
   }
   assert.ok(!provider.methods.includes("eth_requestAccounts"));
+});
+
+test("native sweep options reject invalid objects, misspelled fees and invalid reserves", async () => {
+  const { vault } = await ready();
+  for (const invalid of [null, [], { ...native, extraReserve: 1n }, { ...native, extraReserveWei: null },
+    { ...native, extraReserveWei: -1n }, { ...native, extraReserveWei: 1n << 256n }]) {
+    await assert.rejects(vault.planSweep({ native: invalid as never }), CodecError);
+  }
+});
+
+test("a rollup fee buffer is reserved once across confirmation, resume and replanning", async () => {
+  const { vault, provider } = await ready();
+  const extraReserveWei = 12_345n;
+  const params = { erc20Transfers: [transfer], native: { ...native, extraReserveWei } };
+  const plan = await vault.planSweep(params);
+  const reserve = 71_000n * 3n + extraReserveWei;
+  assert.equal(plan.gasReserveWei, reserve);
+  assert.equal(plan.extraReserveWei, extraReserveWei);
+  assert.equal(plan.transactions[1]!.value, provider.balance - reserve);
+  await vault.confirmSweep(plan);
+  const completed = [plan.stepIds[0]!];
+  const pending = vault.resume({ plan, completed });
+  provider.balance -= 50_000n * 3n;
+  assert.equal(pending.gasReserveWei, 21_000n * 3n + extraReserveWei);
+  await vault.confirmSweep(pending);
+  const rebuilt = await vault.planSweep({ ...params, completed });
+  assert.equal(rebuilt.gasReserveWei, pending.gasReserveWei);
+  assert.deepEqual(rebuilt.transactions, pending.transactions);
+  provider.balance--;
+  await assert.rejects(vault.confirmSweep(pending), /gas reserve/);
+  assert.equal(vault.resume({ plan: rebuilt, completed: rebuilt.stepIds }).gasReserveWei, 0n);
+  provider.balance = reserve;
+  await assert.rejects(vault.planSweep(params), /gas reserve/);
 });
 
 test("gas for all transactions is reserved before the last native transfer and checked again", async () => {
@@ -382,8 +505,10 @@ test("fanout preserves divergence checks, isolates chains and skips completed ta
   assert.deepEqual(plan.targets[2]!.actions, []);
   assert.equal(plan.commitment, prepared.commitment);
   const action = plan.targets[0]!.actions[0]!;
-  assert.equal(action.to, prepared.address);
-  assert.deepEqual(decodeInitializeCalldata(action.calldata).birth, decodeBirthSegment(prepared.birthRecord.segment_bytes));
+  assert.equal(action.to, prepared.descriptor.deployment.entry);
+  assert.deepEqual(decodeGlauxEntryCalldata(action.calldata), {
+    c: prepared.commitment, birth: decodeBirthSegment(prepared.birthRecord.segment_bytes), accountCallData: "0x",
+  });
   const pending = vault.resume({ plan, completed: [plan.stepIds[0]!] });
   assert.deepEqual(pending.targets, plan.targets.slice(1));
   await assert.rejects(vault.planFanout({ targets: [empty, empty] }), /Duplicate/);

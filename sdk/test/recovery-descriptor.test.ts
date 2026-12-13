@@ -37,6 +37,7 @@ import {
   Secp256k1Eip712Signer,
   Secp256k1RawSigner,
   TESTNET_CANDIDATE_K1_MANIFEST,
+  TESTNET_CANDIDATE_MANIFESTS,
   WebAuthnP256Signer,
   ZERO_ADDRESS,
   ZERO_WORD,
@@ -144,16 +145,16 @@ function slhSeed48(tag: number): Uint8Array {
 
 const TRUSTED_MANIFEST = loadDeploymentManifest(TESTNET_CANDIDATE_K1_MANIFEST, { allowNonCanonical: true });
 
-function manifestDeployment(): DeploymentRef {
+function manifestDeployment(manifest = TRUSTED_MANIFEST): DeploymentRef {
   return {
-    deployer: TRUSTED_MANIFEST.nick_dag.deployer,
-    implementation: TRUSTED_MANIFEST.addresses.I,
-    entry: TRUSTED_MANIFEST.addresses.Entry,
-    p256_soft: TRUSTED_MANIFEST.addresses.F,
-    slh_verifier: TRUSTED_MANIFEST.addresses.V,
-    checks: TRUSTED_MANIFEST.addresses.C,
-    cold: TRUSTED_MANIFEST.addresses.R,
-    init_hash: deploymentInitHash(TRUSTED_MANIFEST),
+    deployer: manifest.nick_dag.deployer,
+    implementation: manifest.addresses.I,
+    entry: manifest.addresses.Entry,
+    p256_soft: manifest.addresses.F,
+    slh_verifier: manifest.addresses.V,
+    checks: manifest.addresses.C,
+    cold: manifest.addresses.R,
+    init_hash: deploymentInitHash(manifest),
   };
 }
 
@@ -213,8 +214,8 @@ interface BuiltHistory {
   readonly certificate: PqCertificate;
 }
 
-async function buildSignedHistories(): Promise<BuiltHistory> {
-  const deployment = manifestDeployment();
+async function buildSignedHistories(version: keyof typeof TESTNET_CANDIDATE_MANIFESTS = DEFAULT_PROTOCOL_VERSION): Promise<BuiltHistory> {
+  const deployment = manifestDeployment(TESTNET_CANDIDATE_MANIFESTS[version]);
   const s0 = new P256RawSigner(seed(1));
   const s1 = new WebAuthnP256Signer(seed(2));
   const s2 = new Secp256k1RawSigner(seed(3));
@@ -378,7 +379,7 @@ async function buildSignedHistories(): Promise<BuiltHistory> {
 
   const classicalDescriptor: RecoveryDescriptor = {
     schema: DESCRIPTOR_SCHEMA,
-    protocol_version: DEFAULT_PROTOCOL_VERSION,
+    protocol_version: version,
     account,
     deployment,
     birth: {
@@ -607,17 +608,18 @@ describe("Recovery Descriptor (v1) parse, serialize, validate, merge", () => {
   });
 
   it("round-trips historical, base, migrated, upgraded and accumulated SDK snapshots through Python", async () => {
-    const { classicalDescriptor, pqReserveDescriptor, migration, legacyMigration } = await getHistory();
-    const base = { ...pqReserveDescriptor.snapshots[1]!, upgrade: null };
+    const { pqReserveDescriptor, migration } = await getHistory();
+    const { classicalDescriptor } = await buildSignedHistories("0.4.0");
+    const { pqReserveDescriptor: historical, legacyMigration } = await buildSignedHistories("0.5.0");
+    const base = { ...historical.snapshots[1]!, upgrade: null };
     const migrated = { ...base, block_number: base.block_number + 1n, mode_pq: true, migra: legacyMigration };
     const upgraded = {
       ...migrated, block_number: migrated.block_number + 1n,
-      upgrade: { epoch: 1, target: pqReserveDescriptor.deployment.cold, code_hash: base.block_hash,
+      upgrade: { epoch: 1, target: historical.deployment.cold, code_hash: base.block_hash,
         scheme: ZERO_ADDRESS, scheme_epoch: 0, scheme_code_hash: ZERO_WORD, publication_key: base.pq_root },
     };
-    const historical = { ...pqReserveDescriptor, protocol_version: "0.5.0" };
     for (const desc of [
-      { ...classicalDescriptor, protocol_version: "0.4.0" },
+      classicalDescriptor,
       { ...historical, snapshots: [base] },
       { ...historical, snapshots: [migrated], migra: legacyMigration },
       { ...historical, snapshots: [upgraded] },

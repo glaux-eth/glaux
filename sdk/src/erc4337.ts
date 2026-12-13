@@ -62,6 +62,7 @@ import {
   type EntryPointVersion,
   ABI_STATE,
   ENTRYPOINT,
+  ENTRYPOINT_V07,
   ENTRYPOINT_V08,
   ENTRYPOINT_V09,
   ZERO_ADDRESS,
@@ -250,6 +251,14 @@ function requireEntryPoint(value: unknown, name: string): Address {
   return entryPoint;
 }
 
+function glauxEntryPoint(value: unknown): Address {
+  const address = value === undefined ? ENTRYPOINT : requireEntryPoint(value, "params.entryPoint");
+  if (address === ENTRYPOINT_V08 || address === ENTRYPOINT_V09) {
+    throw new CommitmentError("Glaux requires EntryPoint v0.7 for building and signing user operations");
+  }
+  return address;
+}
+
 function userOpHashOf(op: PackedUserOperation, chainId: bigint, entryPoint: Address): Hex32 {
   return bytesToHex(
     keccak_256(
@@ -398,6 +407,8 @@ function typedUserOpHash(
 /**
  * EntryPoint v0.8 EIP-712 digest. Passing `ENTRYPOINT_V09` also applies v0.9 paymaster signature rules.
  * Use `userOpHashForVersion` for custom v0.9 deployments. Delegate rules match `packedUserOpStructHash`.
+ * For v0.9, paymasterForV09Hash keeps paymasterAndData intact when signatureLength === 0.
+ * For parallel pre-signing, use a non-empty placeholder paymaster signature (signatureLength > 0).
  */
 export function userOpHashV08(
   op: PackedUserOperation,
@@ -407,6 +418,7 @@ export function userOpHashV08(
 ): Hex32 {
   const settings = optionalRecord(options, "options", ["eip7702Delegate"]);
   const address = requireEntryPoint(entryPoint, "entryPoint");
+  if (address === ENTRYPOINT_V07) throw new CommitmentError("EntryPoint v0.7 does not use EIP-712 user operation hashes");
   const version = address === ENTRYPOINT_V09 ? "0.9" : "0.8";
   return typedUserOpHash(op, chainId, version, address, settings["eip7702Delegate"]);
 }
@@ -415,6 +427,8 @@ export function userOpHashV08(
  * Compute `getUserOpHash` for a specific version, optionally overriding its deployment address.
  * Glaux v0.6.0 contracts pin `ENTRYPOINT_V07` (`G.ENTRYPOINT`). The newer versions are for tooling
  * and future deployments. Only v0.8 and v0.9 operations with the EIP-7702 marker accept a delegate.
+ * For v0.9, paymasterForV09Hash keeps paymasterAndData intact when signatureLength === 0.
+ * For parallel pre-signing, use a non-empty placeholder paymaster signature (signatureLength > 0).
  */
 export function userOpHashForVersion(
   op: PackedUserOperation,
@@ -702,8 +716,7 @@ export function buildUserOperation(params: BuildUserOperationParams): BuiltUserO
   const paymasterAndData =
     fields["paymasterAndData"] === undefined ? "0x" : toHex(fields["paymasterAndData"], "params.paymasterAndData");
   const entry = fields["entry"] === undefined ? undefined : toHex(fields["entry"], "params.entry", ADDRESS_LENGTH);
-  const entryPoint =
-    fields["entryPoint"] === undefined ? ENTRYPOINT : requireEntryPoint(fields["entryPoint"], "params.entryPoint");
+  const entryPoint = glauxEntryPoint(fields["entryPoint"]);
   const chainId = fields["chainId"] === undefined ? undefined : requireChainId(fields["chainId"], "params.chainId");
   const initHashValue = resolveInitHash(fields["initHash"], fields["impl"], "params");
 
@@ -882,8 +895,7 @@ export async function signUserOperation(params: SignUserOperationParams): Promis
 
   const op = canonicalUserOp(fields["userOp"], "params.userOp");
   const chainId = requireChainId(fields["chainId"], "params.chainId");
-  const entryPoint =
-    fields["entryPoint"] === undefined ? ENTRYPOINT : requireEntryPoint(fields["entryPoint"], "params.entryPoint");
+  const entryPoint = glauxEntryPoint(fields["entryPoint"]);
   const validUntil = requireValidUntil(fields["validUntil"], "params.validUntil");
   const quorum = requireQuorum(fields["opening"], fields["signer0"], fields["signer1"], "params");
   const initHashValue = resolveInitHash(fields["initHash"], fields["impl"], "params");

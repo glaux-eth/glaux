@@ -80,7 +80,11 @@ function replace(path: string, data: string): void {
     }
     renameSync(temp, path);
   } catch (cause) {
-    unlinkSync(temp);
+    try {
+      unlinkSync(temp);
+    } catch {
+      // Preserve the original write, sync or rename failure.
+    }
     throw cause;
   }
 }

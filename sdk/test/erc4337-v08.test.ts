@@ -175,6 +175,7 @@ describe("EntryPoint user operation hashes", () => {
   it("rejects invalid domains, malformed inputs and unknown versions even with an explicit address", () => {
     assert.throws(() => entryPointDomainSeparator(ENTRYPOINT_V08, 0), CodecError);
     assert.throws(() => userOpHashV08(OP, CHAIN, ZERO_ADDRESS), CodecError);
+    assert.throws(() => userOpHashV08(OP, CHAIN, ENTRYPOINT_V07), CommitmentError);
     assert.throws(() => packedUserOpStructHash({ ...OP, gasFees: "0x01" }), CodecError);
     assert.throws(() => userOpHashForVersion(OP, CHAIN, "1" as EntryPointVersion, { entryPoint: DELEGATE }), CodecError);
   });
