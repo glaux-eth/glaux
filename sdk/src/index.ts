@@ -777,7 +777,9 @@ export {
 } from "./verifyAddress.js";
 export * from "./vault.js";
 export {
+  type BuildDailyAuthorizationParams, type DailyAssetLimit, type DailyAuthorizationBuild, type DailyAuthorizedCall,
   type DailyAuthorizationParams, type FeeCapEvaluation, type FeeCapParams, type FeeCapReason,
+  buildDailyAuthorization, hashDailyAssetLimits, hashDailyCalls, hashDailySignerSet,
   DAILY_AUTHORIZATION_DOMAIN_NAME, DAILY_AUTHORIZATION_DOMAIN_SEPARATOR, DAILY_AUTHORIZATION_DOMAIN_VERSION,
   DAILY_AUTHORIZATION_TYPE, DAILY_AUTHORIZATION_TYPEHASH, DEFAULT_MAX_FEE_USD,
   encodeDailyAuthorization, evaluateFeeCap, hashDailyAuthorization,
