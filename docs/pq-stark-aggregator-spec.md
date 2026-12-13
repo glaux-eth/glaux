@@ -236,11 +236,14 @@ transparent and hash-based.
    public values first and every prover message before deriving each challenge.
 4. **Composed soundness budget.** Distinguish **128-bit attack complexity** (minimum quantum
    work factor `>= 2^{128}` across every failure event) from **concrete advantage `eps_i(q_max)`** at an
-   explicitly declared quantum query limit `q_max`. Before qualification, publish a compatible
-   query budget `q_max` and component error allocation
-   `eps_total(q_max) <= eps_sig(SLH-DSA) + eps_keybind + eps_merkle + eps_proximity + eps_fiat_shamir + eps_recursion`
-   showing both `min_i cost(eps_i = Omega(1)) >= 2^{128}` (or target `(q_max, eps_total(q_max))` under
-   declared depth assumptions) and every conjecture alongside the provable bound in the qualification record.
+   explicitly declared quantum query limit `q_max`. Before qualification, the qualification record
+   MUST establish **both** requirements simultaneously:
+   - minimum quantum attack complexity `min_i cost(eps_i = Omega(1)) >= 2^{128}` across every component
+     under explicitly declared depth assumptions, **and**
+   - a compatible query limit `q_max` and target advantage `eps_target(q_max)` bounded by the composed
+     error allocation
+     `eps_total(q_max) <= eps_sig(SLH-DSA) + eps_keybind + eps_merkle + eps_proximity + eps_fiat_shamir + eps_recursion <= eps_target(q_max)`,
+     recording every conjecture alongside its provable bound.
 5. **Recursion.** Recursion and proof compression must use the same class of system. The
    final on-chain proof is the transparent STARK itself.
 
