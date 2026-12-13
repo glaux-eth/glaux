@@ -947,3 +947,22 @@ test("buildDailyAuthorization refuses unknown fields and malformed parts", () =>
   assert.throws(() => buildDailyAuthorization({ ...buildBase(), nonce: 1n << 64n }), CodecError);
   assert.throws(() => buildDailyAuthorization(null as never), GlauxError);
 });
+
+test("buildDailyAuthorization ignores properties added to Object.prototype", () => {
+  const params = buildBase();
+  const over = { ...params, feeCap: { ...params.feeCap, gasPriceGwei: 16 } };
+  let invoked = false;
+  Object.defineProperty(Object.prototype, "allowExceededFee", {
+    configurable: true,
+    get() {
+      invoked = true;
+      return true;
+    },
+  });
+  try {
+    assert.throws(() => buildDailyAuthorization(over), /FEE_CAP_EXCEEDED/);
+  } finally {
+    Reflect.deleteProperty(Object.prototype, "allowExceededFee");
+  }
+  assert.equal(invoked, false);
+});

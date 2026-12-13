@@ -47,6 +47,7 @@ const UINT256_MAX = (1n << 256n) - 1n;
  */
 function readExactFields(params: unknown, allowed: readonly string[], name: string, owner: string): Readonly<Record<string, unknown>> {
   const record = requireRecord(params, name);
+  const snapshot = Object.create(null) as Record<string, unknown>;
   let cursor: object | null = record;
   while (cursor !== null && cursor !== Object.prototype) {
     for (const key of Reflect.ownKeys(cursor)) {
@@ -57,15 +58,12 @@ function readExactFields(params: unknown, allowed: readonly string[], name: stri
         throw new CodecError(`${name}.${key} is not a field of ${owner}`);
       }
       const descriptor = Object.getOwnPropertyDescriptor(cursor, key);
-      if (descriptor !== undefined && !Object.prototype.hasOwnProperty.call(descriptor, "value")) {
+      if (descriptor === undefined || !Object.hasOwn(descriptor, "value")) {
         throw new CodecError(`${name}.${key} must be a data property`);
       }
+      if (!Object.hasOwn(snapshot, key)) snapshot[key] = descriptor.value;
     }
     cursor = Object.getPrototypeOf(cursor) as object | null;
-  }
-  const snapshot: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-  for (const field of allowed) {
-    snapshot[field] = record[field];
   }
   return snapshot;
 }

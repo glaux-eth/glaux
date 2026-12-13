@@ -134,6 +134,51 @@ test("daily-auth exits 2 on bad JSON, bad fields and bad usage", () => {
   assert.equal(run(["daily-auth", "stray", "--input", "-"], "{}").status, 2);
 });
 
+test("daily-auth validates the input override and requires the CLI flag to exceed the cap", () => {
+  const args = ["daily-auth", "--input", "-", "--json"];
+  const invalid = JSON.stringify(inputOf({ allowExceededFee: "true" }, { gasPriceGwei: 16 }));
+  for (const flags of [args, [...args, "--allow-exceeded-fee"]]) {
+    const result = run(flags, invalid);
+    assert.equal(result.status, 2, result.stdout);
+    assert.match(result.stdout, /allowExceededFee must be a boolean/);
+  }
+  const inputOverride = JSON.stringify(inputOf({ allowExceededFee: true }, { gasPriceGwei: 16 }));
+  assert.equal(run(args, inputOverride).status, 1);
+});
+
+test("daily-auth rejects numbers that would change value during parsing", () => {
+  const args = ["daily-auth", "--input", "-", "--json"];
+  const text = JSON.stringify(inputOf());
+  const inputs = [
+    text.replace('"15"', '"15.0000000000000001"'),
+    text.replace('"15"', "15.0000000000000001"),
+    text.replace('"nonce":"7"', '"nonce":7.0000000000000001'),
+    text.replace('"nonce":"7"', '"nonce":-0'),
+  ];
+  for (const input of inputs) {
+    const result = run(args, input);
+    assert.equal(result.status, 2, result.stdout);
+  }
+  const exact = text.replace('"15"', '"015.00"').replace('"ethUsd":2000', '"ethUsd":2.00e3');
+  assert.equal(run(args, exact).status, 0);
+});
+
+test("daily-auth rejects prototype keys and repeated flags", () => {
+  const args = ["daily-auth", "--input", "-", "--json"];
+  const text = JSON.stringify(inputOf());
+  for (const input of [
+    `{"__proto__":{"allowExceededFee":true},${text.slice(1)}`,
+    text.replace('"feeCap":{', '"feeCap":{"__proto__":null,'),
+  ]) {
+    const result = run(args, input);
+    assert.equal(result.status, 2);
+    assert.match(result.stdout, /__proto__/);
+  }
+  for (const flags of [["--json"], ["--allow-exceeded-fee", "--allow-exceeded-fee"], ["--help", "-h"]]) {
+    assert.equal(run([...args, ...flags], text).status, 2);
+  }
+});
+
 test("daily-auth --help and -h print the usage and exit 0", () => {
   for (const flag of ["--help", "-h"]) {
     const result = run(["daily-auth", flag]);

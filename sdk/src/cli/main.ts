@@ -118,11 +118,42 @@ Build a PQ daily authorization from a JSON description and print its commitments
   --json                 print one JSON line
   --allow-exceeded-fee   build even when the estimated fee is above the fee cap
 
-Unsigned integers may be JSON numbers or decimal/0x strings. Exit codes: 0 allowed,
+Use decimal or 0x strings for large unsigned integers. Numbers must retain their
+decimal value when parsed. Exit codes: 0 allowed,
 1 fee cap exceeded without --allow-exceeded-fee, 2 invalid input or usage.`;
 
 const UINT_TEXT = /^(?:0|[1-9][0-9]*|0x[0-9a-fA-F]+)$/;
 const DECIMAL_TEXT = /^[0-9]+(?:\.[0-9]+)?$/;
+
+/** Normalize valid decimal text to significant digits and a base-ten exponent. */
+function normalizedDecimal(text: string): string {
+  const [mantissa = "", exponent = "0"] = text.toLowerCase().split("e");
+  const [whole = "", fraction = ""] = mantissa.split(".");
+  const digits = (whole + fraction).replace(/^0+/, "");
+  if (digits === "") return "0";
+  const significant = digits.replace(/0+$/, "");
+  return `${significant}e${Number(exponent) - fraction.length + digits.length - significant.length}`;
+}
+
+function exactNumber(text: string, name: string): number {
+  const value = Number(text);
+  if (text.startsWith("-") || !Number.isFinite(value) || normalizedDecimal(text) !== normalizedDecimal(String(value))) {
+    throw new Error(`${name} must be a non-negative number that retains its decimal value when parsed`);
+  }
+  return value;
+}
+
+function parseDailyJson(text: string): unknown {
+  let raw: unknown;
+  try { raw = JSON.parse(text); } catch { throw new Error("input is not valid JSON"); }
+  // Inspect numeric tokens outside strings, including on Node versions without reviver source text.
+  const tokens = /"(?:[^"\\]|\\.)*"|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/gs;
+  for (const [, number] of text.matchAll(tokens)) {
+    if (number !== undefined) exactNumber(number, "a JSON number");
+  }
+  return raw;
+}
+
 function isPlain(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -135,7 +166,7 @@ function feeInput(value: unknown, name: string): unknown {
   if (typeof value !== "string") return value;
   if (UINT_TEXT.test(value)) return BigInt(value);
   if (!DECIMAL_TEXT.test(value)) throw new Error(`${name} must be a decimal number`);
-  return Number(value);
+  return exactNumber(value, name);
 }
 /** Copy a plain object with `convert` applied to the listed fields; anything else is passed on to be refused later. */
 function convertFields(value: unknown, fields: readonly string[], name: string, convert: (v: unknown, n: string) => unknown): unknown {
@@ -152,6 +183,9 @@ function dailyInput(raw: unknown): BuildDailyAuthorizationParams {
   const top = convertFields(raw, ["chainId", "moduleEpoch", "schemeId", "nonce", "validUntil"], "input", uintInput);
   if (!isPlain(top)) throw new Error("input must be a JSON object");
   const out: Record<string, unknown> = { ...top };
+  if (Object.hasOwn(out, "allowExceededFee") && typeof out["allowExceededFee"] !== "boolean") {
+    throw new Error("input.allowExceededFee must be a boolean");
+  }
   if (Object.hasOwn(out, "calls")) out["calls"] = convertList(out["calls"], ["value"], "calls");
   if (Object.hasOwn(out, "assetLimits")) out["assetLimits"] = convertList(out["assetLimits"], ["maxAmount"], "assetLimits");
   if (Object.hasOwn(out, "feeCap")) {
@@ -185,10 +219,8 @@ function dailyAuth(argv: string[]): number {
     if (parsed.values.help) { console.log(dailyHelp); return 0; }
     if (parsed.values.input === undefined) throw new Error("--input FILE|- is required");
     const text = readFileSync(parsed.values.input === "-" ? 0 : parsed.values.input, "utf8");
-    let raw: unknown;
-    try { raw = JSON.parse(text); } catch { throw new Error("input is not valid JSON"); }
     // Build with the fee check open so that every other field is validated first; the verdict is applied below.
-    const built = buildDailyAuthorization({ ...dailyInput(raw), allowExceededFee: true });
+    const built = buildDailyAuthorization({ ...dailyInput(parseDailyJson(text)), allowExceededFee: true });
     const exceeded = !built.fee.allowed && parsed.values["allow-exceeded-fee"] !== true;
     if (exceeded) return fail(1, "FEE_CAP_EXCEEDED", "the estimated fee is above the fee cap");
     const result = printable({ status: built.fee.allowed ? "ALLOWED" : "ALLOWED_EXCEEDED_FEE", ...built });
