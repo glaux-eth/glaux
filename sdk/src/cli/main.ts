@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { performance } from "node:perf_hooks";
 import { slotMaterialLength } from "../commitment.js";
+import { buildDailyAuthorization, type BuildDailyAuthorizationParams } from "../pqDaily.js";
 import { AddressVerificationError, hexValue, verifyAddressClaim, type BirthProofMode } from "../verifyAddress.js";
 
 const help = `Usage: glaux-sdk verify-address --claim FILE|- [options]
@@ -109,7 +110,133 @@ function main() {
   console.log(`verify_address: ${certificate.status} birth n=${certificate.n} m=${certificate.m} address ${certificate.address} proofs ${certificate.proofs_checked}/${certificate.n + certificate.m}, ${elapsed()} ms`);
 }
 
-try { main(); }
+const dailyHelp = `Usage: glaux-sdk daily-auth --input FILE|- [--json] [--allow-exceeded-fee]
+Build a PQ daily authorization from a JSON description and print its commitments and digest.
+
+  --input FILE|-         JSON input (account, chainId, policyHash, moduleEpoch, schemeId,
+                         signerKeyIds or signerSetRoot, nonce, validUntil, calls, assetLimits, feeCap)
+  --json                 print one JSON line
+  --allow-exceeded-fee   build even when the estimated fee is above the fee cap
+
+Use decimal or 0x strings for large unsigned integers. Numbers must retain their
+decimal value when parsed. Exit codes: 0 allowed,
+1 fee cap exceeded without --allow-exceeded-fee, 2 invalid input or usage.`;
+
+const UINT_TEXT = /^(?:0|[1-9][0-9]*|0x[0-9a-fA-F]+)$/;
+const DECIMAL_TEXT = /^[0-9]+(?:\.[0-9]+)?$/;
+
+/** Normalize valid decimal text to significant digits and a base-ten exponent. */
+function normalizedDecimal(text: string): string {
+  const [mantissa = "", exponent = "0"] = text.toLowerCase().split("e");
+  const [whole = "", fraction = ""] = mantissa.split(".");
+  const digits = (whole + fraction).replace(/^0+/, "");
+  if (digits === "") return "0";
+  const significant = digits.replace(/0+$/, "");
+  return `${significant}e${Number(exponent) - fraction.length + digits.length - significant.length}`;
+}
+
+function exactNumber(text: string, name: string): number {
+  const value = Number(text);
+  if (text.startsWith("-") || !Number.isFinite(value) || normalizedDecimal(text) !== normalizedDecimal(String(value))) {
+    throw new Error(`${name} must be a non-negative number that retains its decimal value when parsed`);
+  }
+  return value;
+}
+
+function parseDailyJson(text: string): unknown {
+  let raw: unknown;
+  try { raw = JSON.parse(text); } catch { throw new Error("input is not valid JSON"); }
+  // Inspect numeric tokens outside strings, including on Node versions without reviver source text.
+  const tokens = /"(?:[^"\\]|\\.)*"|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/gs;
+  for (const [, number] of text.matchAll(tokens)) {
+    if (number !== undefined) exactNumber(number, "a JSON number");
+  }
+  return raw;
+}
+
+function isPlain(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function uintInput(value: unknown, name: string): unknown {
+  if (typeof value !== "string") return value;
+  if (!UINT_TEXT.test(value)) throw new Error(`${name} must be an unsigned integer`);
+  return BigInt(value);
+}
+function feeInput(value: unknown, name: string): unknown {
+  if (typeof value !== "string") return value;
+  if (UINT_TEXT.test(value)) return BigInt(value);
+  if (!DECIMAL_TEXT.test(value)) throw new Error(`${name} must be a decimal number`);
+  return exactNumber(value, name);
+}
+/** Copy a plain object with `convert` applied to the listed fields; anything else is passed on to be refused later. */
+function convertFields(value: unknown, fields: readonly string[], name: string, convert: (v: unknown, n: string) => unknown): unknown {
+  if (!isPlain(value)) return value;
+  const out: Record<string, unknown> = { ...value };
+  for (const field of fields) if (Object.hasOwn(out, field)) out[field] = convert(out[field], `${name}.${field}`);
+  return out;
+}
+function convertList(value: unknown, fields: readonly string[], name: string): unknown {
+  if (!Array.isArray(value)) return value;
+  return value.map((item, i) => convertFields(item, fields, `${name}[${i}]`, uintInput));
+}
+function dailyInput(raw: unknown): BuildDailyAuthorizationParams {
+  const top = convertFields(raw, ["chainId", "moduleEpoch", "schemeId", "nonce", "validUntil"], "input", uintInput);
+  if (!isPlain(top)) throw new Error("input must be a JSON object");
+  const out: Record<string, unknown> = { ...top };
+  if (Object.hasOwn(out, "allowExceededFee") && typeof out["allowExceededFee"] !== "boolean") {
+    throw new Error("input.allowExceededFee must be a boolean");
+  }
+  if (Object.hasOwn(out, "calls")) out["calls"] = convertList(out["calls"], ["value"], "calls");
+  if (Object.hasOwn(out, "assetLimits")) out["assetLimits"] = convertList(out["assetLimits"], ["maxAmount"], "assetLimits");
+  if (Object.hasOwn(out, "feeCap")) {
+    out["feeCap"] = convertFields(out["feeCap"], ["maxFeeUsd", "ethUsd", "executionGas", "gasPriceGwei", "l1DataFeeWei"], "feeCap", feeInput);
+  }
+  return out as unknown as BuildDailyAuthorizationParams;
+}
+function printable(value: unknown): unknown {
+  if (typeof value === "bigint") return value.toString();
+  if (Array.isArray(value)) return value.map(printable);
+  if (isPlain(value)) return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined).map(([k, v]) => [k, printable(v)]));
+  return value;
+}
+function dailyAuth(argv: string[]): number {
+  const wantsJson = argv.includes("--json");
+  const fail = (code: number, status: string, message: string): number => {
+    if (wantsJson) console.log(jsonLine({ status, error: message }));
+    else console.error(`daily_auth: ${status} (${message})`);
+    return code;
+  };
+  try {
+    const parsed = parseArgs({ args: argv, allowPositionals: false, tokens: true, options: {
+      input: { type: "string" }, json: { type: "boolean" }, "allow-exceeded-fee": { type: "boolean" }, help: { type: "boolean", short: "h" },
+    } });
+    const seen = new Set<string>();
+    for (const token of parsed.tokens) {
+      if (token.kind !== "option") continue;
+      if (seen.has(token.name)) throw new Error(`duplicate option --${token.name}`);
+      seen.add(token.name);
+    }
+    if (parsed.values.help) { console.log(dailyHelp); return 0; }
+    if (parsed.values.input === undefined) throw new Error("--input FILE|- is required");
+    const text = readFileSync(parsed.values.input === "-" ? 0 : parsed.values.input, "utf8");
+    // Build with the fee check open so that every other field is validated first; the verdict is applied below.
+    const built = buildDailyAuthorization({ ...dailyInput(parseDailyJson(text)), allowExceededFee: true });
+    const exceeded = !built.fee.allowed && parsed.values["allow-exceeded-fee"] !== true;
+    if (exceeded) return fail(1, "FEE_CAP_EXCEEDED", "the estimated fee is above the fee cap");
+    const result = printable({ status: built.fee.allowed ? "ALLOWED" : "ALLOWED_EXCEEDED_FEE", ...built });
+    if (wantsJson) { console.log(jsonLine(result)); return 0; }
+    const r = result as Record<string, unknown> & { fee: Record<string, unknown> };
+    for (const f of ["signerSetRoot", "callsHash", "assetLimitsHash", "encoding", "digest"]) console.log(`${f} ${String(r[f])}`);
+    console.log(`fee estimated ${String(r.fee["estimatedFeeWei"])} wei, cap ${String(r.fee["maxFeeWei"])} wei, ~${String(r.fee["estimatedFeeUsd"])} USD`);
+    console.log(`daily_auth: ${String(r["status"])}`);
+    return 0;
+  } catch (error) {
+    return fail(2, "ERROR", error instanceof Error ? error.message : "invalid input");
+  }
+}
+
+if (process.argv[2] === "daily-auth") process.exitCode = dailyAuth(process.argv.slice(3));
+else try { main(); }
 catch (error) {
   const failure = error instanceof AddressVerificationError ? error :
     new AddressVerificationError("BAD_INPUT", 2, error instanceof Error ? error.message : "invalid input");
