@@ -212,28 +212,35 @@ transparent and hash-based.
 
 1. **Commitments.** Each hash primitive must match the security property needed by its reduction, with
    no trusted setup and no structured reference string:
-   - *Target / second-preimage primitives (Keccak-256 admissible at 128-bit PQ target):* key bindings
-     `keccak256(pk_i)`, `keySetHash`, `opDigest`, `opLeaf`, and Merkle authentication against committed
-     witness signatures rely on target / second-preimage resistance under a `2^{128}` quantum query budget
-     (not generic collision finding on an attacker-chosen tree without a valid witness signature).
+   - *Target / second-preimage primitives (Keccak-256 admissible at 128-bit attack complexity):* key
+     bindings `keccak256(pk_i)`, `keySetHash`, `opDigest`, `opLeaf`, and Merkle authentication against
+     committed witness signatures rely on target / second-preimage resistance (not generic collision
+     finding on an attacker-chosen tree without a valid witness signature). Because generic quantum
+     preimage/second-preimage search against a 256-bit hash succeeds with advantage `Theta(q^2 / 2^{256})`
+     after `q` quantum queries, `q = 2^{128}` reaches `Omega(1)` success rather than negligible
+     advantage (`128`-bit attack complexity corresponds to work `q / sqrt(eps) >= 2^{128}`, whereas
+     concrete advantage `eps <= 2^{-128}` requires either `q <= O(2^{64})` quantum queries on 256-bit
+     Keccak or a wider 512-bit hash).
    - *Collision-resistant STARK / recursive commitments:* a 256-bit digest provides at most ~85.3 bits of
      generic BHT quantum collision security (or ~103 bits under CNS depth-bounded parallel queries of
      sequential quantum depth `D <= 2^{50}` per `D * T^2 <= 2^{256}`). Any proof system or recursion
      layer whose soundness proof requires generic `128`-bit quantum **collision resistance** (rather than
-     target/second-preimage or bounded-depth resistance) MUST instantiate a digest width of at least
-     `384`–`512` bits (`SHA3-512` / `SHA-512`, or algebraic Poseidon2 parameterized for `>= 256`-bit
-     quantum collision resistance), introducing a dedicated `HEADER_VERSION = 2` commitment profile
-     (e.g. truncated `bytes32` EVM storage root paired with wide `bytes` STARK proof commitments or a
-     64-byte root extension) before qualification.
+     target/second-preimage or bounded-depth resistance) or negligible advantage above `q = 2^{64}` MUST
+     instantiate a digest width of at least `384`–`512` bits (`SHA3-512` / `SHA-512`, or algebraic
+     Poseidon2 parameterized for `>= 256`-bit quantum collision resistance), introducing a dedicated
+     `HEADER_VERSION = 2` commitment profile (e.g. truncated `bytes32` EVM storage root paired with wide
+     `bytes` STARK proof commitments or a 64-byte root extension) before qualification.
 2. **Proximity testing.** FRI, circle FRI or WHIR. Fix the field, blowup factor, query count,
    grinding bits and folding schedule in `programId`.
 3. **Fiat-Shamir.** A transcript over the same hash family that absorbs `programId` and the
    public values first and every prover message before deriving each challenge.
-4. **Composed soundness budget.** Before qualification, publish an explicit composed QROM soundness proof
-   and error budget bounding total adversarial advantage across all components:
-   `eps_total <= eps_sig(SLH-DSA) + eps_keybind + eps_merkle + eps_proximity + eps_fiat_shamir + eps_recursion <= 2^{-128}`,
-   explicitly stating depth assumptions (if any) and every conjecture alongside the provable bound in the
-   qualification record.
+4. **Composed soundness budget.** Distinguish **128-bit attack complexity** (minimum quantum
+   work factor `>= 2^{128}` across every failure event) from **concrete advantage `eps_i(q_max)`** at an
+   explicitly declared quantum query limit `q_max`. Before qualification, publish a compatible
+   query budget `q_max` and component error allocation
+   `eps_total(q_max) <= eps_sig(SLH-DSA) + eps_keybind + eps_merkle + eps_proximity + eps_fiat_shamir + eps_recursion`
+   showing both `min_i cost(eps_i = Omega(1)) >= 2^{128}` (or target `(q_max, eps_total(q_max))` under
+   declared depth assumptions) and every conjecture alongside the provable bound in the qualification record.
 5. **Recursion.** Recursion and proof compression must use the same class of system. The
    final on-chain proof is the transparent STARK itself.
 
@@ -422,10 +429,12 @@ A watchlist scheme never becomes a reserve scheme through this specification.
 
 ### Deterministic commitment golden vectors
 
-Inputs: `pk0 = 0x11 * 32`, `pk1 = 0x22 * 32`, `userOpHash = 0xaa * 32`,
-`sender = 0x1000000000000000000000000000000000000001`, `nonce = 7`, `schemeId = 1`, `signerCount = 2`,
-`entryPoint = 0x0000000071727De22E5E9d8BAf0edAc6f37da032`, `aggregator = 0x2000000000000000000000000000000000000002`,
-`batchSeq = 1`, `prevHeaderHash = 0`, `opCount = 1` (padded right sibling `bytes32(0)` in 1-level test tree),
+Inputs: `version = 1`, `chainId = 1`, `pk0 = 0x11 * 32`, `pk1 = 0x22 * 32`,
+`userOpHash = 0xaa * 32`, `sender = 0x1000000000000000000000000000000000000001`, `nonce = 7`,
+`schemeId = 1`, `signerCount = 2`, `entryPoint = 0x0000000071727De22E5E9d8BAf0edAc6f37da032`,
+`aggregator = 0x2000000000000000000000000000000000000002`, `batchSeq = 1`, `prevHeaderHash = 0`,
+`opCount = 1` (singleton tree: `depth = 0`, so `merkleBatchRoot = leafNode(0)` directly;
+`inner(leafNode(0), bytes32(0))` is listed separately below as the padded-sibling inner-node primitive),
 `validUntil = 1800000000`, `programId = 0xbb * 32`, `daCommitment = 0`.
 
 | Vector | Value |
@@ -439,8 +448,8 @@ Inputs: `pk0 = 0x11 * 32`, `pk1 = 0x22 * 32`, `userOpHash = 0xaa * 32`,
 | `opDigest` | `0x0d181974b103203cd63366ac72469c87addf32f82a5bc45eb136cfd71cedb69a` |
 | `opLeaf` | `0x138e9bf64ab59b1f0d4d55a9f0cd102c2735b598b52a98e8f52e78fc72267970` |
 | `leafNode(0)` (`0x00 \|\| opLeaf`) | `0x6bd9db1064af993415473d805c33368c82c543b4a8bf19a103159fbeac535591` |
-| `inner(leafNode(0), 0x00..00)` | `0x5e27d689a5c6593cf22203967b518d86fc59d2f2d2c77acdc29398896f6b5652` |
-| `headerHash` (`root = inner(...)`) | `0xf42c19f80699ae7ec2744090a17a4626916e5cae954f9320062a6d4d57a5a8da` |
+| `inner(leafNode(0), 0x00..00)` (padded inner primitive) | `0x5e27d689a5c6593cf22203967b518d86fc59d2f2d2c77acdc29398896f6b5652` |
+| `headerHash` (`opCount = 1`, `root = leafNode(0)`) | `0x94ef47d81c3d07dff36c36f01abad3f00106b1318b6ed693ab498cd6fb8c8954` |
 
 ## References
 

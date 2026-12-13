@@ -237,14 +237,14 @@ class ValidationTest(unittest.TestCase):
             + w32(1)
             + w32(0)
             + w32(1)
-            + inner
+            + leaf0
             + w32(1_800_000_000)
             + bytes.fromhex("bb" * 32)
             + w32(0)
         )
         self.assertEqual(len(header_bytes), model.HEADER_BYTES)
         header_hash = keccak(header_tag + header_bytes)
-        self.assertEqual("0x" + header_hash.hex(), "0xf42c19f80699ae7ec2744090a17a4626916e5cae954f9320062a6d4d57a5a8da")
+        self.assertEqual("0x" + header_hash.hex(), "0x94ef47d81c3d07dff36c36f01abad3f00106b1318b6ed693ab498cd6fb8c8954")
 
 
 class CalldataFloorTest(unittest.TestCase):
