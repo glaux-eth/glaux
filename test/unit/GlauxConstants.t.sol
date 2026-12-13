@@ -100,8 +100,10 @@ import {
     PQCERT_TYPEHASH,
     MIGRA_TYPEHASH,
     PQMODULE_TYPEHASH,
+    UPGRADE_TYPEHASH,
     CONFIG_VOTE_TYPEHASH,
     RESERVE_CONFIG_VOTE_TYPEHASH,
+    MODULE_CONFIG_VOTE_TYPEHASH,
     SPEND_VOTE_TYPEHASH,
     USEROP_VOTE_TYPEHASH,
     MESSAGE_VOTE_TYPEHASH,
@@ -749,7 +751,7 @@ contract GlauxConstantsExtTest is ExtHarnessTest {
         assertEq(GlauxRef.BIRTH_TYPEHASH, 0xb8a949ea4a34424e3fa6b3f798781f439a466e864bdc8755899c842bc6aa9b9e);
     }
 
-    function _libraryTypehashes() internal pure returns (bytes32[19] memory) {
+    function _libraryTypehashes() internal pure returns (bytes32[20] memory) {
         return [
             SPEND_TYPEHASH,
             CALL_TYPEHASH,
@@ -762,6 +764,7 @@ contract GlauxConstantsExtTest is ExtHarnessTest {
             PQMODULE_TYPEHASH,
             CONFIG_VOTE_TYPEHASH,
             RESERVE_CONFIG_VOTE_TYPEHASH,
+            MODULE_CONFIG_VOTE_TYPEHASH,
             SPEND_VOTE_TYPEHASH,
             USEROP_VOTE_TYPEHASH,
             MESSAGE_VOTE_TYPEHASH,
@@ -775,9 +778,7 @@ contract GlauxConstantsExtTest is ExtHarnessTest {
 
     /// @dev Every operation typehash differs from the others, the domain, and the third-party typehashes.
     function test_V14_libraryTypehashesDistinct() public pure {
-        bytes32[19] memory v = _libraryTypehashes();
-        bytes32 upgrade =
-            keccak256("GlauxUpgrade(address destination,bytes32 codeHash,uint32 n,bytes32 pqRoot,bytes32 curveConfig)");
+        bytes32[20] memory v = _libraryTypehashes();
         bytes32[9] memory t = [
             keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
             keccak256("EIP712Domain(string name,string version,address verifyingContract)"),
@@ -797,16 +798,16 @@ contract GlauxConstantsExtTest is ExtHarnessTest {
             for (uint256 j = i + 1; j < v.length; j++) {
                 assertTrue(v[i] != v[j], "typehashes collide");
             }
-            assertTrue(v[i] != upgrade, "typehash equals UPGRADE_TYPEHASH");
+            assertTrue(v[i] != UPGRADE_TYPEHASH, "typehash equals UPGRADE_TYPEHASH");
             for (uint256 j = 0; j < t.length; j++) {
                 assertTrue(v[i] != t[j], "typehash equals a third-party typehash");
             }
             assertTrue(v[i] != DOMAIN_TYPEHASH, "typehash equals the domain typehash");
         }
         for (uint256 j = 0; j < t.length; j++) {
-            assertTrue(upgrade != t[j], "UPGRADE_TYPEHASH equals a third-party typehash");
+            assertTrue(UPGRADE_TYPEHASH != t[j], "UPGRADE_TYPEHASH equals a third-party typehash");
         }
-        assertTrue(upgrade != DOMAIN_TYPEHASH, "UPGRADE_TYPEHASH equals the domain typehash");
+        assertTrue(UPGRADE_TYPEHASH != DOMAIN_TYPEHASH, "UPGRADE_TYPEHASH equals the domain typehash");
     }
 
     /// @dev Spec 5.10: the twelve ABI functions of the account, decodeValidation the twelfth (r.1398).

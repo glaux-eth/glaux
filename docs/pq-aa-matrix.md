@@ -117,7 +117,7 @@ source. Use separate inputs for each release, provider, or run.
 
 | Provenance | Required evidence |
 | --- | --- |
-| `v0.6.0-candidate` | `source: "local-measured"` with a reproducible reference and local measurements, or `source: "live-probe"` with checked-chain probe data once the candidate is deployed. |
+| `v0.6.0-candidate` | Identifies the frozen `v0.6.0` contract baseline carried into `v0.7.0`. Use `source: "local-measured"` with a reproducible reference and local measurements, or `source: "live-probe"` with checked-chain probe data once the candidate is deployed. |
 | `historical-v0.4.0` | The same source rules, with evidence from `v0.4.0`. Historical observations leave candidate coverage pending. |
 | `local-simulation` | `source: "local-measured"` with a bench reference and local measurements. An optional `release` records the tested version. |
 | `pending-live-run` | `status: "pending-live-run"` with optional structural measurements or a dry-run payload list. |

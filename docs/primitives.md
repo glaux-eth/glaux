@@ -321,7 +321,7 @@ glaux is an **unaudited reference implementation**. Release `v0.7.0` is an unbro
 - `publishConfig` must be sent on its own, never batched with value or other calls, because a concurrent first publication of the same state reverts the batch with `Duplicate` ([Specification §10.5](spec/spec-part-04.md#105-client-and-contract-obligations)).
 - After a post-quantum certificate is applied inside MIGRA or in post-quantum mode, `publishConfig` fails with `BadConfig` because the classical commitment is no longer updated; post-quantum state is read via `pqRoot()` and events instead ([Specification §7.9](spec/spec-part-03.md#79-recovery)).
 
-**Status.** On-chain recovery paths (`publishConfig`, events and calldata replay) are implemented in `v0.1.0`; formal audit remains pending. The alpha TypeScript client SDK `@glaux-eth/sdk` (`0.6.0`, [TypeScript SDK](sdk.md#recovery)) was introduced in `v0.4.0` with recovery descriptors, chain reconstruction, and authenticated discovery; a recovery planner and a full end-user wallet client remain on the roadmap ([milestones](milestones.md)). Unaudited.
+**Status.** On-chain recovery paths (`publishConfig`, events and calldata replay) are implemented in `v0.1.0`; formal audit remains pending. The alpha TypeScript client SDK `@glaux-eth/sdk` (`0.7.0`, [TypeScript SDK](sdk.md#recovery)) was introduced in `v0.4.0` with recovery descriptors, chain reconstruction, and authenticated discovery; a recovery planner and a full end-user wallet client remain on the roadmap ([milestones](milestones.md)). Unaudited.
 
 **Cost.** Comparable-operation measurements pending publication ([cost comparison](comparison.md#cost-comparison)).
 
@@ -712,7 +712,7 @@ The v0.6.0 candidate runtimes are `GlauxAccount` 22,956 B, `GlauxChecks` 21,687 
 - Client safeguards hold only to the extent that the wallet software implements them.
 - The alpha TypeScript client SDK `@glaux-eth/sdk` implements write-before-sign journaling, per-call gas budgets, and strict decoders ([TypeScript SDK](sdk.md)), but it is unaudited and available on npm under the `alpha` tag, and no full end-user wallet client ships ([milestones](milestones.md)).
 
-**Status.** Specified in the governing specification and [client guidance](client-guidance.md). Client SDK: alpha `@glaux-eth/sdk` `0.6.0` in [`sdk/`](../sdk/README.md); a full end-user wallet client is planned on the public roadmap ([milestones](milestones.md)).
+**Status.** Specified in the governing specification and [client guidance](client-guidance.md). Client SDK: alpha `@glaux-eth/sdk` `0.7.0` in [`sdk/`](../sdk/README.md); a full end-user wallet client is planned on the public roadmap ([milestones](milestones.md)).
 
 **Cost.** Not applicable.
 
@@ -734,6 +734,6 @@ The v0.6.0 candidate runtimes are `GlauxAccount` 22,956 B, `GlauxChecks` 21,687 
 
 **Positioning against the reviewed market.** The [comparison](comparison.md) gives the reviewed accounts, sources, and conditions for both positioning claims. Post-quantum multisignatures have precedents outside the EVM. QRL has supported them since 2020 ([QRL multisignature wallets](https://www.theqrl.org/blog/post-quantum-secure-multisignature-wallets/), [QRL Bromine hard fork](https://www.theqrl.org/blog/the-qrl-bromine-hardfork-a-look-inside), both accessed 2026-11-24).
 
-glaux is unaudited and has no canonical deployment. Release `v0.6.0` includes an alpha TypeScript client SDK (`@glaux-eth/sdk`). A full end-user wallet client remains open. Runtime ERC-4337 bundler acceptance of P-256 verification through `0x100` remains unverified ([milestones](milestones.md)). See the [comparison](comparison.md) for adoption, tooling and policy differences.
+glaux is unaudited and has no canonical deployment. Release `v0.7.0` includes the TypeScript client SDK `@glaux-eth/sdk` `0.7.0` and uses the frozen `v0.6.0` contract baseline. A full end-user wallet client remains open. Runtime ERC-4337 bundler acceptance of P-256 verification through `0x100` remains unverified ([milestones](milestones.md)). See the [comparison](comparison.md) for adoption, tooling and policy differences.
 
 **Patents.** No patent has been filed for glaux. No patent review has been performed; this is not legal advice.

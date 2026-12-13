@@ -68,22 +68,22 @@ Release `v0.4.0` hardened the core contracts and the recovery, oracle, and quali
 - **Oracle, comparative fixtures, and qualification alignment ([Issue #29](https://github.com/glaux-eth/glaux/issues/29)).** The Python oracle models `CALL_OVERHEAD_NEW_ACCOUNT`. The harness for that release deployed the `v0.4.0` NICK CREATE2 DAG. The replay curves measure the release bytecode in the local Foundry fixture, and `scripts/testnet/qualify_network.py` adds the `call_overhead` qualification gate.
 - **Testnet-qualification candidate (`canonical: false`).** The historical 2026-12-10 broadcast deployed the `v0.4.0` `I` and `Entry` alongside the four supporting contracts from 2026-12-08. That DAG used deterministic NICK CREATE2 salts (`keccak256("glaux/deploy/v1/" || role)`) and the `P256_SOFT_HASH`, `SLH_VERIFIER_HASH`, `CHECKS_HASH`, and `COLD_HASH` constructor pins. See the [deployment record](evidence.md#public-testnet-candidate-deployment-canonical-false) and the [local fixture results](evidence.md#current-ci-scope-and-exclusions).
 
-## v0.6.0 candidate
-
-The `v0.6.0` candidate adds native PQ-only birth (`n = 0`), opt-in ERC-7579 module configuration (`OP_SET_MODULE = 5`, `Glaux7579Adapter`, `FalconSessionValidator`, 8-slot core frame guard, and `O(1)` `INIT_POLICY_SLOT`-bound kill-switch), a sender-aware ERC-1271 relay, and offline verification of counterfactual addresses and birth proofs (`scripts/tools/verify_address.py`). The candidate runtimes are `GlauxAccount` 22,956 B, `GlauxChecks` 21,687 B, `GlauxCold` 20,794 B, and `GlauxEntry` 6,250 B (plus optional `Glaux7579Adapter` 20,567 B and `FalconSessionValidator` 10,699 B). The branch coverage check records 485/485 (100%) LCOV branches across 13 executable `src/` files, and the SDK suite passes 532/532 tests across 53 suites. [Changelog](../CHANGELOG.md#060---2026-12-11), [candidate evidence](evidence.md#v060-pre-canonical-candidate)
-
 ## What v0.5.0 adds
 
 - **User-controlled core upgrades.** Two distinct current SLH-DSA reserve keys authorize each replacement at the same account address. The signed digest binds the target, exact runtime hash, increasing epoch, expiry, full PQ root, and account. A replacement must return the expected layout sentinel. The core preserves the separate PQ scheme record and routes ERC-1271 checks through a static relay. [Specification §8](spec/spec-part-03.md#8-code-upgrades)
 - **Wallet SDK support.** The TypeScript SDK adds an independent clear-signing verifier, encrypted reserve seed custody, upgrade codecs, journal checks, and recovery for upgraded accounts. [TypeScript SDK](sdk.md)
 - **New deployment pins and verification.** The v0.5.0 candidate runtimes are `GlauxAccount` 22,464 B, `GlauxChecks` 20,378 B, `GlauxCold` 17,796 B, and `GlauxEntry` 5,428 B. The branch coverage check records 356/356 branches across 11 executable `src/` files. [Candidate evidence](evidence.md#v050-pre-canonical-candidate)
 
+## v0.6.0 candidate
+
+The `v0.6.0` candidate adds native PQ-only birth (`n = 0`), opt-in ERC-7579 module configuration (`OP_SET_MODULE = 5`, `Glaux7579Adapter`, `FalconSessionValidator`, 8-slot core frame guard, and `O(1)` `INIT_POLICY_SLOT`-bound kill-switch), a sender-aware ERC-1271 relay, and offline verification of counterfactual addresses and birth proofs (`scripts/tools/verify_address.py`). The candidate runtimes are `GlauxAccount` 22,956 B, `GlauxChecks` 21,687 B, `GlauxCold` 20,794 B, and `GlauxEntry` 6,250 B (plus optional `Glaux7579Adapter` 20,567 B and `FalconSessionValidator` 10,699 B). The branch coverage check records 485/485 (100%) LCOV branches across 13 executable `src/` files, and the SDK suite passes 532/532 tests across 53 suites. [Changelog](../CHANGELOG.md#060---2026-12-11), [candidate evidence](evidence.md#v060-pre-canonical-candidate)
+
 ## What v0.7.0 adds
 
 Release `v0.7.0` keeps `src/` and `codehash.lock` frozen at the `v0.6.0` (`d7dfcb46`) unaudited audit baseline and expands SDK ergonomics, ERC-4337/ERC-7579 verification tooling, standalone recovery verification, and companion ecosystem repositories ([Changelog](../CHANGELOG.md#070---2026-12-13)):
 
 - **SDK additions (`@glaux-eth/sdk` `0.7.0`).** Added the `GlauxVault` facade, EntryPoint `v0.8`/`v0.9` EIP-712 `userOpHash` helpers, EIP-7702 delegated EOA sweep source handling, `commitmentHigh` fanout verification, `@glaux-eth/sdk/node` `FileJournalStore`, and non-zero ERC-4337 fee profiles in the PQ demo.
-- **Bundler headroom & third-party ERC-7579 interoperability.** Enforced strict ERC-7562 `LIM-060` (`< 500,000` gas) and `LIM-030` checks in `BundlerValidationMatrix.t.sol`, and added a third-party ERC-7579 validator/executor/hook interoperability test harness and compatibility matrix ([ERC-7579 interop](erc7579-interop.md)).
+- **Bundler headroom and ERC-7579 interoperability.** `BundlerValidationMatrix.t.sol` enforces ERC-7562 `LIM-060` (`verificationGasLimit < 500,000`) for the `secp256k1` quorum, fee operations, and native `0x100` P-256, with `LIM-030` headroom checks for the profiled quorum and P-256 operations. The ERC-7579 suite exercises locally implemented third-party validator, executor, and hook patterns against `Glaux7579Adapter`. [Bundler validation matrix](bundler-and-erc6492.md#erc-7562-limits-and-post-quantum-creation), [ERC-7579 interop](erc7579-interop.md#offline-harness-and-upstream-deployments)
 - **Standalone verification & PQ-AA matrix tooling.** Added [`scripts/tools/verify_recovery_proof.py`](../scripts/tools/verify_recovery_proof.py) ([recovery proof runbook](recovery-proof-runbook.md)) and [`scripts/bundler/pq_aa_matrix.py`](../scripts/bundler/pq_aa_matrix.py) ([PQ-AA matrix](pq-aa-matrix.md)).
 - **Companion Falcon-512 repository.** Published [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module) as an experimental, unaudited, off-by-default companion repository for `CompactModuleV2`, `CompactKeyRegistry`, and Falcon-512 verifiers.
 
@@ -132,7 +132,7 @@ The following choices must be settled before a canonical release. None of them c
 
 ## Before any mainnet use
 
-The v0.5.0 candidate records literals in `codehash.lock` for the local test bench only. Its testnet-qualification candidate salts, constructor pins, and manifest (`deploy/glaux-k1-testnet-candidate.json`, `canonical: false`) serve public testnet qualification only and are not a canonical deployment; canonical salts, literals, and addresses come only from the post-audit canonical ceremony. No mainnet use of real funds is permitted until all pre-mainnet items in [Open items after v0.1.0](#open-items-after-v010) and [evidence](evidence.md) are closed:
+The frozen `v0.6.0` contract baseline records bytecode hashes in `codehash.lock` for the local test bench only. Its testnet-qualification candidate salts, constructor pins, and manifest (`deploy/glaux-k1-testnet-candidate.json`, `canonical: false`) serve public testnet qualification only and are not a canonical deployment; canonical salts, literals, and addresses come only from the post-audit canonical ceremony. No mainnet use of real funds is permitted until all pre-mainnet items in [Open items after v0.1.0](#open-items-after-v010) and [evidence](evidence.md) are closed:
 
 1. Residual quorum assurance for correlated or third-party keys.
 2. Remaining fault injection, mutation testing, and long fuzzing campaigns recorded per commit.
@@ -145,7 +145,7 @@ Any controlled mainnet experiment requires a separately documented scope and its
 
 ## Network qualification
 
-Constructors are network independent. The computed v0.5.0 manifest records the deterministic salts and constructor pins. The v0.4.0 deployment record archives the 2026-12-10 testnet receipts and live checks. Per-network qualification, end-to-end multi-testnet demonstrations, and the post-audit canonical ceremony remain open. [Candidate and deployment evidence](evidence.md#v050-pre-canonical-candidate)
+Constructors are network independent. The computed manifest for the frozen `v0.6.0` contract baseline records the deterministic salts and constructor pins. The v0.4.0 deployment record archives the 2026-12-10 testnet receipts and live checks. Per-network qualification, end-to-end multi-testnet demonstrations, and the post-audit canonical ceremony remain open. [Candidate and deployment evidence](evidence.md#v060-pre-canonical-candidate)
 
 No network is declared qualified yet, and no canonical deployment exists. Account creation is planned on Ethereum, Base, and Arbitrum; the final set of networks depends on deployment and support.
 

@@ -14,7 +14,7 @@ Holders concerned about the timeline of quantum threats to the 256-bit curves `s
 
 ## Status
 
-**Unaudited reference implementation.** Release `v0.7.0` is an unbroadcast candidate for the local test bench only. The core `src/` contracts, constructor pins in `codehash.lock`, and computed manifest in `deploy/glaux-k1-testnet-candidate.json` remain frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline for audit, marked `canonical: false` with empty chain deployment records (`chains: {}`). The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. Per-network qualification, real-device verification, live bundler acceptance, and an external security audit remain open.
+**Unaudited reference implementation.** Release `v0.7.0` is an unbroadcast candidate for the local test bench only. The core `src/` contracts, runtime and initcode hashes in `codehash.lock`, and constructor pins and deterministic addresses in `deploy/glaux-k1-testnet-candidate.json` remain frozen at the unaudited `v0.6.0` (`d7dfcb46`) baseline. The candidate is marked `canonical: false` with empty chain deployment records (`chains: {}`). The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. Per-network qualification, real-device verification, live bundler acceptance, and an external security audit remain open.
 
 Formal quantum random oracle model (QROM) analysis remains open. [Post-quantum design](docs/post-quantum.md)
 
