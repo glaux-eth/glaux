@@ -2,18 +2,24 @@
 
 /**
  * The transparent STARK batch aggregator of post-quantum daily authorization: the canonical commitments, the batch
- * header and the per-operation signature, the Keccak-256 Merkle tree over a batch, and the calldata of
- * `StarkBatchAggregator` and `IStarkBatchVerifier`.
+ * header and the per-operation signature, the Keccak-256 Merkle tree over a batch, and the calldata of the ERC-7766
+ * aggregator `StarkBatchAggregator` and of `IStarkBatchVerifier`.
  *
- * Every encoding follows `docs/pq-stark-aggregator-spec.md` byte for byte and reproduces its golden vectors:
+ * Every encoding follows `StarkBatchAggregator` byte for byte:
  *
- *     opLeaf       = keccak256(abi.encode(OP_TAG, userOpHash, sender, nonce, schemeId, signerCount, keySetHash))
- *     opDigest     = keccak256(abi.encode(SIG_TAG, userOpHash, keySetHash))
- *     leafNode(i)  = keccak256(0x00 || opLeaf_i)
- *     inner        = keccak256(0x01 || left || right)
- *     headerHash   = keccak256(abi.encode(HEADER_TAG, header))
- *     publicValues = abi.encode(header)                                  // exactly 352 bytes
- *     userOp.signature = abi.encode(headerHash, leafIndex, schemeId, validUntil, keyIds, path)
+ *     opLeaf           = keccak256(abi.encode(OP_TAG, userOpHash, sender, nonce, schemeId, signerCount, keySetHash))
+ *     opDigest         = keccak256(abi.encode(SIG_TAG, userOpHash, keySetHash))   // signed inside the circuit
+ *     leafNode(i)      = keccak256(0x00 || opLeaf_i)
+ *     inner            = keccak256(0x01 || left || right)
+ *     headerHash       = keccak256(abi.encode(HEADER_TAG, header))
+ *     publicValues     = abi.encode(header)                                     // exactly 352 bytes
+ *     publicInputsHash = keccak256(abi.encode(PROGRAM_ID, keccak256(publicValues)))
+ *     userOp.signature = envelope (SIG_PREFIX_LENGTH bytes) ||
+ *                        abi.encode(headerHash, leafIndex, schemeId, validUntil, keyIds, path)
+ *
+ * `submitBatch` checks the header, then calls `IStarkBatchVerifier.verifyProof(publicInputsHash, proof)` and accepts
+ * only an exact ABI `true`. The envelope is opaque to the aggregator: it is 0 bytes for an account that hands the
+ * signature to its daily module unchanged and 60 bytes for `Glaux7579Adapter`.
  *
  * Decoders accept only the canonical ABI encoding, with the same rejection order as the aggregator. Errors of shape
  * or width are `CodecError`; well-formed values that the aggregator would refuse are `CommitmentError`.
@@ -77,10 +83,52 @@ export const STARK_SIGNATURE_HEAD_LENGTH = 192;
 /** The ABI tuple of `BatchHeader`. */
 export const STARK_BATCH_HEADER_ABI = "(uint32,uint64,address,address,uint64,bytes32,uint32,bytes32,uint48,bytes32,bytes32)";
 
+/** The length of the account envelope of `Glaux7579Adapter`: validator (20) || namespace (32) || generation (8). */
+export const STARK_SIG_PREFIX_LENGTH_7579 = 60;
+/** The largest `SIG_PREFIX_LENGTH`: the constructor takes a `uint16`. */
+export const STARK_MAX_SIG_PREFIX_LENGTH = 65_535;
+
 /** `submitBatch(BatchHeader,bytes)`. */
 export const STARK_SUBMIT_BATCH_SELECTOR: Hex = selectorOf(`submitBatch(${STARK_BATCH_HEADER_ABI},bytes)`);
-/** `IStarkBatchVerifier.verifyBatch(bytes32,bytes,bytes)`. */
-export const STARK_VERIFY_BATCH_SELECTOR: Hex = selectorOf("verifyBatch(bytes32,bytes,bytes)");
+/** `IStarkBatchVerifier.verifyProof(bytes32,bytes)`. */
+export const STARK_VERIFY_PROOF_SELECTOR: Hex = selectorOf("verifyProof(bytes32,bytes)");
+/** `hashHeader(BatchHeader)`. */
+export const STARK_HASH_HEADER_SELECTOR: Hex = selectorOf(`hashHeader(${STARK_BATCH_HEADER_ABI})`);
+/** `publicInputsHash(BatchHeader)`. */
+export const STARK_PUBLIC_INPUTS_HASH_SELECTOR: Hex = selectorOf(`publicInputsHash(${STARK_BATCH_HEADER_ABI})`);
+/** `userOpHash(PackedUserOperation)`: EntryPoint v0.7 `getUserOpHash`, computed by the aggregator. */
+export const STARK_USER_OP_HASH_SELECTOR: Hex = selectorOf(`userOpHash(${PACKED_USER_OPERATION_ABI})`);
+/** `SIG_PREFIX_LENGTH()`. */
+export const STARK_SIG_PREFIX_LENGTH_SELECTOR: Hex = selectorOf("SIG_PREFIX_LENGTH()");
+/** topic0 of `BatchSubmitted(bytes32 indexed headerHash, BatchHeader header)`. */
+export const STARK_BATCH_SUBMITTED_TOPIC: Hex32 = hashText(`BatchSubmitted(bytes32,${STARK_BATCH_HEADER_ABI})`);
+
+/** The custom errors of `StarkBatchAggregator`. */
+export const STARK_ERROR_SIGNATURES = Object.freeze({
+  InvalidConfiguration: "InvalidConfiguration()",
+  InvalidHeader: "InvalidHeader(uint8)",
+  VerifierUnavailable: "VerifierUnavailable()",
+  InvalidBatchProof: "InvalidBatchProof()",
+  MalformedSignature: "MalformedSignature(uint8)",
+  HeaderHashMismatch: "HeaderHashMismatch()",
+  UnknownBatch: "UnknownBatch(bytes32)",
+  ValidUntilMismatch: "ValidUntilMismatch()",
+  LeafIndexOutOfRange: "LeafIndexOutOfRange()",
+  UnsupportedScheme: "UnsupportedScheme(uint8)",
+  InvalidKeySet: "InvalidKeySet()",
+  InvalidPathLength: "InvalidPathLength()",
+  MerkleRootMismatch: "MerkleRootMismatch()",
+  EmptyUserOps: "EmptyUserOps()",
+  InvalidAggregatedSignature: "InvalidAggregatedSignature()",
+} as const);
+
+/** The selector of each custom error of `StarkBatchAggregator`. */
+export const STARK_ERROR_SELECTORS: Readonly<Record<keyof typeof STARK_ERROR_SIGNATURES, Hex>> = Object.freeze(
+  Object.fromEntries(Object.entries(STARK_ERROR_SIGNATURES).map(([name, signature]) => [name, selectorOf(signature)])) as Record<
+    keyof typeof STARK_ERROR_SIGNATURES,
+    Hex
+  >,
+);
 /** `IAggregator.validateUserOpSignature(PackedUserOperation)`. */
 export const STARK_VALIDATE_USER_OP_SIGNATURE_SELECTOR: Hex = selectorOf(
   `validateUserOpSignature(${PACKED_USER_OPERATION_ABI})`,
@@ -574,6 +622,38 @@ function headerHashOf(header: StarkBatchHeader): Hex32 {
   return bytesToHex(keccak_256(concatBytes(bytes32Word(STARK_HEADER_TAG), headerWords(header))));
 }
 
+/** The inputs of `hashStarkPublicInputs`. */
+export interface StarkPublicInputsParams {
+  /** `PROGRAM_ID` of the aggregator, not zero. */
+  readonly programId: BytesLike;
+  readonly header: StarkBatchHeaderParams;
+}
+
+function requireProgramId(value: unknown, name: string): Hex32 {
+  const programId = requireWord(value, name);
+  if (programId === ZERO_WORD) {
+    throw new CommitmentError(`${name} must not be zero`);
+  }
+  return programId;
+}
+
+function publicInputsHashOf(programId: Hex32, header: StarkBatchHeader): Hex32 {
+  return bytesToHex(keccak_256(concatBytes(bytes32Word(programId), keccak_256(headerWords(header)))));
+}
+
+/**
+ * `publicInputsHash(header) = keccak256(abi.encode(PROGRAM_ID, keccak256(abi.encode(header))))`: the single public
+ * input of the batch proof. Like the view, it uses the aggregator's program, whatever the header's own `programId`;
+ * `submitBatch` reaches the verifier only when the two are equal.
+ */
+export function hashStarkPublicInputs(params: StarkPublicInputsParams): Hex32 {
+  const record = readPlainObject(params, ["programId", "header"], "params", "the public inputs");
+  return publicInputsHashOf(
+    requireProgramId(record["programId"], "params.programId"),
+    validateStarkBatchHeader(record["header"] as StarkBatchHeaderParams),
+  );
+}
+
 /** The chain state against which `submitBatch` checks a header. */
 export interface StarkRegistrationContext {
   /** `block.chainid`. */
@@ -741,14 +821,30 @@ type RawSignature =
   | { readonly ok: true; readonly signature: StarkPerOpSignature }
   | { readonly ok: false; readonly reason: StarkMalformedReason };
 
-/** `_decodeSignature` of the aggregator: the canonical ABI framing only, with its reason codes. */
-function decodeRawSignature(bytes: Uint8Array): RawSignature {
+/** The options of a reader of `userOp.signature`. */
+export interface StarkSignatureOptions {
+  /** `SIG_PREFIX_LENGTH` of the aggregator: the bytes of account envelope skipped before the signature. 0 by default. */
+  readonly sigPrefixLength?: UintLike;
+}
+
+function prefixOption(options: unknown): number {
+  if (options === undefined) return 0;
+  const record = readPlainObject(options, ["sigPrefixLength"], "options", "the signature options");
+  return record["sigPrefixLength"] === undefined ? 0 : requireSmallUint(record["sigPrefixLength"], 16, "options.sigPrefixLength");
+}
+
+/**
+ * `_decode` of the aggregator: skip the envelope, then accept only the canonical ABI framing, with its reason codes.
+ * Reason 1 covers a signature shorter than the envelope and the static head together.
+ */
+function decodeRawSignature(full: Uint8Array, prefix: number): RawSignature {
+  const fail = (reason: StarkMalformedReason): RawSignature => ({ ok: false, reason });
+  if (full.length < prefix + STARK_SIGNATURE_HEAD_LENGTH) return fail(1);
+  const bytes = full.subarray(prefix);
   const reader = new AbiReader(bytes, "signature");
   const length = BigInt(bytes.length);
   const word = (offset: bigint): bigint => reader.big(Number(offset));
   const head = BigInt(STARK_SIGNATURE_HEAD_LENGTH);
-  const fail = (reason: StarkMalformedReason): RawSignature => ({ ok: false, reason });
-  if (length < head) return fail(1);
   if (word(128n) !== head) return fail(2);
   if (length < head + 32n) return fail(3);
   const keyCount = word(192n);
@@ -779,18 +875,31 @@ function decodeRawSignature(bytes: Uint8Array): RawSignature {
 }
 
 /**
- * Decode a per-operation signature, accepting only its canonical ABI encoding.
+ * Decode a per-operation signature, accepting only its canonical ABI encoding. With `options.sigPrefixLength`, the
+ * account envelope that precedes it is skipped unread.
  *
  * Framing errors are `CodecError` carrying the aggregator's `MalformedSignature(reason)` code: 1 short head, 2 keyIds
  * offset, 3 keyIds length, 4 path offset, 5 path length, 6 total length, 7 dirty high bits. A well-formed signature
  * is then held to every rule of `validateStarkPerOpSignature`.
  */
-export function decodeStarkPerOpSignature(signature: BytesLike): StarkPerOpSignature {
-  const raw = decodeRawSignature(requireBytes(signature, "signature"));
+export function decodeStarkPerOpSignature(signature: BytesLike, options?: StarkSignatureOptions): StarkPerOpSignature {
+  const raw = decodeRawSignature(requireBytes(signature, "signature"), prefixOption(options));
   if (!raw.ok) {
     throw new CodecError(`signature is not canonically encoded (MalformedSignature(${raw.reason}))`);
   }
   return checkSignatureRules(raw.signature, "signature");
+}
+
+/**
+ * `userOp.signature` of an account with an envelope: `envelope || encodeStarkPerOpSignature(signature)`. The envelope
+ * must be exactly `SIG_PREFIX_LENGTH` bytes; only the account interprets it.
+ */
+export function encodeStarkUserOpSignature(envelope: BytesLike, signature: StarkPerOpSignatureParams): Hex {
+  const prefix = requireBytes(envelope, "envelope");
+  if (prefix.length > STARK_MAX_SIG_PREFIX_LENGTH) {
+    throw new CodecError(`envelope must be at most ${STARK_MAX_SIG_PREFIX_LENGTH} bytes, got ${prefix.length}`);
+  }
+  return bytesToHex(concatBytes(prefix, signatureBytes(validateStarkPerOpSignature(signature))));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -835,6 +944,8 @@ export interface VerifyStarkPerOpParams {
   readonly record: StarkBatchRecordParams;
   /** When given, the signature's header hash must equal it, as under `validateSignatures`. */
   readonly expectedHeaderHash?: BytesLike;
+  /** `SIG_PREFIX_LENGTH` of the aggregator; 0 when omitted. */
+  readonly sigPrefixLength?: UintLike;
 }
 
 /** The outcome of `verifyStarkPerOp`. */
@@ -844,7 +955,7 @@ export type StarkPerOpVerification =
       readonly signature: StarkPerOpSignature;
       readonly userOpHash: Hex32;
       readonly opLeaf: Hex32;
-      /** The replacement signature returned by `validateUserOpSignature`: the canonical re-encoding. */
+      /** What `validateUserOpSignature` returns: `userOp.signature` unchanged, envelope included. */
       readonly replacementSignature: Hex;
     }
   | {
@@ -855,12 +966,25 @@ export type StarkPerOpVerification =
     };
 
 /**
- * Replay `_verifyPerOp` of the aggregator off chain, in its exact order, without reading any timestamp.
+ * Replay `_verifyPerOp` of the aggregator off chain, in its exact order, without reading any timestamp:
+ *
+ * 1. `_decode`: skip the envelope, check the framing (`MalformedSignature(1..7)`), then bound both arrays: 1 or 2
+ *    key ids (`InvalidKeySet`) and at most 16 siblings (`InvalidPathLength`);
+ * 2. under `validateSignatures`, the header hash (`HeaderHashMismatch`);
+ * 3. a registered record, `opCount != 0` (`UnknownBatch`); the exact `validUntil` (`ValidUntilMismatch`); the leaf
+ *    index (`LeafIndexOutOfRange`); the scheme (`UnsupportedScheme`); two key ids strictly ascending
+ *    (`InvalidKeySet`); the path length `ceil(log2(opCount))` (`InvalidPathLength`); the Merkle root
+ *    (`MerkleRootMismatch`).
  *
  * Malformed arguments of the caller (not of the signature) are `CodecError`.
  */
 export function verifyStarkPerOp(params: VerifyStarkPerOpParams): StarkPerOpVerification {
-  const record = readPlainObject(params, ["userOp", "chainId", "entryPoint", "record", "expectedHeaderHash"], "params", "verifyStarkPerOp");
+  const record = readPlainObject(
+    params,
+    ["userOp", "chainId", "entryPoint", "record", "expectedHeaderHash", "sigPrefixLength"],
+    "params",
+    "verifyStarkPerOp",
+  );
   const userOp = readUserOperation(record["userOp"], "params.userOp");
   const chainId = toUint(record["chainId"], 256, "params.chainId");
   if (chainId === 0n) {
@@ -869,19 +993,20 @@ export function verifyStarkPerOp(params: VerifyStarkPerOpParams): StarkPerOpVeri
   const entryPoint = record["entryPoint"] === undefined ? ENTRYPOINT : requireAddress(record["entryPoint"], "params.entryPoint");
   const stored = readBatchRecord(record["record"], "params.record");
   const expected = record["expectedHeaderHash"] === undefined ? undefined : requireWord(record["expectedHeaderHash"], "params.expectedHeaderHash");
+  const prefix = record["sigPrefixLength"] === undefined ? 0 : requireSmallUint(record["sigPrefixLength"], 16, "params.sigPrefixLength");
 
-  const raw = decodeRawSignature(requireBytes(userOp.signature, "params.userOp.signature"));
+  const raw = decodeRawSignature(requireBytes(userOp.signature, "params.userOp.signature"), prefix);
   if (!raw.ok) return { ok: false, error: "MalformedSignature", reason: raw.reason };
   const s = raw.signature;
+  const keyCount = s.keyIds.length;
+  if (keyCount === 0 || keyCount > STARK_MAX_SIGNERS) return { ok: false, error: "InvalidKeySet" };
+  if (s.path.length > STARK_MAX_TREE_DEPTH) return { ok: false, error: "InvalidPathLength" };
   if (expected !== undefined && s.headerHash !== expected) return { ok: false, error: "HeaderHashMismatch" };
-  if (stored.opCount === 0 || stored.validUntil === 0n) return { ok: false, error: "UnknownBatch" };
+  if (stored.opCount === 0) return { ok: false, error: "UnknownBatch" };
   if (s.validUntil !== stored.validUntil) return { ok: false, error: "ValidUntilMismatch" };
   if (s.leafIndex >= stored.opCount) return { ok: false, error: "LeafIndexOutOfRange" };
   if (s.schemeId !== STARK_SCHEME_SLH_DSA_SHA2_128S) return { ok: false, error: "UnsupportedScheme" };
-  const keyCount = s.keyIds.length;
-  if (keyCount === 0 || keyCount > STARK_MAX_SIGNERS || (keyCount === 2 && (s.keyIds[0] as Hex32) >= (s.keyIds[1] as Hex32))) {
-    return { ok: false, error: "InvalidKeySet" };
-  }
+  if (keyCount === 2 && (s.keyIds[0] as Hex32) >= (s.keyIds[1] as Hex32)) return { ok: false, error: "InvalidKeySet" };
   if (s.path.length !== depthOf(stored.opCount)) return { ok: false, error: "InvalidPathLength" };
 
   const userOpHash = computeUserOpHash(userOp, chainId, entryPoint);
@@ -889,16 +1014,21 @@ export function verifyStarkPerOp(params: VerifyStarkPerOpParams): StarkPerOpVeri
   if (foldPath(starkLeafNode(opLeaf), s.leafIndex, s.path) !== stored.merkleBatchRoot) {
     return { ok: false, error: "MerkleRootMismatch" };
   }
-  return { ok: true, signature: s, userOpHash, opLeaf, replacementSignature: bytesToHex(signatureBytes(s)) };
+  return { ok: true, signature: s, userOpHash, opLeaf, replacementSignature: userOp.signature };
 }
 
+/** A stored record: all zero for an unknown header; a registered one always has `opCount` and `validUntil` set. */
 function readBatchRecord(value: unknown, name: string): StarkBatchRecord {
   const record = readPlainObject(value, ["merkleBatchRoot", "opCount", "validUntil"], name, "a batch record");
-  return {
+  const stored = {
     merkleBatchRoot: requireWord(record["merkleBatchRoot"], `${name}.merkleBatchRoot`),
     opCount: requireSmallUint(record["opCount"], UINT32_BITS, `${name}.opCount`),
     validUntil: toUint(record["validUntil"], UINT48_BITS, `${name}.validUntil`),
   };
+  if (stored.opCount !== 0 && stored.validUntil === 0n) {
+    throw new CommitmentError(`${name} is not a registered record: submitBatch never stores a zero validUntil`);
+  }
+  return stored;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -913,14 +1043,16 @@ const NONCE_SEQUENCE_MASK = (1n << 64n) - 1n;
  * The group must not be empty; every signature must decode canonically; every operation must reference the same
  * header (`HeaderHashMismatch` otherwise); no `(sender, nonce)` may repeat, so no user operation hash repeats; and
  * operations that share a `(sender, nonceKey)` must carry consecutive sequence numbers in group order, as the
- * EntryPoint requires (`AA25`). Violations are `CommitmentError`.
+ * EntryPoint requires (`AA25`). Violations are `CommitmentError`. `aggregateSignatures` verifies the first operation
+ * unbound and binds every later one to its header hash, then returns `abi.encode(headerHash)`.
  */
-export function checkStarkExecutionGroup(userOps: readonly PackedUserOperation[]): Hex32 {
+export function checkStarkExecutionGroup(userOps: readonly PackedUserOperation[], options?: StarkSignatureOptions): Hex32 {
   const ops = readOps(userOps, "userOps");
+  const prefix = prefixOption(options);
   let headerHash: Hex32 | undefined;
   const lastSequence = new Map<string, bigint>();
   ops.forEach((op, index) => {
-    const signature = decodeStarkPerOpSignature(op.signature);
+    const signature = decodeStarkPerOpSignature(op.signature, { sigPrefixLength: prefix });
     if (headerHash === undefined) {
       headerHash = signature.headerHash;
     } else if (signature.headerHash !== headerHash) {
@@ -969,8 +1101,8 @@ export function decodeStarkAggregatedSignature(signature: BytesLike): Hex32 {
 }
 
 /** `checkStarkExecutionGroup(userOps)`, then `encodeStarkAggregatedSignature` of its header hash. */
-export function buildStarkAggregatedSignature(userOps: readonly PackedUserOperation[]): Hex {
-  return encodeStarkAggregatedSignature(checkStarkExecutionGroup(userOps));
+export function buildStarkAggregatedSignature(userOps: readonly PackedUserOperation[], options?: StarkSignatureOptions): Hex {
+  return encodeStarkAggregatedSignature(checkStarkExecutionGroup(userOps, options));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1027,61 +1159,61 @@ export function decodeStarkSubmitBatchCalldata(data: BytesLike): StarkSubmitBatc
   return { header, proof: bytesToHex(requireProof(bytes, "calldata.proof")) };
 }
 
-/** The arguments of `IStarkBatchVerifier.verifyBatch`. */
-export interface StarkVerifyBatchParams {
-  /** The pinned program, not zero. */
+/** The arguments of the `IStarkBatchVerifier.verifyProof` call that `submitBatch` makes. */
+export interface StarkVerifyProofParams {
+  /** `PROGRAM_ID` of the aggregator, not zero. */
   readonly programId: BytesLike;
-  /** The header whose `abi.encode` is the public values. */
+  /** The header whose `abi.encode` is the public values. Its own `programId` must equal `programId`. */
   readonly header: StarkBatchHeaderParams;
   /** The proof, not empty. */
   readonly proof: BytesLike;
 }
 
-/** The decoded arguments of `verifyBatch`. */
-export interface StarkVerifyBatchCall {
-  readonly programId: Hex32;
-  readonly header: StarkBatchHeader;
-  readonly publicValues: Hex;
+/** The decoded arguments of `verifyProof`. */
+export interface StarkVerifyProofCall {
+  readonly publicInputsHash: Hex32;
   readonly proof: Hex;
 }
 
-/** `verifyBatch(programId, abi.encode(header), proof)`. The header's own `programId` must equal `programId`. */
-export function encodeStarkVerifyBatchCalldata(params: StarkVerifyBatchParams): Hex {
-  const record = readPlainObject(params, ["programId", "header", "proof"], "params", "verifyBatch");
-  const programId = requireWord(record["programId"], "params.programId");
+/**
+ * `verifyProof(publicInputsHash(header), proof)`: the staticcall of `submitBatch`, which accepts only exactly 32
+ * bytes of ABI `true` in return. A header whose `programId` is not the aggregator's is refused before the call
+ * (`InvalidHeader(5)`), and so it is here.
+ */
+export function encodeStarkVerifyProofCalldata(params: StarkVerifyProofParams): Hex {
+  const record = readPlainObject(params, ["programId", "header", "proof"], "params", "verifyProof");
+  const programId = requireProgramId(record["programId"], "params.programId");
   const header = validateStarkBatchHeader(record["header"] as StarkBatchHeaderParams);
   if (header.programId !== programId) {
-    throw new CommitmentError("params.programId must equal params.header.programId");
+    throw new CommitmentError("params.header.programId must equal params.programId (InvalidHeader(5))");
   }
   const proof = requireProof(record["proof"], "params.proof");
-  const publicValues = headerWords(header);
   return bytesToHex(
     concatBytes(
-      selectorBytes(STARK_VERIFY_BATCH_SELECTOR),
-      bytes32Word(programId),
-      uintWord(3 * WORD_LENGTH),
-      uintWord(4 * WORD_LENGTH + HEADER_LENGTH),
-      bytesTail(publicValues),
+      selectorBytes(STARK_VERIFY_PROOF_SELECTOR),
+      bytes32Word(publicInputsHashOf(programId, header)),
+      uintWord(2 * WORD_LENGTH),
       bytesTail(proof),
     ),
   );
 }
 
-/** Decode canonical `verifyBatch` calldata; the public values must decode as a valid header of the same program. */
-export function decodeStarkVerifyBatchCalldata(data: BytesLike): StarkVerifyBatchCall {
-  const body = calldataBody(data, STARK_VERIFY_BATCH_SELECTOR, "calldata");
+/** Decode canonical `verifyProof` calldata: exact offset, exact length, zero padding, a non-empty proof. */
+export function decodeStarkVerifyProofCalldata(data: BytesLike): StarkVerifyProofCall {
+  const body = calldataBody(data, STARK_VERIFY_PROOF_SELECTOR, "calldata");
   const reader = new AbiReader(body, "calldata");
-  const programId = reader.bytes32(0);
-  const values = reader.dynamicBytes(WORD_LENGTH, 3 * WORD_LENGTH, "publicValues");
-  const header = decodeStarkBatchHeader(values.bytes);
-  const proof = reader.dynamicBytes(2 * WORD_LENGTH, values.end, "proof");
+  const publicInputsHash = reader.bytes32(0);
+  const proof = reader.dynamicBytes(WORD_LENGTH, 2 * WORD_LENGTH, "proof");
   if (proof.end !== body.length) {
     throw new CodecError("calldata has trailing bytes");
   }
-  if (header.programId !== programId) {
-    throw new CommitmentError("calldata.programId does not equal the programId of its public values");
-  }
-  return { programId, header, publicValues: bytesToHex(values.bytes), proof: bytesToHex(requireProof(proof.bytes, "calldata.proof")) };
+  return { publicInputsHash, proof: bytesToHex(requireProof(proof.bytes, "calldata.proof")) };
+}
+
+/** True only for the answer that `submitBatch` accepts from the verifier: exactly one word equal to 1. */
+export function isStarkVerifierAcceptance(returnData: BytesLike): boolean {
+  const bytes = requireBytes(returnData, "returnData");
+  return bytes.length === WORD_LENGTH && bytesToHex(bytes) === bytesToHex(uintWord(1));
 }
 
 /** `batches(headerHash)`. */
@@ -1141,16 +1273,19 @@ function tupleArray(tuples: readonly Uint8Array[]): Uint8Array {
   return concatBytes(uintWord(tuples.length), ...offsets, ...tuples);
 }
 
-/** `validateUserOpSignature(userOp)`. The signature must decode as a canonical per-operation signature. */
-export function encodeStarkValidateUserOpSignatureCalldata(userOp: PackedUserOperation): Hex {
+/**
+ * `validateUserOpSignature(userOp)`. The signature must decode as a canonical per-operation signature after the
+ * envelope; the aggregator returns it unchanged once it verifies.
+ */
+export function encodeStarkValidateUserOpSignatureCalldata(userOp: PackedUserOperation, options?: StarkSignatureOptions): Hex {
   const op = readUserOperation(userOp, "userOp");
-  decodeStarkPerOpSignature(op.signature);
+  decodeStarkPerOpSignature(op.signature, { sigPrefixLength: prefixOption(options) });
   return bytesToHex(concatBytes(selectorBytes(STARK_VALIDATE_USER_OP_SIGNATURE_SELECTOR), uintWord(WORD_LENGTH), userOpTuple(op)));
 }
 
 /** `aggregateSignatures(userOps)` of one execution group that passes `checkStarkExecutionGroup`. */
-export function encodeStarkAggregateSignaturesCalldata(userOps: readonly PackedUserOperation[]): Hex {
-  checkStarkExecutionGroup(userOps);
+export function encodeStarkAggregateSignaturesCalldata(userOps: readonly PackedUserOperation[], options?: StarkSignatureOptions): Hex {
+  checkStarkExecutionGroup(userOps, options);
   const ops = readOps(userOps, "userOps");
   return bytesToHex(
     concatBytes(selectorBytes(STARK_AGGREGATE_SIGNATURES_SELECTOR), uintWord(WORD_LENGTH), tupleArray(ops.map(userOpTuple))),
@@ -1161,8 +1296,8 @@ export function encodeStarkAggregateSignaturesCalldata(userOps: readonly PackedU
  * `validateSignatures(userOps, abi.encode(headerHash))` of one execution group that passes
  * `checkStarkExecutionGroup`; the aggregated signature is derived from the group.
  */
-export function encodeStarkValidateSignaturesCalldata(userOps: readonly PackedUserOperation[]): Hex {
-  const headerHash = checkStarkExecutionGroup(userOps);
+export function encodeStarkValidateSignaturesCalldata(userOps: readonly PackedUserOperation[], options?: StarkSignatureOptions): Hex {
+  const headerHash = checkStarkExecutionGroup(userOps, options);
   const ops = readOps(userOps, "userOps");
   const array = tupleArray(ops.map(userOpTuple));
   return bytesToHex(

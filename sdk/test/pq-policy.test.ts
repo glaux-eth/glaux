@@ -6,57 +6,104 @@ import { test } from "node:test";
 import { keccak_256 } from "@noble/hashes/sha3";
 
 import {
+  ABI_VALIDATE_USER_OP,
   CodecError,
   CommitmentError,
   GlauxError,
-  PQ_LARGE_SPEND_TAG,
-  PQ_POLICY_ACTION_APPROVE,
-  PQ_POLICY_ACTION_NATIVE,
-  PQ_POLICY_ACTION_TRANSFER,
-  PQ_POLICY_MAX_ASSETS,
-  PQ_POLICY_MAX_COUNTERPARTIES,
-  PQ_POLICY_MAX_HISTORY,
-  PQ_POLICY_NATIVE_TOKEN,
-  PQ_POLICY_SCHEME_SLH_DSA_SHA2_128S,
+  PQ_POLICY_ACTION_SELECTORS,
+  PQ_POLICY_ACTION_SIGNATURES,
+  PQ_POLICY_APPROVE_SELECTOR,
+  PQ_POLICY_AUTHORITY_TAG,
+  PQ_POLICY_DOMAIN_NAME,
+  PQ_POLICY_DOMAIN_SEPARATOR,
+  PQ_POLICY_DOMAIN_VERSION,
+  PQ_POLICY_ERROR_SELECTORS,
+  PQ_POLICY_ERROR_SIGNATURES,
+  PQ_POLICY_EVENT_SIGNATURES,
+  PQ_POLICY_EVENT_TOPICS,
+  PQ_POLICY_FROZEN_TAG,
+  PQ_POLICY_GENERATION_TAG,
+  PQ_POLICY_MAX_CALLS,
+  PQ_POLICY_MAX_CAP,
+  PQ_POLICY_MAX_DELAY,
+  PQ_POLICY_MAX_RULES,
+  PQ_POLICY_NATIVE_ASSET,
+  PQ_POLICY_OPERATION_TYPE,
+  PQ_POLICY_OPERATION_TYPEHASH,
+  PQ_POLICY_QUEUE_TAG,
+  PQ_POLICY_RESERVED_TIMESTAMP,
+  PQ_POLICY_RING,
   PQ_POLICY_SELECTORS,
   PQ_POLICY_SIGNATURES,
-  PQ_POLICY_TAG,
-  PQ_POLICY_VERSION,
-  PQ_POLICY_WINDOW_SECONDS,
-  buildPqPolicyConfig,
+  PQ_POLICY_TICKET_TAG,
+  PQ_POLICY_TRANSFER_SELECTOR,
+  PQ_POLICY_VALID_UNTIL_LENGTH,
+  PQ_POLICY_VERIFIER_SELECTOR,
+  PQ_POLICY_WINDOW,
+  PQ_POLICY_WINDOW_TAG,
+  buildPqPolicyDeployment,
+  buildPqPolicyOperation,
   bytesToHex,
+  checkPqPolicyOperation,
   classifyPqPolicyCall,
-  decodePqPolicyCalldata,
-  encodePqCancelLargeSpendCalldata,
-  encodePqDailySpendCalldata,
-  encodePqEmergencyFreezeCalldata,
-  encodePqExecuteLargeSpendCalldata,
-  encodePqProposeLargeSpendCalldata,
-  encodePqRevokeDailyAllowanceCalldata,
+  decodePqPolicyActionCalldata,
+  decodePqPolicyLargeSpend,
+  decodePqPolicyRevert,
+  decodePqPolicyRules,
+  decodePqPolicyRulesCode,
+  decodePqPolicySignature,
+  decodePqPolicyState,
+  decodePqPolicyUserOpCallData,
+  decodePqPolicyWindowEntry,
+  encodePqPolicyCalls,
+  encodePqPolicyCancelLargeSpendCalldata,
+  encodePqPolicyEmergencyFreezeCalldata,
+  encodePqPolicyExecuteLargeSpendCalldata,
+  encodePqPolicyHashOperationCalldata,
+  encodePqPolicyLargeSpendQueryCalldata,
+  encodePqPolicyOperationDigestCalldata,
+  encodePqPolicyProposeLargeSpendCalldata,
+  encodePqPolicyRules,
+  encodePqPolicySetAuthorityCalldata,
+  encodePqPolicySignature,
+  encodePqPolicySpendCalldata,
+  encodePqPolicyUnfreezeCalldata,
+  encodePqPolicyUserOpCallData,
+  encodePqPolicyVerifierCalldata,
   evaluatePqPolicyFee,
-  evaluatePqPolicySpend,
   evaluatePqPolicyUserOpFee,
-  hashPqLargeSpendProposal,
-  hashPqPolicyAssetCaps,
-  hashPqPolicyConfig,
-  hashPqPolicyCounterparties,
+  hashPqPolicyCalls,
+  hashPqPolicyOperation,
+  hashPqPolicyOperationStruct,
   hexToBytes,
+  isPqPolicyVerifierAcceptance,
   packAccountGasLimits,
   packGasFees,
+  packPqPolicyWindowEntry,
   pqLargeSpendStatus,
+  pqPolicyAuthoritySlot,
+  pqPolicyFrozenSlot,
+  pqPolicyGenerationSlot,
+  pqPolicyHeadroom,
+  pqPolicyLargeSpendEta,
+  pqPolicyQueueSlots,
+  pqPolicyTicketSlot,
+  pqPolicyValidationData,
+  pqPolicyWindowSlots,
+  simulatePqPolicyCalls,
   utf8ToBytes,
   validatePqPolicyConfig,
+  validatePqPolicyRules,
   type Address,
-  type EvaluatePqPolicySpendParams,
   type Hex,
   type PackedUserOperation,
-  type PqDailySpendParams,
+  type PqPolicyCallParams,
   type PqPolicyConfigParams,
-  type PqPolicyCounterpartyParams,
   type PqPolicyFeeParams,
-  type PqPolicySpendParams,
-  type PqPolicySpendRecordParams,
-  type PqProposeLargeSpendParams,
+  type PqPolicyRuleParams,
+  type PqPolicySimulation,
+  type PqPolicyStateParams,
+  type SimulatePqPolicyCallsParams,
 } from "../src/index.js";
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -70,6 +117,7 @@ const D = (hex: string): string => hex.slice(2);
 const keccakHex = (digits: string): Hex => bytesToHex(keccak_256(hexToBytes(`0x${digits}`)));
 const keccakText = (text: string): Hex => bytesToHex(keccak_256(utf8ToBytes(text)));
 const selector = (signature: string): Hex => bytesToHex(keccak_256(utf8ToBytes(signature)).subarray(0, 4));
+const bytesTailHex = (hex: string): string => W(D(hex).length / 2) + R(D(hex));
 const withByte = (hex: Hex, index: number, value: number): Hex => {
   const bytes = hexToBytes(hex);
   bytes[index] = value;
@@ -80,248 +128,285 @@ const withWord = (hex: Hex, offset: number, value: bigint): Hex => {
   bytes.set(hexToBytes(`0x${W(value)}`), offset);
   return bytesToHex(bytes);
 };
+const refusal = (error: string) => (thrown: unknown): boolean =>
+  thrown instanceof CommitmentError && thrown.message.includes(`(${error})`);
 
 const UINT256_MAX = (1n << 256n) - 1n;
 const UINT128_MAX = (1n << 128n) - 1n;
+const UINT48_MAX = (1n << 48n) - 1n;
 const ETH = 10n ** 18n;
+const GWEI = 10n ** 9n;
 const NOW = 1_800_000_000;
 const DELAY = 172_800;
+const EXPIRY = 86_400;
+const WINDOW = 86_400;
+const RESERVED = (1n << 64n) - 1n;
+
+const USER_OP = "(address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes)";
+const CALLS = "(address,uint256,bytes)[]";
+const EXEC: Hex = selector(`executeUserOp(${USER_OP},bytes32)`);
 
 const ZERO_ADDR: Address = `0x${"00".repeat(20)}`;
-const ENTRY = "0x0000000071727de22e5e9d8baf0edac6f37da032";
-const AGG = "0x2000000000000000000000000000000000000002";
+const ZERO32: Hex = `0x${"00".repeat(32)}`;
+const ACCOUNT: Address = `0x${"ac".repeat(20)}`;
+const VERIFIER = `0x${"7f".repeat(20)}`;
+const TOKEN: Address = `0x${"0a".repeat(20)}`;
+const OTHER_TOKEN: Address = `0x${"0b".repeat(20)}`;
 const CHECKSUMMED = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
-const PAYEE = CHECKSUMMED.toLowerCase();
-const SPENDER = `0x${"bb".repeat(20)}`;
-const OTHER = `0x${"cc".repeat(20)}`;
-const ERC20_A = `0x${"0a".repeat(20)}`;
-const ERC20_B = `0x${"0b".repeat(20)}`;
-const NATIVE: Hex = "0x00000000";
-const TRANSFER: Hex = "0xa9059cbb";
-const APPROVE: Hex = "0x095ea7b3";
+const PAYEE = CHECKSUMMED.toLowerCase() as Address;
+const SPENDER: Address = `0x${"bb".repeat(20)}`;
+const OTHER: Address = `0x${"cc".repeat(20)}`;
+const AUTHORITY: Hex = `0x${"a7".repeat(32)}`;
 
-const policy: PqPolicyConfigParams = {
-  entryPoint: ENTRY,
-  aggregator: AGG,
-  schemeId: 1,
-  signerCount: 2,
-  maxFeeWei: 10n ** 16n,
-  largeSpendDelay: DELAY,
-  assetCaps: [
-    { token: ZERO_ADDR, dailyCap: ETH },
-    { token: ERC20_A, dailyCap: 1_000n },
-  ],
-  counterparties: [
-    { token: ZERO_ADDR, action: NATIVE, counterparty: PAYEE, dailyCap: ETH / 2n },
-    { token: ERC20_A, action: APPROVE, counterparty: SPENDER, dailyCap: 300n },
-    { token: ERC20_A, action: TRANSFER, counterparty: PAYEE, dailyCap: 800n },
-  ],
-};
+const rules: readonly PqPolicyRuleParams[] = [
+  { asset: ZERO_ADDR, counterparty: ZERO_ADDR, dailyCap: ETH },
+  { asset: ZERO_ADDR, counterparty: PAYEE, dailyCap: ETH / 2n },
+  { asset: TOKEN, counterparty: ZERO_ADDR, dailyCap: 1_000n },
+  { asset: TOKEN, counterparty: PAYEE, dailyCap: 800n },
+  { asset: TOKEN, counterparty: SPENDER, dailyCap: 300n },
+];
+const config: PqPolicyConfigParams = { verifier: VERIFIER, maxFeeWei: 10n ** 16n, delay: DELAY, expiry: EXPIRY };
 
-const withPolicy = (patch: Record<string, unknown>): PqPolicyConfigParams => ({ ...policy, ...patch }) as unknown as PqPolicyConfigParams;
-const withCounterparties = (entries: readonly unknown[]): PqPolicyConfigParams => withPolicy({ counterparties: entries });
-
-// ---------------------------------------------------------------------------------------------------------------
-// Constants.
-// ---------------------------------------------------------------------------------------------------------------
-
-test("the actions, tags and window are fixed", () => {
-  assert.equal(PQ_POLICY_ACTION_NATIVE, NATIVE);
-  assert.equal(PQ_POLICY_ACTION_TRANSFER, TRANSFER);
-  assert.equal(PQ_POLICY_ACTION_APPROVE, APPROVE);
-  assert.equal(PQ_POLICY_ACTION_TRANSFER, selector("transfer(address,uint256)"));
-  assert.equal(PQ_POLICY_ACTION_APPROVE, selector("approve(address,uint256)"));
-  assert.equal(PQ_POLICY_NATIVE_TOKEN, ZERO_ADDR);
-  assert.equal(PQ_POLICY_WINDOW_SECONDS, 24 * 60 * 60);
-  assert.equal(PQ_POLICY_VERSION, 1);
-  assert.equal(PQ_POLICY_SCHEME_SLH_DSA_SHA2_128S, 1);
-  assert.equal(PQ_POLICY_MAX_ASSETS, 32);
-  assert.equal(PQ_POLICY_MAX_COUNTERPARTIES, 256);
-  assert.equal(PQ_POLICY_MAX_HISTORY, 4_096);
-  assert.equal(PQ_POLICY_TAG, keccakText("glaux.pq-policy.config.v1"));
-  assert.equal(PQ_LARGE_SPEND_TAG, keccakText("glaux.pq-policy.large-spend.v1"));
+const nat = (amount: bigint, to: string = PAYEE): PqPolicyCallParams => ({ target: to, value: amount, data: "0x" });
+const xfer = (amount: bigint, to: string = PAYEE, token: string = TOKEN): PqPolicyCallParams => ({
+  target: token,
+  value: 0n,
+  data: `0xa9059cbb${A(to)}${W(amount)}`,
+});
+const appr = (amount: bigint, to: string = SPENDER): PqPolicyCallParams => ({
+  target: TOKEN,
+  value: 0n,
+  data: `0x095ea7b3${A(to)}${W(amount)}`,
 });
 
-test("the entry points have fixed signatures and selectors", () => {
+/** One `PolicyCall` tuple and an array of them, written by hand. */
+const tupleHex = (call: PqPolicyCallParams): string => A(call.target) + W(call.value) + W(0x60) + bytesTailHex(call.data as string);
+function arrayHex(calls: readonly PqPolicyCallParams[]): string {
+  const tuples = calls.map(tupleHex);
+  let offset = 32 * calls.length;
+  const offsets = tuples.map((tuple) => {
+    const at = offset;
+    offset += tuple.length / 2;
+    return W(at);
+  });
+  return W(calls.length) + offsets.join("") + tuples.join("");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Constants, tags and selectors.
+// ---------------------------------------------------------------------------------------------------------------
+
+test("the constants and storage tags mirror GlauxPqPolicyModule", () => {
+  assert.equal(PQ_POLICY_WINDOW, 86_400);
+  assert.equal(PQ_POLICY_RESERVED_TIMESTAMP, RESERVED);
+  assert.equal(PQ_POLICY_RING, 8);
+  assert.equal(PQ_POLICY_MAX_RULES, 32);
+  assert.equal(PQ_POLICY_MAX_CALLS, 8);
+  assert.equal(PQ_POLICY_MAX_DELAY, 30 * 24 * 3600);
+  assert.equal(PQ_POLICY_MAX_CAP, (1n << 192n) - 1n);
+  assert.equal(PQ_POLICY_NATIVE_ASSET, ZERO_ADDR);
+  assert.equal(PQ_POLICY_TRANSFER_SELECTOR, "0xa9059cbb");
+  assert.equal(PQ_POLICY_APPROVE_SELECTOR, "0x095ea7b3");
+  assert.equal(PQ_POLICY_VALID_UNTIL_LENGTH, 6);
+  assert.equal(PQ_POLICY_AUTHORITY_TAG, keccakText("glaux.pqPolicy.authority"));
+  assert.equal(PQ_POLICY_GENERATION_TAG, keccakText("glaux.pqPolicy.authorityGeneration"));
+  assert.equal(PQ_POLICY_FROZEN_TAG, keccakText("glaux.pqPolicy.frozen"));
+  assert.equal(PQ_POLICY_WINDOW_TAG, keccakText("glaux.pqPolicy.window"));
+  assert.equal(PQ_POLICY_QUEUE_TAG, keccakText("glaux.pqPolicy.queue"));
+  assert.equal(PQ_POLICY_TICKET_TAG, keccakText("glaux.pqPolicy.ticket"));
+});
+
+test("the EIP-712 type and domain match the constructor", () => {
+  assert.equal(
+    PQ_POLICY_OPERATION_TYPE,
+    "GlauxPqPolicyOperation(address account,uint256 chainId,uint32 moduleEpoch,uint64 authorityGeneration," +
+      "uint256 nonce,bytes32 callDataHash,uint48 validUntil)",
+  );
+  assert.equal(PQ_POLICY_OPERATION_TYPEHASH, keccakText(PQ_POLICY_OPERATION_TYPE));
+  assert.equal(PQ_POLICY_DOMAIN_NAME, "GlauxPqPolicy");
+  assert.equal(PQ_POLICY_DOMAIN_VERSION, "1");
+  assert.equal(
+    PQ_POLICY_DOMAIN_SEPARATOR,
+    keccakHex(D(keccakText("EIP712Domain(string name,string version)")) + D(keccakText("GlauxPqPolicy")) + D(keccakText("1"))),
+  );
+});
+
+test("the actions, entry points, views, verifier, errors and events have their canonical selectors", () => {
+  assert.deepEqual({ ...PQ_POLICY_ACTION_SIGNATURES }, {
+    spend: `spend(${CALLS})`,
+    proposeLargeSpend: `proposeLargeSpend(${CALLS})`,
+    executeLargeSpend: `executeLargeSpend(uint256,${CALLS})`,
+    cancelLargeSpend: "cancelLargeSpend(uint256)",
+    emergencyFreeze: "emergencyFreeze()",
+  });
+  for (const [name, signature] of Object.entries(PQ_POLICY_ACTION_SIGNATURES)) {
+    assert.equal(PQ_POLICY_ACTION_SELECTORS[name as keyof typeof PQ_POLICY_ACTION_SELECTORS], selector(signature), name);
+  }
   assert.deepEqual({ ...PQ_POLICY_SIGNATURES }, {
-    dailySpend: "dailySpend(address,bytes4,address,uint256,uint64,uint40)",
-    proposeLargeSpend: "proposeLargeSpend(address,bytes4,address,uint256,uint40,uint40,bytes32)",
-    executeLargeSpend: "executeLargeSpend(bytes32)",
-    cancelLargeSpend: "cancelLargeSpend(bytes32)",
-    emergencyFreeze: "emergencyFreeze(uint40)",
-    revokeDailyAllowance: "revokeDailyAllowance(address,address)",
+    validateUserOp: `validateUserOp(${USER_OP},bytes32,uint256)`,
+    executeUserOp: `executeUserOp(${USER_OP},bytes32)`,
+    setAuthority: "setAuthority(bytes32)",
+    emergencyFreeze: "emergencyFreeze()",
+    unfreeze: "unfreeze()",
+    cancelLargeSpend: "cancelLargeSpend(uint256)",
+    operationDigest: "operationDigest(uint256,bytes,uint48)",
+    hashPolicyOperation: "hashPolicyOperation((address,uint256,uint32,uint64,uint256,bytes32,uint48))",
+    policyState: "policyState()",
+    largeSpend: "largeSpend(uint256)",
+    installedRules: "installedRules()",
+    WINDOW: "WINDOW()",
+    RING: "RING()",
+    MAX_RULES: "MAX_RULES()",
+    MAX_CALLS: "MAX_CALLS()",
+    MAX_DELAY: "MAX_DELAY()",
+    POLICY_OPERATION_TYPEHASH: "POLICY_OPERATION_TYPEHASH()",
+    POLICY_DOMAIN_SEPARATOR: "POLICY_DOMAIN_SEPARATOR()",
+    VERIFIER: "VERIFIER()",
+    MAX_FEE_WEI: "MAX_FEE_WEI()",
+    DELAY: "DELAY()",
+    EXPIRY: "EXPIRY()",
+    RULES: "RULES()",
   });
-  for (const [method, signature] of Object.entries(PQ_POLICY_SIGNATURES)) {
-    assert.equal(PQ_POLICY_SELECTORS[method as keyof typeof PQ_POLICY_SELECTORS], selector(signature), method);
+  for (const [name, signature] of Object.entries(PQ_POLICY_SIGNATURES)) {
+    assert.equal(PQ_POLICY_SELECTORS[name as keyof typeof PQ_POLICY_SELECTORS], selector(signature), name);
   }
-  assert.equal(new Set(Object.values(PQ_POLICY_SELECTORS)).size, 6);
-  assert.ok(Object.isFrozen(PQ_POLICY_SELECTORS));
+  assert.equal(PQ_POLICY_SELECTORS.validateUserOp, ABI_VALIDATE_USER_OP);
+  assert.equal(PQ_POLICY_SELECTORS.executeUserOp, EXEC);
+  assert.equal(PQ_POLICY_SELECTORS.emergencyFreeze, PQ_POLICY_ACTION_SELECTORS.emergencyFreeze);
+  assert.equal(PQ_POLICY_SELECTORS.cancelLargeSpend, PQ_POLICY_ACTION_SELECTORS.cancelLargeSpend);
+  assert.equal(PQ_POLICY_VERIFIER_SELECTOR, selector("verifyPolicyOperation(bytes32,bytes32,bytes)"));
+  assert.ok(Object.isFrozen(PQ_POLICY_SELECTORS) && Object.isFrozen(PQ_POLICY_ACTION_SELECTORS));
+
+  assert.deepEqual(Object.keys(PQ_POLICY_ERROR_SIGNATURES), [
+    "Unauthorized", "InvalidPolicy", "InvalidOperation", "UnsupportedAction", "Frozen", "NotConfigured",
+    "FeeCapExceeded", "InvalidTicket", "InvalidCalls", "UnsupportedCall", "NotAllowed", "ApprovalOutstanding",
+    "WindowCapExceeded", "WindowFull", "UnknownSpend", "NotExecutable", "CallFailed", "InvalidAuthority",
+  ]);
+  assert.equal(PQ_POLICY_ERROR_SIGNATURES.CallFailed, "CallFailed(uint256)");
+  for (const [name, signature] of Object.entries(PQ_POLICY_ERROR_SIGNATURES)) {
+    assert.equal(PQ_POLICY_ERROR_SELECTORS[name as keyof typeof PQ_POLICY_ERROR_SELECTORS], selector(signature), name);
+    if (name !== "CallFailed") assert.equal(signature, `${name}()`);
+  }
+  assert.deepEqual({ ...PQ_POLICY_EVENT_SIGNATURES }, {
+    AuthoritySet: "AuthoritySet(uint32,uint256,bytes32)",
+    FreezeSet: "FreezeSet(uint32,bool)",
+    LargeSpendProposed: "LargeSpendProposed(uint32,uint256,bytes32,uint256)",
+    LargeSpendExecuted: "LargeSpendExecuted(uint32,uint256)",
+    LargeSpendCancelled: "LargeSpendCancelled(uint32,uint256)",
+  });
+  for (const [name, signature] of Object.entries(PQ_POLICY_EVENT_SIGNATURES)) {
+    assert.equal(PQ_POLICY_EVENT_TOPICS[name as keyof typeof PQ_POLICY_EVENT_TOPICS], keccakText(signature), name);
+  }
 });
 
 // ---------------------------------------------------------------------------------------------------------------
-// The policy commitment.
+// The rule table and the deployment.
 // ---------------------------------------------------------------------------------------------------------------
 
-const CAPS_HASH = keccakHex(W(0x20) + W(2) + A(ZERO_ADDR) + W(ETH) + A(ERC20_A) + W(1_000));
-const COUNTERPARTIES_HASH = keccakHex(
-  W(0x20) + W(3) +
-  A(ZERO_ADDR) + R("00000000") + A(PAYEE) + W(ETH / 2n) +
-  A(ERC20_A) + R("095ea7b3") + A(SPENDER) + W(300) +
-  A(ERC20_A) + R("a9059cbb") + A(PAYEE) + W(800),
-);
-const POLICY_WORDS =
-  D(keccakText("glaux.pq-policy.config.v1")) + W(1) + A(ENTRY) + A(AGG) + W(1) + W(2) + W(10n ** 16n) + W(DELAY) +
-  W(86_400) + D(CAPS_HASH) + D(COUNTERPARTIES_HASH);
+const RULES_ARRAY =
+  W(5) +
+  A(ZERO_ADDR) + A(ZERO_ADDR) + W(ETH) +
+  A(ZERO_ADDR) + A(PAYEE) + W(ETH / 2n) +
+  A(TOKEN) + A(ZERO_ADDR) + W(1_000) +
+  A(TOKEN) + A(PAYEE) + W(800) +
+  A(TOKEN) + A(SPENDER) + W(300);
 
-test("the policy commitment matches an independent ABI encoding", () => {
-  const built = buildPqPolicyConfig(policy);
-  assert.equal(built.assetCapsHash, CAPS_HASH);
-  assert.equal(built.counterpartiesHash, COUNTERPARTIES_HASH);
-  assert.equal(built.encoding, `0x${POLICY_WORDS}`);
-  assert.equal(hexToBytes(built.encoding).length, 11 * 32);
-  assert.equal(built.policyHash, keccakHex(POLICY_WORDS));
-  assert.equal(hashPqPolicyConfig(policy), built.policyHash);
-  assert.equal(hashPqPolicyAssetCaps(policy.assetCaps), CAPS_HASH);
-  assert.equal(hashPqPolicyCounterparties(policy.counterparties, policy.assetCaps), COUNTERPARTIES_HASH);
-  assert.equal(hashPqPolicyCounterparties([], policy.assetCaps), keccakHex(W(0x20) + W(0)));
-  assert.deepEqual(built.config, {
-    entryPoint: ENTRY,
-    aggregator: AGG,
-    schemeId: 1,
-    signerCount: 2,
-    maxFeeWei: 10n ** 16n,
-    largeSpendDelay: BigInt(DELAY),
-    assetCaps: [
-      { token: ZERO_ADDR, dailyCap: ETH },
-      { token: ERC20_A, dailyCap: 1_000n },
-    ],
-    counterparties: [
-      { token: ZERO_ADDR, action: NATIVE, counterparty: PAYEE, dailyCap: ETH / 2n },
-      { token: ERC20_A, action: APPROVE, counterparty: SPENDER, dailyCap: 300n },
-      { token: ERC20_A, action: TRANSFER, counterparty: PAYEE, dailyCap: 800n },
-    ],
-  });
-  assert.equal(hashPqPolicyConfig(built.config), built.policyHash, "the canonical form round-trips");
+test("the constructor arguments, the rule table and its inert code match an independent ABI encoding", () => {
+  const built = buildPqPolicyDeployment({ config, rules });
+  assert.equal(built.constructorArgs, `0x${A(VERIFIER)}${W(10n ** 16n)}${W(DELAY)}${W(EXPIRY)}${W(160)}${RULES_ARRAY}`);
+  assert.equal(built.rulesEncoding, `0x${W(0x20)}${RULES_ARRAY}`);
+  assert.equal(built.rulesCode, `0x00${W(0x20)}${RULES_ARRAY}`);
+  assert.equal(built.rulesCodeHash, keccakHex(`00${W(0x20)}${RULES_ARRAY}`));
+  assert.equal(encodePqPolicyRules(rules), built.rulesEncoding);
+  assert.deepEqual(built.config, { verifier: VERIFIER, maxFeeWei: 10n ** 16n, delay: BigInt(DELAY), expiry: BigInt(EXPIRY) });
+  assert.deepEqual(built.rules, [
+    { asset: ZERO_ADDR, counterparty: ZERO_ADDR, dailyCap: ETH },
+    { asset: ZERO_ADDR, counterparty: PAYEE, dailyCap: ETH / 2n },
+    { asset: TOKEN, counterparty: ZERO_ADDR, dailyCap: 1_000n },
+    { asset: TOKEN, counterparty: PAYEE, dailyCap: 800n },
+    { asset: TOKEN, counterparty: SPENDER, dailyCap: 300n },
+  ]);
+  assert.deepEqual(decodePqPolicyRules(built.rulesEncoding), built.rules);
+  assert.deepEqual(decodePqPolicyRulesCode(built.rulesCode), built.rules);
+  assert.deepEqual(validatePqPolicyRules(rules), built.rules);
+  // Checksum, number and bigint spellings give one table.
+  const spelled = rules.map((rule) => (rule.counterparty === PAYEE ? { ...rule, counterparty: CHECKSUMMED } : rule));
+  assert.equal(encodePqPolicyRules([...spelled.slice(0, 2), { ...spelled[2]!, dailyCap: 1_000 }, ...spelled.slice(3)]), built.rulesEncoding);
 });
 
-test("number, bigint, checksum and byte spellings of one policy give one commitment", () => {
-  const spelled: PqPolicyConfigParams = {
-    ...policy,
-    entryPoint: "0x0000000071727De22E5E9d8BAf0edAc6f37da032",
-    schemeId: 1n,
-    signerCount: 2n,
-    largeSpendDelay: BigInt(DELAY),
-    counterparties: [
-      { token: ZERO_ADDR, action: new Uint8Array(4), counterparty: CHECKSUMMED, dailyCap: ETH / 2n },
-      { token: ERC20_A, action: hexToBytes(APPROVE), counterparty: SPENDER.toUpperCase().replace("0X", "0x"), dailyCap: 300 },
-      { token: ERC20_A, action: TRANSFER, counterparty: PAYEE, dailyCap: 800 },
-    ],
-  };
-  assert.equal(hashPqPolicyConfig(spelled), hashPqPolicyConfig(policy));
-});
-
-test("changing any field of the policy changes its commitment", () => {
-  const mutations: Record<keyof PqPolicyConfigParams, unknown> = {
-    entryPoint: OTHER,
-    aggregator: OTHER,
-    schemeId: 1,
-    signerCount: 1,
-    maxFeeWei: 10n ** 16n + 1n,
-    largeSpendDelay: DELAY + 1,
-    assetCaps: [
-      { token: ZERO_ADDR, dailyCap: ETH + 1n },
-      { token: ERC20_A, dailyCap: 1_000n },
-    ],
-    counterparties: [
-      { token: ZERO_ADDR, action: NATIVE, counterparty: PAYEE, dailyCap: ETH / 2n - 1n },
-      { token: ERC20_A, action: APPROVE, counterparty: SPENDER, dailyCap: 300n },
-      { token: ERC20_A, action: TRANSFER, counterparty: PAYEE, dailyCap: 800n },
-    ],
-  };
-  const hashes = new Set([hashPqPolicyConfig(policy)]);
-  for (const [field, value] of Object.entries(mutations)) {
-    if (field === "schemeId") continue; // the only admitted scheme
-    hashes.add(hashPqPolicyConfig(withPolicy({ [field]: value })));
-  }
-  assert.equal(hashes.size, 1 + Object.keys(mutations).length - 1);
-});
-
-test("a policy that breaks a rule is a CommitmentError", () => {
-  const entries = policy.counterparties as readonly PqPolicyCounterpartyParams[];
-  const [native, approve, transfer] = entries as [PqPolicyCounterpartyParams, PqPolicyCounterpartyParams, PqPolicyCounterpartyParams];
-  const bad: Array<[string, PqPolicyConfigParams]> = [
-    ["zero entryPoint", withPolicy({ entryPoint: ZERO_ADDR })],
-    ["zero aggregator", withPolicy({ aggregator: ZERO_ADDR })],
-    ["aggregator is the EntryPoint", withPolicy({ aggregator: ENTRY })],
-    ["reserved scheme 2", withPolicy({ schemeId: 2 })],
-    ["scheme 0", withPolicy({ schemeId: 0 })],
-    ["no signers", withPolicy({ signerCount: 0 })],
-    ["three signers", withPolicy({ signerCount: 3 })],
-    ["zero fee ceiling", withPolicy({ maxFeeWei: 0 })],
-    ["zero timelock", withPolicy({ largeSpendDelay: 0 })],
-    ["no asset cap", withPolicy({ assetCaps: [] })],
-    ["unsorted asset caps", withPolicy({ assetCaps: [{ token: ERC20_A, dailyCap: 1_000n }, { token: ZERO_ADDR, dailyCap: ETH }] })],
-    ["duplicate asset caps", withPolicy({ assetCaps: [{ token: ZERO_ADDR, dailyCap: ETH }, { token: ZERO_ADDR, dailyCap: ETH }] })],
-    ["zero asset cap", withPolicy({ assetCaps: [{ token: ZERO_ADDR, dailyCap: 0 }, { token: ERC20_A, dailyCap: 1_000n }] })],
-    ["zero counterparty", withCounterparties([{ ...native, counterparty: ZERO_ADDR }, approve, transfer])],
-    ["zero counterparty cap", withCounterparties([{ ...native, dailyCap: 0 }, approve, transfer])],
-    ["counterparty cap above the asset cap", withCounterparties([{ ...native, dailyCap: ETH + 1n }, approve, transfer])],
-    ["token without an asset cap", withCounterparties([native, approve, transfer, { token: ERC20_B, action: TRANSFER, counterparty: PAYEE, dailyCap: 1n }])],
-    ["unsorted counterparties", withCounterparties([native, transfer, approve])],
-    ["duplicate counterparties", withCounterparties([native, approve, approve, transfer])],
-    ["native token with an ERC-20 action", withCounterparties([{ ...native, action: TRANSFER }, approve, transfer])],
-    ["ERC-20 token with the native action", withCounterparties([native, { ...approve, action: NATIVE }, transfer])],
-    ["transferFrom is not an action", withCounterparties([native, { ...approve, action: "0x23b872dd" }, transfer])],
+test("a rule table that the constructor refuses is a CommitmentError (InvalidPolicy)", () => {
+  const rows = (count: number): PqPolicyRuleParams[] =>
+    Array.from({ length: count }, (_, i) => ({ asset: ZERO_ADDR, counterparty: `0x${i.toString(16).padStart(40, "0")}`, dailyCap: 1n }));
+  const [nativeAll, nativePayee, tokenAll, tokenPayee, tokenSpender] = rules as [
+    PqPolicyRuleParams, PqPolicyRuleParams, PqPolicyRuleParams, PqPolicyRuleParams, PqPolicyRuleParams,
   ];
-  for (const [label, config] of bad) {
-    assert.throws(() => validatePqPolicyConfig(config), CommitmentError, label);
-    assert.throws(() => buildPqPolicyConfig(config), CommitmentError, label);
-  }
-});
-
-test("an unlimited ERC-20 approval cap is refused, an unlimited transfer cap is not", () => {
-  const unlimited = withPolicy({
-    assetCaps: [{ token: ZERO_ADDR, dailyCap: ETH }, { token: ERC20_A, dailyCap: UINT256_MAX }],
-    counterparties: [
-      { token: ERC20_A, action: APPROVE, counterparty: SPENDER, dailyCap: UINT256_MAX },
-    ],
-  });
-  assert.throws(() => validatePqPolicyConfig(unlimited), CommitmentError);
-  const bounded = withPolicy({
-    assetCaps: [{ token: ZERO_ADDR, dailyCap: ETH }, { token: ERC20_A, dailyCap: UINT256_MAX }],
-    counterparties: [
-      { token: ERC20_A, action: APPROVE, counterparty: SPENDER, dailyCap: UINT256_MAX - 1n },
-      { token: ERC20_A, action: TRANSFER, counterparty: PAYEE, dailyCap: UINT256_MAX },
-    ],
-  });
-  assert.doesNotThrow(() => validatePqPolicyConfig(bounded));
-});
-
-test("a policy field of the wrong width or shape is a CodecError", () => {
-  const tooMany = Array.from({ length: 33 }, (_, i) => ({ token: `0x${W(i + 1).slice(24)}`, dailyCap: 1n }));
-  const bad: Array<[string, PqPolicyConfigParams]> = [
-    ["timelock above uint40", withPolicy({ largeSpendDelay: 2n ** 40n })],
-    ["negative fee ceiling", withPolicy({ maxFeeWei: -1n })],
-    ["fee ceiling as text", withPolicy({ maxFeeWei: "1" })],
-    ["scheme above uint8", withPolicy({ schemeId: 256 })],
-    ["three-byte action", withCounterparties([{ ...(policy.counterparties[0] as object), action: "0x000000" }])],
-    ["short counterparty", withCounterparties([{ ...(policy.counterparties[0] as object), counterparty: "0x1234" }])],
-    ["bad checksum", withCounterparties([{ ...(policy.counterparties[0] as object), counterparty: CHECKSUMMED.replace("aA", "Aa") }])],
-    ["asset caps not an array", withPolicy({ assetCaps: { token: ZERO_ADDR, dailyCap: 1n } })],
-    ["33 asset caps", withPolicy({ assetCaps: tooMany, counterparties: [] })],
-    ["unknown field", withPolicy({ extra: 1 })],
-    ["unknown counterparty field", withCounterparties([{ ...(policy.counterparties[0] as object), note: "x" }])],
+  const bad: Array<[string, readonly PqPolicyRuleParams[]]> = [
+    ["no rule", []],
+    ["33 rules", rows(33)],
+    ["zero cap", [{ ...nativeAll, dailyCap: 0n }]],
+    ["cap of 2^192", [{ ...nativeAll, dailyCap: 1n << 192n }]],
+    ["assets out of order", [tokenAll, nativeAll]],
+    ["counterparties out of order", [tokenAll, tokenSpender, tokenPayee]],
+    ["duplicate row", [nativeAll, nativePayee, nativePayee]],
   ];
-  for (const [label, config] of bad) {
-    assert.throws(() => buildPqPolicyConfig(config), CodecError, label);
+  for (const [label, table] of bad) {
+    assert.throws(() => validatePqPolicyRules(table), refusal("InvalidPolicy"), label);
+    assert.throws(() => buildPqPolicyDeployment({ config, rules: table }), refusal("InvalidPolicy"), label);
   }
-  // 32 asset caps are accepted.
-  assert.doesNotThrow(() => buildPqPolicyConfig(withPolicy({ assetCaps: tooMany.slice(0, 32), counterparties: [] })));
+  assert.doesNotThrow(() => validatePqPolicyRules(rows(32)));
+  assert.doesNotThrow(() => validatePqPolicyRules([{ ...nativeAll, dailyCap: (1n << 192n) - 1n }]));
 });
 
-test("policy input must be plain data: accessors, class instances, symbols and prototype pollution are refused", () => {
+test("every asset of the table needs its aggregate row, or every capped spend of it reverts NotAllowed", () => {
+  const [nativeAll, , , tokenPayee] = rules as [PqPolicyRuleParams, PqPolicyRuleParams, PqPolicyRuleParams, PqPolicyRuleParams];
+  assert.throws(() => validatePqPolicyRules([nativeAll, tokenPayee]), refusal("NotAllowed"));
+  assert.throws(() => validatePqPolicyRules([{ asset: ZERO_ADDR, counterparty: PAYEE, dailyCap: 1n }]), refusal("NotAllowed"));
+  // An aggregate row alone is accepted.
+  assert.doesNotThrow(() => validatePqPolicyRules([nativeAll]));
+});
+
+test("a configuration that the constructor refuses is a CommitmentError (InvalidPolicy)", () => {
+  const bad: Array<[string, Record<string, unknown>]> = [
+    ["zero verifier", { verifier: ZERO_ADDR }],
+    ["zero fee cap", { maxFeeWei: 0 }],
+    ["zero delay", { delay: 0 }],
+    ["delay above 30 days", { delay: PQ_POLICY_MAX_DELAY + 1 }],
+    ["zero expiry", { expiry: 0 }],
+    ["expiry above 30 days", { expiry: PQ_POLICY_MAX_DELAY + 1 }],
+  ];
+  for (const [label, patch] of bad) {
+    assert.throws(() => validatePqPolicyConfig({ ...config, ...patch } as PqPolicyConfigParams), refusal("InvalidPolicy"), label);
+  }
+  assert.doesNotThrow(() => validatePqPolicyConfig({ ...config, delay: PQ_POLICY_MAX_DELAY, expiry: PQ_POLICY_MAX_DELAY }));
+});
+
+test("rules and configurations of the wrong shape or width are CodecError", () => {
+  const codec: Array<[string, () => unknown]> = [
+    ["cap above uint256", () => validatePqPolicyRules([{ ...rules[0]!, dailyCap: 1n << 256n }])],
+    ["cap as text", () => validatePqPolicyRules([{ ...rules[0]!, dailyCap: "1" as never }])],
+    ["short asset", () => validatePqPolicyRules([{ ...rules[0]!, asset: "0x1234" }])],
+    ["bad checksum", () => validatePqPolicyRules([rules[0]!, { ...rules[1]!, counterparty: CHECKSUMMED.replace("aA", "Aa") }])],
+    ["unknown rule field", () => validatePqPolicyRules([{ ...rules[0]!, note: 1 } as never])],
+    ["rules not an array", () => validatePqPolicyRules(rules[0] as never)],
+    ["257 rules", () => validatePqPolicyRules(new Array(257).fill(rules[0]))],
+    ["unknown config field", () => validatePqPolicyConfig({ ...config, extra: 1 } as never)],
+    ["fee cap above uint256", () => validatePqPolicyConfig({ ...config, maxFeeWei: 1n << 256n })],
+    ["unknown deployment field", () => buildPqPolicyDeployment({ config, rules, extra: 1 } as never)],
+    ["rules code without STOP", () => decodePqPolicyRulesCode(`0x01${W(0x20)}${RULES_ARRAY}`)],
+    ["rules with a trailing byte", () => decodePqPolicyRules(`0x${W(0x20)}${RULES_ARRAY}00`)],
+    ["rules with a bad offset", () => decodePqPolicyRules(`0x${W(0x40)}${RULES_ARRAY}`)],
+    ["rules with a dirty address", () => decodePqPolicyRules(withByte(`0x${W(0x20)}${RULES_ARRAY}`, 64, 1))],
+  ];
+  for (const [label, run] of codec) {
+    assert.throws(run, CodecError, label);
+  }
+  // A decoded table is held to the rules of the constructor.
+  assert.throws(() => decodePqPolicyRules(`0x${W(0x20)}${W(0)}`), refusal("InvalidPolicy"));
+});
+
+test("policy input must be plain data: accessors, class instances and prototype pollution are refused", () => {
   let invoked = false;
-  const withGetter = { ...policy };
+  const withGetter = { ...config };
   Object.defineProperty(withGetter, "maxFeeWei", {
     enumerable: true,
     get() {
@@ -329,168 +414,282 @@ test("policy input must be plain data: accessors, class instances, symbols and p
       return 1n;
     },
   });
-  assert.throws(() => buildPqPolicyConfig(withGetter), CodecError, "getter");
-
-  class Cap {
-    readonly token = ZERO_ADDR;
+  assert.throws(() => validatePqPolicyConfig(withGetter), CodecError, "getter");
+  class Rule {
+    readonly asset = ZERO_ADDR;
+    readonly counterparty = ZERO_ADDR;
     readonly dailyCap = ETH;
   }
-  assert.throws(() => buildPqPolicyConfig(withPolicy({ assetCaps: [new Cap(), policy.assetCaps[1]] })), CodecError, "class instance");
-  const proto = JSON.parse(`{"__proto__": {"dailyCap": "1"}, "token": "${ZERO_ADDR}", "dailyCap": 1}`) as unknown;
-  assert.throws(() => buildPqPolicyConfig(withPolicy({ assetCaps: [proto] })), CodecError, "own __proto__ key");
-  assert.throws(() => buildPqPolicyConfig({ ...policy, [Symbol("x")]: 1 } as PqPolicyConfigParams), CodecError, "symbol");
-  const extra = [...policy.counterparties];
-  Object.defineProperty(extra, "note", { value: 1, enumerable: false });
-  assert.throws(() => buildPqPolicyConfig(withCounterparties(extra)), CodecError, "array with an extra key");
-  const accessorEntry = [...policy.counterparties];
-  Object.defineProperty(accessorEntry, 0, {
-    enumerable: true,
-    get() {
-      invoked = true;
-      return policy.counterparties[0];
-    },
-  });
-  assert.throws(() => buildPqPolicyConfig(withCounterparties(accessorEntry)), CodecError, "array accessor");
-
-  const { largeSpendDelay: _omitted, ...partial } = policy;
-  Object.defineProperty(Object.prototype, "largeSpendDelay", {
+  assert.throws(() => validatePqPolicyRules([new Rule()]), CodecError, "class instance");
+  const { expiry: _omitted, ...partial } = config;
+  Object.defineProperty(Object.prototype, "expiry", {
     configurable: true,
     get() {
       invoked = true;
-      return DELAY;
+      return EXPIRY;
     },
   });
   try {
-    assert.throws(() => buildPqPolicyConfig(partial as PqPolicyConfigParams), CodecError, "polluted prototype");
+    assert.throws(() => validatePqPolicyConfig(partial as PqPolicyConfigParams), CodecError, "polluted prototype");
   } finally {
-    Reflect.deleteProperty(Object.prototype, "largeSpendDelay");
+    Reflect.deleteProperty(Object.prototype, "expiry");
   }
   assert.equal(invoked, false, "no accessor is ever invoked");
-
-  const bare = Object.assign(Object.create(null) as object, policy) as PqPolicyConfigParams;
-  assert.equal(hashPqPolicyConfig(bare), hashPqPolicyConfig(policy));
+  const bare = Object.assign(Object.create(null) as object, config) as PqPolicyConfigParams;
+  assert.deepEqual(validatePqPolicyConfig(bare), validatePqPolicyConfig(config));
 });
 
 // ---------------------------------------------------------------------------------------------------------------
-// Rolling 24-hour caps.
+// Call classification.
 // ---------------------------------------------------------------------------------------------------------------
 
-const nativeSpend = (amount: bigint): PqPolicySpendParams => ({ token: ZERO_ADDR, action: NATIVE, counterparty: PAYEE, amount });
-const erc20 = (action: Hex, counterparty: string, amount: bigint, token: string = ERC20_A): PqPolicySpendParams => ({
-  token,
-  action,
-  counterparty,
-  amount,
-});
-const at = (spend: PqPolicySpendParams, timestamp: number): PqPolicySpendRecordParams => ({ ...spend, timestamp });
-const evaluate = (
-  spend: PqPolicySpendParams,
-  history: readonly PqPolicySpendRecordParams[] = [],
-  extra: Partial<EvaluatePqPolicySpendParams> = {},
-) => evaluatePqPolicySpend({ policy, spend, history, now: NOW, ...extra });
-
-test("an allowed native spend reports its window and remaining caps", () => {
-  assert.deepEqual(evaluate(nativeSpend((4n * ETH) / 10n)), {
-    allowed: true,
-    windowStart: BigInt(NOW - 86_399),
-    assetSpent: 0n,
-    assetCap: ETH,
-    assetRemaining: ETH,
-    counterpartySpent: 0n,
-    counterpartyCap: ETH / 2n,
-    counterpartyRemaining: ETH / 2n,
-    requiresLargeSpend: false,
+test("classifyPqPolicyCall reads native payments, transfers, approvals and revocations as _classify does", () => {
+  assert.deepEqual(classifyPqPolicyCall({ target: CHECKSUMMED, value: 5n, data: "0x" }), {
+    asset: ZERO_ADDR,
+    counterparty: PAYEE,
+    amount: 5n,
+    approval: false,
   });
-  assert.equal(evaluatePqPolicySpend({ policy, spend: nativeSpend(1n), history: [], now: 10 }).windowStart, 0n);
+  assert.deepEqual(classifyPqPolicyCall(nat(0n)), { asset: ZERO_ADDR, counterparty: PAYEE, amount: 0n, approval: false });
+  assert.deepEqual(classifyPqPolicyCall(xfer(7n)), { asset: TOKEN, counterparty: PAYEE, amount: 7n, approval: false });
+  assert.deepEqual(classifyPqPolicyCall(appr(UINT256_MAX)), { asset: TOKEN, counterparty: SPENDER, amount: UINT256_MAX, approval: true });
+  assert.deepEqual(classifyPqPolicyCall(appr(0n)), { asset: TOKEN, counterparty: SPENDER, amount: 0n, approval: true });
+  // Without the account, a payment to it cannot be judged.
+  assert.doesNotThrow(() => classifyPqPolicyCall(nat(1n, ACCOUNT)));
 });
 
-test("a spend exactly at the counterparty cap is allowed and one wei more needs a large spend", () => {
-  const history = [at(nativeSpend((3n * ETH) / 10n), NOW - 100)];
-  const exact = evaluate(nativeSpend((2n * ETH) / 10n), history);
-  assert.equal(exact.allowed, true);
-  assert.equal(exact.counterpartySpent, (3n * ETH) / 10n);
-  assert.equal(exact.counterpartyRemaining, (2n * ETH) / 10n);
-  assert.equal("reason" in exact, false);
-  const over = evaluate(nativeSpend((2n * ETH) / 10n + 1n), history);
-  assert.equal(over.allowed, false);
-  assert.equal(over.reason, "COUNTERPARTY_CAP_EXCEEDED");
-  assert.equal(over.requiresLargeSpend, true);
-});
-
-test("the window is rolling: a spend counts for exactly 24 hours", () => {
-  const half = nativeSpend(ETH / 2n);
-  assert.equal(evaluate(nativeSpend(ETH / 2n), [at(half, NOW - 86_400)]).allowed, true, "24 hours ago no longer counts");
-  const inside = evaluate(nativeSpend(1n), [at(half, NOW - 86_399)]);
-  assert.equal(inside.allowed, false, "one second later still counts");
-  assert.equal(inside.reason, "COUNTERPARTY_CAP_EXCEEDED");
-  assert.equal(evaluate(nativeSpend(1n), [at(half, NOW)]).allowed, false, "the current second counts");
-  assert.throws(() => evaluate(nativeSpend(1n), [at(half, NOW + 1)]), CommitmentError, "a record from the future");
-  // Records of other assets and other counterparties do not count against this counterparty.
-  const unrelated = evaluate(nativeSpend(ETH / 2n), [at(erc20(TRANSFER, PAYEE, 800n), NOW - 1)]);
-  assert.equal(unrelated.allowed, true);
-  assert.equal(unrelated.assetSpent, 0n);
-});
-
-test("the asset cap counts every action of the token, approvals included", () => {
-  const history = [at(erc20(TRANSFER, PAYEE, 800n), NOW - 10), at(erc20(APPROVE, SPENDER, 200n), NOW - 5)];
-  const capped = evaluate(erc20(APPROVE, SPENDER, 1n), history);
-  assert.equal(capped.allowed, false);
-  assert.equal(capped.reason, "ASSET_CAP_EXCEEDED");
-  assert.equal(capped.assetSpent, 1_000n);
-  assert.equal(capped.assetRemaining, 0n);
-  assert.equal(capped.counterpartySpent, 200n);
-  assert.equal(capped.requiresLargeSpend, true);
-
-  const approved = [at(erc20(APPROVE, SPENDER, 300n), NOW - 1)];
-  assert.equal(evaluate(erc20(TRANSFER, PAYEE, 700n), approved).allowed, true);
-  const over = evaluate(erc20(TRANSFER, PAYEE, 701n), approved);
-  assert.equal(over.reason, "ASSET_CAP_EXCEEDED");
-});
-
-test("ERC-20 approvals are capped per spender and unlisted spenders are refused", () => {
-  assert.equal(evaluate(erc20(APPROVE, SPENDER, 300n)).allowed, true);
-  const over = evaluate(erc20(APPROVE, SPENDER, 301n));
-  assert.equal(over.reason, "COUNTERPARTY_CAP_EXCEEDED");
-  assert.equal(over.requiresLargeSpend, true);
-  const unlisted = evaluate(erc20(APPROVE, OTHER, 1n));
-  assert.equal(unlisted.reason, "COUNTERPARTY_NOT_ALLOWED");
-  assert.equal(unlisted.counterpartyCap, 0n);
-  assert.equal(unlisted.requiresLargeSpend, false);
-  // An approval is not a transfer: the transfer allowlist of the payee does not cover approving the payee.
-  assert.equal(evaluate(erc20(APPROVE, PAYEE, 1n)).reason, "COUNTERPARTY_NOT_ALLOWED");
-  const unknownAsset = evaluate(erc20(APPROVE, SPENDER, 1n, ERC20_B));
-  assert.equal(unknownAsset.reason, "ASSET_NOT_ALLOWED");
-  assert.equal(unknownAsset.assetCap, 0n);
-  // A past revocation (an approval of zero) is a valid record that counts nothing.
-  assert.equal(evaluate(erc20(APPROVE, SPENDER, 300n), [at(erc20(APPROVE, SPENDER, 0n), NOW - 1)]).allowed, true);
-});
-
-test("an emergency freeze blocks daily spends through its last second", () => {
-  const frozen = evaluate(nativeSpend(1n), [], { frozenUntil: NOW });
-  assert.equal(frozen.allowed, false);
-  assert.equal(frozen.reason, "FROZEN");
-  assert.equal(frozen.requiresLargeSpend, false);
-  assert.equal(evaluate(nativeSpend(1n), [], { frozenUntil: NOW - 1 }).allowed, true);
-});
-
-test("the evaluator refuses malformed spends, history and time", () => {
-  assert.throws(() => evaluate(nativeSpend(0n)), CommitmentError, "zero amount");
-  assert.throws(() => evaluate(erc20(NATIVE, PAYEE, 1n)), CommitmentError, "native action on a token");
-  assert.throws(() => evaluate({ ...nativeSpend(1n), counterparty: ZERO_ADDR }), CommitmentError, "zero counterparty");
-  assert.throws(() => evaluate(nativeSpend(1n), [], { now: 2n ** 64n }), CodecError, "now above uint64");
-  assert.throws(() => evaluate(nativeSpend(1n), [], { frozenUntil: 2n ** 40n }), CodecError, "freeze above uint40");
-  assert.throws(() => evaluate({ ...nativeSpend(1n), extra: 1 } as PqPolicySpendParams), CodecError, "unknown spend field");
-  assert.throws(() => evaluate(nativeSpend(1n), [{ ...nativeSpend(1n) } as PqPolicySpendRecordParams]), CodecError, "record without time");
-  const huge = new Array<PqPolicySpendRecordParams>(PQ_POLICY_MAX_HISTORY + 1).fill(at(nativeSpend(1n), NOW - 1));
-  assert.throws(() => evaluate(nativeSpend(1n), huge), CodecError, "history above the bound");
-  assert.throws(() => evaluate(nativeSpend(1n), [], { policy: withPolicy({ schemeId: 2 }) }), CommitmentError, "invalid policy");
+test("classifyPqPolicyCall refuses every other call (UnsupportedCall)", () => {
+  const transfer = xfer(7n).data as string;
+  const refused: Array<[string, PqPolicyCallParams]> = [
+    ["value with data", { target: TOKEN, value: 1n, data: transfer as Hex }],
+    ["67 bytes", { target: TOKEN, value: 0n, data: transfer.slice(0, -2) as Hex }],
+    ["69 bytes", { target: TOKEN, value: 0n, data: `${transfer}00` as Hex }],
+    ["transferFrom", { target: TOKEN, value: 0n, data: `0x23b872dd${A(PAYEE)}${W(7)}` }],
+    ["dirty address word", { target: TOKEN, value: 0n, data: `0xa9059cbb01${A(PAYEE).slice(2)}${W(7)}` }],
+    ["zero counterparty", xfer(7n, ZERO_ADDR)],
+    ["zero target of a payment", nat(1n, ZERO_ADDR)],
+    ["zero target of a token call", xfer(7n, PAYEE, ZERO_ADDR)],
+    ["the account as payee", nat(1n, ACCOUNT)],
+    ["the account as token", xfer(7n, PAYEE, ACCOUNT)],
+  ];
+  for (const [label, call] of refused) {
+    assert.throws(() => classifyPqPolicyCall(call, { account: ACCOUNT }), refusal("UnsupportedCall"), label);
+  }
+  assert.throws(() => classifyPqPolicyCall({ ...nat(1n), target: "0x1234" }), CodecError, "short target");
+  assert.throws(() => classifyPqPolicyCall({ ...nat(1n), extra: 1 } as never), CodecError, "unknown field");
+  assert.throws(() => classifyPqPolicyCall(nat(1n), { acct: ACCOUNT } as never), CodecError, "unknown option");
 });
 
 // ---------------------------------------------------------------------------------------------------------------
-// The fee ceiling.
+// Calldata.
 // ---------------------------------------------------------------------------------------------------------------
 
-const GWEI = 10n ** 9n;
+const pay = nat(ETH / 10n);
+const transfer = xfer(7n);
+
+test("the calls, spend and proposal calldata match an independent ABI encoding and round-trip", () => {
+  const array = arrayHex([pay, transfer]);
+  assert.equal(encodePqPolicyCalls([pay, transfer]), `0x${W(0x20)}${array}`);
+  assert.equal(hashPqPolicyCalls([pay, transfer]), keccakHex(W(0x20) + array));
+  const spend = encodePqPolicySpendCalldata([pay, transfer]);
+  assert.equal(spend, `0x${D(selector(`spend(${CALLS})`))}${W(0x20)}${array}`);
+  const propose = encodePqPolicyProposeLargeSpendCalldata([pay, transfer]);
+  assert.equal(propose, `0x${D(selector(`proposeLargeSpend(${CALLS})`))}${W(0x20)}${array}`);
+  const canonical = [
+    { target: PAYEE, value: ETH / 10n, data: "0x" },
+    { target: TOKEN, value: 0n, data: transfer.data },
+  ];
+  assert.deepEqual(decodePqPolicyActionCalldata(spend), { action: "spend", calls: canonical });
+  assert.deepEqual(decodePqPolicyActionCalldata(propose), { action: "proposeLargeSpend", calls: canonical });
+  // A checksummed target encodes as its lowercase form.
+  assert.equal(encodePqPolicySpendCalldata([{ ...pay, target: CHECKSUMMED }, transfer]), spend);
+});
+
+test("execute, cancel, freeze and the reserve routes encode their exact arguments", () => {
+  const array = arrayHex([pay]);
+  const id = (5n << 64n) | 3n;
+  const execute = encodePqPolicyExecuteLargeSpendCalldata(id, [pay]);
+  assert.equal(execute, `0x${D(selector(`executeLargeSpend(uint256,${CALLS})`))}${W(id)}${W(0x40)}${array}`);
+  assert.deepEqual(decodePqPolicyActionCalldata(execute), {
+    action: "executeLargeSpend",
+    id,
+    calls: [{ target: PAYEE, value: ETH / 10n, data: "0x" }],
+  });
+  // The id is the nonce of the proposing operation: zero is a valid id.
+  assert.equal(decodePqPolicyActionCalldata(encodePqPolicyExecuteLargeSpendCalldata(0, [pay])).action, "executeLargeSpend");
+  const cancel = encodePqPolicyCancelLargeSpendCalldata(id);
+  assert.equal(cancel, `0x${D(selector("cancelLargeSpend(uint256)"))}${W(id)}`);
+  assert.deepEqual(decodePqPolicyActionCalldata(cancel), { action: "cancelLargeSpend", id });
+  const freeze = encodePqPolicyEmergencyFreezeCalldata();
+  assert.equal(freeze, selector("emergencyFreeze()"));
+  assert.deepEqual(decodePqPolicyActionCalldata(freeze), { action: "emergencyFreeze" });
+  assert.equal(encodePqPolicySetAuthorityCalldata(AUTHORITY), `0x${D(selector("setAuthority(bytes32)"))}${D(AUTHORITY)}`);
+  assert.equal(encodePqPolicyUnfreezeCalldata(), selector("unfreeze()"));
+  assert.throws(() => encodePqPolicySetAuthorityCalldata(ZERO32), refusal("InvalidAuthority"));
+  assert.throws(() => encodePqPolicySetAuthorityCalldata("0x01"), CodecError);
+  assert.throws(() => encodePqPolicyCancelLargeSpendCalldata(1n << 256n), CodecError);
+  assert.throws(() => encodePqPolicyExecuteLargeSpendCalldata(-1, [pay]), CodecError);
+});
+
+test("the user operation call data is executeUserOp.selector || action", () => {
+  const spend = encodePqPolicySpendCalldata([pay]);
+  const callData = encodePqPolicyUserOpCallData(spend);
+  assert.equal(callData, `${EXEC}${D(spend)}`);
+  assert.deepEqual(decodePqPolicyUserOpCallData(callData), decodePqPolicyActionCalldata(spend));
+  assert.equal(encodePqPolicyUserOpCallData(encodePqPolicyEmergencyFreezeCalldata()), `${EXEC}${D(selector("emergencyFreeze()"))}`);
+  assert.throws(() => decodePqPolicyUserOpCallData(spend), CodecError, "no executeUserOp selector");
+  assert.throws(() => encodePqPolicyUserOpCallData("0xdeadbeef"), refusal("UnsupportedAction"));
+  const toAccount = encodePqPolicySpendCalldata([nat(1n, ACCOUNT)]);
+  assert.doesNotThrow(() => encodePqPolicyUserOpCallData(toAccount), "the account is unknown");
+  assert.throws(() => encodePqPolicyUserOpCallData(toAccount, { account: ACCOUNT }), refusal("UnsupportedCall"), "the account");
+  assert.throws(() => decodePqPolicyUserOpCallData(`${EXEC}${D(toAccount)}`, { account: ACCOUNT }), refusal("UnsupportedCall"));
+  assert.doesNotThrow(() => encodePqPolicyUserOpCallData(spend, { account: ACCOUNT }));
+});
+
+test("spends and proposals carry 1 to 8 supported calls", () => {
+  const eight = Array.from({ length: 8 }, () => pay);
+  assert.doesNotThrow(() => encodePqPolicySpendCalldata(eight));
+  assert.throws(() => encodePqPolicySpendCalldata([]), refusal("InvalidCalls"));
+  assert.throws(() => encodePqPolicySpendCalldata([...eight, pay]), refusal("InvalidCalls"));
+  assert.throws(() => encodePqPolicyProposeLargeSpendCalldata([]), refusal("InvalidCalls"));
+  assert.throws(() => encodePqPolicyExecuteLargeSpendCalldata(1, [...eight, pay]), refusal("InvalidCalls"));
+  assert.throws(() => encodePqPolicySpendCalldata([xfer(1n, ZERO_ADDR)]), refusal("UnsupportedCall"));
+  assert.throws(() => encodePqPolicyProposeLargeSpendCalldata([nat(1n, ACCOUNT)], { account: ACCOUNT }), refusal("UnsupportedCall"));
+  assert.throws(() => hashPqPolicyCalls([]), refusal("InvalidCalls"));
+  assert.throws(() => decodePqPolicyActionCalldata(`${selector(`spend(${CALLS})`)}${W(0x20)}${W(0)}` as Hex), refusal("InvalidCalls"));
+});
+
+test("the action decoder accepts only the canonical encoding", () => {
+  const spend = encodePqPolicySpendCalldata([pay, transfer]);
+  const bytes = hexToBytes(spend);
+  const cases: Array<[string, Hex]> = [
+    ["shorter than a selector", "0x0102"],
+    ["trailing byte", `${spend}00` as Hex],
+    ["truncated", spend.slice(0, -2) as Hex],
+    ["array offset", withWord(spend, 4, 0x40n)],
+    ["element offset", withWord(spend, 4 + 64, 0x41n)],
+    ["count beyond the data", withWord(spend, 4 + 32, 1000n)],
+    ["dirty target", withByte(spend, 4 + 32 + 32 + 64, 1)],
+    ["data offset", withWord(spend, 4 + 32 + 32 + 64 + 64, 0x80n)],
+    ["non-zero padding", withByte(spend, bytes.length - 1, 1)],
+    ["freeze with arguments", `${selector("emergencyFreeze()")}00` as Hex],
+    ["short cancel", `${selector("cancelLargeSpend(uint256)")}${W(1).slice(2)}` as Hex],
+  ];
+  for (const [label, data] of cases) {
+    assert.throws(() => decodePqPolicyActionCalldata(data), CodecError, label);
+  }
+  assert.throws(() => decodePqPolicyActionCalldata(`0xdeadbeef${W(0)}`), refusal("UnsupportedAction"));
+  assert.throws(() => decodePqPolicyActionCalldata(42 as never), GlauxError);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// The operation digest, the signature and the verifier.
+// ---------------------------------------------------------------------------------------------------------------
+
+const spendCallData = encodePqPolicyUserOpCallData(encodePqPolicySpendCalldata([pay]));
+const operation = {
+  account: ACCOUNT,
+  chainId: 8453,
+  moduleEpoch: 3,
+  authorityGeneration: 2,
+  nonce: 7n,
+  callDataHash: keccakHex(D(spendCallData)),
+  validUntil: NOW,
+};
+const STRUCT_HASH = keccakHex(
+  D(keccakText(PQ_POLICY_OPERATION_TYPE)) + A(ACCOUNT) + W(8453) + W(3) + W(2) + W(7) + D(keccakHex(D(spendCallData))) + W(NOW),
+);
+const DIGEST = keccakHex(`1901${D(PQ_POLICY_DOMAIN_SEPARATOR)}${D(STRUCT_HASH)}`);
+
+test("the operation digest is the EIP-712 hash of GlauxPqPolicyOperation under the GlauxPqPolicy domain", () => {
+  assert.equal(hashPqPolicyOperationStruct(operation), STRUCT_HASH);
+  assert.equal(hashPqPolicyOperation(operation), DIGEST);
+  const { callDataHash: _hashed, ...fields } = operation;
+  const built = buildPqPolicyOperation({ ...fields, callData: spendCallData });
+  assert.equal(built.structHash, STRUCT_HASH);
+  assert.equal(built.digest, DIGEST);
+  assert.deepEqual(built.operation, {
+    account: ACCOUNT,
+    chainId: 8453n,
+    moduleEpoch: 3,
+    authorityGeneration: 2n,
+    nonce: 7n,
+    callDataHash: keccakHex(D(spendCallData)),
+    validUntil: BigInt(NOW),
+  });
+  assert.equal(built.action.action, "spend");
+  const mutations: Record<string, unknown> = {
+    account: OTHER,
+    chainId: 1,
+    moduleEpoch: 4,
+    authorityGeneration: 3,
+    nonce: 8n,
+    callDataHash: ZERO32,
+    validUntil: NOW + 1,
+  };
+  const digests = new Set([DIGEST]);
+  for (const [field, value] of Object.entries(mutations)) {
+    digests.add(hashPqPolicyOperation({ ...operation, [field]: value } as typeof operation));
+  }
+  assert.equal(digests.size, 1 + Object.keys(mutations).length);
+  // Like the view, the struct hash checks widths only.
+  assert.doesNotThrow(() => hashPqPolicyOperation({ ...operation, validUntil: 0, authorityGeneration: 0 }));
+  assert.throws(() => hashPqPolicyOperation({ ...operation, validUntil: 2n ** 48n }), CodecError);
+  assert.throws(() => hashPqPolicyOperation({ ...operation, moduleEpoch: 2n ** 32n }), CodecError);
+  assert.throws(() => hashPqPolicyOperation({ ...operation, authorityGeneration: 2n ** 64n }), CodecError);
+});
+
+test("buildPqPolicyOperation refuses what can never validate", () => {
+  const base = { account: ACCOUNT, chainId: 8453, moduleEpoch: 3, authorityGeneration: 2, nonce: 7n, callData: spendCallData, validUntil: NOW };
+  assert.doesNotThrow(() => buildPqPolicyOperation(base));
+  assert.throws(() => buildPqPolicyOperation({ ...base, chainId: 0 }), CommitmentError, "chain 0");
+  assert.throws(() => buildPqPolicyOperation({ ...base, authorityGeneration: 0 }), refusal("NotConfigured"), "no key");
+  assert.throws(() => buildPqPolicyOperation({ ...base, validUntil: 0 }), CommitmentError, "no expiry");
+  assert.throws(() => buildPqPolicyOperation({ ...base, callData: encodePqPolicySpendCalldata([pay]) }), CodecError, "not wrapped");
+  assert.throws(() => buildPqPolicyOperation({ ...base, extra: 1 } as never), CodecError, "unknown field");
+});
+
+test("the view calldata of operationDigest and hashPolicyOperation", () => {
+  assert.equal(
+    encodePqPolicyOperationDigestCalldata({ nonce: 7n, callData: spendCallData, validUntil: NOW }),
+    `0x${D(selector("operationDigest(uint256,bytes,uint48)"))}${W(7)}${W(0x60)}${W(NOW)}${bytesTailHex(spendCallData)}`,
+  );
+  assert.equal(
+    encodePqPolicyHashOperationCalldata(operation),
+    `0x${D(PQ_POLICY_SELECTORS.hashPolicyOperation)}${A(ACCOUNT)}${W(8453)}${W(3)}${W(2)}${W(7)}${D(keccakHex(D(spendCallData)))}${W(NOW)}`,
+  );
+});
+
+test("the signature is validUntil (6 bytes) || proof", () => {
+  const signature = encodePqPolicySignature({ validUntil: NOW, proof: "0xc0ffee" });
+  assert.equal(signature, `0x${NOW.toString(16).padStart(12, "0")}c0ffee`);
+  assert.deepEqual(decodePqPolicySignature(signature), { validUntil: BigInt(NOW), proof: "0xc0ffee" });
+  assert.equal(encodePqPolicySignature({ validUntil: UINT48_MAX, proof: "0x" }), "0xffffffffffff");
+  assert.deepEqual(decodePqPolicySignature("0x000000000001"), { validUntil: 1n, proof: "0x" });
+  assert.throws(() => encodePqPolicySignature({ validUntil: 0, proof: "0x" }), CommitmentError);
+  assert.throws(() => encodePqPolicySignature({ validUntil: 2n ** 48n, proof: "0x" }), CodecError);
+  assert.throws(() => decodePqPolicySignature("0x0102030405"), CodecError);
+  assert.throws(() => decodePqPolicySignature("0x000000000000c0ffee"), CommitmentError);
+});
+
+test("the verifier call and the only answer that _verify accepts", () => {
+  assert.equal(
+    encodePqPolicyVerifierCalldata({ digest: DIGEST, authority: AUTHORITY, proof: "0x0102" }),
+    `0x${D(selector("verifyPolicyOperation(bytes32,bytes32,bytes)"))}${D(DIGEST)}${D(AUTHORITY)}${W(0x60)}${W(2)}${R("0102")}`,
+  );
+  assert.throws(() => encodePqPolicyVerifierCalldata({ digest: DIGEST, authority: ZERO32, proof: "0x" }), refusal("NotConfigured"));
+  const accept = `0x${D(PQ_POLICY_VERIFIER_SELECTOR)}${"00".repeat(28)}` as Hex;
+  assert.equal(isPqPolicyVerifierAcceptance(accept), true);
+  assert.equal(isPqPolicyVerifierAcceptance(`0x${"00".repeat(28)}${D(PQ_POLICY_VERIFIER_SELECTOR)}`), false, "right-aligned");
+  assert.equal(isPqPolicyVerifierAcceptance(`${accept}00` as Hex), false, "33 bytes");
+  assert.equal(isPqPolicyVerifierAcceptance(PQ_POLICY_VERIFIER_SELECTOR), false, "4 bytes");
+  assert.equal(isPqPolicyVerifierAcceptance(`0x${W(1)}`), false, "true is not the selector");
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Validation: the fee cap, the operation check and the validation data.
+// ---------------------------------------------------------------------------------------------------------------
+
 const fee: PqPolicyFeeParams = {
   verificationGasLimit: 1_000_000,
   callGasLimit: 1_000_000,
@@ -499,271 +698,406 @@ const fee: PqPolicyFeeParams = {
   maxFeeWei: 2_100_000n * GWEI,
 };
 
-test("the fee ceiling bounds (verification + call + preVerification gas) * maxFeePerGas, inclusive", () => {
-  assert.deepEqual(evaluatePqPolicyFee(fee), { requiredFeeWei: 2_100_000n * GWEI, maxFeeWei: 2_100_000n * GWEI, allowed: true });
-  assert.deepEqual(evaluatePqPolicyFee({ ...fee, maxFeePerGas: GWEI + 1n }), {
-    requiredFeeWei: 2_100_000n * (GWEI + 1n),
+test("the fee cap divides MAX_FEE_WEI by the price and bounds the gas by the rounded-down budget", () => {
+  assert.deepEqual(evaluatePqPolicyFee(fee), {
     maxFeeWei: 2_100_000n * GWEI,
-    allowed: false,
-    reason: "FEE_CAP_EXCEEDED",
+    maxFeePerGas: GWEI,
+    gas: 2_100_000n,
+    gasBudget: 2_100_000n,
+    allowed: true,
   });
-  assert.equal(evaluatePqPolicyFee({ ...fee, maxFeeWei: 2_100_000n * GWEI - 1n }).allowed, false);
-  assert.equal(evaluatePqPolicyFee({ ...fee, maxFeePerGas: 0 }).requiredFeeWei, 0n);
-});
-
-test("the fee test never overflows: the largest limits are exact and refused", () => {
-  const result = evaluatePqPolicyFee({
+  assert.deepEqual(evaluatePqPolicyFee({ ...fee, preVerificationGas: 100_001 }), {
+    maxFeeWei: 2_100_000n * GWEI,
+    maxFeePerGas: GWEI,
+    gas: 2_100_001n,
+    gasBudget: 2_100_000n,
+    allowed: false,
+    reason: "FeeCapExceeded",
+  });
+  // The budget rounds down: one wei short of the next gas unit buys nothing.
+  const almost = { ...fee, maxFeeWei: 2_100_001n * GWEI - 1n };
+  assert.equal(evaluatePqPolicyFee(almost).gasBudget, 2_100_000n);
+  assert.equal(evaluatePqPolicyFee({ ...almost, preVerificationGas: 100_001 }).allowed, false);
+  // The account limits alone above the budget fail before preVerificationGas is read.
+  assert.equal(evaluatePqPolicyFee({ ...fee, verificationGasLimit: 2_100_001, callGasLimit: 0, preVerificationGas: 0 }).allowed, false);
+  // A zero price is never capped.
+  assert.deepEqual(evaluatePqPolicyFee({ ...fee, maxFeePerGas: 0, preVerificationGas: UINT256_MAX }), {
+    maxFeeWei: 2_100_000n * GWEI,
+    maxFeePerGas: 0n,
+    gas: 2_000_000n + UINT256_MAX,
+    allowed: true,
+  });
+  const huge = evaluatePqPolicyFee({
     verificationGasLimit: UINT128_MAX,
     callGasLimit: UINT128_MAX,
     preVerificationGas: UINT256_MAX,
-    maxFeePerGas: UINT128_MAX,
+    maxFeePerGas: 1,
     maxFeeWei: UINT256_MAX,
   });
-  assert.equal(result.requiredFeeWei, (2n * UINT128_MAX + UINT256_MAX) * UINT128_MAX);
-  assert.ok(result.requiredFeeWei > UINT256_MAX);
-  assert.equal(result.allowed, false);
-  assert.equal(result.reason, "FEE_CAP_EXCEEDED");
-});
-
-test("fee inputs out of width, of the wrong type or with a zero ceiling are refused", () => {
-  const codec: Array<[string, unknown]> = [
-    ["verificationGasLimit", 1n << 128n],
-    ["callGasLimit", 1n << 128n],
-    ["maxFeePerGas", 1n << 128n],
-    ["preVerificationGas", 1n << 256n],
-    ["maxFeeWei", 1n << 256n],
-    ["callGasLimit", -1],
-    ["maxFeePerGas", "1"],
-    ["preVerificationGas", 1.5],
-  ];
-  for (const [field, value] of codec) {
-    assert.throws(() => evaluatePqPolicyFee({ ...fee, [field]: value } as unknown as PqPolicyFeeParams), CodecError, `${field}=${String(value)}`);
+  assert.equal(huge.allowed, false);
+  assert.throws(() => evaluatePqPolicyFee({ ...fee, maxFeeWei: 0 }), refusal("InvalidPolicy"));
+  for (const [field, value] of [["verificationGasLimit", 1n << 128n], ["maxFeePerGas", 1n << 128n], ["preVerificationGas", -1], ["maxFeeWei", "1"]] as const) {
+    assert.throws(() => evaluatePqPolicyFee({ ...fee, [field]: value } as never), CodecError, field);
   }
-  assert.throws(() => evaluatePqPolicyFee({ ...fee, maxFeeWei: 0 }), CommitmentError);
-  assert.throws(() => evaluatePqPolicyFee({ ...fee, extra: 1 } as unknown as PqPolicyFeeParams), CodecError);
 });
 
-test("the fee of a user operation is read from its packed limits and a paymaster is refused", () => {
-  const userOp: PackedUserOperation = {
-    sender: PAYEE as Address,
-    nonce: 0n,
-    initCode: "0x",
-    callData: "0x",
-    accountGasLimits: packAccountGasLimits(1_000_000, 1_000_000),
-    preVerificationGas: 100_000n,
-    gasFees: packGasFees(10n ** 12n, GWEI),
-    paymasterAndData: "0x",
-    signature: "0x",
-  };
+const userOp: PackedUserOperation = {
+  sender: ACCOUNT,
+  nonce: 7n,
+  initCode: "0x",
+  callData: spendCallData,
+  accountGasLimits: packAccountGasLimits(1_000_000, 1_000_000),
+  preVerificationGas: 100_000n,
+  gasFees: packGasFees(10n ** 12n, GWEI),
+  paymasterAndData: "0x",
+  signature: "0x",
+};
+
+test("the fee of a user operation reads the low half of gasFees", () => {
   assert.deepEqual(evaluatePqPolicyUserOpFee({ userOp, maxFeeWei: fee.maxFeeWei }), evaluatePqPolicyFee(fee));
-  const over = evaluatePqPolicyUserOpFee({ userOp: { ...userOp, gasFees: packGasFees(0, GWEI + 1n) }, maxFeeWei: fee.maxFeeWei });
-  assert.equal(over.reason, "FEE_CAP_EXCEEDED");
-  assert.throws(
-    () => evaluatePqPolicyUserOpFee({ userOp: { ...userOp, paymasterAndData: `0x${"11".repeat(52)}` }, maxFeeWei: fee.maxFeeWei }),
-    CommitmentError,
-  );
+  assert.equal(evaluatePqPolicyUserOpFee({ userOp: { ...userOp, gasFees: packGasFees(0, GWEI + 1n) }, maxFeeWei: fee.maxFeeWei }).allowed, false);
   assert.throws(() => evaluatePqPolicyUserOpFee({ userOp: { ...userOp, gasFees: "0x01" }, maxFeeWei: fee.maxFeeWei }), CodecError);
 });
 
+test("checkPqPolicyOperation applies _checkOperation and _admit in order", () => {
+  const check = (op: PackedUserOperation, frozen = false) =>
+    checkPqPolicyOperation({ userOp: op, account: ACCOUNT, maxFeeWei: fee.maxFeeWei, frozen });
+  const result = check(userOp);
+  assert.equal(result.action, "spend");
+  assert.equal(result.fee.allowed, true);
+  const action = (data: Hex): Hex => `${EXEC}${D(data)}` as Hex;
+  const invalid: Array<[string, PackedUserOperation]> = [
+    ["another sender", { ...userOp, sender: OTHER }],
+    ["initCode", { ...userOp, initCode: "0x00" }],
+    ["paymaster", { ...userOp, paymasterAndData: `0x${"11".repeat(52)}` }],
+    ["no executeUserOp selector", { ...userOp, callData: encodePqPolicySpendCalldata([pay]) }],
+    ["empty call data", { ...userOp, callData: "0x" }],
+    ["first fails before the fee", { ...userOp, sender: OTHER, gasFees: packGasFees(0, GWEI * 2n) }],
+  ];
+  for (const [label, op] of invalid) {
+    assert.throws(() => check(op), refusal("InvalidOperation"), label);
+  }
+  assert.throws(() => check({ ...userOp, callData: action("0xdeadbeef") }), refusal("UnsupportedAction"));
+  assert.throws(() => check({ ...userOp, callData: EXEC }), refusal("UnsupportedAction"), "no action");
+  // Validation reads only the action selector.
+  assert.equal(check({ ...userOp, callData: action(`${selector(`spend(${CALLS})`)}`) }).action, "spend");
+  for (const data of [
+    encodePqPolicySpendCalldata([pay]),
+    encodePqPolicyProposeLargeSpendCalldata([pay]),
+    encodePqPolicyExecuteLargeSpendCalldata(1, [pay]),
+  ]) {
+    assert.throws(() => check({ ...userOp, callData: action(data) }, true), refusal("Frozen"));
+  }
+  assert.equal(check({ ...userOp, callData: action(encodePqPolicyEmergencyFreezeCalldata()) }, true).action, "emergencyFreeze");
+  assert.equal(check({ ...userOp, callData: action(encodePqPolicyCancelLargeSpendCalldata(1)) }, true).action, "cancelLargeSpend");
+  const expensive = { ...userOp, gasFees: packGasFees(0, GWEI + 1n) };
+  assert.throws(() => check(expensive), refusal("FeeCapExceeded"));
+  assert.throws(() => check(expensive, true), refusal("Frozen"), "the freeze is checked before the fee");
+});
+
+test("the validation data intersects the signed interval with the queue window of a large spend", () => {
+  assert.deepEqual(pqPolicyValidationData({ action: "spend", validUntil: NOW }), {
+    validAfter: 0n,
+    validUntil: BigInt(NOW),
+    validationData: BigInt(NOW) << 160n,
+  });
+  assert.equal(pqPolicyValidationData({ action: "emergencyFreeze", validUntil: 1 }).validationData, 1n << 160n);
+  const eta = NOW;
+  assert.deepEqual(pqPolicyValidationData({ action: "executeLargeSpend", validUntil: NOW + 2 * EXPIRY, eta, expiry: EXPIRY }), {
+    validAfter: BigInt(eta),
+    validUntil: BigInt(eta + EXPIRY),
+    validationData: (BigInt(eta) << 208n) | (BigInt(eta + EXPIRY) << 160n),
+  });
+  assert.equal(pqPolicyValidationData({ action: "executeLargeSpend", validUntil: eta + 10, eta, expiry: EXPIRY }).validUntil, BigInt(eta + 10));
+  assert.equal(pqPolicyValidationData({ action: "executeLargeSpend", validUntil: eta + EXPIRY, eta, expiry: EXPIRY }).validUntil, BigInt(eta + EXPIRY));
+  assert.throws(() => pqPolicyValidationData({ action: "executeLargeSpend", validUntil: NOW, eta: 0, expiry: EXPIRY }), refusal("UnknownSpend"));
+  assert.throws(() => pqPolicyValidationData({ action: "executeLargeSpend", validUntil: NOW }), CodecError);
+  assert.throws(() => pqPolicyValidationData({ action: "spend", validUntil: NOW, eta }), CodecError);
+  assert.throws(() => pqPolicyValidationData({ action: "unfreeze" as never, validUntil: NOW }), CodecError);
+  assert.throws(() => pqPolicyValidationData({ action: "spend", validUntil: 0 }), CommitmentError);
+});
+
 // ---------------------------------------------------------------------------------------------------------------
-// Call classification.
+// The delay queue, the views and the revert data.
 // ---------------------------------------------------------------------------------------------------------------
 
-test("classifyPqPolicyCall reads native payments, ERC-20 transfers and approvals", () => {
-  assert.deepEqual(classifyPqPolicyCall({ target: CHECKSUMMED, value: 5n, data: "0x" }), {
-    token: ZERO_ADDR,
-    action: NATIVE,
-    counterparty: PAYEE,
-    amount: 5n,
+test("a proposal is executable from eta = now + DELAY through eta + EXPIRY, inclusive", () => {
+  assert.equal(pqPolicyLargeSpendEta({ now: NOW, delay: DELAY, expiry: EXPIRY }), BigInt(NOW + DELAY));
+  const latest = UINT48_MAX - BigInt(DELAY) - BigInt(EXPIRY);
+  assert.equal(pqPolicyLargeSpendEta({ now: latest, delay: DELAY, expiry: EXPIRY }), latest + BigInt(DELAY));
+  assert.throws(() => pqPolicyLargeSpendEta({ now: latest + 1n, delay: DELAY, expiry: EXPIRY }), CommitmentError);
+  const status = (now: number, eta: number = NOW) => pqLargeSpendStatus({ eta, expiry: EXPIRY, now });
+  assert.equal(status(NOW, 0), "none");
+  assert.equal(status(NOW - 1), "pending");
+  assert.equal(status(NOW), "executable");
+  assert.equal(status(NOW + EXPIRY), "executable");
+  assert.equal(status(NOW + EXPIRY + 1), "expired");
+});
+
+test("policyState, largeSpend and the revert data decode canonically", () => {
+  assert.deepEqual(decodePqPolicyState(`0x${W(3)}${W(2)}${D(AUTHORITY)}${W(1)}`), {
+    moduleEpoch: 3,
+    authorityGeneration: 2n,
+    authority: AUTHORITY,
+    frozen: true,
   });
-  assert.deepEqual(classifyPqPolicyCall({ target: ERC20_A, value: 0, data: `0xa9059cbb${A(PAYEE)}${W(7)}` }), {
-    token: ERC20_A,
-    action: TRANSFER,
-    counterparty: PAYEE,
-    amount: 7n,
+  assert.equal(decodePqPolicyState(`0x${W(0)}${W(0)}${D(ZERO32)}${W(0)}`).frozen, false);
+  assert.throws(() => decodePqPolicyState(`0x${W(3)}${W(2)}${D(AUTHORITY)}${W(2)}`), CodecError, "bool");
+  assert.throws(() => decodePqPolicyState(`0x${W(1n << 32n)}${W(2)}${D(AUTHORITY)}${W(1)}`), CodecError, "epoch");
+  assert.throws(() => decodePqPolicyState(`0x${W(3)}${W(1n << 64n)}${D(AUTHORITY)}${W(1)}`), CodecError, "generation");
+  assert.throws(() => decodePqPolicyState(`0x${W(3)}${W(2)}${D(AUTHORITY)}`), CodecError, "length");
+  const callsHash = hashPqPolicyCalls([pay]);
+  assert.deepEqual(decodePqPolicyLargeSpend(`0x${D(callsHash)}${W(NOW)}`), { callsHash, eta: BigInt(NOW) });
+  assert.equal(encodePqPolicyLargeSpendQueryCalldata(7), `0x${D(selector("largeSpend(uint256)"))}${W(7)}`);
+
+  assert.deepEqual(decodePqPolicyRevert(PQ_POLICY_ERROR_SELECTORS.Frozen), { error: "Frozen" });
+  assert.deepEqual(decodePqPolicyRevert(`0x${D(selector("CallFailed(uint256)"))}${W(2)}`), { error: "CallFailed", index: 2n });
+  assert.equal(decodePqPolicyRevert(selector("CallFailed(uint256)")), undefined);
+  assert.equal(decodePqPolicyRevert(`${PQ_POLICY_ERROR_SELECTORS.Frozen}00` as Hex), undefined);
+  assert.equal(decodePqPolicyRevert("0xdeadbeef"), undefined);
+  assert.equal(decodePqPolicyRevert("0x"), undefined);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Storage.
+// ---------------------------------------------------------------------------------------------------------------
+
+const plus = (slot: Hex, offset: number): Hex => `0x${W(BigInt(slot) + BigInt(offset))}`;
+
+test("every persistent word lives under a glaux.pqPolicy namespace keyed by the module epoch", () => {
+  assert.equal(pqPolicyAuthoritySlot(3), keccakHex(D(keccakText("glaux.pqPolicy.authority")) + W(3)));
+  assert.equal(pqPolicyGenerationSlot(3), keccakHex(D(keccakText("glaux.pqPolicy.authorityGeneration")) + W(3)));
+  assert.equal(pqPolicyFrozenSlot(3), keccakHex(D(keccakText("glaux.pqPolicy.frozen")) + W(3)));
+  const id = (2n << 64n) | 9n;
+  const queue = keccakHex(D(keccakText("glaux.pqPolicy.queue")) + W(3) + W(2) + W(id));
+  assert.deepEqual(pqPolicyQueueSlots({ moduleEpoch: 3, authorityGeneration: 2, id }), { callsHash: queue, eta: plus(queue, 1) });
+  const window = keccakHex(D(keccakText("glaux.pqPolicy.window")) + W(3) + A(TOKEN) + A(SPENDER));
+  const slots = pqPolicyWindowSlots({ moduleEpoch: 3, asset: TOKEN, counterparty: SPENDER });
+  assert.deepEqual(slots.ring, Array.from({ length: 8 }, (_, i) => plus(window, i)));
+  assert.equal(slots.reservation, plus(window, 8));
+  assert.equal(
+    pqPolicyTicketSlot({ account: ACCOUNT, moduleEpoch: 3, authorityGeneration: 2, nonce: 7n, callDataHash: operation.callDataHash }),
+    keccakHex(D(keccakText("glaux.pqPolicy.ticket")) + A(ACCOUNT) + W(3) + W(2) + W(7) + D(operation.callDataHash)),
+  );
+  assert.throws(() => pqPolicyAuthoritySlot(2n ** 32n), CodecError);
+  assert.throws(() => pqPolicyQueueSlots({ moduleEpoch: 3, authorityGeneration: 2n ** 64n, id: 1 }), CodecError);
+});
+
+test("a ring entry holds a timestamp or the reservation in its high 64 bits and the amount in its low 192", () => {
+  const word = packPqPolicyWindowEntry({ timestamp: NOW, amount: 5 });
+  assert.equal(word, (BigInt(NOW) << 192n) | 5n);
+  assert.deepEqual(decodePqPolicyWindowEntry(word), { timestamp: BigInt(NOW), amount: 5n, reserved: false });
+  assert.deepEqual(decodePqPolicyWindowEntry(`0x${W((RESERVED << 192n) | 300n)}`), { timestamp: RESERVED, amount: 300n, reserved: true });
+  assert.throws(() => packPqPolicyWindowEntry({ timestamp: NOW, amount: 1n << 192n }), CodecError);
+  assert.throws(() => packPqPolicyWindowEntry({ timestamp: 1n << 64n, amount: 1 }), CodecError);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// The rolling windows.
+// ---------------------------------------------------------------------------------------------------------------
+
+const stamp = (timestamp: number | bigint, amount: bigint): bigint => (BigInt(timestamp) << 192n) | amount;
+const reserved = (amount: bigint): bigint => (RESERVED << 192n) | amount;
+const ring = (entries: Record<number, bigint>): bigint[] => Array.from({ length: 8 }, (_, i) => entries[i] ?? 0n);
+const sim = (
+  calls: readonly PqPolicyCallParams[],
+  state: PqPolicyStateParams = { now: NOW },
+  extra: Partial<SimulatePqPolicyCallsParams> = {},
+): PqPolicySimulation => simulatePqPolicyCalls({ rules, action: "spend", calls, state, account: ACCOUNT, ...extra });
+
+function okOf(result: PqPolicySimulation): Extract<PqPolicySimulation, { ok: true }> {
+  if (!result.ok) assert.fail(`expected success, got ${result.error} at ${String(result.index)}`);
+  return result;
+}
+
+function windowOf(result: PqPolicySimulation, asset: Address, counterparty: Address) {
+  return okOf(result).windows.find((window) => window.asset === asset && window.counterparty === counterparty);
+}
+
+test("a capped spend debits the aggregate row, then the counterparty row, in the highest free slot", () => {
+  const one = sim([pay]);
+  assert.deepEqual(okOf(one), {
+    ok: true,
+    legs: [{ asset: ZERO_ADDR, counterparty: PAYEE, amount: ETH / 10n, approval: false }],
+    windows: [
+      { asset: ZERO_ADDR, counterparty: ZERO_ADDR, ring: ring({ 7: stamp(NOW, ETH / 10n) }), reservation: 0n },
+      { asset: ZERO_ADDR, counterparty: PAYEE, ring: ring({ 7: stamp(NOW, ETH / 10n) }), reservation: 0n },
+    ],
+    allowances: [],
   });
-  assert.deepEqual(classifyPqPolicyCall({ target: ERC20_A, value: 0, data: `0x095ea7b3${A(SPENDER)}${W(UINT256_MAX)}` }), {
-    token: ERC20_A,
-    action: APPROVE,
+  const two = sim([nat(1n), nat(2n)]);
+  assert.deepEqual(windowOf(two, ZERO_ADDR, PAYEE)?.ring, ring({ 7: stamp(NOW, 1n), 6: stamp(NOW, 2n) }));
+});
+
+test("the caps are inclusive and a batch accumulates against both rows", () => {
+  assert.equal(sim([nat(ETH / 2n)]).ok, true);
+  assert.deepEqual(sim([nat(ETH / 2n + 1n)]), { ok: false, error: "WindowCapExceeded", index: 0 });
+  assert.deepEqual(sim([nat(ETH / 4n), nat(ETH / 4n), nat(1n)]), { ok: false, error: "WindowCapExceeded", index: 2 });
+  // Counterparty rows cover transfers and approvals alike; the aggregate row covers every counterparty.
+  assert.equal(sim([xfer(700n), xfer(300n, SPENDER)]).ok, true);
+  assert.deepEqual(sim([xfer(701n), xfer(300n, SPENDER)]), { ok: false, error: "WindowCapExceeded", index: 1 });
+  assert.deepEqual(sim([xfer(1n, OTHER)]), { ok: false, error: "NotAllowed", index: 0 });
+  assert.deepEqual(sim([xfer(1n, PAYEE, OTHER_TOKEN)]), { ok: false, error: "NotAllowed", index: 0 });
+  assert.deepEqual(sim([pay, nat(1n, ACCOUNT)]), { ok: false, error: "UnsupportedCall", index: 1 });
+});
+
+test("a timestamped entry counts while timestamp + WINDOW > now", () => {
+  const windowsAt = (timestamp: number) => [
+    { asset: ZERO_ADDR, counterparty: ZERO_ADDR, ring: ring({ 0: stamp(timestamp, ETH / 2n) }) },
+    { asset: ZERO_ADDR, counterparty: PAYEE, ring: ring({ 0: stamp(timestamp, ETH / 2n) }) },
+  ];
+  const expired = sim([nat(ETH / 2n)], { now: NOW, windows: windowsAt(NOW - WINDOW) });
+  assert.deepEqual(windowOf(expired, ZERO_ADDR, PAYEE)?.ring, ring({ 0: stamp(NOW - WINDOW, ETH / 2n), 7: stamp(NOW, ETH / 2n) }));
+  assert.deepEqual(sim([nat(1n)], { now: NOW, windows: windowsAt(NOW - WINDOW + 1) }), { ok: false, error: "WindowCapExceeded", index: 0 });
+});
+
+test("a full ring refuses a new entry (WindowFull), the aggregate ring first", () => {
+  const full = ring(Object.fromEntries(Array.from({ length: 8 }, (_, i) => [i, stamp(NOW - 10, 1n)])));
+  assert.deepEqual(
+    sim([nat(1n)], { now: NOW, windows: [{ asset: ZERO_ADDR, counterparty: PAYEE, ring: full }] }),
+    { ok: false, error: "WindowFull", index: 0 },
+  );
+  assert.deepEqual(
+    sim([xfer(1n, OTHER)], { now: NOW, windows: [{ asset: TOKEN, counterparty: ZERO_ADDR, ring: full }] }),
+    { ok: false, error: "WindowFull", index: 0 },
+    "the aggregate debit runs before the counterparty row is looked up",
+  );
+});
+
+test("a capped approval is reserved in both rings until revoked and blocks a second approval", () => {
+  const approved = okOf(sim([appr(300n)]));
+  assert.deepEqual(windowOf(approved, TOKEN, ZERO_ADDR), { asset: TOKEN, counterparty: ZERO_ADDR, ring: ring({ 7: reserved(300n) }), reservation: 0n });
+  assert.deepEqual(windowOf(approved, TOKEN, SPENDER), {
+    asset: TOKEN,
     counterparty: SPENDER,
-    amount: UINT256_MAX,
+    ring: ring({ 7: reserved(300n) }),
+    reservation: 1n + 7n * 8n + 7n,
+  });
+  assert.deepEqual(approved.allowances, [{ asset: TOKEN, spender: SPENDER, amount: 300n }]);
+  assert.deepEqual(sim([appr(100n), appr(100n)]), { ok: false, error: "ApprovalOutstanding", index: 1 });
+  assert.deepEqual(
+    sim([appr(1n)], { now: NOW, allowances: [{ asset: TOKEN, spender: SPENDER, amount: 5n }] }),
+    { ok: false, error: "ApprovalOutstanding", index: 0 },
+    "a live allowance blocks without any reservation",
+  );
+  assert.deepEqual(
+    sim([appr(1n)], { now: NOW + 100 * WINDOW, windows: approved.windows }),
+    { ok: false, error: "ApprovalOutstanding", index: 0 },
+    "a reservation blocks even after its allowance is spent",
+  );
+  // A reservation never expires: it still counts against the aggregate cap 100 windows later.
+  const later = { now: NOW + 100 * WINDOW, windows: approved.windows };
+  assert.equal(sim([xfer(700n)], later).ok, true);
+  assert.deepEqual(sim([xfer(701n)], later), { ok: false, error: "WindowCapExceeded", index: 0 });
+});
+
+test("a revocation converts the reservation in place and charges it for a full window from the revocation", () => {
+  const approved = okOf(sim([appr(300n)]));
+  const T = NOW + 5 * WINDOW;
+  const revoked = okOf(sim([appr(0n)], { now: T, windows: approved.windows, allowances: approved.allowances }));
+  assert.deepEqual(revoked.legs, [{ asset: TOKEN, counterparty: SPENDER, amount: 0n, approval: true }]);
+  assert.deepEqual(windowOf(revoked, TOKEN, SPENDER), { asset: TOKEN, counterparty: SPENDER, ring: ring({ 7: stamp(T, 300n) }), reservation: 0n });
+  assert.deepEqual(windowOf(revoked, TOKEN, ZERO_ADDR)?.ring, ring({ 7: stamp(T, 300n) }));
+  assert.deepEqual(revoked.allowances, [{ asset: TOKEN, spender: SPENDER, amount: 0n }]);
+  const at = (now: number) => ({ now, windows: revoked.windows, allowances: revoked.allowances });
+  assert.deepEqual(sim([appr(1n)], at(T + WINDOW - 1)), { ok: false, error: "WindowCapExceeded", index: 0 });
+  assert.equal(sim([appr(300n)], at(T + WINDOW)).ok, true);
+  // Revoking and approving again in one batch charges the new approval on top of the converted entry.
+  assert.deepEqual(
+    sim([appr(0n), appr(1n)], { now: T, windows: approved.windows, allowances: approved.allowances }),
+    { ok: false, error: "WindowCapExceeded", index: 1 },
+  );
+  // A revocation without a reservation is never capped and writes no window, even for an unlisted spender.
+  assert.deepEqual(okOf(sim([appr(0n, OTHER)])), {
+    ok: true,
+    legs: [{ asset: TOKEN, counterparty: OTHER, amount: 0n, approval: true }],
+    windows: [],
+    allowances: [{ asset: TOKEN, spender: OTHER, amount: 0n }],
   });
 });
 
-test("classifyPqPolicyCall refuses every other call", () => {
-  const transfer = `0xa9059cbb${A(PAYEE)}${W(7)}`;
-  const refused: Array<[string, { target: string; value: bigint; data: string }]> = [
-    ["no value and no data", { target: PAYEE, value: 0n, data: "0x" }],
-    ["value with data", { target: ERC20_A, value: 1n, data: transfer }],
-    ["67 bytes", { target: ERC20_A, value: 0n, data: transfer.slice(0, -2) }],
-    ["69 bytes", { target: ERC20_A, value: 0n, data: `${transfer}00` }],
-    ["transferFrom", { target: ERC20_A, value: 0n, data: `0x23b872dd${A(PAYEE)}${W(7)}` }],
-    ["zero counterparty", { target: ERC20_A, value: 0n, data: `0xa9059cbb${A(ZERO_ADDR)}${W(7)}` }],
-    ["zero target", { target: ZERO_ADDR, value: 1n, data: "0x" }],
+test("a queued large spend runs uncapped within [eta, eta + EXPIRY] and only with its exact calls", () => {
+  const big = [nat(5n * ETH), appr(5_000n)];
+  const queue = { callsHash: hashPqPolicyCalls(big), eta: NOW, expiry: EXPIRY };
+  const execute = (now: number, calls: readonly PqPolicyCallParams[] = big, frozen = false) =>
+    simulatePqPolicyCalls({ rules, action: "executeLargeSpend", calls, state: { now, frozen }, queue });
+  const done = okOf(execute(NOW));
+  assert.deepEqual(done.windows, [], "an uncapped run writes no window and no reservation");
+  assert.deepEqual(done.allowances, [{ asset: TOKEN, spender: SPENDER, amount: 5_000n }]);
+  assert.equal(execute(NOW + EXPIRY).ok, true);
+  assert.deepEqual(execute(NOW - 1), { ok: false, error: "NotExecutable" });
+  assert.deepEqual(execute(NOW + EXPIRY + 1), { ok: false, error: "NotExecutable" });
+  assert.deepEqual(execute(NOW, [nat(5n * ETH)]), { ok: false, error: "UnknownSpend" });
+  assert.deepEqual(execute(NOW - 1, [nat(5n * ETH)], true), { ok: false, error: "Frozen" });
+  // The live allowance of the uncapped approval blocks a capped one; its revocation converts nothing.
+  const after = { now: NOW, allowances: done.allowances };
+  assert.deepEqual(sim([appr(1n)], after), { ok: false, error: "ApprovalOutstanding", index: 0 });
+  const cleared = okOf(sim([appr(0n), appr(1n)], after));
+  assert.deepEqual(windowOf(cleared, TOKEN, SPENDER)?.ring, ring({ 7: reserved(1n) }));
+  assert.throws(() => simulatePqPolicyCalls({ rules, action: "executeLargeSpend", calls: big, state: { now: NOW } }), CodecError);
+  assert.throws(() => sim([pay], { now: NOW }, { queue }), CodecError);
+});
+
+test("a run is blocked while frozen and a spend carries 1 to 8 calls", () => {
+  assert.deepEqual(sim([pay], { now: NOW, frozen: true }), { ok: false, error: "Frozen" });
+  assert.deepEqual(sim([]), { ok: false, error: "InvalidCalls" });
+  assert.deepEqual(sim(Array.from({ length: 9 }, () => nat(1n))), { ok: false, error: "InvalidCalls" });
+  assert.equal(sim(Array.from({ length: 8 }, () => nat(1n))).ok, true);
+});
+
+test("the replayed state must be well formed", () => {
+  const bad: Array<[string, PqPolicyStateParams]> = [
+    ["short ring", { now: NOW, windows: [{ asset: TOKEN, counterparty: ZERO_ADDR, ring: ring({}).slice(0, 7) }] }],
+    ["reservation the module never writes", { now: NOW, windows: [{ asset: TOKEN, counterparty: SPENDER, ring: ring({}), reservation: 65 }] }],
+    [
+      "duplicate window",
+      { now: NOW, windows: [{ asset: TOKEN, counterparty: SPENDER, ring: ring({}) }, { asset: TOKEN, counterparty: SPENDER, ring: ring({}) }] },
+    ],
+    ["duplicate allowance", { now: NOW, allowances: [{ asset: TOKEN, spender: SPENDER, amount: 1 }, { asset: TOKEN, spender: SPENDER, amount: 2 }] }],
+    ["now above uint64", { now: 1n << 64n }],
+    ["frozen as a number", { now: NOW, frozen: 1 as never }],
   ];
-  for (const [label, call] of refused) {
-    assert.throws(() => classifyPqPolicyCall(call as never), CommitmentError, label);
+  for (const [label, state] of bad) {
+    assert.throws(() => sim([pay], state), CodecError, label);
   }
-  const dirty = `0xa9059cbb01${A(PAYEE).slice(2)}${W(7)}`;
-  assert.throws(() => classifyPqPolicyCall({ target: ERC20_A, value: 0, data: dirty as Hex }), CodecError, "dirty address word");
+  assert.throws(() => sim([pay], { now: NOW }, { action: "proposeLargeSpend" as never }), CodecError);
+  assert.throws(() => simulatePqPolicyCalls({ rules: [], action: "spend", calls: [pay], state: { now: NOW } }), refusal("InvalidPolicy"));
+  // Storage words may be given as 32-byte hex.
+  const windows = [{ asset: ZERO_ADDR, counterparty: PAYEE, ring: ring({ 0: stamp(NOW, ETH / 2n) }).map((word) => `0x${W(word)}` as Hex) }];
+  assert.deepEqual(sim([nat(1n)], { now: NOW, windows }), { ok: false, error: "WindowCapExceeded", index: 0 });
 });
 
-// ---------------------------------------------------------------------------------------------------------------
-// Calldata.
-// ---------------------------------------------------------------------------------------------------------------
-
-const daily: PqDailySpendParams = { token: ERC20_A, action: TRANSFER, counterparty: PAYEE, amount: 7n, nonce: 3n, validUntil: NOW };
-
-test("dailySpend calldata is six static words and round-trips", () => {
-  const calldata = encodePqDailySpendCalldata(daily);
-  assert.equal(
-    calldata,
-    `0x${D(selector(PQ_POLICY_SIGNATURES.dailySpend))}${A(ERC20_A)}${R("a9059cbb")}${A(PAYEE)}${W(7)}${W(3)}${W(NOW)}`,
-  );
-  assert.deepEqual(decodePqPolicyCalldata(calldata), {
-    method: "dailySpend",
-    args: { token: ERC20_A, action: TRANSFER, counterparty: PAYEE, amount: 7n, nonce: 3n, validUntil: BigInt(NOW) },
+test("the headroom of a counterparty is the smaller remainder of both rows, zero when a ring is full", () => {
+  const approved = okOf(sim([appr(300n)]));
+  const state = { now: NOW, windows: approved.windows };
+  assert.deepEqual(pqPolicyHeadroom({ rules, state, asset: TOKEN, counterparty: PAYEE }), {
+    aggregateCap: 1_000n,
+    aggregateUsed: 300n,
+    aggregateFreeSlots: 7,
+    counterpartyCap: 800n,
+    counterpartyUsed: 0n,
+    counterpartyFreeSlots: 8,
+    reservation: 0n,
+    maxAmount: 700n,
   });
-  const native = encodePqDailySpendCalldata({ ...daily, token: ZERO_ADDR, action: NATIVE, amount: ETH });
-  assert.equal(decodePqPolicyCalldata(native).method, "dailySpend");
-  assert.equal(native.slice(2 + 8 + 64, 2 + 8 + 128), "0".repeat(64), "the native action is a zero word");
+  const spender = pqPolicyHeadroom({ rules, state, asset: TOKEN, counterparty: SPENDER });
+  assert.equal(spender.counterpartyUsed, 300n);
+  assert.equal(spender.reservation, 64n);
+  assert.equal(spender.maxAmount, 0n);
+  const full = ring(Object.fromEntries(Array.from({ length: 8 }, (_, i) => [i, stamp(NOW, 0n)])));
+  const crowded = { now: NOW, windows: [{ asset: ZERO_ADDR, counterparty: PAYEE, ring: full }] };
+  assert.equal(pqPolicyHeadroom({ rules, state: crowded, asset: ZERO_ADDR, counterparty: PAYEE }).maxAmount, 0n);
+  assert.throws(() => pqPolicyHeadroom({ rules, state, asset: TOKEN, counterparty: OTHER }), refusal("NotAllowed"));
+  assert.throws(() => pqPolicyHeadroom({ rules, state, asset: TOKEN, counterparty: ZERO_ADDR }), refusal("UnsupportedCall"));
 });
 
-test("dailySpend refuses bad deadlines, nonces and amounts", () => {
-  assert.throws(() => encodePqDailySpendCalldata({ ...daily, validUntil: 0 }), CommitmentError, "no expiry");
-  assert.throws(() => encodePqDailySpendCalldata({ ...daily, validUntil: 2n ** 40n }), CodecError, "expiry above uint40");
-  assert.throws(() => encodePqDailySpendCalldata({ ...daily, nonce: 2n ** 64n }), CodecError, "nonce above uint64");
-  assert.throws(() => encodePqDailySpendCalldata({ ...daily, amount: 0 }), CommitmentError, "zero amount");
-  assert.throws(() => encodePqDailySpendCalldata({ ...daily, action: NATIVE }), CommitmentError, "native action on a token");
-  assert.throws(() => encodePqDailySpendCalldata({ ...daily, counterparty: ZERO_ADDR }), CommitmentError, "zero counterparty");
-  // validUntil is inclusive: a spend at its last second is still valid.
-  assert.doesNotThrow(() => encodePqDailySpendCalldata(daily, { now: NOW }));
-  assert.throws(() => encodePqDailySpendCalldata(daily, { now: NOW + 1 }), CommitmentError, "expired");
-  assert.throws(() => encodePqDailySpendCalldata(daily, { now: NOW, extra: 1 } as never), CodecError, "unknown option");
-  assert.equal(2n ** 40n - 1n > BigInt(NOW), true);
-  assert.doesNotThrow(() => encodePqDailySpendCalldata({ ...daily, validUntil: 2n ** 40n - 1n, nonce: 2n ** 64n - 1n }));
-});
-
-const proposal: PqProposeLargeSpendParams = {
-  token: ZERO_ADDR,
-  action: NATIVE,
-  counterparty: PAYEE,
-  amount: 5n * ETH,
-  executeAfter: NOW + DELAY,
-  expiresAt: NOW + DELAY + 86_400,
-  salt: `0x${"5a".repeat(32)}`,
-};
-
-test("proposeLargeSpend calldata round-trips and enforces the timelock", () => {
-  const calldata = encodePqProposeLargeSpendCalldata(proposal, { now: NOW, largeSpendDelay: DELAY });
-  assert.equal(
-    calldata,
-    `0x${D(selector(PQ_POLICY_SIGNATURES.proposeLargeSpend))}${A(ZERO_ADDR)}${W(0)}${A(PAYEE)}${W(5n * ETH)}${W(NOW + DELAY)}${W(
-      NOW + DELAY + 86_400,
-    )}${"5a".repeat(32)}`,
-  );
-  assert.deepEqual(decodePqPolicyCalldata(calldata), {
-    method: "proposeLargeSpend",
-    args: {
-      token: ZERO_ADDR,
-      action: NATIVE,
-      counterparty: PAYEE,
-      amount: 5n * ETH,
-      executeAfter: BigInt(NOW + DELAY),
-      expiresAt: BigInt(NOW + DELAY + 86_400),
-      salt: `0x${"5a".repeat(32)}`,
-    },
-  });
-  assert.throws(
-    () => encodePqProposeLargeSpendCalldata({ ...proposal, executeAfter: NOW + DELAY - 1 }, { now: NOW, largeSpendDelay: DELAY }),
-    CommitmentError,
-    "inside the timelock",
-  );
-  assert.throws(() => encodePqProposeLargeSpendCalldata({ ...proposal, executeAfter: NOW }, { now: NOW }), CommitmentError, "not in the future");
-  assert.throws(() => encodePqProposeLargeSpendCalldata(proposal, { largeSpendDelay: DELAY }), CodecError, "delay without now");
-  assert.throws(() => encodePqProposeLargeSpendCalldata({ ...proposal, expiresAt: NOW + DELAY }), CommitmentError, "empty window");
-  assert.throws(() => encodePqProposeLargeSpendCalldata({ ...proposal, executeAfter: 0 }), CommitmentError, "zero start");
-  assert.throws(() => encodePqProposeLargeSpendCalldata({ ...proposal, expiresAt: 2n ** 40n }), CodecError, "expiry above uint40");
-  assert.throws(() => encodePqProposeLargeSpendCalldata({ ...proposal, salt: "0x5a" }), CodecError, "short salt");
-  assert.doesNotThrow(() => encodePqProposeLargeSpendCalldata(proposal));
-});
-
-test("a large spend proposal id binds the account, the chain and every argument", () => {
-  const account = `0x${"ac".repeat(20)}`;
-  const id = hashPqLargeSpendProposal({ ...proposal, account, chainId: 8453 });
-  const expected = keccakHex(
-    D(keccakText("glaux.pq-policy.large-spend.v1")) + A(account) + W(8453) + A(ZERO_ADDR) + R("00000000") + A(PAYEE) +
-    W(5n * ETH) + W(NOW + DELAY) + W(NOW + DELAY + 86_400) + "5a".repeat(32),
-  );
-  assert.equal(id, expected);
-  assert.notEqual(hashPqLargeSpendProposal({ ...proposal, account: OTHER, chainId: 8453 }), id);
-  assert.notEqual(hashPqLargeSpendProposal({ ...proposal, account, chainId: 1 }), id);
-  assert.notEqual(hashPqLargeSpendProposal({ ...proposal, account, chainId: 8453, amount: 5n * ETH + 1n }), id);
-  assert.notEqual(hashPqLargeSpendProposal({ ...proposal, account, chainId: 8453, salt: `0x${"5b".repeat(32)}` }), id);
-  assert.throws(() => hashPqLargeSpendProposal({ ...proposal, account, chainId: 0 }), CommitmentError);
-  assert.throws(() => hashPqLargeSpendProposal({ ...proposal, account: ZERO_ADDR, chainId: 1 }), CommitmentError);
-});
-
-test("a proposal is pending, then executable through expiresAt, then expired", () => {
-  const window = { executeAfter: 100, expiresAt: 200 };
-  assert.equal(pqLargeSpendStatus({ ...window, now: 99 }), "pending");
-  assert.equal(pqLargeSpendStatus({ ...window, now: 100 }), "executable");
-  assert.equal(pqLargeSpendStatus({ ...window, now: 200 }), "executable");
-  assert.equal(pqLargeSpendStatus({ ...window, now: 201 }), "expired");
-  assert.throws(() => pqLargeSpendStatus({ executeAfter: 200, expiresAt: 200, now: 1 }), CommitmentError);
-  assert.throws(() => pqLargeSpendStatus({ executeAfter: 0, expiresAt: 200, now: 1 }), CommitmentError);
-});
-
-test("execute, cancel, freeze and revoke calldata round-trip", () => {
-  const id: Hex = `0x${"77".repeat(32)}`;
-  const execute = encodePqExecuteLargeSpendCalldata(id);
-  assert.equal(execute, `0x${D(selector(PQ_POLICY_SIGNATURES.executeLargeSpend))}${D(id)}`);
-  assert.deepEqual(decodePqPolicyCalldata(execute), { method: "executeLargeSpend", args: { proposalId: id } });
-  const cancel = encodePqCancelLargeSpendCalldata(hexToBytes(id));
-  assert.equal(cancel, `0x${D(selector(PQ_POLICY_SIGNATURES.cancelLargeSpend))}${D(id)}`);
-  assert.deepEqual(decodePqPolicyCalldata(cancel), { method: "cancelLargeSpend", args: { proposalId: id } });
-
-  const freeze = encodePqEmergencyFreezeCalldata(NOW + 3_600, { now: NOW });
-  assert.equal(freeze, `0x${D(selector(PQ_POLICY_SIGNATURES.emergencyFreeze))}${W(NOW + 3_600)}`);
-  assert.deepEqual(decodePqPolicyCalldata(freeze), { method: "emergencyFreeze", args: { frozenUntil: BigInt(NOW + 3_600) } });
-
-  const revoke = encodePqRevokeDailyAllowanceCalldata({ token: ERC20_A, spender: SPENDER });
-  assert.equal(revoke, `0x${D(selector(PQ_POLICY_SIGNATURES.revokeDailyAllowance))}${A(ERC20_A)}${A(SPENDER)}`);
-  assert.deepEqual(decodePqPolicyCalldata(revoke), { method: "revokeDailyAllowance", args: { token: ERC20_A, spender: SPENDER } });
-});
-
-test("execute, cancel, freeze and revoke refuse zero and out-of-range arguments", () => {
-  const zero: Hex = `0x${"00".repeat(32)}`;
-  assert.throws(() => encodePqExecuteLargeSpendCalldata(zero), CommitmentError);
-  assert.throws(() => encodePqCancelLargeSpendCalldata(zero), CommitmentError);
-  assert.throws(() => encodePqExecuteLargeSpendCalldata("0x77"), CodecError);
-  assert.throws(() => decodePqPolicyCalldata(`0x${D(selector(PQ_POLICY_SIGNATURES.executeLargeSpend))}${D(zero)}`), CommitmentError);
-  assert.throws(() => encodePqEmergencyFreezeCalldata(0), CommitmentError);
-  assert.throws(() => encodePqEmergencyFreezeCalldata(2n ** 40n), CodecError);
-  assert.throws(() => encodePqEmergencyFreezeCalldata(NOW, { now: NOW }), CommitmentError, "a freeze must end in the future");
-  assert.throws(() => encodePqRevokeDailyAllowanceCalldata({ token: ERC20_A, spender: ZERO_ADDR }), CommitmentError);
-  assert.throws(() => encodePqRevokeDailyAllowanceCalldata({ token: ZERO_ADDR, spender: SPENDER }), CommitmentError);
-  assert.throws(() => encodePqRevokeDailyAllowanceCalldata({ token: ERC20_A, spender: SPENDER, amount: 0 } as never), CodecError);
-});
-
-test("the decoder refuses unknown selectors, wrong lengths and non-canonical words", () => {
-  const calldata = encodePqDailySpendCalldata(daily);
-  const cases: Array<[string, Hex, typeof CodecError | typeof CommitmentError]> = [
-    ["unknown selector", `0xdeadbeef${W(0)}`, CodecError],
-    ["shorter than a selector", "0x0102", CodecError],
-    ["trailing byte", `${calldata}00` as Hex, CodecError],
-    ["truncated", calldata.slice(0, -2) as Hex, CodecError],
-    ["dirty token word", withByte(calldata, 4, 1), CodecError],
-    ["dirty action word", withByte(calldata, 4 + 32 + 4, 1), CodecError],
-    ["dirty counterparty word", withByte(calldata, 4 + 64 + 11, 1), CodecError],
-    ["dirty nonce word", withByte(calldata, 4 + 4 * 32 + 23, 1), CodecError],
-    ["dirty validUntil word", withByte(calldata, 4 + 5 * 32 + 26, 1), CodecError],
-    ["zero amount", withWord(calldata, 4 + 3 * 32, 0n), CommitmentError],
-    ["zero validUntil", withWord(calldata, 4 + 5 * 32, 0n), CommitmentError],
-    ["native token with transfer", withWord(calldata, 4, 0n), CommitmentError],
-  ];
-  for (const [label, data, error] of cases) {
-    assert.throws(() => decodePqPolicyCalldata(data), error, label);
+test("every refusal is a GlauxError", () => {
+  for (const run of [
+    () => validatePqPolicyRules(null as never),
+    () => encodePqPolicySpendCalldata([]),
+    () => decodePqPolicyActionCalldata("0x"),
+    () => simulatePqPolicyCalls({} as never),
+  ]) {
+    assert.throws(run, GlauxError);
   }
-  assert.throws(() => decodePqPolicyCalldata(42 as never), GlauxError);
 });

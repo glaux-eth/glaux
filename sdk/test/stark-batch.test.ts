@@ -13,6 +13,10 @@ import {
   STARK_AGGREGATE_SIGNATURES_SELECTOR,
   STARK_BATCHES_SELECTOR,
   STARK_BATCH_HEADER_ABI,
+  STARK_BATCH_SUBMITTED_TOPIC,
+  STARK_ERROR_SELECTORS,
+  STARK_ERROR_SIGNATURES,
+  STARK_HASH_HEADER_SELECTOR,
   STARK_HEADER_TAG,
   STARK_HEADER_VERSION,
   STARK_INVALID_HEADER_FIELDS,
@@ -21,16 +25,21 @@ import {
   STARK_MAX_BATCH_SIZE,
   STARK_MAX_BATCH_TTL,
   STARK_MAX_SIGNERS,
+  STARK_MAX_SIG_PREFIX_LENGTH,
   STARK_MAX_TREE_DEPTH,
   STARK_OP_TAG,
+  STARK_PUBLIC_INPUTS_HASH_SELECTOR,
   STARK_PUBLIC_VALUES_LENGTH,
   STARK_SCHEME_SLH_DSA_SHA2_128S,
   STARK_SIGNATURE_HEAD_LENGTH,
+  STARK_SIG_PREFIX_LENGTH_7579,
+  STARK_SIG_PREFIX_LENGTH_SELECTOR,
   STARK_SIG_TAG,
   STARK_SUBMIT_BATCH_SELECTOR,
+  STARK_USER_OP_HASH_SELECTOR,
   STARK_VALIDATE_SIGNATURES_SELECTOR,
   STARK_VALIDATE_USER_OP_SIGNATURE_SELECTOR,
-  STARK_VERIFY_BATCH_SELECTOR,
+  STARK_VERIFY_PROOF_SELECTOR,
   buildStarkAggregatedSignature,
   buildStarkMerkleTree,
   buildStarkOpLeaf,
@@ -42,22 +51,25 @@ import {
   decodeStarkBatchRecord,
   decodeStarkPerOpSignature,
   decodeStarkSubmitBatchCalldata,
-  decodeStarkVerifyBatchCalldata,
+  decodeStarkVerifyProofCalldata,
   encodeStarkAggregateSignaturesCalldata,
   encodeStarkAggregatedSignature,
   encodeStarkBatchHeader,
   encodeStarkBatchesCalldata,
   encodeStarkPerOpSignature,
   encodeStarkSubmitBatchCalldata,
+  encodeStarkUserOpSignature,
   encodeStarkValidateSignaturesCalldata,
   encodeStarkValidateUserOpSignatureCalldata,
-  encodeStarkVerifyBatchCalldata,
+  encodeStarkVerifyProofCalldata,
   hashStarkBatchHeader,
   hashStarkKeyId,
   hashStarkKeySet,
   hashStarkOpDigest,
   hashStarkOpLeaf,
+  hashStarkPublicInputs,
   hexToBytes,
+  isStarkVerifierAcceptance,
   packAccountGasLimits,
   packGasFees,
   starkHeaderRejection,
@@ -238,13 +250,44 @@ test("the selectors are the keccak of their canonical signatures", () => {
   const header = "(uint32,uint64,address,address,uint64,bytes32,uint32,bytes32,uint48,bytes32,bytes32)";
   assert.equal(STARK_BATCH_HEADER_ABI, header);
   assert.equal(STARK_SUBMIT_BATCH_SELECTOR, selector(`submitBatch(${header},bytes)`));
-  assert.equal(STARK_VERIFY_BATCH_SELECTOR, selector("verifyBatch(bytes32,bytes,bytes)"));
+  assert.equal(STARK_VERIFY_PROOF_SELECTOR, selector("verifyProof(bytes32,bytes)"));
+  assert.equal(STARK_HASH_HEADER_SELECTOR, selector(`hashHeader(${header})`));
+  assert.equal(STARK_PUBLIC_INPUTS_HASH_SELECTOR, selector(`publicInputsHash(${header})`));
+  assert.equal(STARK_USER_OP_HASH_SELECTOR, selector(`userOpHash(${userOp})`));
+  assert.equal(STARK_SIG_PREFIX_LENGTH_SELECTOR, selector("SIG_PREFIX_LENGTH()"));
   assert.equal(STARK_VALIDATE_USER_OP_SIGNATURE_SELECTOR, selector(`validateUserOpSignature(${userOp})`));
   assert.equal(STARK_VALIDATE_SIGNATURES_SELECTOR, selector(`validateSignatures(${userOp}[],bytes)`));
   assert.equal(STARK_AGGREGATE_SIGNATURES_SELECTOR, selector(`aggregateSignatures(${userOp}[])`));
   assert.equal(STARK_BATCHES_SELECTOR, selector("batches(bytes32)"));
   assert.equal(STARK_LAST_BATCH_SEQ_SELECTOR, selector("lastBatchSeq()"));
   assert.equal(STARK_LAST_HEADER_HASH_SELECTOR, selector("lastHeaderHash()"));
+  assert.equal(STARK_BATCH_SUBMITTED_TOPIC, bytesToHex(keccak_256(utf8ToBytes(`BatchSubmitted(bytes32,${header})`))));
+  assert.equal(STARK_SIG_PREFIX_LENGTH_7579, 20 + 32 + 8);
+  assert.equal(STARK_MAX_SIG_PREFIX_LENGTH, 2 ** 16 - 1);
+});
+
+test("the error selectors are the aggregator's custom errors", () => {
+  assert.deepEqual({ ...STARK_ERROR_SIGNATURES }, {
+    InvalidConfiguration: "InvalidConfiguration()",
+    InvalidHeader: "InvalidHeader(uint8)",
+    VerifierUnavailable: "VerifierUnavailable()",
+    InvalidBatchProof: "InvalidBatchProof()",
+    MalformedSignature: "MalformedSignature(uint8)",
+    HeaderHashMismatch: "HeaderHashMismatch()",
+    UnknownBatch: "UnknownBatch(bytes32)",
+    ValidUntilMismatch: "ValidUntilMismatch()",
+    LeafIndexOutOfRange: "LeafIndexOutOfRange()",
+    UnsupportedScheme: "UnsupportedScheme(uint8)",
+    InvalidKeySet: "InvalidKeySet()",
+    InvalidPathLength: "InvalidPathLength()",
+    MerkleRootMismatch: "MerkleRootMismatch()",
+    EmptyUserOps: "EmptyUserOps()",
+    InvalidAggregatedSignature: "InvalidAggregatedSignature()",
+  });
+  for (const [name, signature] of Object.entries(STARK_ERROR_SIGNATURES)) {
+    assert.equal(STARK_ERROR_SELECTORS[name as keyof typeof STARK_ERROR_SELECTORS], selector(signature), name);
+  }
+  assert.ok(Object.isFrozen(STARK_ERROR_SELECTORS));
 });
 
 test("signer ids, the signer set, the digest, the leaf and the inner node match the golden vectors", () => {
@@ -829,6 +872,64 @@ test("verifyStarkPerOp reports the aggregator's errors in its order", () => {
   assert.deepEqual(bad, { ok: false, error: "MalformedSignature", reason: 7 });
 });
 
+test("_decode bounds the key set and the path before the header binding and the record", () => {
+  const batch = registerBatch(3);
+  const signed = batch.ops[0]!;
+  const path = batch.tree.paths[0]!;
+  const h = batch.headerHash;
+  const missing = { merkleBatchRoot: ZERO32, opCount: 0, validUntil: 0 };
+  const run = (signature: Hex) =>
+    verifyStarkPerOp({ userOp: { ...signed, signature }, chainId: 1, record: missing, expectedHeaderHash: xorLast(h) });
+  const three = [SIGNER_ID_0, SIGNER_ID_1, `0x${"ff".repeat(32)}`];
+  assert.deepEqual(run(rawSig(h, 0, 1, VALID_UNTIL, [], path)), { ok: false, error: "InvalidKeySet" });
+  assert.deepEqual(run(rawSig(h, 0, 1, VALID_UNTIL, three, path)), { ok: false, error: "InvalidKeySet" });
+  const deep = Array.from({ length: 17 }, () => ZERO32);
+  assert.deepEqual(run(rawSig(h, 0, 1, VALID_UNTIL, [SIGNER_ID_0], deep)), { ok: false, error: "InvalidPathLength" });
+  // Unsorted keys are judged after the record, so the header binding wins.
+  assert.deepEqual(run(rawSig(h, 0, 1, VALID_UNTIL, [SIGNER_ID_1, SIGNER_ID_0], path)), { ok: false, error: "HeaderHashMismatch" });
+  // The record is unknown exactly when opCount is zero; a record that submitBatch cannot store is refused.
+  assert.throws(
+    () => verifyStarkPerOp({ userOp: signed, chainId: 1, record: { ...batch.record, validUntil: 0 } }),
+    CommitmentError,
+  );
+});
+
+test("an account envelope of SIG_PREFIX_LENGTH bytes is skipped, kept in the returned signature and never hashed", () => {
+  const batch = registerBatch(2);
+  const envelope: Hex = `0x${"7e".repeat(STARK_SIG_PREFIX_LENGTH_7579)}`;
+  const options = { sigPrefixLength: STARK_SIG_PREFIX_LENGTH_7579 };
+  const wrapped = batch.ops.map((o, i) => ({
+    ...o,
+    signature: encodeStarkUserOpSignature(envelope, decodeStarkPerOpSignature(batch.ops[i]!.signature)),
+  }));
+  assert.equal(wrapped[0]!.signature, `0x${"7e".repeat(60)}${D(batch.ops[0]!.signature)}`);
+  wrapped.forEach((o, i) => {
+    const result = verifyStarkPerOp({ userOp: o, chainId: 1, record: batch.record, sigPrefixLength: 60 });
+    assert.equal(result.ok, true, `op ${i}`);
+    if (result.ok) {
+      assert.equal(result.replacementSignature, o.signature, "validateUserOpSignature returns the signature unchanged");
+      assert.equal(result.opLeaf, batch.leaves[i]!.opLeaf, "the envelope is not part of the leaf");
+    }
+    assert.deepEqual(decodeStarkPerOpSignature(o.signature, options), decodeStarkPerOpSignature(batch.ops[i]!.signature));
+  });
+  // Without the prefix length the envelope is read as the signature head.
+  assert.equal(verifyStarkPerOp({ userOp: wrapped[0]!, chainId: 1, record: batch.record }).ok, false);
+  assert.throws(() => decodeStarkPerOpSignature(wrapped[0]!.signature), CodecError);
+  // Reason 1 covers the envelope and the static head together.
+  assert.deepEqual(
+    verifyStarkPerOp({ userOp: { ...wrapped[0]!, signature: truncate(wrapped[0]!.signature, 60 + 191) }, chainId: 1, record: batch.record, sigPrefixLength: 60 }),
+    { ok: false, error: "MalformedSignature", reason: 1 },
+  );
+  assert.equal(checkStarkExecutionGroup(wrapped, options), batch.headerHash);
+  assert.equal(buildStarkAggregatedSignature(wrapped, options), batch.headerHash);
+  assert.throws(() => checkStarkExecutionGroup(wrapped), CodecError);
+  assert.doesNotThrow(() => encodeStarkValidateUserOpSignatureCalldata(wrapped[0]!, options));
+  assert.doesNotThrow(() => encodeStarkAggregateSignaturesCalldata(wrapped, options));
+  assert.doesNotThrow(() => encodeStarkValidateSignaturesCalldata(wrapped, options));
+  assert.throws(() => decodeStarkPerOpSignature(wrapped[0]!.signature, { sigPrefixLength: 2 ** 16 }), CodecError);
+  assert.throws(() => decodeStarkPerOpSignature(wrapped[0]!.signature, { prefix: 60 } as never), CodecError);
+});
+
 test("verifyStarkPerOp binds every hashed field of the operation and the chain", () => {
   const batch = registerBatch(3);
   const signed = batch.ops[0]!;
@@ -926,22 +1027,43 @@ test("submitBatch calldata lays out the static header, the proof offset and the 
   assert.throws(() => decodeStarkSubmitBatchCalldata(withWord(odd, 4, 2n)), CommitmentError, "header rule");
 });
 
-test("verifyBatch calldata carries the program, the 352-byte public values and the proof", () => {
-  const proof = mockProof(golden);
-  const calldata = encodeStarkVerifyBatchCalldata({ programId: PROGRAM_ID, header: golden, proof });
-  const expected =
-    D(STARK_VERIFY_BATCH_SELECTOR) + D(PROGRAM_ID) + W(96) + W(480) + W(352) + D(encodeStarkBatchHeader(golden)) + bytesTailHex(proof);
-  assert.equal(calldata, `0x${expected}`);
-  assert.deepEqual(decodeStarkVerifyBatchCalldata(calldata), {
-    programId: PROGRAM_ID,
-    header: validateStarkBatchHeader(golden),
-    publicValues: encodeStarkBatchHeader(golden),
-    proof,
-  });
-  assert.throws(() => encodeStarkVerifyBatchCalldata({ programId: xorLast(PROGRAM_ID), header: golden, proof }), CommitmentError);
-  assert.throws(() => decodeStarkVerifyBatchCalldata(withByte(calldata, 4 + 31, 0xba)), CommitmentError, "program mismatch");
-  assert.throws(() => decodeStarkVerifyBatchCalldata(withWord(calldata, 4 + 96, 351n)), CodecError, "short public values");
-  assert.throws(() => decodeStarkVerifyBatchCalldata(`${calldata}00` as Hex), CodecError, "trailing");
+test("publicInputsHash is keccak256(abi.encode(PROGRAM_ID, keccak256(abi.encode(header))))", () => {
+  const expected = keccakHex(D(PROGRAM_ID) + D(keccakHex(D(encodeStarkBatchHeader(golden)))));
+  assert.equal(hashStarkPublicInputs({ programId: PROGRAM_ID, header: golden }), expected);
+  assert.equal(mockProof(golden), expected);
+  // Like the view, the hash uses the aggregator's program whatever the header names.
+  const other = xorLast(PROGRAM_ID);
+  assert.equal(
+    hashStarkPublicInputs({ programId: other, header: golden }),
+    keccakHex(D(other) + D(keccakHex(D(encodeStarkBatchHeader(golden))))),
+  );
+  assert.throws(() => hashStarkPublicInputs({ programId: ZERO32, header: golden }), CommitmentError);
+  assert.throws(() => hashStarkPublicInputs({ programId: PROGRAM_ID, header: { ...golden, version: 2 } }), CommitmentError);
+  assert.throws(() => hashStarkPublicInputs({ programId: "0x01" as Hex, header: golden }), CodecError);
+});
+
+test("verifyProof calldata carries the public inputs hash and the proof", () => {
+  const proof: Hex = `0x${"ab".repeat(40)}`;
+  const inputs = hashStarkPublicInputs({ programId: PROGRAM_ID, header: golden });
+  const calldata = encodeStarkVerifyProofCalldata({ programId: PROGRAM_ID, header: golden, proof });
+  assert.equal(calldata, `0x${D(STARK_VERIFY_PROOF_SELECTOR)}${D(inputs)}${W(64)}${bytesTailHex(proof)}`);
+  assert.deepEqual(decodeStarkVerifyProofCalldata(calldata), { publicInputsHash: inputs, proof });
+  assert.throws(() => encodeStarkVerifyProofCalldata({ programId: xorLast(PROGRAM_ID), header: golden, proof }), CommitmentError, "program mismatch");
+  assert.throws(() => encodeStarkVerifyProofCalldata({ programId: PROGRAM_ID, header: golden, proof: "0x" }), CommitmentError, "empty proof");
+  assert.throws(() => decodeStarkVerifyProofCalldata(withWord(calldata, 4 + 32, 96n)), CodecError, "offset");
+  assert.throws(() => decodeStarkVerifyProofCalldata(`${calldata}00` as Hex), CodecError, "trailing");
+  assert.throws(() => decodeStarkVerifyProofCalldata(withByte(calldata, hexToBytes(calldata).length - 1, 1)), CodecError, "padding");
+  assert.throws(() => decodeStarkVerifyProofCalldata(withByte(calldata, 0, 0)), CodecError, "selector");
+});
+
+test("submitBatch accepts only exactly one ABI word of true from the verifier", () => {
+  assert.equal(isStarkVerifierAcceptance(`0x${W(1)}`), true);
+  assert.equal(isStarkVerifierAcceptance(`0x${W(0)}`), false);
+  assert.equal(isStarkVerifierAcceptance(`0x${W(2)}`), false);
+  assert.equal(isStarkVerifierAcceptance(`0x${W(1)}00`), false);
+  assert.equal(isStarkVerifierAcceptance(`0x${W(1)}${W(0)}`), false);
+  assert.equal(isStarkVerifierAcceptance("0x01"), false);
+  assert.equal(isStarkVerifierAcceptance("0x"), false);
 });
 
 test("batches calldata and its stored record decode canonically", () => {
