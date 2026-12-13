@@ -622,7 +622,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--account", required=True)
     p_exp.add_argument("--deployment", required=True)
     p_exp.add_argument("--out", required=True)
-    p_exp.add_argument("--protocol-version", default=descriptor.DEFAULT_PROTOCOL_VERSION)
+    p_exp.add_argument("--protocol-version", default=None, help="Override the deployment's inferred protocol version.")
     p_exp.add_argument("--from-block", type=int, default=0)
     p_exp.add_argument("--to-block", type=int, default=None)
     p_exp.add_argument("--chunk-size", type=int, default=2000)

@@ -14,7 +14,7 @@ from eth_utils import to_checksum_address
 from . import codec, crypto, signatures
 
 DESCRIPTOR_SCHEMA: Final = "glaux.recovery-descriptor.v1"
-# Protocol version written into a descriptor that is built without an explicit one.
+# Fallback for deployments without a pinned or explicitly declared protocol.
 DEFAULT_PROTOCOL_VERSION: Final = "0.6.0"
 CANDIDATE_INIT_HASH = bytes.fromhex("bd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6")
 V060_DRAFT_CANDIDATE_INIT_HASH = bytes.fromhex("1d5c6df05a9a8e4d1cc106e752f92a7f1b0a1289804033a861ee312b9c440da3")
@@ -79,13 +79,21 @@ class DescriptorError(ValueError):
     """Raised when a Recovery Descriptor fails schema or cryptographic validation."""
 
 
+def deployment_protocol_version(init_hash: bytes) -> str | None:
+    return KNOWN_PROTOCOL_VERSIONS.get(init_hash)
+
+
+def protocol_version_for_deployment(init_hash: bytes) -> str:
+    return deployment_protocol_version(init_hash) or DEFAULT_PROTOCOL_VERSION
+
+
 def is_legacy_protocol(version: str) -> bool:
     return version in ("0.3.0", "0.4.0", "0.5.0")
 
 
 def require_birth_protocol(init_hash: bytes, native_pq: bool, declared: str | None = None) -> str:
     """Known deployments pin the protocol. Custom deployments may declare their version."""
-    pinned = KNOWN_PROTOCOL_VERSIONS.get(init_hash)
+    pinned = deployment_protocol_version(init_hash)
     version = pinned if pinned is not None else (declared if declared is not None else DEFAULT_PROTOCOL_VERSION)
     if native_pq and (init_hash == PRE_V040_CANDIDATE_INIT_HASH or is_legacy_protocol(version)):
         raise DescriptorError("This deployment does not support native PQ birth (n = 0)")
@@ -1382,7 +1390,7 @@ def _check_migrations(
         try:
             if history[0][min(history[0])].n == 0:
                 raise DescriptorError("PQ-only accounts cannot migrate")
-            legacy = re.fullmatch(r"0\.[0-5]\.\d+", descriptor.protocol_version) is not None
+            legacy = is_legacy_protocol(descriptor.protocol_version)
             migration = codec.parse_migra_calldata(payload, legacy=legacy)
         except ValueError as exc:
             raise DescriptorError(f"invalid MIGRA calldata: {exc}") from exc

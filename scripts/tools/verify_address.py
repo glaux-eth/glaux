@@ -447,6 +447,9 @@ class Reader:
     def uint(self, n):
         return number(self.take(n))
 
+    def finish(self):
+        require(self.offset == len(self.data), "BAD_ENCODING: trailing birth segment bytes")
+
 
 @dataclass(frozen=True)
 class CurveProof:
@@ -532,33 +535,36 @@ def verify_birth(segment, init_hash, mode, declared_protocol=None):
         else:
             require(code not in (ZERO, EMPTY_HASH), "MODULE_PAIR_INVALID")
         seats = module + code + policy
-    commitment = keccak256(bytes((0x10, n)) + seats + x)
-    account = keccak256(b"\xff" + NICK + commitment + init_hash)[12:]
-    curve_proofs = []
+    curve_proofs = [CurveProof.read(reader) for _ in slots]
     pq_proofs = []
-    pq_keys = [None] * 4
-    for i, slot in enumerate(slots):
-        proof = CurveProof.read(reader)
-        require(keccak256(bytes([proof.kind]) + proof.key) == slot, f"SLOT_HASH_MISMATCH[{i}]")
-        require(all(proof.key != other.key for other in curve_proofs), "DUPLICATE_KEY")
-        valid_key = p256_point(proof.key) is not None if proof.kind <= 2 else proof.key != bytes(20)
-        require(valid_key, f"INVALID_KEY[{i}]")
-        curve_proofs.append(proof)
     for i in occupied:
         require(reader.uint(1) == i, "PQ_PROOF_ORDER")
-        pk, signature = reader.take(PK_LEN), reader.take(SIG_LEN)
-        require(keccak256(pk) == ids[i], f"KEY_ID_MISMATCH[{i}]")
-        pq_keys[i] = hx(pk)
-        pq_proofs.append((i, pk, signature))
-    require(reader.offset == len(segment), "BAD_ENCODING: trailing birth segment bytes")
+        pq_proofs.append((i, reader.take(PK_LEN), reader.take(SIG_LEN)))
+    reader.finish()
 
+    # The SDK decodes native key fingerprints as part of the opening. Hybrid proofs are checked below.
+    if n == 0:
+        for i, pk, _ in pq_proofs:
+            require(keccak256(pk) == ids[i], f"KEY_ID_MISMATCH[{i}]")
     require_birth_protocol(init_hash, n == 0, declared_protocol)
-    if mode == "all":
-        for i, proof in enumerate(curve_proofs):
+    commitment = keccak256(bytes((0x10, n)) + seats + x)
+    account = keccak256(b"\xff" + NICK + commitment + init_hash)[12:]
+    seen = set()
+    for i, proof in enumerate(curve_proofs):
+        require(keccak256(bytes([proof.kind]) + proof.key) == slots[i], f"SLOT_HASH_MISMATCH[{i}]")
+        require(proof.key not in seen, "DUPLICATE_KEY")
+        seen.add(proof.key)
+        valid_key = p256_point(proof.key) is not None if proof.kind <= 2 else proof.key != bytes(20)
+        require(valid_key, f"INVALID_KEY[{i}]")
+        if mode == "all":
             struct_hash = keccak256(BIRTH + commitment + word(i) + slots[i])
             require(proof.verify(account, struct_hash), f"BIRTH_PROOF_INVALID[{i}]")
-    if mode != "none":
-        for i, pk, signature in pq_proofs:
+    pq_keys = [None] * 4
+    for i, pk, signature in pq_proofs:
+        if n != 0:
+            require(keccak256(pk) == ids[i], f"KEY_ID_MISMATCH[{i}]")
+        pq_keys[i] = hx(pk)
+        if mode != "none":
             struct_hash = keccak256(BIRTHPQ + commitment + word(i) + ids[i])
             digest = keccak256(b"\x19\x00" + account + struct_hash)
             require(slh_verify(pk, digest, signature), f"BIRTHPQ_PROOF_INVALID[{i}]")

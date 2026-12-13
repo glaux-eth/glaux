@@ -2009,7 +2009,7 @@ def _reconstruct_chain_state_unchecked(
 
     temp_desc = descriptor.RecoveryDescriptor(
         schema=descriptor.DESCRIPTOR_SCHEMA,
-        protocol_version=descriptor.DEFAULT_PROTOCOL_VERSION,
+        protocol_version=descriptor.protocol_version_for_deployment(deployment.init_hash),
         account=account,
         deployment=deployment,
         birth=birth_record,
@@ -2401,7 +2401,7 @@ def _authenticated_curve_seats(
         derived = descriptor.validate_descriptor(
             descriptor.RecoveryDescriptor(
                 schema=descriptor.DESCRIPTOR_SCHEMA,
-                protocol_version=descriptor.DEFAULT_PROTOCOL_VERSION,
+                protocol_version=descriptor.protocol_version_for_deployment(deployment.init_hash),
                 account=account,
                 deployment=deployment,
                 birth=view.birth,

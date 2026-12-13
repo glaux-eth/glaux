@@ -589,8 +589,14 @@ def _spend_opens(state: descriptor.DerivedAccountState, spend: codec.SpendPayloa
     )
 
 
-def _birth_derived_state(account: bytes, birth_seg: codec.BirthSegment) -> descriptor.DerivedAccountState:
+def _birth_derived_state(
+    account: bytes, birth_seg: codec.BirthSegment, deployment: descriptor.DeploymentRef
+) -> descriptor.DerivedAccountState:
     opening = birth_seg.opening
+    try:
+        version = descriptor.require_birth_protocol(deployment.init_hash, opening.n == 0)
+    except descriptor.DescriptorError as exc:
+        raise SignerError(str(exc)) from exc
     return descriptor.DerivedAccountState(
         account=account,
         n=opening.n,
@@ -603,6 +609,9 @@ def _birth_derived_state(account: bytes, birth_seg: codec.BirthSegment) -> descr
         update_nonce=0,
         module_config=birth_seg.module_config,
         module_epoch=int(birth_seg.module_config.module != crypto.ZERO_ADDRESS),
+        legacy_protocol=(
+            deployment.init_hash == descriptor.PRE_V040_CANDIDATE_INIT_HASH or descriptor.is_legacy_protocol(version)
+        ),
     )
 
 
@@ -623,7 +632,7 @@ def _start_state(
     if birth_seg is not None:
         if classical and birth_seg.opening.n == 0:
             raise SignerError("PQ-only birth forbids classical updates and spends")
-        return _birth_derived_state(view.account, birth_seg)
+        return _birth_derived_state(view.account, birth_seg, deployment)
     live = view.state
     if live is None or not view.deployed or not live.anchored:
         raise SignerError("view without a pending birth must carry live anchored state")
@@ -633,7 +642,7 @@ def _start_state(
         raise SignerError("view carries no birth record: the state its operations open cannot be derived")
     history = descriptor.RecoveryDescriptor(
         schema=descriptor.DESCRIPTOR_SCHEMA,
-        protocol_version=descriptor.DEFAULT_PROTOCOL_VERSION,
+        protocol_version=descriptor.protocol_version_for_deployment(deployment.init_hash),
         account=view.account,
         deployment=deployment,
         birth=view.birth,
@@ -909,7 +918,7 @@ def export_descriptor_from_view(
     view: chain.ChainAccountView,
     *,
     deployment: descriptor.DeploymentRef,
-    protocol_version: str = descriptor.DEFAULT_PROTOCOL_VERSION,
+    protocol_version: str | None = None,
     allow_mode_pq: bool = False,
 ) -> descriptor.RecoveryDescriptor:
     """Build and validate a non-secret `RecoveryDescriptor` from a reconstructed `ChainAccountView`.
@@ -932,9 +941,14 @@ def export_descriptor_from_view(
             "authenticated against the active module (allow_mode_pq overrides)"
         )
 
+    resolved_version = (
+        protocol_version
+        if protocol_version is not None
+        else descriptor.protocol_version_for_deployment(deployment.init_hash)
+    )
     base_desc = descriptor.RecoveryDescriptor(
         schema=descriptor.DESCRIPTOR_SCHEMA,
-        protocol_version=protocol_version,
+        protocol_version=resolved_version,
         account=view.account,
         deployment=deployment,
         birth=view.birth,

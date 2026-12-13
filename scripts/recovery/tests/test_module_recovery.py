@@ -8,10 +8,14 @@ import pytest
 from scripts.oracle.glaux_oracle import slh
 from scripts.recovery import chain, codec, crypto, descriptor, signers
 from scripts.recovery.tests.test_chain import (
+    PINNED_LEGACY_DEPLOYMENTS,
     SIGNER_A,
     SIGNER_C,
     SIGNER_D,
+    V040,
     FakeRpcClient,
+    _candidate,
+    _certified_descriptor,
     _configured_log_data,
     _deployment,
 )
@@ -108,17 +112,12 @@ def test_native_birth_descriptor_commits_module_triple(native_birth):
         chain.reconstruct_with_descriptor(rpc, desc)
 
 
-def _candidate(implementation):
-    impl = bytes.fromhex(implementation)
-    return replace(_deployment(), implementation=impl, init_hash=crypto.init_hash(impl))
-
-
+PRE_V040 = _candidate("1a999ba7d65eb904f8ff6769dbab16c02bcb27b7")
 LEGACY_DEPLOYMENTS = [
     ("0.3.0", _deployment()),
-    ("0.4.0", _candidate("196fea1ab1653a28e51f38ce4cc0d2eabc3b9689")),
-    ("0.5.0", _candidate("00f477c6169b84121a27a1e79c17ba127f370576")),
+    *PINNED_LEGACY_DEPLOYMENTS,
     # An unpinned version cannot opt the pre-0.4.0 implementation into new features.
-    ("0.6.0", _candidate("1a999ba7d65eb904f8ff6769dbab16c02bcb27b7")),
+    ("0.6.0", PRE_V040),
 ]
 CURRENT = _candidate("91cc8b13a3860f6b35ddb2e6860825e833b0dc06")
 
@@ -176,6 +175,42 @@ def test_module_update_requires_current_protocol(version, dep):
                     replay(desc, verify_signatures=verify)
             with pytest.raises(descriptor.DescriptorError, match=reason):
                 descriptor.apply_update(state, record, verify_signatures=verify)
+
+
+@pytest.mark.parametrize("dep", [V040, PRE_V040])
+def test_pending_legacy_birth_rejects_module_update(dep):
+    account, c, segment = signers.build_birth_segment((SIGNER_A, SIGNER_C, SIGNER_D), deployment=dep)
+    view = chain.reconstruct_chain_state(FakeRpcClient(), account, dep)
+    view = replace(view, birth=descriptor.BirthRecord(c, codec.encode_birth_segment(segment)))
+    state = signers._start_state(view, dep, segment, classical=True)
+    block, _ = signers.build_update_block(
+        state,
+        op=crypto.OP_SET_MODULE,
+        index=0,
+        new_salt=b"S" * 32,
+        voter0=(0, SIGNER_A),
+        voter1=(2, SIGNER_D),
+        module_config=crypto.ModuleConfig(MODULE, CODE, POLICY),
+    )
+    with pytest.raises(signers.SignerError, match="OP_SET_MODULE is not supported on legacy protocol"):
+        signers.build_catchup_transactions(view, deployment=dep, updates=(block,))
+
+
+def test_pending_legacy_birth_rejects_native_pq(native_birth):
+    desc, _, _ = native_birth
+    account = crypto.create2_address(desc.birth.commitment, V040.init_hash)
+    view = chain.reconstruct_chain_state(FakeRpcClient(), account, V040)
+    with pytest.raises(signers.SignerError, match="does not support native PQ birth"):
+        signers.build_catchup_transactions(replace(view, birth=desc.birth), deployment=V040)
+
+
+def test_custom_patch_version_uses_current_migra_format():
+    desc = _certified_descriptor()
+    cert = descriptor.parse_change_certificate(desc.pq_changes[0])
+    # Reuse the birth reserve's pair to check the wire format without verifying certificate signatures as MIGRA.
+    payload = codec.MigraPayload((), cert.opening, MODULE, CODE, cert.pair, POLICY)
+    custom = replace(desc, protocol_version="0.5.1", migra=codec.encode_migra_calldata(payload))
+    assert not descriptor.validate_descriptor(custom, verify_signatures=False).legacy_protocol
 
 
 def test_config_module_replay_and_revocation():

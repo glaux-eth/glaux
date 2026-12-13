@@ -621,12 +621,15 @@ def test_legacy_manifest_allows_classical_birth_only(init_hash, tmp_path):
     manifest = tmp_path / "manifest.json"
     manifest.write_text(json.dumps({"canonical": False, "init_hash": "0x" + init_hash}))
     args = ("--manifest", manifest, "--allow-non-canonical", "--json")
-    path = write_claim(tmp_path, native().segment)
-    for mode in ("all", "none"):
-        result = run_cli("--claim", path, *args, "--proofs", mode)
+    # Native births have no curve slots. A corrupt PQ signature must still yield the protocol error.
+    segment = native().segment
+    for wire, mode in ((segment, "all"), (segment, "none"), (flipped(segment, -1), "all")):
+        result = run_cli("--claim", write_claim(tmp_path, wire), *args, "--proofs", mode)
         assert result.returncode == 2
-        assert json.loads(result.stdout)["error"] == "This deployment does not support native PQ birth (n = 0)"
-    for malformed in (native().segment[:-1], native().segment + b"\0"):
+        verdict = json.loads(result.stdout)
+        assert verdict["status"] == "ERROR"
+        assert verdict["error"] == "This deployment does not support native PQ birth (n = 0)"
+    for malformed in (segment[:-1], segment + b"\0"):
         result = run_cli("--claim", write_claim(tmp_path, malformed), *args)
         assert result.returncode == 1
         assert "BAD_ENCODING" in result.stdout
@@ -635,6 +638,29 @@ def test_legacy_manifest_allows_classical_birth_only(init_hash, tmp_path):
     result = run_cli("--claim", path, *args, "--proofs", "none")
     assert result.returncode == 0, result
     assert json.loads(result.stdout)["n"] == 3
+
+
+def test_birth_protocol_precedes_slot_mismatch_after_exact_decoding(tmp_path):
+    birth = hybrid("n3-mask0000")
+    doc = birth.descriptor()
+    doc["deployment"]["implementation"] = "0x196fea1ab1653a28e51f38ce4cc0d2eabc3b9689"
+    doc["deployment"]["init_hash"] = "0x" + KNOWN_INIT_HASHES[3]
+    mismatch = flipped(birth.segment, 1)  # First byte of slot hash 0, immediately after n.
+    doc["birth"]["segment_bytes"] = hx(mismatch)
+    result = run_cli("--claim", write_claim(tmp_path, doc), "--json")
+    assert result.returncode == 2
+    assert json.loads(result.stdout)["error"] == "protocol_version must match deployment 0.4.0"
+
+    doc["protocol_version"] = "0.4.0"
+    result = run_cli("--claim", write_claim(tmp_path, doc), "--json")
+    assert result.returncode == 1
+    assert json.loads(result.stdout)["error"] == "SLOT_HASH_MISMATCH[0]"
+
+    doc["protocol_version"] = "0.6.0"
+    doc["birth"]["segment_bytes"] = hx(mismatch[:-1])
+    result = run_cli("--claim", write_claim(tmp_path, doc), "--json")
+    assert result.returncode == 1
+    assert "BAD_ENCODING" in json.loads(result.stdout)["error"]
 
 
 @pytest.mark.parametrize("version", ["0.5.0", None, 6])
