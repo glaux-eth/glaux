@@ -141,15 +141,23 @@ already been used. See [FIPS 205](https://csrc.nist.gov/pubs/fips/205/final).
    account validation and reverts on proof failure. It checks each account's
    returned aggregator against the group's address. The module checks the
    live configuration, calls, nonce binding, validity and fee ceiling without
-   verifying the individual signatures again. It returns the pinned
-   aggregator with the signed expiry.
+   verifying the individual signatures again. It then checks that the pinned
+   aggregator address still has its pinned code hash and is not an EIP-7702
+   delegation. If that check fails, the module returns `1` (signature
+   failure) without paying prefund or issuing a ticket. Otherwise it returns
+   the pinned aggregator with the signed expiry. EntryPoint calls whatever
+   code sits at the returned address, so this check must precede the return.
 4. The module issues a transaction-scoped, one-use execution ticket in either
-   successful validation branch. The ticket binds the authority generation,
-   nonce and exact execution calldata. Only EntryPoint can consume it. Just
-   before the first call, execution checks that the current generation and
-   any mutable budget still permit the action. EntryPoint validates the group
-   before executing it, so any shared budget must account for prior
-   reservations and effects within the same transaction.
+   successful validation branch. The ticket key is derived from the tuple
+   `(account, moduleEpoch, authorityGeneration, nonce, callsHash)`, where
+   `callsHash` is the commitment defined in section 2. Only EntryPoint can
+   consume it. Execution recomputes the key from the current routing epoch,
+   the current authority generation and the decoded calls, so a changed call
+   list, nonce, account, module epoch or generation finds no ticket. Just
+   before the first call, execution checks that any mutable budget still
+   permits the action. EntryPoint validates the group before executing it,
+   so any shared budget must account for prior reservations and effects
+   within the same transaction.
 
 For the three v0.7 hooks, see the pinned
 [aggregator interface](https://github.com/eth-infinitism/account-abstraction/blob/7af70c8993a6f42973f520ae0752386a5032abe7/contracts/interfaces/IAggregator.sol).
@@ -169,10 +177,11 @@ the public inputs and reject unconstrained witnesses and malformed proofs.
 [Plonky3](https://github.com/Plonky3/Plonky3) · [Stwo](https://github.com/starkware-libs/stwo)
 
 Groth16, KZG and other pairing- or curve-based proofs, including instances
-over BN254 or BLS12-381, are forbidden as the sole PQ authorization proof.
-A curve proof wrapping a STARK cannot take the place of independent
-verification of the STARK. A quantum attacker who can defeat the outer
-proof's soundness can bypass the inner signature checks.
+over BN254 or BLS12-381, must not be accepted as, or substitute for, the
+STARK verification. This also applies to a curve proof that wraps, compresses
+or attests to a STARK: the on-chain verifier must verify the hash-based STARK
+itself. A quantum attacker who can defeat the outer proof's soundness can
+bypass the inner signature checks.
 
 ## 4. Spending and fee isolation
 
@@ -211,8 +220,12 @@ Hold reserves on a separate account controlled by the SLH-DSA quorum. The
 quorum funds a capped spending sub-account with limited assets and fee
 deposit. It alone authorizes replenishment, limit increases and access to
 the reserve. The reserve grants no debit allowance to the spending account
-or its signers. Size exposure to include the spending account's balances,
+or its signers, routes no module that the daily authority controls, and
+shares no signer with it. Each replenishment is a single-use reserve
+authorization. Size exposure to include the spending account's balances,
 existing approvals, fee deposit and any outstanding replenishment authority.
+A complete compromise of the daily authority then loses at most the
+sub-account's holdings.
 
 The frozen frame guard checks eight core storage words before delegated
 returndata can escape the frame. It checks invariants for the state, module
@@ -265,12 +278,36 @@ frozen Glaux clones in a fixture-installed post-MIGRA state and the real
 EntryPoint v0.7 runtime. It covers the raw aggregator return word, rejection
 of a mismatched batch proof, successful execution across five accounts with
 unchanged core frames, rollback of a protected-slot write before an
-aggregator return, direct execution with the aggregator absent, token and
-fee bounds, and a single persistent signer commitment read.
+aggregator return, direct execution with the aggregator absent, and a single
+persistent signer commitment read. Its negative cases reject amounts above
+each cap, a wrong recipient or spender, unsupported selectors, and a fee
+above the ceiling through the gas price, either gas limit or
+`preVerificationGas`. An aggregated validation returns `1` once the pinned
+aggregator's code is changed or removed, with no prefund paid and no ticket
+issued. Execution tickets follow the tuple in section 3: a ticket fails for
+other calls, another nonce, another account, an advanced module epoch or an
+advanced authority generation, and it is consumed once by EntryPoint only.
+The module constructor rejects a policy whose two limits name different
+tokens or whose actions differ from the ERC-20 `transfer` and `approve`
+selectors.
 
-The direct signature and aggregate proof in the fixture are publicly
-computable mock values. The one-call policy uses per-operation caps for one
-test token, a fixed recipient and a fixed spender. The fixture checks expiry
-locally and returns an exact aggregator address to exercise the raw forwarding
-path. It supplies no measurements for real cryptography and does not qualify
+The [sub-account fixture](../test/pq-daily/GlauxPqSubAccount.t.sol) runs the
+reserve pattern of section 4 on two frozen clones in PQ mode. A main vault
+holds 100 ether and 10,000 test tokens under a `2-of-3` or `2-of-4` SLH-DSA
+reserve and funds a daily sub-account with 0.5 ether and 500 tokens through
+one reserve spend. A fully compromised daily module then drains the whole
+sub-account through EntryPoint. The vault keeps 99.5 ether and 9,500 tokens
+with unchanged core slots and nonce. It grants no allowance, rejects
+operations authorized by daily signers, refuses the compromised module code,
+rejects keys outside its root and refuses a replay of the funding
+authorization. A different reserve pair then funds a replacement sub-account.
+
+Both fixtures are mock only and have no cryptographic security. The direct
+signature and aggregate proof are publicly computable values, and each
+SLH-DSA verdict for the reserve is a declared test double for one exact key
+and digest. The one-call policy uses per-operation caps for one test token,
+a fixed recipient and a fixed spender. The fixture writes the signer
+commitment and authority generation directly, checks expiry locally and
+returns an exact aggregator address to exercise the raw forwarding path. It
+supplies no measurements for real cryptography and does not qualify
 ERC-7562 validation, public bundler support, production budgets or a network.
