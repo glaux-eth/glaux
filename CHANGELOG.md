@@ -6,6 +6,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-13
+
+**Unaudited reference release (`src/` frozen at `v0.6.0` `d7dfcb46`).** Core contract sources (`src/`) and [`codehash.lock`](codehash.lock) remain byte-identical to the `v0.6.0` (`d7dfcb46`) unaudited baseline for audit. This release ships TypeScript SDK capabilities (`GlauxVault`, EntryPoint `v0.8`/`v0.9` EIP-712 `userOpHash` helpers, EIP-7702 delegated EOA sweep source handling, `commitmentHigh` fanout verification, and `@glaux-eth/sdk/node` `FileJournalStore`), third-party ERC-7579 interoperability testing, strict ERC-7562 `LIM-060` (`< 500,000` gas) and non-zero fee profiles, standalone recovery proof verification and PQ-AA bundler matrix tooling, and companion [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module) publication. Do not use any candidate build to hold real funds.
+
+### Added
+
+- **TypeScript SDK (`@glaux-eth/sdk` `0.7.0`).**
+  - Added the `GlauxVault` facade for personal post-quantum vault workflows, including `n = 0` PQ-only birth planning and EOA sweep orchestration (`#55`).
+  - Added EntryPoint `v0.8` and `v0.9` EIP-712 `userOpHash` helpers (`getUserOpHash` / `userOpHashForEntryPoint`) verified byte-exact against `eth-infinitism/account-abstraction@releases/v0.9` (`#59`).
+  - Distinguished plain EOA vs EIP-7702 delegated EOA (`0xef0100...`) sweep sources in `planEoaSweep` (`source: "eoa" | "eip7702" | "unchecked"` and `DELEGATED_SOURCE` warning) while keeping destination/module delegation guards strict (`#50`).
+  - Added `commitmentHigh` verification in `planMultichainFanout` and the `@glaux-eth/sdk/node` `FileJournalStore` helper (`#49`).
+  - Added realistic non-zero ERC-4337 fee profiles to the multichain PQ demo (`sdk/examples/multichain-pq-7579-demo.ts`, `#52`).
+- **ERC-4337 bundler compliance & third-party ERC-7579 interoperability.**
+  - Enforced strict ERC-7562 `LIM-060` (`< 500,000` validation gas) and `LIM-030` headroom checks in `test/erc4337/BundlerValidationMatrix.t.sol` (`#51`).
+  - Added a third-party ERC-7579 validator, executor, and hook interoperability test suite and compatibility boundaries against `Glaux7579Adapter` (`#56`).
+- **Standalone verification & PQ-AA matrix tooling.**
+  - Added [`scripts/tools/verify_recovery_proof.py`](scripts/tools/verify_recovery_proof.py) and [docs/recovery-proof-runbook.md](docs/recovery-proof-runbook.md) for reproducible offline/RPC multichain recovery proof verification (`#54`).
+  - Extended [`scripts/bundler/probe_bundler.py`](scripts/bundler/probe_bundler.py) and added [`scripts/bundler/pq_aa_matrix.py`](scripts/bundler/pq_aa_matrix.py) and [docs/pq-aa-matrix.md](docs/pq-aa-matrix.md) for reproducible PQ-AA bundler and L1 data-cost comparisons (`#53`).
+- **Companion repository, research specs & visual assets.**
+  - Published [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module) as a separate experimental, unaudited, off-by-default repository for `CompactModuleV2`, `CompactKeyRegistry`, and Falcon-512 EVM verifiers.
+  - Added the `v0.8+` L1→L2 state-proof keystore research specification in [docs/l1-l2-keystore-proofs.md](docs/l1-l2-keystore-proofs.md) (`#60`).
+  - Added pixel-art cover and mark variants under [`docs/assets/`](docs/assets/) (`#57`).
+
+### Changed
+
+- **Personal self-custody documentation & README.** Refocused [`README.md`](README.md) and synced documentation around personal self-custody, `n = 0` PQ birth / immediate `MIGRA` urgency, `Glaux7579Adapter` (`_moduleFrameFault`), and ZeroDev `leanSPHINCS` comparisons (`#48`), and removed the hero cover banner from [`README.md`](README.md) while keeping the repository focused on protocol specifications and evidence.
+- **Frozen `src/` audit baseline.** Core contracts in `src/` and [`codehash.lock`](codehash.lock) remain unchanged from [`v0.6.0`](#060---2026-12-11) (`d7dfcb46`).
+
 ## [0.6.0] - 2026-12-11
 
 **Unaudited reference release.** The deterministic testnet candidate is for the local test bench only. The lock and manifest are marked `canonical: false`, and the raw candidate manifest omits `chains` (which `@glaux-eth/sdk` normalizes to an empty chain map `chains: {}`). The `v0.6.0` candidate is unbroadcast. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds.

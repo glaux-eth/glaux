@@ -1,6 +1,6 @@
 # L1→L2 state proofs for MIGRA and PQ reserve continuity
 
-> **Status.** glaux is an unaudited reference implementation. Release `v0.6.0` is an unbroadcast candidate for the local test bench only. The computed manifest in `deploy/glaux-k1-testnet-candidate.json` and the pins in `codehash.lock` are marked `canonical: false`. There are no chain deployment records (`chains: {}`). Do not use the candidate to hold real funds.
+> **Status.** glaux is an unaudited reference implementation. Release `v0.7.0` is an unbroadcast candidate for the local test bench only, keeping `src/` contracts, `codehash.lock`, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`). Do not use the candidate to hold real funds.
 
 **Research proposal for `v0.8+` · Refs #58.** The baseline is `v0.6.0` (`d7dfcb46`).
 The anchor, settlement adapters, proof verifier and replacement core below are proposed contracts.

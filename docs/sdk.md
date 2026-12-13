@@ -1,12 +1,12 @@
 # TypeScript SDK
 
-> **Status.** glaux is an unaudited reference implementation. Release `v0.6.0` is an unbroadcast candidate for the local test bench only. The computed manifest in `deploy/glaux-k1-testnet-candidate.json` and the pins in `codehash.lock` are marked `canonical: false`. There are no chain deployment records (`chains: {}`). The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet.
+> **Status.** glaux is an unaudited reference implementation. Release `v0.7.0` is an unbroadcast candidate for the local test bench only, keeping `src/` contracts, `codehash.lock`, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`). The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet.
 
 This page is the technical reference for `@glaux-eth/sdk`, the TypeScript client library in [sdk/](../sdk/README.md). It covers the public interface exported from `sdk/src/index.ts`, the embedded testnet candidate manifest, the runnable multi-network example, and the CI job that guards the package. For the operational rules every wallet must follow, read [client guidance](client-guidance.md) first. This page describes the tools, and that page defines how to use them safely.
 
 ## Package
 
-The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.6.0` (an earlier alpha was published to npm under the `alpha` tag for `v0.4.0`). The examples and addresses on this page describe the `v0.6.0` SDK interface. See the [v0.6.0 specification](spec/README.md) for the candidate wire formats. See [Development](#development).
+The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.7.0` (an earlier alpha was published to npm under the `alpha` tag for `v0.4.0`). The examples and addresses on this page describe the `0.7.0` SDK interface over the frozen `v0.6.0` contract baseline. See the [specification](spec/README.md) for the candidate wire formats. See [Development](#development).
 
 ```bash
 npm --prefix sdk run build
@@ -14,7 +14,7 @@ npm --prefix sdk run build
 
 | Property | Value |
 | --- | --- |
-| Name and version | `@glaux-eth/sdk` `0.6.0` (MIT) |
+| Name and version | `@glaux-eth/sdk` `0.7.0` (MIT) |
 | Runtime | Node.js 20 or later, or any modern bundler. ESM (`dist/esm`), CommonJS (`dist/cjs`), and declarations (`dist/types`). `sideEffects: false`. |
 | Runtime dependencies | `@noble/hashes` and `@noble/curves` only |
 | Compiler settings | `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `verbatimModuleSyntax`, target ES2022, `NodeNext` modules |

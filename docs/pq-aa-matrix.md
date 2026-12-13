@@ -1,6 +1,6 @@
 # PQ-AA compatibility matrix
 
-> **Status.** Release `v0.6.0` is an unbroadcast candidate for the local test bench only.
+> **Status.** Release `v0.7.0` is an unbroadcast candidate for the local test bench only (`src/` frozen at `v0.6.0` `d7dfcb46`).
 > Do not use the candidate to hold real funds. The public Sepolia deployments
 > in the deployment record are `v0.4.0`. [Deployment evidence](evidence.md)
 

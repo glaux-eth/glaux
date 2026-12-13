@@ -2,7 +2,7 @@
 
 Short answers to the questions people ask when learning how glaux works. For fuller explanations, follow the section link at the end of each answer or read the [overview](overview.md), [concepts](concepts.md), and [glossary](glossary.md).
 
-> **Status:** glaux is an unaudited reference implementation. Release `v0.6.0` is an unbroadcast candidate for the local test bench only. The computed manifest in `deploy/glaux-k1-testnet-candidate.json` and the pins in `codehash.lock` are marked `canonical: false`. There are no chain deployment records (`chains: {}`). The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet.
+> **Status:** glaux is an unaudited reference implementation. Release `v0.7.0` is an unbroadcast candidate for the local test bench only, keeping `src/` contracts, `codehash.lock`, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`). The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet.
 
 ## Purpose and ownership
 
@@ -230,7 +230,7 @@ Pure SLH-DSA-SHA2-128s (FIPS 205 final, empty context over the exact 32-byte dig
 
 ### Can glaux adopt cheaper everyday post-quantum schemes—such as ML-DSA or STARK aggregation—later?
 
-Yes. Native `n = 0` birth can commit a module at creation. Two current post-quantum keys can install one during `MIGRA` or change it via `SEL_PQ_MODULE` while keeping the address. ML-DSA and STARK-based verification remain possible future module integrations. The candidate includes `Glaux7579Adapter` as an opt-in adapter that is OFF by default and requires separate qualification. `CompactModule v2`, the external Falcon-512 daily PQ singleton, is pending publication and qualification. Local tests here exercise the module interface with mocks and fixtures. The built-in two-key SLH-DSA spend works independently of the module. An active delegated module can move funds until its revocation or epoch rotation takes effect on that network. [Optional post-quantum module](post-quantum.md#optional-post-quantum-module), [Daily modules and qualification](post-quantum.md#daily-modules-and-qualification)
+Yes. Native `n = 0` birth can commit a module at creation. Two current post-quantum keys can install one during `MIGRA` or change it via `SEL_PQ_MODULE` while keeping the address. ML-DSA and STARK-based verification remain possible future module integrations. The candidate includes `Glaux7579Adapter` as an opt-in adapter that is OFF by default and requires separate qualification. [`CompactModule v2`](https://github.com/glaux-eth/pq-compact-module), the experimental, unaudited Falcon-512 daily PQ singleton (off by default), lives in the separate [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module) repository (qualification pending). Local tests here exercise the module interface with mocks and fixtures. The built-in two-key SLH-DSA spend works independently of the module. An active delegated module can move funds until its revocation or epoch rotation takes effect on that network. [Optional post-quantum module](post-quantum.md#optional-post-quantum-module), [Daily modules and qualification](post-quantum.md#daily-modules-and-qualification)
 
 ### How many post-quantum fingerprints should I register, and what if my hardware cannot hold SLH-DSA keys?
 
