@@ -36,7 +36,8 @@ contract StarkBatchAggregator is IAggregator {
     /// @dev Domain of the digest each daily key signs inside the circuit. The contract never recomputes it.
     bytes32 public constant SIG_TAG = keccak256("glaux.stark.sig.v1");
     uint32 public constant HEADER_VERSION = 1;
-    uint32 public constant MAX_BATCH_SIZE = 65_536;
+    uint32 private constant MAX_DEPTH = 16;
+    uint32 public constant MAX_BATCH_SIZE = uint32(1) << MAX_DEPTH;
     uint256 public constant MAX_BATCH_TTL = 7 days;
     /// @dev Pure SLH-DSA-SHA2-128s with an empty context. 0x02 stays reserved until its adoption gates pass.
     uint8 public constant SCHEME_ID = 1;
@@ -145,9 +146,14 @@ contract StarkBatchAggregator is IAggregator {
         _checkHeader(header);
         if (!GlauxState.admissible(address(VERIFIER), VERIFIER_HASH)) revert VerifierUnavailable();
         bytes memory query = abi.encodeCall(IStarkBatchVerifier.verifyProof, (publicInputsHash(header), proof));
-        (bool ok, bytes memory verdict) = address(VERIFIER).staticcall(query);
-        // Only an exact ABI `true` counts: a revert, `false`, short or non-boolean return data all fail.
-        if (!ok || verdict.length != 32 || uint256(bytes32(verdict)) != 1) revert InvalidBatchProof();
+        // Copy at most one word, even on a revert. Only an exact ABI true registers the batch.
+        address verifier = address(VERIFIER);
+        bool accepted;
+        assembly ("memory-safe") {
+            let ok := staticcall(gas(), verifier, add(query, 32), mload(query), 0, 32)
+            accepted := and(ok, and(eq(returndatasize(), 32), eq(mload(0), 1)))
+        }
+        if (!accepted) revert InvalidBatchProof();
 
         headerHash = hashHeader(header);
         batches[headerHash] = BatchRecord(header.merkleBatchRoot, header.opCount, header.validUntil);
@@ -239,8 +245,7 @@ contract StarkBatchAggregator is IAggregator {
         if (s.validUntil != rec.validUntil) revert ValidUntilMismatch();
         if (s.leafIndex >= rec.opCount) revert LeafIndexOutOfRange();
         if (s.schemeId != SCHEME_ID) revert UnsupportedScheme(s.schemeId);
-        uint256 keyCount = s.keyIds.length;
-        if (keyCount == 0 || keyCount > 2 || (keyCount == 2 && s.keyIds[0] >= s.keyIds[1])) revert InvalidKeySet();
+        if (s.keyIds.length == 2 && s.keyIds[0] >= s.keyIds[1]) revert InvalidKeySet();
         if (s.path.length != _ceilLog2(rec.opCount)) revert InvalidPathLength();
 
         bytes32 node = _leafNode(_opLeaf(userOpHash(userOp), userOp.sender, userOp.nonce, s.schemeId, s.keyIds));
@@ -271,6 +276,9 @@ contract StarkBatchAggregator is IAggregator {
                 || uint256(bytes32(sig[96:128])) > type(uint48).max
         ) revert MalformedSignature(7);
 
+        // Bound both allocations before decoding, after classifying malformed ABI lengths and offsets.
+        if (keyCount == 0 || keyCount > 2) revert InvalidKeySet();
+        if (pathCount > MAX_DEPTH) revert InvalidPathLength();
         (s.headerHash, s.leafIndex, s.schemeId, s.validUntil, s.keyIds, s.path) =
             abi.decode(sig, (bytes32, uint32, uint8, uint48, bytes32[], bytes32[]));
     }

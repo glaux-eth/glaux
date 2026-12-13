@@ -2,6 +2,7 @@
 pragma solidity =0.8.28;
 
 import {Test} from "forge-std/Test.sol";
+import {VmSafe} from "forge-std/Vm.sol";
 import {IAggregator as ReferenceAggregator} from "account-abstraction/interfaces/IAggregator.sol";
 // Imported so that a run filtered to this file still builds the artifact that deployCodeTo reads.
 import {EntryPoint} from "account-abstraction/core/EntryPoint.sol";
@@ -232,23 +233,23 @@ abstract contract StarkProdBase is Test {
         }
     }
 
-    /// @dev Unpaired nodes are hashed with a zero sibling.
+    /// @dev Pad the leaf level to a power of two. Empty subtrees are hashes of their padded children.
     function _buildTree(bytes32[] memory leaves) internal pure returns (bytes32 root, bytes32[][] memory paths) {
         uint256 n = leaves.length;
         uint256 depth = _depth(n);
+        bytes32[] memory level = new bytes32[](uint256(1) << depth);
         paths = new bytes32[][](n);
         for (uint256 i; i < n; ++i) {
+            level[i] = leaves[i];
             paths[i] = new bytes32[](depth);
         }
-        bytes32[] memory level = leaves;
         for (uint256 lvl; lvl < depth; ++lvl) {
             for (uint256 i; i < n; ++i) {
-                uint256 sib = (i >> lvl) ^ 1;
-                paths[i][lvl] = sib < level.length ? level[sib] : bytes32(0);
+                paths[i][lvl] = level[(i >> lvl) ^ 1];
             }
-            bytes32[] memory up = new bytes32[]((level.length + 1) / 2);
+            bytes32[] memory up = new bytes32[](level.length / 2);
             for (uint256 j; j < up.length; ++j) {
-                bytes32 right = 2 * j + 1 < level.length ? level[2 * j + 1] : bytes32(0);
+                bytes32 right = level[2 * j + 1];
                 up[j] = _inner(level[2 * j], right);
             }
             level = up;
@@ -467,12 +468,13 @@ contract StarkProdConstructorTest is Test {
         assertEq(a.lastHeaderHash(), bytes32(0));
     }
 
-    /// @dev EIP-170 runtime and EIP-3860 initcode limits, read from the compiled artifact.
-    function test_runtimeFitsEip170() public view {
+    /// @dev Deployment limits apply to the release build. Coverage produces separate unoptimized bytecode.
+    function test_runtimeFitsEip170() public {
+        vm.skip(vm.isContext(VmSafe.ForgeContext.Coverage), "Requires deployment bytecode");
         bytes memory runtime = vm.getDeployedCode("StarkBatchAggregator.sol:StarkBatchAggregator");
         assertGt(runtime.length, 0);
         assertLe(runtime.length, 24_576, "StarkBatchAggregator runtime above EIP-170");
-        assertLe(vm.getCode("StarkBatchAggregator.sol:StarkBatchAggregator").length, 49_152);
+        assertLe(vm.getCode("StarkBatchAggregator.sol:StarkBatchAggregator").length + 5 * 32, 49_152);
     }
 }
 
@@ -562,9 +564,17 @@ contract StarkProdSubmissionTest is StarkProdBase {
         vm.mockCallRevert(address(verifier), bytes(""), bytes("verifier fault"));
         _expectRejectedWithoutWrites(h, good);
         vm.clearMockedCalls();
+        vm.mockCallRevert(address(verifier), bytes(""), abi.encode(true));
+        _expectRejectedWithoutWrites(h, good);
+        vm.clearMockedCalls();
 
-        bytes[4] memory replies =
-            [bytes(""), abi.encodePacked(uint8(1)), abi.encode(uint256(2)), abi.encode(true, true)];
+        bytes[5] memory replies = [
+            bytes(""),
+            abi.encodePacked(uint8(1)),
+            abi.encode(uint256(2)),
+            bytes.concat(abi.encode(true), hex"00"),
+            abi.encode(true, true)
+        ];
         for (uint256 i; i < replies.length; ++i) {
             vm.mockCall(address(verifier), bytes(""), replies[i]);
             _expectRejectedWithoutWrites(h, good);
@@ -634,6 +644,13 @@ contract StarkProdMerkleTest is StarkProdBase {
             _sig(h, 3, s.keyIds, s.path),
             abi.encodeWithSelector(StarkBatchAggregator.LeafIndexOutOfRange.selector)
         );
+    }
+
+    function test_depth3_fiveLeavesPadBeforeHashing() public {
+        (PackedUserOperation[] memory ops, bytes32 h) = _roundTrip(5, 3);
+        StarkBatchAggregator.PerOpSignature memory s = agg.verifyPerOp(ops[4], h, true);
+        assertEq(s.path[0], bytes32(0));
+        assertEq(s.path[1], _inner(bytes32(0), bytes32(0)));
     }
 
     function test_depth16_maxBatch() public {
@@ -871,6 +888,7 @@ contract StarkProdVerificationTest is StarkProdBase {
         _expectSigRevert(op, _sig(h, 0, keys, _truncatePath(path, 1)), badPath);
         _expectSigRevert(op, _sig(h, 0, keys, new bytes32[](0)), badPath);
         _expectSigRevert(op, _sig(h, 0, keys, new bytes32[](3)), badPath);
+        _expectSigRevert(op, _sig(h, 0, keys, new bytes32[](17)), badPath);
     }
 
     function test_rootBindsPathIndexAndKeys() public {

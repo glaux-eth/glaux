@@ -2,13 +2,13 @@
 pragma solidity =0.8.28;
 
 import {Test} from "forge-std/Test.sol";
-import {Vm} from "forge-std/Vm.sol";
+import {Vm, VmSafe} from "forge-std/Vm.sol";
 // Imported so that a run filtered to this file still builds the artifact that deployCodeTo reads.
 import {EntryPoint} from "account-abstraction/core/EntryPoint.sol";
 import "../../src/lib/GlauxConstants.sol" as G;
 import {PackedUserOperation} from "../../src/interfaces/PackedUserOperation.sol";
 import {ModuleInit, IERC7579Account, IUserOpExecution} from "../../src/interfaces/IERC7579Account.sol";
-import {IFalconSessionChargeable} from "../../src/interfaces/IGlauxNamespaceAware.sol";
+import {IFalconSessionChargeable, IGlauxValidatorContext} from "../../src/interfaces/IGlauxNamespaceAware.sol";
 import {Glaux7579Adapter} from "../../src/modules/Glaux7579Adapter.sol";
 import {IStarkBatchVerifier, StarkBatchAggregator} from "../../src/modules/StarkBatchAggregator.sol";
 import {ChecksRelay, EightSlotAccount, HandlerMock, ModuleTarget} from "./Glaux7579Adapter.t.sol";
@@ -108,18 +108,22 @@ contract ChargeableScriptedValidator is ScriptedValidator {
     }
 }
 
-/// @dev Names a registered aggregator after moving the core state word, which the frame guard must catch.
+/// @dev Models a change to one of the eight words during the validator callback.
 contract DriftingValidator is ValidatorDouble {
     address public immutable AGGREGATOR;
+    bytes32 private slot;
 
     constructor(address aggregator) {
         AGGREGATOR = aggregator;
     }
 
+    function selectSlot(uint256 selected) external {
+        slot = bytes32(selected);
+    }
+
     function validateUserOp(PackedUserOperation calldata, bytes32) external returns (uint256) {
         Vm vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
-        bytes32 slot = bytes32(G.STATE_SLOT);
-        vm.store(msg.sender, slot, bytes32(uint256(vm.load(msg.sender, slot)) + 1));
+        vm.store(msg.sender, slot, vm.load(msg.sender, slot) ^ bytes32(uint256(1)));
         return uint160(AGGREGATOR);
     }
 }
@@ -239,7 +243,7 @@ abstract contract AdapterAggregatorFixture is Test {
     /// @dev The adapter envelope: validator[20] || namespace[32] || generation[8].
     function _envelope(PackedUserOperation memory op) internal view returns (bytes memory) {
         address validator = address(uint160(op.nonce >> 96));
-        (bytes32 ns, uint64 gen) = Glaux7579Adapter(payable(op.sender)).validatorContext(validator);
+        (bytes32 ns, uint64 gen) = IGlauxValidatorContext(op.sender).validatorContext(validator);
         return abi.encodePacked(validator, ns, gen);
     }
 
@@ -325,26 +329,26 @@ abstract contract AdapterAggregatorFixture is Test {
         return keccak256(abi.encodePacked(bytes1(0x00), leaf));
     }
 
-    /// @dev Unpaired nodes are hashed with a zero sibling.
+    /// @dev Pad the leaf level to a power of two. Empty subtrees are hashes of their padded children.
     function _tree(bytes32[] memory leaves) internal pure returns (bytes32 root, bytes32[][] memory paths) {
         uint256 n = leaves.length;
         uint256 depth;
         while ((uint256(1) << depth) < n) {
             ++depth;
         }
+        bytes32[] memory level = new bytes32[](uint256(1) << depth);
         paths = new bytes32[][](n);
         for (uint256 i; i < n; ++i) {
+            level[i] = leaves[i];
             paths[i] = new bytes32[](depth);
         }
-        bytes32[] memory level = leaves;
         for (uint256 lvl; lvl < depth; ++lvl) {
             for (uint256 i; i < n; ++i) {
-                uint256 sib = (i >> lvl) ^ 1;
-                paths[i][lvl] = sib < level.length ? level[sib] : bytes32(0);
+                paths[i][lvl] = level[(i >> lvl) ^ 1];
             }
-            bytes32[] memory up = new bytes32[]((level.length + 1) / 2);
+            bytes32[] memory up = new bytes32[](level.length / 2);
             for (uint256 j; j < up.length; ++j) {
-                bytes32 right = 2 * j + 1 < level.length ? level[2 * j + 1] : bytes32(0);
+                bytes32 right = level[2 * j + 1];
                 up[j] = keccak256(abi.encodePacked(bytes1(0x01), level[2 * j], right));
             }
             level = up;
@@ -450,6 +454,124 @@ contract AdapterAggregatorEntryPointTest is AdapterAggregatorFixture {
         _handleAggregated(ops, foreign, "");
 
         assertEq(target.calls(), 0);
+    }
+}
+
+contract AdapterAggregatorOrderingTest is AdapterAggregatorFixture {
+    function test_entryPointEnforcesNonceOrderWithinAProvedGroup() public {
+        _register(core, address(agg));
+        PackedUserOperation[] memory ops = _provedPair();
+        PackedUserOperation[] memory group = new PackedUserOperation[](2);
+        (group[0], group[1]) = (ops[1], ops[0]);
+        bytes memory signature = agg.aggregateSignatures(group);
+        vm.expectRevert(
+            abi.encodeWithSelector(IEntryPointV07.FailedOp.selector, uint256(0), "AA25 invalid account nonce")
+        );
+        _handleAggregated(group, address(agg), signature);
+
+        group[0] = ops[0];
+        vm.expectRevert(
+            abi.encodeWithSelector(IEntryPointV07.FailedOp.selector, uint256(1), "AA25 invalid account nonce")
+        );
+        _handleAggregated(group, address(agg), signature);
+        assertEq(target.calls(), 0);
+
+        _handleAggregated(ops, address(agg), signature);
+        assertEq(target.calls(), 2);
+    }
+
+    function test_entryPointEnforcesInclusiveExpiry() public {
+        _register(core, address(agg));
+        PackedUserOperation[] memory ops = _provedPair();
+        vm.warp(uint256(VALID_UNTIL) + 1);
+        bytes memory signature = agg.aggregateSignatures(ops);
+        vm.expectRevert(abi.encodeWithSelector(IEntryPointV07.FailedOp.selector, uint256(0), "AA22 expired or not due"));
+        _handleAggregated(ops, address(agg), signature);
+        assertEq(target.calls(), 0);
+
+        vm.warp(VALID_UNTIL);
+        _handleAggregated(ops, address(agg), signature);
+        assertEq(target.calls(), 2);
+    }
+}
+
+contract AdapterAggregatorFrameTest is AdapterAggregatorFixture {
+    function test_frameDriftDuringAggregatedValidationReverts() public {
+        _register(core, address(agg));
+        DriftingValidator drifter =
+            DriftingValidator(deployCode(string.concat(SELF_FILE, "DriftingValidator"), abi.encode(address(agg))));
+        _installValidator(address(drifter));
+        _checkFrame(drifter);
+        core.upgrade(address(target));
+        _checkFrame(drifter);
+    }
+
+    function _checkFrame(DriftingValidator drifter) private {
+        uint256[8] memory slots = [
+            G.STATE_SLOT,
+            G.MODULE_SLOT,
+            G.MODULE_HASH_SLOT,
+            G.PQ_SCHEME_SLOT,
+            G.PQ_SCHEME_HASH_SLOT,
+            G.PQ_ROOT_SLOT,
+            G.PUBLISHED_SLOT,
+            G.INIT_POLICY_SLOT
+        ];
+        PackedUserOperation memory op = _signedUnproven(core, address(drifter), 0, _payload(0), true);
+        bytes32 hash = EP.getUserOpHash(op);
+        for (uint256 i; i < slots.length; ++i) {
+            drifter.selectSlot(slots[i]);
+            bytes32 initial = vm.load(address(core), bytes32(slots[i]));
+            vm.prank(G.ENTRYPOINT);
+            vm.expectRevert(Glaux7579Adapter.FrameChanged.selector);
+            _acct(core).validateUserOp(op, hash, 0);
+            assertEq(vm.load(address(core), bytes32(slots[i])), initial);
+        }
+    }
+
+    function test_wrappedTicketsBindOperationAndLiveContext() public {
+        _register(core, address(agg));
+        this.runWrapped();
+        assertEq(target.calls(), 1);
+    }
+
+    function runWrapped() external {
+        require(msg.sender == address(this), "self only");
+        Glaux7579Adapter account = _acct(core);
+        PackedUserOperation memory op = _signedUnproven(core, address(daily), 0, _payload(0), true);
+        bytes32 hash = EP.getUserOpHash(op);
+        vm.prank(G.ENTRYPOINT);
+        assertEq(account.validateUserOp(op, hash, 0), _aggregated(address(agg)));
+
+        _expectInvalidTicket(op, hash ^ bytes32(uint256(1)));
+        ++op.nonce;
+        _expectInvalidTicket(op, hash);
+        --op.nonce;
+        op.signature[59] ^= 0x01;
+        _expectInvalidTicket(op, hash);
+        op.signature[59] ^= 0x01;
+        bytes32 policy = _policy(SALT, address(daily));
+        core.configure(address(impl), 2, true, policy);
+        _expectInvalidTicket(op, hash);
+        core.configure(address(impl), 1, true, policy);
+        vm.prank(G.ENTRYPOINT);
+        account.executeUserOp(op, hash);
+        _expectInvalidTicket(op, hash);
+
+        // A fresh ticket still requires the generation that issued it.
+        ++op.nonce;
+        hash = EP.getUserOpHash(op);
+        vm.prank(G.ENTRYPOINT);
+        assertEq(account.validateUserOp(op, hash, 0), _aggregated(address(agg)));
+        core.root(abi.encodeCall(IERC7579Account.uninstallModule, (1, address(daily), bytes(""))));
+        _installValidator(address(daily));
+        _expectInvalidTicket(op, hash);
+    }
+
+    function _expectInvalidTicket(PackedUserOperation memory op, bytes32 hash) private {
+        vm.prank(G.ENTRYPOINT);
+        vm.expectRevert(Glaux7579Adapter.InvalidTicket.selector);
+        _acct(core).executeUserOp(op, hash);
     }
 }
 
@@ -617,16 +739,6 @@ contract AdapterAggregatorUnitTest is AdapterAggregatorFixture {
         _executeAsEntryPoint(0);
     }
 
-    function test_frameDriftDuringAggregatedValidationReverts() public {
-        _register(core, address(agg));
-        address drifter = deployCode(string.concat(SELF_FILE, "DriftingValidator"), abi.encode(address(agg)));
-        _installValidator(drifter);
-        bytes32 state = vm.load(address(core), bytes32(G.STATE_SLOT));
-        PackedUserOperation memory op = _signedUnproven(core, drifter, 0, _payload(0), false);
-        _expectValidateRevert(op, Glaux7579Adapter.FrameChanged.selector);
-        assertEq(vm.load(address(core), bytes32(G.STATE_SLOT)), state);
-    }
-
     function test_newEntryPointsAreReservedAndAccountIdAdvances() public {
         address handler = deployCode("Glaux7579Adapter.t.sol:HandlerMock");
         bytes4[2] memory selectors =
@@ -640,12 +752,13 @@ contract AdapterAggregatorUnitTest is AdapterAggregatorFixture {
         assertEq(_acct(core).accountId(), "glaux.Glaux7579Adapter.1.1.0");
     }
 
-    /// @dev EIP-170 runtime and EIP-3860 initcode limits, read from the compiled artifact.
-    function test_adapterRuntimeFitsEip170() public view {
+    /// @dev Deployment limits apply to the release build. Coverage produces separate unoptimized bytecode.
+    function test_adapterRuntimeFitsEip170() public {
+        vm.skip(vm.isContext(VmSafe.ForgeContext.Coverage), "Requires deployment bytecode");
         bytes memory runtime = vm.getDeployedCode("Glaux7579Adapter.sol:Glaux7579Adapter");
         assertGt(runtime.length, 0);
         assertLe(runtime.length, 24_576, "Glaux7579Adapter runtime above EIP-170");
-        assertLe(vm.getCode("Glaux7579Adapter.sol:Glaux7579Adapter").length, 49_152);
+        assertLe(vm.getCode("Glaux7579Adapter.sol:Glaux7579Adapter").length + 32, 49_152);
     }
 
     function _scripted() private returns (ScriptedValidator s) {
