@@ -53,7 +53,7 @@ The SLH-DSA verifier is a stateless contract with no storage and no administrato
 **Excluded from the reserve:**
 
 - SLH-DSA-SHA2-128-24 (draft NIST SP 800-230, no NIST ACVP test vectors) ([Specification §6.1](spec/spec-part-02.md#61-reserve-at-creation)).
-- ML-DSA fingerprints (on-chain verification exceeds the per-transaction gas limit) ([Specification §6.1](spec/spec-part-02.md#61-reserve-at-creation)).
+- ML-DSA fingerprints ([Specification §6.1](spec/spec-part-02.md#61-reserve-at-creation) cites per-transaction verification limits; non-normative note: newer optimized EVM verifiers still require multi-million-gas public-key pre-expansion, and the frozen `v0.6.0` reserve stays strictly hash-based to avoid lattice assumptions).
 - Draft-EIP signature schemes and any automatic quantum canary ([Specification §6.1](spec/spec-part-02.md#61-reserve-at-creation)).
 
 ### Reserve positions, root, and epoch

@@ -339,27 +339,30 @@ Before signing, the demo checks the account's balance for the transfer and funds
 
 ## Continuous integration
 
-The `sdk` job in `.github/workflows/ci.yml` runs on Node.js 22 from `sdk/`, with the npm cache keyed on `sdk/package-lock.json`:
+The `sdk` job in `.github/workflows/ci.yml` uses Node.js 22, runs SDK commands from `sdk/`, and keys the npm cache on `sdk/package-lock.json`.
 
 1. It creates `.venv` at the repository root from `scripts/requirements.lock` with `--require-hashes`, as the Python jobs do, and checks that `cryptography`, `eth_abi`, `eth_keys`, and `eth_utils` import.
 2. `npm ci --ignore-scripts`, then `npm run typecheck`, which runs `tsc` on the library and on the library plus tests.
-3. It type-checks the example with the compiler settings of `sdk/tsconfig.json`.
+3. It type-checks both multi-testnet examples with the SDK compiler settings and Node.js types.
 4. `npm run build` produces the ESM, CommonJS, and declaration outputs.
-5. `npm test` runs `node --import tsx --test` over every file in `sdk/test/`. The v0.6.0 release check recorded 532/532 tests across 53 suites. This covers the codecs against `test/vectors/codec/`, constants and deployment parity against the Solidity sources and the candidate manifest, the ESM and CommonJS builds (hence the build first), signers and SLH-DSA vectors, ERC-4337, ERC-1271, ERC-6492, the journal, EIP-5792, and recovery (descriptors, chain reconstruction, and discovery). `sdk/test/cross-language.test.ts` pipes TypeScript encodings through the Python oracle and recovery codecs. It finds the interpreter through `GLAUX_PYTHON`, which the job points at `.venv`. A missing package fails the test instead of skipping it.
-6. It runs the multi-testnet example offline with simulated providers.
-7. It checks the files in the npm tarball and loads the package from an external consumer directory.
+5. `npm test` runs `node --import tsx --test test/*.test.ts`. The SDK has 594 tests across 55 suites. It covers the codecs against `test/vectors/codec/`, constants and deployment parity against the Solidity sources and the candidate manifest, the built ESM and CommonJS exports, signers and SLH-DSA vectors, ERC-4337, ERC-1271, ERC-6492, the journal, EIP-5792, and recovery (descriptors, chain reconstruction, and discovery). `sdk/test/cross-language.test.ts` pipes TypeScript encodings through the Python oracle and recovery codecs. It finds the interpreter through `GLAUX_PYTHON`, which the job points at `.venv`. A missing Python dependency fails the test.
+6. It runs both multi-testnet examples offline with simulated providers.
+7. It uses `npm pack --offline` to rebuild and pack the SDK, checks the tarball contents, and exercises the CLI and the ESM and CommonJS exports from an external consumer directory.
 
 The aggregate `checks` job requires the `sdk` job to pass.
 
 ## Development
+
+Use Node.js 20 or later and install the locked Python dependencies as described in [BUILDING.md](../BUILDING.md).
 
 ```bash
 cd sdk
 npm ci --ignore-scripts
 npm run typecheck
 npm run build
-npm test
+GLAUX_PYTHON=../.venv/bin/python npm test
 node --import tsx examples/multi-testnet-demo.ts
+node --import tsx examples/multichain-pq-7579-demo.ts --offline
 ```
 
 The package README is [sdk/README.md](../sdk/README.md). Contract-level behavior is specified in the [specification](spec/README.md), and the client obligations the SDK supports are in [client guidance](client-guidance.md).

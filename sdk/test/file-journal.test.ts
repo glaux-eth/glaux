@@ -104,6 +104,50 @@ test("temporary file cleanup cannot mask the original rename failure", t => {
   }
 });
 
+test("lock cleanup cannot mask the original reservation failure", t => {
+  const path = journalPath(t);
+  const lock = path + ".lock";
+  const failure = new Error("rename failed");
+  const unlinkSyncOriginal = fs.unlinkSync;
+  const rename = t.mock.method(fs, "renameSync", () => { throw failure; });
+  const unlink = t.mock.method(fs, "unlinkSync", (file: string) => {
+    if (file === lock) throw new Error("lock cleanup failed");
+    unlinkSyncOriginal(file);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => new FileJournalStore(path).reserveOrVerify(update), error => error === failure);
+    assert.deepEqual(unlink.mock.calls.map(call => call.arguments[0]).slice(1), [lock]);
+    assert.equal(existsSync(path), false);
+  } finally {
+    rename.mock.restore();
+    unlink.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("lock cleanup failure is surfaced after a successful reservation", t => {
+  const path = journalPath(t);
+  const lock = path + ".lock";
+  const store = new FileJournalStore(path);
+  const failure = new Error("lock cleanup failed");
+  const unlinkSyncOriginal = fs.unlinkSync;
+  const unlink = t.mock.method(fs, "unlinkSync", (file: string) => {
+    if (file === lock) throw failure;
+    unlinkSyncOriginal(file);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => store.reserveOrVerify(update), error => error === failure);
+    assert.deepEqual(unlink.mock.calls.map(call => call.arguments[0]), [lock]);
+  } finally {
+    unlink.mock.restore();
+    syncBuiltinESMExports();
+  }
+  unlinkSync(lock);
+  assert.equal(store.reserveOrVerify(update).status, "existing");
+});
+
 test("sync failures before and after rename block signing and leave a retryable snapshot", async t => {
   const path = journalPath(t);
   const store = new FileJournalStore(path);

@@ -751,6 +751,14 @@ contract GlauxConstantsExtTest is ExtHarnessTest {
         assertEq(GlauxRef.BIRTH_TYPEHASH, 0xb8a949ea4a34424e3fa6b3f798781f439a466e864bdc8755899c842bc6aa9b9e);
     }
 
+    function test_libraryTypehashKnownAnswers() public pure {
+        assertEq(BIRTHPQ_TYPEHASH, 0xb006f795100cf5bd93cb9fb2a8c478f11c8a1f6e87cf9da3de0e5a6ac9bae1d2);
+        assertEq(PQCERTKEY_TYPEHASH, 0x5cfc72332329a9fe717a7f46231393c2ac1e21fce84d8e237a43db90befdeebe);
+        assertEq(PQSPEND_TYPEHASH, 0x4bdbe0ab7b1810c703d02cbc26a1d042c874a0b092dee3908d2d5e975d7ed1b6);
+        assertEq(MODULE_CONFIG_VOTE_TYPEHASH, 0x165f6be83e2e10dbd3470fc5496e106a84d7a2499e25165c08ca621bd3cc099a);
+        assertEq(UPGRADE_TYPEHASH, 0xec6e10bf075ceecb03eed2cd2c6f323e021dfc01e2ca5c80734763bddb29a922);
+    }
+
     function _libraryTypehashes() internal pure returns (bytes32[20] memory) {
         return [
             SPEND_TYPEHASH,

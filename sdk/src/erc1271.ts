@@ -149,8 +149,9 @@ export async function signErc1271Message(params: SignErc1271MessageParams): Prom
 
 /** The block `verifyErc1271Onchain` reads. */
 export interface VerifyErc1271Options {
-  /** Pin a custom deployment family. Without a pin, the embedded candidate families are recognized. */
+  /** Derive the clone family pin from a trusted implementation address. */
   readonly impl?: BytesLike;
+  /** Supply a trusted clone creation hash directly. The embedded candidate pins apply only when both options are omitted. */
   readonly initHash?: BytesLike;
   /** It defaults to `latest`. */
   readonly blockTag?: string;
