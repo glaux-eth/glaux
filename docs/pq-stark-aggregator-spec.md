@@ -31,9 +31,12 @@ the holder keeps the native two-key path ([post-quantum design](post-quantum.md)
 
 ## 2. Canonical batch commitment and public inputs
 
-All hashes below are Keccak-256 over canonical `abi.encode` with a fixed type tag in the first
-word. Keccak-256 keeps every on-chain recomputation inside one native opcode. The prover must
-reproduce the same bytes inside its circuit.
+Operation, signature, and batch-header commitments below use Keccak-256 over canonical `abi.encode`
+with a fixed type tag in the first word. Binary Merkle tree nodes use fixed-width packed byte
+concatenation (`abi.encodePacked` of `0x00` + `bytes32` leaf, `33` bytes; `0x01` + two `bytes32`
+children, `65` bytes), and signer key commitments hash raw public-key bytes (`keccak256(pk_i)`).
+Keccak-256 keeps on-chain recomputation inside one native opcode, and the prover reproduces the
+exact same byte encodings inside its circuit.
 
 ```text
 OP_TAG     = keccak256("glaux.stark.op.v1")
@@ -96,7 +99,7 @@ struct BatchHeader {
     bytes32 prevHeaderHash;   // header hash recorded for lastSeq, zero for the first batch
     uint32  opCount;
     bytes32 merkleBatchRoot;
-    uint48  validUntil;       // block.timestamp < validUntil <= block.timestamp + MAX_BATCH_TTL
+    uint48  validUntil;       // registered when block.timestamp < validUntil <= block.timestamp + MAX_BATCH_TTL; valid through block.timestamp <= validUntil
     bytes32 programId;        // hash of the pinned AIR or guest program, field, hash and FRI/WHIR parameters
     bytes32 daCommitment;     // availability metadata only (Section 3), zero if no archive is posted
 }
@@ -139,12 +142,20 @@ abi.encode(bytes32 headerHash)
 `(merkleBatchRoot, opCount, validUntil)` under `headerHash` and emits the full header.
 A failed proof writes nothing.
 
+`validateUserOpSignature` performs admission checks for a single operation: it validates the
+canonical `userOp.signature` envelope, checks that `headerHash` is registered and still within its
+validity window, checks `leafIndex < opCount`, `path.length == depth`, and strictly ascending distinct
+`keyIds` (1 or 2 keys), and returns the canonical re-encoded per-operation signature
+`abi.encode(headerHash, leafIndex, schemeId, validUntil, keyIds, path)` so header, keys, expiry,
+and Merkle path stay preserved intact for `validateSignatures` and per-account validation.
+
 `validateSignatures` loads the record for the aggregated `headerHash`. For each operation it
-requires the same `headerHash` and the stored `validUntil`, recomputes `userOpHash` locally with
-the EntryPoint v0.7 formula from the pinned EntryPoint address and `block.chainid`, rebuilds
-`opLeaf` and verifies the path against the stored root. Any mismatch reverts.
+requires the same `headerHash` and stored `validUntil` (`!= 0`), enforces strictly ascending distinct
+`keyIds` matching `signerCount`, recomputes `userOpHash` locally with the EntryPoint v0.7 formula
+from the pinned EntryPoint address and `block.chainid`, rebuilds `opLeaf` and verifies the path
+against the stored root. Any mismatch reverts.
 `aggregateSignatures` returns `abi.encode(headerHash)` and reverts if the operations reference
-different headers. Replay protection is the EntryPoint nonce, which the leaf also binds.
+different headers or missing registrations. Replay protection is the EntryPoint nonce, which the leaf also binds.
 
 [ERC-7562](https://eips.ethereum.org/EIPS/eip-7562) shapes three choices for public-mempool
 admission.
@@ -155,10 +166,12 @@ admission.
 - Validation code must not call EntryPoint view functions, so `userOpHash` is recomputed locally.
 - The aggregator must be staked. Validation reads only the aggregator's own storage and the sender's storage.
 
-A per-operation signature at depth 16 with two keys is about 830 B, so aggregated operations
-fit `MAX_USEROP_SIZE` (8,192 B). A native SLH-DSA pair cannot fit
+A per-operation signature at depth 16 with canonical ABI framing is **832 B** for two keys
+(**800 B** for one key), so aggregated operations fit `MAX_USEROP_SIZE` (8,192 B). A native SLH-DSA pair cannot fit
 ([public-mempool limits](post-quantum.md#creation-with-fingerprints-uses-the-native-path-only)).
-A bundler can include an operation only after `submitBatch` for its header has landed.
+A bundler can include an operation only after `submitBatch` for its header has landed. Public-mempool
+bundles must also fit `MAX_BUNDLE_SIZE` (`262,144` B), which can cap public-mempool group size below the
+gas-feasible EIP-7825 ceiling when operation payloads are large.
 
 ### Daily module integration
 
@@ -178,14 +191,21 @@ own qualification. Neither changes core code or reserve rules.
 An aggregator proof counts as post-quantum authorization only if every cryptographic step is
 transparent and hash-based.
 
-1. **Commitments.** Merkle commitments over a collision-resistant hash with at least 256-bit
-   output (Keccak-256, SHA-256, Blake3), or an algebraic hash such as Poseidon2 with a published
-   analysis at the claimed level. No trusted setup and no structured reference string.
+1. **Commitments.** Merkle commitments over a cryptographic hash or algebraic hash (such as
+   Keccak-256, SHA-256, Blake3, or Poseidon2) with a published QROM soundness analysis matched to the
+   claimed security property, with no trusted setup and no structured reference string. Because a
+   256-bit digest provides at most ~85.3-bit generic quantum collision security (BHT/CNS) or ~103-bit
+   depth-bounded security rather than 128-bit generic collision resistance, any 128-bit post-quantum
+   soundness claim using Keccak-256/SHA-256 must rely solely on **target/second-preimage/PRF/Fiat-Shamir**
+   properties in QROM (for instance `keccak256(pk_i)` binding and Merkle second-preimage resistance) or
+   instantiate a wider collision-resistant commitment (such as SHA-512/SHA3-512 where generic 128-bit
+   collision resistance is required).
 2. **Proximity testing.** FRI, circle FRI or WHIR. Fix the field, blowup factor, query count,
    grinding bits and folding schedule in `programId`.
 3. **Fiat-Shamir.** A transcript over the same hash family that absorbs `programId` and the
    public values first and every prover message before deriving each challenge.
-4. **Security level.** State the target as at least 128 bits under the named conjectures,
+4. **Security level.** State the target as at least 128 bits for every signature, key-binding, and
+   soundness claim under explicit QROM assumptions (distinguishing second-preimage vs collision bounds),
    publish the provable bound alongside it, and keep both in the qualification record.
 5. **Recursion.** Recursion and proof compression must use the same class of system. The
    final on-chain proof is the transparent STARK itself.
@@ -254,28 +274,35 @@ tx 1 .. k     EntryPoint.handleAggregatedOps([{ops_j, aggregator, abi.encode(hea
    calldata floor)` exceeds the planning limit, the parameter set is not qualified for that
    network and the prover must shrink the proof by recursion.
 2. **Execution groups.** Each group references the same `headerHash`. The bundler chooses the
-   group size `m` as the largest value with `gas(m) <= floor(16,777,216 × (1 − headroom))`, where
-   `gas(m)` is the larger of standard pricing and the EIP-7623 floor over the group calldata.
+   group capacity as `max_ops_per_tx` (largest `m` with `gas(m) <= floor(16,777,216 × (1 − headroom))`, where
+   `gas(m)` is the larger of standard pricing and the EIP-7623 floor over the canonical ABI group calldata),
+   or `min(max_ops_per_tx, max_ops_per_bundle)` when targeting the ERC-7562 public mempool (`262,144` B).
    Groups are balanced, so sizes differ by at most one.
-3. **Ordering and expiry.** Groups may land in any order and any block after `tx 0` and before
-   `validUntil`. An operation that misses the window fails validation. The witness signature
-   binds the operation, not the batch, and the EntryPoint nonce has not advanced. The same
-   signed operation can therefore be proven again in a later batch without re-signing.
+3. **Ordering and expiry.** Independent operations using distinct `(sender, nonceKey)` sequences and
+   non-conflicting state may land in any group order while `block.timestamp <= validUntil` (EntryPoint v0.7
+   inclusive expiry boundary). Operations sharing a sequential `(sender, nonceKey)` or balance/policy
+   dependencies must stay in ascending nonce order within the same group or execute strictly sequentially
+   with sequential post-state simulation (`AA25` otherwise rejects out-of-order nonces). An operation
+   that misses `block.timestamp <= validUntil` fails validation; since its EntryPoint nonce has not
+   advanced, the witness can be included in a later batch without re-signing.
 4. **Partial failure.** A reverted group affects only its own operations. The recorded root
    stays valid for the remaining groups. No group may combine operations from two headers.
-5. **Simulation.** A bundler simulates each group separately against post-`tx 0` state and
-   applies ERC-7562 rules per group.
+5. **Simulation.** A bundler simulates each group against post-`tx 0` state (sequentially across
+   groups whenever state dependencies exist) and applies ERC-7562 rules per group.
 
-With the default model parameters and a 5% headroom, an L1 execution group holds at most
-163 operations at batch depth 9. A 500-operation batch therefore splits into four groups of 125.
-Batches of up to 100 operations fit in one group, and 250 operations need two.
+With the default 1-signer model parameters (`5%` headroom), canonical ABI framing yields an L1
+execution group capacity of `156` operations at batch depth 9. A 500-operation batch therefore splits
+into four groups of 125. Batches of up to 100 operations fit in one group, and 250 operations need two.
 
 ## 5. Analytical cost model
 
 [`scripts/tools/pq_stark_batch_model.py`](../scripts/tools/pq_stark_batch_model.py) computes
-per-user USD cost for `N = 10, 50, 100, 250, 500` with SLH-DSA and leanSPHINCS witnesses.
-Every output row carries `source: "analytical-model"`. The tool refuses to emit
-any other provenance label. Its tests live in
+canonical ABI calldata sizes, EIP-7825 chunking, ERC-7562 public-mempool admissibility, and per-user
+USD cost for `N = 10, 50, 100, 250, 500` with SLH-DSA and leanSPHINCS witnesses (`--signers 1` or `2`).
+Every output emits `schema_version: 2`, `source: "analytical-model"`, and rejects non-finite values
+during serialization and report validation (`allow_nan=False`). Witness archives price the `BatchHeader`
+plus per-operation 6-byte entry framing, serialized `PackedUserOperation` preimage, and 1- or 2-signer
+keys and signatures (66 blobs for `N = 500`, 2-signer SLH-DSA). Tests live in
 [`scripts/tools/test_pq_stark_batch_model.py`](../scripts/tools/test_pq_stark_batch_model.py).
 
 ```sh

@@ -113,8 +113,8 @@ class ValidationTest(unittest.TestCase):
             "gas_headroom": [-0.01, 0.5],
             "proof_base_bytes": [0, -1, 1.5, True],
             "account_exec_gas_per_op": [0, True],
-            "sig_framing_zero_bytes": [-1],
-            "sig_framing_nonzero_bytes": [1.0],
+            "signer_count": [0, 3, True, "2"],
+            "public_mempool": ["no", 0],
             "archive_witnesses": ["yes", 1],
         }
         for field, values in bad.items():
@@ -162,6 +162,23 @@ class ValidationTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             model.validate_report({"source": "analytical-model", "rows": []})
 
+        # Schema version, types, missing/extra keys, row invariant drift and non-finite numbers must all fail.
+        for mutate in (
+            lambda r: r.__setitem__("schema_version", 1),
+            lambda r: r.pop("constants"),
+            lambda r: r.__setitem__("unexpected", 1),
+            lambda r: r["rows"][0].__setitem__("batch_size", "10"),
+            lambda r: r["rows"][0]["usd"].__setitem__("per_user", float("nan")),
+            lambda r: r["rows"][0]["usd"].__setitem__("total", float("inf")),
+            lambda r: r["rows"][0].__setitem__("signer_count", 2),
+        ):
+            tampered = json.loads(json.dumps(report))
+            mutate(tampered)
+            with self.assertRaises(ValueError):
+                model.validate_report(tampered)
+            with self.assertRaises(ValueError):
+                model.report_to_json(tampered)
+
 
 class CalldataFloorTest(unittest.TestCase):
     def test_tx_gas_uses_standard_or_floor_pricing(self):
@@ -203,7 +220,7 @@ class CalldataFloorTest(unittest.TestCase):
         row40 = model.model_batch(50, SLH, L1_40, heavy)
         row64 = model.model_batch(50, SLH, L1_64, heavy)
         self.assertEqual((row40["max_ops_per_tx"], row40["execution_txs"]), (19, 3))
-        self.assertEqual((row64["max_ops_per_tx"], row64["execution_txs"]), (12, 5))
+        self.assertEqual((row64["max_ops_per_tx"], row64["execution_txs"]), (11, 5))
         for row in (row40, row64):
             self.assertEqual(set(row["execution_binding"]), {"floor"})
             self.assertTrue(all(gas <= row["tx_gas_limit"] for gas in row["execution_gas_per_tx"]))
@@ -223,7 +240,7 @@ class Eip7825ChunkingTest(unittest.TestCase):
             row = model.model_batch(size, SLH, L1_40, DEFAULTS)
             self.assertEqual(row["execution_txs"], txs, size)
         row = model.model_batch(500, SLH, L1_40, DEFAULTS)
-        self.assertEqual(row["max_ops_per_tx"], 163)
+        self.assertEqual(row["max_ops_per_tx"], 156)
         self.assertEqual(row["execution_group_sizes"], [125, 125, 125, 125])
         self.assertEqual(row["tx_gas_limit"], 15_938_355)
         self.assertEqual(set(row["execution_binding"]), {"standard"})
@@ -271,7 +288,7 @@ class AmortizationTest(unittest.TestCase):
             costs = [per_user(self.report, "l2-blob100", witness, size) for size in model.DEFAULT_BATCH_SIZES]
             self.assertEqual(min(costs), costs[-1])
             self.assertTrue(all(later <= earlier for earlier, later in zip(costs, costs[1:])), costs)
-            self.assertGreater(costs[0] / costs[-1], 10)
+            self.assertGreater(costs[0] / costs[-1], 9)
 
     def test_l1_and_l2_cross_over_under_blob_stress(self):
         for witness in model.SCHEMES:
@@ -290,7 +307,7 @@ class AmortizationTest(unittest.TestCase):
         self.assertGreater(high["data_availability"] / high["total"], low["data_availability"] / low["total"])
 
     def test_l2_blob_counts_follow_compressed_batch_bytes(self):
-        expected = {10: 1, 50: 1, 100: 2, 250: 3, 500: 4}
+        expected = {10: 1, 50: 2, 100: 2, 250: 3, 500: 5}
         for size, blobs in expected.items():
             row = model.model_batch(size, SLH, L2_60, DEFAULTS)
             self.assertEqual(row["blobs"], blobs, size)
@@ -306,10 +323,52 @@ class AmortizationTest(unittest.TestCase):
         archived = replace(DEFAULTS, archive_witnesses=True)
         slh = model.model_batch(500, SLH, L1_40, archived)
         lean = model.model_batch(500, LEAN, L1_40, archived)
-        self.assertEqual((slh["blobs"], slh["blob_txs"]), (32, 6))
-        self.assertEqual((lean["blobs"], lean["blob_txs"]), (16, 3))
+        self.assertEqual((slh["blobs"], slh["blob_txs"]), (35, 6))
+        self.assertEqual((lean["blobs"], lean["blob_txs"]), (20, 4))
+        self.assertEqual(slh["archive_bytes"], 4_363_352)
+        self.assertEqual(lean["archive_bytes"], 2_435_352)
         self.assertEqual(slh["blob_gwei"], archived.archive_blob_gwei)
         self.assertGreater(slh["usd"]["per_user"], lean["usd"]["per_user"])
+
+        archived_two = replace(archived, signer_count=2)
+        slh2 = model.model_batch(500, SLH, L1_40, archived_two)
+        lean2 = model.model_batch(500, LEAN, L1_40, archived_two)
+        self.assertEqual((slh2["blobs"], slh2["blob_txs"]), (66, 11))
+        self.assertEqual((lean2["blobs"], lean2["blob_txs"]), (36, 6))
+        self.assertEqual(slh2["archive_bytes"], 8_307_352)
+        self.assertGreater(slh2["usd"]["per_user"], slh["usd"]["per_user"])
+
+    def test_canonical_abi_framing_and_erc7562_public_mempool(self):
+        self.assertEqual(model.HEADER_BYTES, 352)
+        self.assertEqual(model.SUBMIT_BATCH_FRAMING_BYTES, 420)
+        self.assertEqual(model.GROUP_FRAMING_BYTES, 324)
+        self.assertEqual(model.submit_batch_calldata(1).size, 420 + 32)
+        self.assertEqual(model.user_op_signature(1, 16).size, 800)
+        self.assertEqual(model.user_op_signature(2, 16).size, 832)
+
+        # Payloads that pass gas limits can still split further under ERC-7562 bundle limits.
+        medium = replace(DEFAULTS, op_payload_bytes=5_000)
+        gas_only = model.model_batch(60, SLH, L1_40, medium)
+        mempool = model.model_batch(60, SLH, L1_40, replace(medium, public_mempool=True))
+        self.assertFalse(gas_only["public_mempool_admissible"])
+        self.assertTrue(mempool["public_mempool_admissible"])
+        self.assertLess(mempool["group_capacity"], gas_only["max_ops_per_tx"])
+        self.assertGreater(mempool["execution_txs"], gas_only["execution_txs"])
+
+        # Payloads exceeding MAX_USEROP_SIZE fail only in public_mempool mode.
+        oversized = replace(DEFAULTS, op_payload_bytes=8_000, public_mempool=True)
+        with self.assertRaisesRegex(ValueError, "MAX_USEROP_SIZE"):
+            model.model_batch(10, SLH, L1_40, oversized)
+
+    def test_expiry_semantics(self):
+        self.assertTrue(model.op_valid_at(100, 100))
+        self.assertFalse(model.op_valid_at(101, 100))
+        self.assertFalse(model.registration_window_ok(100, 100, 3_600))
+        self.assertTrue(model.registration_window_ok(100, 101, 3_600))
+        self.assertTrue(model.registration_window_ok(100, 3_700, 3_600))
+        self.assertFalse(model.registration_window_ok(100, 3_701, 3_600))
+        with self.assertRaises(ValueError):
+            model.op_valid_at(100, 0)
 
     def test_lean_sphincs_placeholder_proves_cheaper_than_slh_dsa(self):
         for size in model.DEFAULT_BATCH_SIZES:
