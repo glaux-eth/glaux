@@ -40,21 +40,29 @@ import { requireChainId, requireRecord, requireValidUntil } from "./support.js";
 const UINT256_MAX = (1n << 256n) - 1n;
 
 /**
- * Read an object that has exactly the fields of `allowed`, each at most once.
+ * Read an object that has exactly the fields of `allowed`, each as a plain data property.
  *
- * Every own key counts, whatever its value or its enumerability: a key that is not in `allowed` is refused even when
- * its value is `undefined` or when it is not enumerable, and so is any symbol key. Each allowed field is read once
- * into a plain snapshot, so a getter cannot answer one value to the check and another to the encoding.
+ * Every own (and non-`Object.prototype` inherited) key counts, whatever its value or its enumerability: unknown
+ * keys, symbol keys, and accessor descriptors (getters/setters) are refused with `CodecError` without invoking any
+ * accessor. Each allowed field is read once into a plain snapshot.
  */
 function readExactFields(params: unknown, allowed: readonly string[], name: string, owner: string): Readonly<Record<string, unknown>> {
   const record = requireRecord(params, name);
-  for (const key of Reflect.ownKeys(record)) {
-    if (typeof key === "symbol") {
-      throw new CodecError(`${name} must not have a symbol key`);
+  let cursor: object | null = record;
+  while (cursor !== null && cursor !== Object.prototype) {
+    for (const key of Reflect.ownKeys(cursor)) {
+      if (typeof key === "symbol") {
+        throw new CodecError(`${name} must not have a symbol key`);
+      }
+      if (!allowed.includes(key)) {
+        throw new CodecError(`${name}.${key} is not a field of ${owner}`);
+      }
+      const descriptor = Object.getOwnPropertyDescriptor(cursor, key);
+      if (descriptor !== undefined && (descriptor.get !== undefined || descriptor.set !== undefined)) {
+        throw new CodecError(`${name}.${key} must be a data property`);
+      }
     }
-    if (!allowed.includes(key)) {
-      throw new CodecError(`${name}.${key} is not a field of ${owner}`);
-    }
+    cursor = Object.getPrototypeOf(cursor) as object | null;
   }
   const snapshot: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   for (const field of allowed) {
@@ -63,25 +71,40 @@ function readExactFields(params: unknown, allowed: readonly string[], name: stri
   return snapshot;
 }
 
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype) as object;
+
+/** The intrinsic `%TypedArray%.prototype[Symbol.toStringTag]` getter, returning `[[TypedArrayName]]` unforgeably. */
+const typedArrayTag = (
+  Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag) as {
+    readonly get: (this: unknown) => string | undefined;
+  }
+).get;
+
 /** The getter behind `length` of every typed array, taken once: an own `length` of a value cannot replace it. */
 const typedArrayLength = (
-  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype) as object, "length") as {
+  Object.getOwnPropertyDescriptor(typedArrayPrototype, "length") as {
     readonly get: (this: unknown) => number;
   }
 ).get;
 
 /**
- * A fresh 32-byte word from canonical hex text or from a `Uint8Array`.
+ * A fresh 32-byte word from canonical hex text or from a genuine `Uint8Array`.
  *
- * A `Uint8Array` is read by index and by the intrinsic length only. Its `Symbol.iterator`, its own `length`, its
- * `constructor` and its methods are never consulted, so a value that overrides them cannot change the bytes that
- * are committed to. The copy is encoded to hex and the text must be exactly `0x` and 64 digits.
+ * Checks internal `[[TypedArrayName]] === "Uint8Array"` (refusing `Float32Array`/`Int8Array`/`Uint8ClampedArray` even
+ * when spoofed with `Symbol.toStringTag`) and reads by index and intrinsic length only. The copy is encoded to hex
+ * and checked to be `0x` and 64 digits.
  */
 function requireWord(value: unknown, name: string): Uint8Array {
   if (typeof value === "string") {
     return hexToBytes(value, name, WORD_LENGTH);
   }
-  if (!isBytes(value)) {
+  let tag: string | undefined;
+  try {
+    tag = typedArrayTag.call(value);
+  } catch {
+    throw new CodecError(`${name} must be hex text or a Uint8Array`);
+  }
+  if (!isBytes(value) || tag !== "Uint8Array") {
     throw new CodecError(`${name} must be hex text or a Uint8Array`);
   }
   let size: number;

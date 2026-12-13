@@ -435,6 +435,43 @@ test("an unknown key is refused whatever its value, enumerability or type", () =
   }
   // Control: an allowed optional field set to undefined is still the default of three dollars.
   assert.equal(evaluateFeeCap(feeWith("maxFeeUsd", undefined)).maxFeeWei, 1_500_000_000_000_000n);
+
+  // Accessor descriptors (getters/setters) on recognized fields must fail with CodecError without invoking the getter.
+  let invoked = false;
+  const authWithGetter = { ...base };
+  Object.defineProperty(authWithGetter, "account", {
+    enumerable: true,
+    get() {
+      invoked = true;
+      return base.account;
+    },
+  });
+  assert.throws(() => encodeDailyAuthorization(authWithGetter), CodecError, "encode: getter");
+  assert.throws(() => hashDailyAuthorization(authWithGetter), CodecError, "hash: getter");
+  assert.equal(invoked, false, "getter on daily authorization must not be invoked");
+
+  const feeWithGetter = feeWith("maxFeeUsd", 3);
+  Object.defineProperty(feeWithGetter, "ethUsd", {
+    enumerable: true,
+    get() {
+      invoked = true;
+      return 2000;
+    },
+  });
+  assert.throws(() => evaluateFeeCap(feeWithGetter), CodecError, "fee: getter");
+  assert.equal(invoked, false, "getter on fee cap must not be invoked");
+
+  const inheritedProto = Object.defineProperty({}, "chainId", {
+    enumerable: true,
+    get() {
+      invoked = true;
+      return base.chainId;
+    },
+  });
+  const { chainId: _ignoredChainId, ...baseWithoutChainId } = base;
+  const authWithInheritedGetter = Object.assign(Object.create(inheritedProto) as DailyAuthorizationParams, baseWithoutChainId);
+  assert.throws(() => encodeDailyAuthorization(authWithInheritedGetter), CodecError, "encode: inherited getter");
+  assert.equal(invoked, false, "inherited getter must not be invoked");
 });
 
 test("a Uint8Array that overrides its iterator, length, constructor or methods cannot change the commitment", () => {
@@ -473,6 +510,19 @@ test("a Uint8Array that overrides its iterator, length, constructor or methods c
   Object.defineProperty(short, "length", { value: 32 });
   assert.throws(() => hashDailyAuthorization(withField("policyHash", short)), CodecError);
   assert.throws(() => encodeDailyAuthorization(withField("policyHash", short)), CodecError);
+
+  // Non-Uint8Array typed arrays spoofed with Symbol.toStringTag = "Uint8Array" must be rejected without coercion.
+  const forgedViews: Array<[string, ArrayBufferView]> = [
+    ["Float32Array", new Float32Array(32).fill(17.5)],
+    ["Int32Array", new Int32Array(32).fill(0x11)],
+    ["Uint8ClampedArray", new Uint8ClampedArray(32).fill(0x11)],
+    ["DataView", new DataView(new ArrayBuffer(32))],
+  ];
+  for (const [label, view] of forgedViews) {
+    Object.defineProperty(view, Symbol.toStringTag, { value: "Uint8Array" });
+    assert.throws(() => hashDailyAuthorization(withField("policyHash", view)), CodecError, `hash: ${label}`);
+    assert.throws(() => encodeDailyAuthorization(withField("policyHash", view)), CodecError, `encode: ${label}`);
+  }
 });
 
 // ---------------------------------------------------------------------------------------------------------------
