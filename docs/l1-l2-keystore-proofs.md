@@ -4,9 +4,12 @@
 
 **Research proposal for `v0.8+` · Refs #58.** The baseline is `v0.6.0` (`d7dfcb46`).
 The anchor, settlement adapters, on-chain proof verifier and replacement core below are proposed contracts.
-Since `v0.8.0` the offline, network-free checks of sections 2 to 5 are implemented in
-[`scripts/tools/verify_l1_l2_proof.py`](../scripts/tools/verify_l1_l2_proof.py). No network is
-qualified for this protocol. The frozen core contracts remain unchanged.
+The `v0.8.0` [offline verifier](../scripts/tools/verify_l1_l2_proof.py) checks account identity,
+commitments, cursor reconciliation and state inclusion as described in sections 2 to 5.
+The caller must supply trusted deployment, account and cursor data and independently establish
+finality for the execution block hash. The CLI reports signature verification as `deferred`.
+Cryptographic checks require a caller-supplied `slh_verify` callback to `verify_checkpoint_bundle`.
+No network is qualified for this protocol. The frozen core contracts remain unchanged.
 
 ## 1. What a checkpoint adds
 

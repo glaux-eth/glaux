@@ -330,7 +330,7 @@ These helpers build the off-chain commitments for the opt-in `src/modules/` dail
 | `DAILY_AUTHORIZATION_DOMAIN_NAME`, `DAILY_AUTHORIZATION_DOMAIN_VERSION`, `DAILY_AUTHORIZATION_DOMAIN_SEPARATOR` | The `EIP712Domain(string name,string version)` domain `GlauxDailyAuthorization` / `1`, with no chain or verifying contract |
 | `encodeDailyAuthorization`, `hashDailyAuthorization` | The twelve-word struct encoding and the digest `keccak256(0x19 0x01 ‖ DAILY_AUTHORIZATION_DOMAIN_SEPARATOR ‖ keccak256(encoding))` |
 | `hashDailyCalls`, `hashDailyAssetLimits`, `hashDailySignerSet` | `callsHash`, `assetLimitsHash`, and `signerSetRoot` |
-| `evaluateFeeCap`, `DEFAULT_MAX_FEE_USD` | The wallet fee test that converts a US dollar ceiling (default `3`) into `maxFeeWei` and defers a transaction above it |
+| `evaluateFeeCap`, `DEFAULT_MAX_FEE_USD` | Converts a dollar ceiling (default $3) into `maxFeeWei` and reports whether the estimate fits. Equality is allowed |
 | `buildDailyAuthorization` | Resolves the commitments, the fee test, the encoding, and the digest in one call. It throws `GlauxError` when the estimated fee exceeds the ceiling unless `allowExceededFee` is `true` |
 
 Each reader accepts only the exact fields of its type, refuses accessor properties and unknown keys with `CodecError`, and range-checks every integer against its Solidity width (`uint32` `moduleEpoch` and `schemeId`, `uint64` `nonce`, nonzero `uint40` `validUntil`). The `glaux-sdk daily-auth --input FILE|- [--json] [--allow-exceeded-fee]` command prints the commitments and digest for a JSON description.
@@ -341,7 +341,10 @@ Each reader accepts only the exact fields of its type, refuses accessor properti
 - **`sdk/src/starkBatch.ts`** reproduces the `StarkBatchAggregator` operation, key-set, signature-digest, and batch-header commitments, the domain-separated Merkle tree, and the per-operation signature framing. It agrees with `scripts/tools/pq_stark_batch_codec.py`. Tests are in `sdk/test/stark-batch.test.ts`.
 - **`sdk/src/strict.ts`** holds the shared strict readers used by both modules.
 
-`sdk/src/index.ts` re-exports `pqDaily`, `pqPolicy`, and `starkBatch`. The module source files are authoritative for the exact export names.
+Import named exports from `@glaux-eth/sdk`. The [package entry point](../sdk/src/index.ts) lists the public API.
+For policy operations, `buildPqPolicyOperation`, `evaluatePqPolicyUserOpFee` and `simulatePqPolicyCalls` cover signing inputs, fees and local simulation.
+For STARK batches, `buildStarkOpLeaf`, `buildStarkMerkleTree`, `hashStarkPublicInputs` and `encodeStarkUserOpSignature` cover commitments and the signature envelope.
+The STARK envelope and digest differ from the [daily module's aggregate format](pq-daily-aggregation.md#aggregate-path).
 
 ## Multi-testnet example
 

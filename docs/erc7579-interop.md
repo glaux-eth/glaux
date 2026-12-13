@@ -34,6 +34,13 @@ installation path that works under that lock. [Adapter source](../src/modules/Gl
   60-byte prefix. Use the validator's own signing rules for the inner
   signature. The in-repository OwnableValidator reference signs the EIP-191
   personal-message digest of the EntryPoint's UserOperation hash.
+- **Aggregated validation** — Adapter `1.1.0` accepts a validator's aggregator
+  address only while its runtime code matches the pin set by an account
+  self-call to `setAggregator`. A zero hash revokes the pin. The adapter
+  preserves both validity bounds and rechecks authorization when consuming
+  the ticket. The [STARK integration test](../test/modules/Glaux7579AdapterAggregator.t.sol)
+  uses a mock validator. The daily and policy account modules use the core
+  route directly and implement neither the ERC-7579 validator nor hook ABI.
 - **ERC-1271 signature** — `validator[20] || innerSignature`. The adapter
   resolves the validator in the live namespace and relays the authenticated
   caller to `isValidSignatureWithSender`. The in-repository OwnableValidator

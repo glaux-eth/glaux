@@ -4,7 +4,7 @@ This page lists the licences of the contract source, vendored Solidity dependenc
 
 ## Contract source
 
-All glaux contract source files in `src/` are licensed under the MIT licence ([Specification §1.2](spec/spec-part-01.md#12-requirements)). Every contract source file carries an MIT SPDX identifier and a 2026 copyright notice. The full licence text and attribution notices are in `LICENSE` and `NOTICE` at the repository root.
+All glaux contract source files in `src/` are licensed under the MIT licence ([Specification §1.2](spec/spec-part-01.md#12-requirements)). Every contract source file carries an MIT SPDX identifier. The repository [licence](../LICENSE) and [attribution notices](../NOTICE) carry the 2026 copyright notice.
 
 glaux contract sources import only other glaux contract sources. `scripts/tools/check_licences.py` checks that every Solidity import under `src/` resolves within `src/`. The ERC-4337 wire format is declared in glaux's MIT-licensed `src/interfaces/PackedUserOperation.sol`.
 

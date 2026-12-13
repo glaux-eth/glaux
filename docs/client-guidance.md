@@ -335,7 +335,7 @@ This optional client profile defines concrete practices for wallets that offer i
 
 Wallets integrating glaux must surface the following warnings clearly before the corresponding user action:
 
-- **Unaudited reference implementation.** The unbroadcast `v0.6.0` candidate and the historical `v0.4.0` Sepolia deployments are for testing only. Do not deposit real funds ([milestones](milestones.md)).
+- **Unaudited reference implementation.** The unbroadcast `v0.8.0` candidate with its frozen `v0.6.0` core and the historical `v0.4.0` Sepolia deployments are for testing only. Do not deposit real funds ([milestones](milestones.md)).
 
 - **Single-fingerprint reserve replacement (all three outcomes).** Before every `INIT_RESERVE` that starts from `m = 1` and adds a single fingerprint `K'` beside the existing fingerprint `K`, warn the user regardless of what the client believes about `K` ([Specification §7.5](spec/spec-part-03.md#75-device-replacement)):
   1. If `K` remains available, `[K, K']` reaches post-quantum authority, but removing `K` later requires a certificate signed by both `K` and `K'` that installs at least two replacement fingerprints (so a third post-quantum key is needed); `K` must not be retired until that certificate is signed and preserved ([Specification §7.5](spec/spec-part-03.md#75-device-replacement)).
