@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 /**
- * ERC-4337 user operations of the account, for the EntryPoint v0.7.
+ * Glaux v0.6.0 pins EntryPoint v0.7 (`G.ENTRYPOINT`), which remains the default for building and signing.
+ * The v0.8 and v0.9 hash helpers support tooling and future deployments.
  *
  *     callData   SEL_EXEC4337 || expectedConfig(32) || expectedUpdateNonce(2) || Calls
  *     signature  validUntil(5) || CurveOpening || CurveSig || CurveSig || optional BirthSegment
@@ -36,6 +37,7 @@ import {
   toHex,
   toUint,
   uintToBytes,
+  utf8ToBytes,
 } from "./bytes.js";
 import {
   birthCommitment,
@@ -56,7 +58,16 @@ import {
   requireArray,
 } from "./codec/primitives.js";
 import { type StateWord, create2Address, decodeStateWord } from "./commitment.js";
-import { ABI_STATE, ENTRYPOINT, ZERO_ADDRESS, ZERO_WORD } from "./constants.js";
+import {
+  type EntryPointVersion,
+  ABI_STATE,
+  ENTRYPOINT,
+  ENTRYPOINT_V08,
+  ENTRYPOINT_V09,
+  ZERO_ADDRESS,
+  ZERO_WORD,
+  entryPointAddress,
+} from "./constants.js";
 import { type Call, type Eip712Request, useropBallot } from "./digests.js";
 import { CodecError, CommitmentError } from "./errors.js";
 import { type CallGasThresholdOptions, batchCallGasFloor } from "./gas.js";
@@ -87,6 +98,8 @@ import {
 /** Width of each half of `accountGasLimits` and of `gasFees`. */
 const HALF_BITS = 128;
 const HALF_LENGTH = 16;
+/** Length of the paymaster address and its two gas limits. */
+const PAYMASTER_HEAD_LENGTH = ADDRESS_LENGTH + 2 * HALF_LENGTH;
 /** Length of the hex text of one word. */
 const WORD_HEX_LENGTH = 2 + 2 * WORD_LENGTH;
 
@@ -95,7 +108,7 @@ const WORD_HEX_LENGTH = 2 + 2 * WORD_LENGTH;
 // ---------------------------------------------------------------------------------------------------------------
 
 /**
- * The `PackedUserOperation` of the EntryPoint v0.7, in its canonical form: lowercase hex text and `bigint`.
+ * The `PackedUserOperation` of EntryPoint v0.7 through v0.9, in canonical lowercase hex text and `bigint`.
  *
  * The functions of this module take the same structure with `Uint8Array` and safe integers as well
  * (`Encodable<PackedUserOperation>`) and return this form.
@@ -103,7 +116,7 @@ const WORD_HEX_LENGTH = 2 + 2 * WORD_LENGTH;
 export interface PackedUserOperation {
   readonly sender: Address;
   readonly nonce: bigint;
-  /** `factory(20) || factoryData`, or `0x` for an account that exists. */
+  /** `factory(20) || factoryData`, `0x`, or the EIP-7702 marker and optional calldata for v0.8 and v0.9. */
   readonly initCode: Hex;
   readonly callData: Hex;
   /** `uint128 verificationGasLimit << 128 | uint128 callGasLimit`. */
@@ -215,20 +228,17 @@ export function unpackGasFees(packed: BytesLike): GasFees {
   return { maxPriorityFeePerGas, maxFeePerGas };
 }
 
-function hashOfCanonical(op: PackedUserOperation): Hex32 {
-  return bytesToHex(
-    keccak_256(
-      concatBytes(
-        abiAddressWord(op.sender, "op.sender"),
-        abiUintWord(op.nonce, "op.nonce"),
-        keccak_256(hexToBytes(op.initCode, "op.initCode")),
-        keccak_256(hexToBytes(op.callData, "op.callData")),
-        hexToBytes(op.accountGasLimits, "op.accountGasLimits", WORD_LENGTH),
-        abiUintWord(op.preVerificationGas, "op.preVerificationGas"),
-        hexToBytes(op.gasFees, "op.gasFees", WORD_LENGTH),
-        keccak_256(hexToBytes(op.paymasterAndData, "op.paymasterAndData")),
-      ),
-    ),
+/** The eight ABI words shared by the legacy hash and the EIP-712 struct. */
+function userOpFields(op: PackedUserOperation): Uint8Array {
+  return concatBytes(
+    abiAddressWord(op.sender, "op.sender"),
+    abiUintWord(op.nonce, "op.nonce"),
+    keccak_256(hexToBytes(op.initCode, "op.initCode")),
+    keccak_256(hexToBytes(op.callData, "op.callData")),
+    hexToBytes(op.accountGasLimits, "op.accountGasLimits", WORD_LENGTH),
+    abiUintWord(op.preVerificationGas, "op.preVerificationGas"),
+    hexToBytes(op.gasFees, "op.gasFees", WORD_LENGTH),
+    keccak_256(hexToBytes(op.paymasterAndData, "op.paymasterAndData")),
   );
 }
 
@@ -244,7 +254,7 @@ function userOpHashOf(op: PackedUserOperation, chainId: bigint, entryPoint: Addr
   return bytesToHex(
     keccak_256(
       concatBytes(
-        hexToBytes(hashOfCanonical(op), "structHash", WORD_LENGTH),
+        keccak_256(userOpFields(op)),
         abiAddressWord(entryPoint, "entryPoint"),
         abiUintWord(chainId, "chainId"),
       ),
@@ -262,14 +272,15 @@ function userOpHashOf(op: PackedUserOperation, chainId: bigint, entryPoint: Addr
  * `signature` field must be present and is not hashed.
  */
 export function hashPackedUserOperation(op: Encodable<PackedUserOperation>): Hex32 {
-  return hashOfCanonical(canonicalUserOp(op, "op"));
+  return bytesToHex(keccak_256(userOpFields(canonicalUserOp(op, "op"))));
 }
 
 /**
  * `getUserOpHash` of the EntryPoint v0.7: `keccak256(abi.encode(hashPackedUserOperation(op), entryPoint, chainId))`.
  *
- * `entryPoint` defaults to `ENTRYPOINT`, the only EntryPoint the account answers to: a hash for another one is a
- * hash no account validates. A `chainId` of zero and the zero address as `entryPoint` are refused with `CodecError`.
+ * Also exported as `userOpHash`. Glaux v0.6.0 pins `ENTRYPOINT_V07` (`G.ENTRYPOINT`). A custom address
+ * still uses v0.7 hashing. Use `userOpHashForVersion` for v0.8 or v0.9 tooling and future deployments.
+ * A zero chain ID or EntryPoint address is refused with `CodecError`.
  */
 export function computeUserOpHash(
   op: Encodable<PackedUserOperation>,
@@ -278,6 +289,152 @@ export function computeUserOpHash(
 ): Hex32 {
   const canonical = canonicalUserOp(op, "op");
   return userOpHashOf(canonical, requireChainId(chainId, "chainId"), requireEntryPoint(entryPoint, "entryPoint"));
+}
+
+export { computeUserOpHash as userOpHash };
+
+// EntryPoint v0.8 and v0.9 use a chain-bound domain distinct from the Glaux voting domain.
+export const ERC4337_DOMAIN_NAME = "ERC4337";
+export const ERC4337_DOMAIN_VERSION = "1";
+export const INITCODE_EIP7702_MARKER: Address = "0x7702000000000000000000000000000000000000";
+export const PACKED_USEROP_TYPEHASH: Hex32 = bytesToHex(
+  keccak_256(
+    utf8ToBytes(
+      "PackedUserOperation(address sender,uint256 nonce,bytes initCode,bytes callData,bytes32 accountGasLimits,uint256 preVerificationGas,bytes32 gasFees,bytes paymasterAndData)",
+    ),
+  ),
+);
+const ERC4337_DOMAIN_PREFIX = concatBytes(
+  keccak_256(utf8ToBytes("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)")),
+  keccak_256(utf8ToBytes(ERC4337_DOMAIN_NAME)),
+  keccak_256(utf8ToBytes(ERC4337_DOMAIN_VERSION)),
+);
+
+/** EIP-712 domain separator for the given EntryPoint v0.8 or v0.9 deployment and chain. */
+export function entryPointDomainSeparator(entryPoint: Address, chainId: UintLike): Hex32 {
+  return bytesToHex(
+    keccak_256(
+      concatBytes(
+        ERC4337_DOMAIN_PREFIX,
+        abiUintWord(requireChainId(chainId, "chainId"), "chainId"),
+        abiAddressWord(requireEntryPoint(entryPoint, "entryPoint"), "entryPoint"),
+      ),
+    ),
+  );
+}
+
+interface DelegateOptions {
+  /** The sender's delegate at execution time. Required only for EIP-7702 initCode. */
+  readonly eip7702Delegate?: Address;
+}
+
+function initCodeForHash(initCode: Hex, delegate: unknown): Hex {
+  // Eip7702Support reads the first 20 bytes from ABI calldata, including right padding for short inputs.
+  const width = INITCODE_EIP7702_MARKER.length;
+  if (initCode.slice(0, width).padEnd(width, "0") !== INITCODE_EIP7702_MARKER) {
+    if (delegate !== undefined) {
+      throw new CommitmentError("eip7702Delegate requires the EIP-7702 initCode marker");
+    }
+    return initCode;
+  }
+  const address = delegate === undefined ? undefined : toHex(delegate, "options.eip7702Delegate", ADDRESS_LENGTH);
+  if (address === undefined || address === ZERO_ADDRESS) {
+    throw new CommitmentError("EIP-7702 initCode requires a nonzero eip7702Delegate");
+  }
+  return `${address}${initCode.slice(width)}`;
+}
+
+const PAYMASTER_SIG_MAGIC = "22e325a297439656";
+
+/** v0.9 excludes a nonempty paymaster signature and its uint16 length, retaining the magic suffix. */
+function paymasterForV09Hash(data: Hex): Hex {
+  const lengthOffset = data.length - PAYMASTER_SIG_MAGIC.length - 4;
+  if (lengthOffset < 2 + 2 * PAYMASTER_HEAD_LENGTH || !data.endsWith(PAYMASTER_SIG_MAGIC)) {
+    return data;
+  }
+  const signatureLength = Number.parseInt(data.slice(lengthOffset, lengthOffset + 4), 16);
+  if (signatureLength === 0) {
+    return data;
+  }
+  const signatureOffset = lengthOffset - 2 * signatureLength;
+  if (signatureOffset < 2 + 2 * PAYMASTER_HEAD_LENGTH) {
+    throw new CommitmentError("paymaster signature extends into the paymaster header");
+  }
+  return `0x${data.slice(2, signatureOffset)}${PAYMASTER_SIG_MAGIC}`;
+}
+
+function typedStructHash(op: PackedUserOperation, version: "0.8" | "0.9", delegate: unknown): Hex32 {
+  const canonical = canonicalUserOp(op, "op");
+  const fields = userOpFields({
+    ...canonical,
+    initCode: initCodeForHash(canonical.initCode, delegate),
+    paymasterAndData: version === "0.9" ? paymasterForV09Hash(canonical.paymasterAndData) : canonical.paymasterAndData,
+  });
+  return bytesToHex(keccak_256(concatBytes(hexToBytes(PACKED_USEROP_TYPEHASH), fields)));
+}
+
+/**
+ * EIP-712 struct hash excluding the account signature and covering all of `paymasterAndData` (v0.8).
+ * The EIP-7702 marker, including its short ABI-padded form, requires a nonzero delegate. An unexpected
+ * delegate is rejected. For v0.9 operations with an appended paymaster signature use `userOpHashForVersion`.
+ */
+export function packedUserOpStructHash(op: PackedUserOperation, options?: DelegateOptions): Hex32 {
+  const settings = optionalRecord(options, "options", ["eip7702Delegate"]);
+  return typedStructHash(op, "0.8", settings["eip7702Delegate"]);
+}
+
+function typedUserOpHash(
+  op: PackedUserOperation,
+  chainId: UintLike,
+  version: "0.8" | "0.9",
+  entryPoint: Address,
+  delegate: unknown,
+): Hex32 {
+  const domain = entryPointDomainSeparator(entryPoint, chainId);
+  const struct = typedStructHash(op, version, delegate);
+  return bytesToHex(keccak_256(concatBytes(new Uint8Array([0x19, 0x01]), hexToBytes(domain), hexToBytes(struct))));
+}
+
+/**
+ * EntryPoint v0.8 EIP-712 digest. Passing `ENTRYPOINT_V09` also applies v0.9 paymaster signature rules.
+ * Use `userOpHashForVersion` for custom v0.9 deployments. Delegate rules match `packedUserOpStructHash`.
+ */
+export function userOpHashV08(
+  op: PackedUserOperation,
+  chainId: UintLike,
+  entryPoint: Address = ENTRYPOINT_V08,
+  options?: DelegateOptions,
+): Hex32 {
+  const settings = optionalRecord(options, "options", ["eip7702Delegate"]);
+  const address = requireEntryPoint(entryPoint, "entryPoint");
+  const version = address === ENTRYPOINT_V09 ? "0.9" : "0.8";
+  return typedUserOpHash(op, chainId, version, address, settings["eip7702Delegate"]);
+}
+
+/**
+ * Compute `getUserOpHash` for a specific version, optionally overriding its deployment address.
+ * Glaux v0.6.0 contracts pin `ENTRYPOINT_V07` (`G.ENTRYPOINT`). The newer versions are for tooling
+ * and future deployments. Only v0.8 and v0.9 operations with the EIP-7702 marker accept a delegate.
+ */
+export function userOpHashForVersion(
+  op: PackedUserOperation,
+  chainId: UintLike,
+  version: EntryPointVersion,
+  options?: DelegateOptions & { readonly entryPoint?: Address },
+): Hex32 {
+  const settings = optionalRecord(options, "options", ["entryPoint", "eip7702Delegate"]);
+  const canonical = entryPointAddress(version);
+  const entryPoint = settings["entryPoint"] === undefined
+    ? canonical
+    : requireEntryPoint(settings["entryPoint"], "options.entryPoint");
+  const delegate = settings["eip7702Delegate"];
+  if (version === "0.7") {
+    if (delegate !== undefined) {
+      throw new CommitmentError("EntryPoint v0.7 does not support eip7702Delegate");
+    }
+    return computeUserOpHash(op, chainId, entryPoint);
+  }
+  return typedUserOpHash(op, chainId, version, entryPoint, delegate);
 }
 
 /** A packed user operation in its JSON-RPC form: the two integers become hex quantities with no leading zero. */
@@ -318,9 +475,6 @@ export interface UserOperationV07Rpc {
   readonly paymasterData?: Hex;
   readonly signature: Hex;
 }
-
-/** Length of the paymaster address, of its two gas limits and of the shortest `paymasterAndData`. */
-const PAYMASTER_HEAD_LENGTH = ADDRESS_LENGTH + 2 * HALF_LENGTH;
 
 /**
  * A packed user operation in the unpacked form of the v0.7 bundler JSON-RPC: `accountGasLimits` and `gasFees` become

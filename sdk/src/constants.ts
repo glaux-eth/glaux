@@ -307,8 +307,28 @@ export const CALL_OVERHEAD_NEW_ACCOUNT = 250_000;
 
 /** The deterministic deployment proxy that creates every clone with CREATE2. */
 export const NICK: Address = "0x4e59b44847b379578588920ca78fbf26c0b4956c";
-/** The ERC-4337 EntryPoint v0.7. */
+/** The default ERC-4337 EntryPoint, pinned by Glaux v0.6.0 as `G.ENTRYPOINT`. */
 export const ENTRYPOINT: Address = "0x0000000071727de22e5e9d8baf0edac6f37da032";
+export const ENTRYPOINT_V07: Address = ENTRYPOINT;
+export const ENTRYPOINT_V08: Address = "0x4337084d9e255ff0702461cf8895ce9e3b5ff108";
+export const ENTRYPOINT_V09: Address = "0x433709009b8330fda32311df1c2afa402ed8d009";
+
+export type EntryPointVersion = "0.7" | "0.8" | "0.9";
+
+/** Canonical deployment for a supported ERC-4337 EntryPoint version. */
+export function entryPointAddress(version: EntryPointVersion): Address {
+  switch (version) {
+    case "0.7":
+      return ENTRYPOINT_V07;
+    case "0.8":
+      return ENTRYPOINT_V08;
+    case "0.9":
+      return ENTRYPOINT_V09;
+    default:
+      throw new CodecError("unsupported EntryPoint version");
+  }
+}
+
 export const ZERO_ADDRESS: Address = "0x0000000000000000000000000000000000000000";
 export const ZERO_WORD: Hex32 = "0x0000000000000000000000000000000000000000000000000000000000000000";
 /** keccak256 of empty code. */
