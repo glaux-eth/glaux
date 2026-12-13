@@ -96,12 +96,14 @@ contract Glaux7579Adapter is IERC7579Account, IUserOpExecution, IGlauxValidatorC
         bytes1 callType;
     }
 
+    /// @dev New fields go last: the struct lives at the namespace slot and earlier offsets are fixed.
     struct Modules {
         mapping(uint256 typeId => mapping(address module => Record)) records;
         mapping(bytes4 selector => Handler) handlers;
         address hook;
         address registry;
         bool bootstrapped;
+        mapping(address aggregator => bytes32 codeHash) aggregators;
     }
 
     struct Frame {
@@ -114,7 +116,10 @@ contract Glaux7579Adapter is IERC7579Account, IUserOpExecution, IGlauxValidatorC
         uint64 generation;
         bytes32 sessionId;
         uint256 gasCost;
+        address aggregator;
     }
+
+    event AggregatorSet(address indexed aggregator, bytes32 codeHash);
 
     error Unauthorized();
     error InvalidModule();
@@ -164,7 +169,7 @@ contract Glaux7579Adapter is IERC7579Account, IUserOpExecution, IGlauxValidatorC
     }
 
     function accountId() external pure returns (string memory) {
-        return "glaux.Glaux7579Adapter.1.0.0";
+        return "glaux.Glaux7579Adapter.1.1.0";
     }
 
     function supportsModule(uint256 typeId) public pure returns (bool) {
@@ -237,6 +242,26 @@ contract Glaux7579Adapter is IERC7579Account, IUserOpExecution, IGlauxValidatorC
     function setRegistry(address registry) external onlySelf guarded {
         if (registry != address(0) && !GlauxState.admissible(registry, registry.codehash)) revert InvalidModule();
         _modules(_frame().ns).registry = registry;
+    }
+
+    /// @notice Authorize an ERC-4337 signature aggregator that installed validators may return, pinned to its runtime
+    /// code hash. A zero hash revokes it.
+    /// @dev The record lives in the live namespace, so a new epoch, policy or mode starts with no aggregator.
+    function setAggregator(address aggregator, bytes32 codeHash) external onlySelf guarded {
+        if (aggregator == address(this) || (codeHash != 0 && !GlauxState.admissible(aggregator, codeHash))) {
+            revert InvalidModule();
+        }
+        _modules(_frame().ns).aggregators[aggregator] = codeHash;
+        emit AggregatorSet(aggregator, codeHash);
+    }
+
+    function isAggregatorAuthorized(address aggregator) external view returns (bool) {
+        return _aggregatorOk(_frame().ns, aggregator);
+    }
+
+    /// @dev False for the zero address, an unregistered address and code other than the registered hash.
+    function _aggregatorOk(bytes32 ns, address aggregator) private view returns (bool) {
+        return GlauxState.admissible(aggregator, _modules(ns).aggregators[aggregator]);
     }
 
     function _probe(address module, bytes memory query) private view returns (bool) {
@@ -316,7 +341,8 @@ contract Glaux7579Adapter is IERC7579Account, IUserOpExecution, IGlauxValidatorC
             || s == this.supportsExecutionMode.selector || s == this.isModuleInstalled.selector
             || s == this.installModule.selector || s == this.uninstallModule.selector
             || s == this.forceUninstallModule.selector || s == this.bootstrapModules.selector
-            || s == this.setRegistry.selector || s == this.validatorContext.selector
+            || s == this.setRegistry.selector || s == this.setAggregator.selector
+            || s == this.isAggregatorAuthorized.selector || s == this.validatorContext.selector
             || s == this.setInstallContext.selector || s == this.installContext.selector || s == this.execute.selector
             || s == this.executeFromExecutor.selector || s == this.validateUserOp.selector
             || s == this.executeUserOp.selector || s == this.isValidSignature.selector || s == 0x01ffc9a7
@@ -345,6 +371,8 @@ contract Glaux7579Adapter is IERC7579Account, IUserOpExecution, IGlauxValidatorC
 
     /// @dev Signature prefix: validator[20] || namespace[32] || generation[8].
     /// Generic validators occupy the high 160 nonce bits. Falcon uses the zero nonce key.
+    /// A validator may return an aggregator registered through setAggregator; EntryPoint then accepts the
+    /// operation only inside that aggregator's group of handleAggregatedOps.
     function validateUserOp(PackedUserOperation calldata op, bytes32 opHash, uint256 missingAccountFunds)
         external
         guarded
@@ -387,11 +415,13 @@ contract Glaux7579Adapter is IERC7579Account, IUserOpExecution, IGlauxValidatorC
         clean.signature = sig[60:];
         result = IValidator(t.validator).validateUserOp(clean, opHash);
         _intact(f);
-        if (uint160(result) > 1) revert Unauthorized();
-        if (uint160(result) == 0) {
-            if (r.chargeable) t.gasCost = IFalconSessionChargeable(t.validator).executionGasCost(t.sessionId, op);
-            _issue(_ticketKey(f.ns, op, opHash, wrapped), t);
-        }
+        // Low 160 bits: 0 authorizes, 1 rejects without a ticket, anything else names an aggregator. EntryPoint
+        // executes an aggregated operation only after that aggregator validated its group, and only under it.
+        t.aggregator = address(uint160(result));
+        if (t.aggregator == address(1)) return result;
+        if (t.aggregator != address(0) && !_aggregatorOk(f.ns, t.aggregator)) revert Unauthorized();
+        if (r.chargeable) t.gasCost = IFalconSessionChargeable(t.validator).executionGasCost(t.sessionId, op);
+        _issue(_ticketKey(f.ns, op, opHash, wrapped), t);
     }
 
     function _ticketKey(bytes32 ns, PackedUserOperation calldata op, bytes32 opHash, bool wrapped)
@@ -429,10 +459,20 @@ contract Glaux7579Adapter is IERC7579Account, IUserOpExecution, IGlauxValidatorC
             _tstore(slot, identity);
             _tstore(session, uint256(t.sessionId));
             _tstore(cost, t.gasCost);
-        } else if (_tload(slot) != identity || _tload(session) != uint256(t.sessionId) || _tload(cost) != t.gasCost) {
+            _tstore(bytes32(uint256(key) + 4), uint160(t.aggregator));
+        } else if (
+            _tload(slot) != identity || _tload(session) != uint256(t.sessionId) || _tload(cost) != t.gasCost
+                || _tload(bytes32(uint256(key) + 4)) != uint160(t.aggregator)
+        ) {
             revert InvalidTicket();
         }
         _tstore(key, count + 1);
+    }
+
+    /// @dev A ticket that names an aggregator stays valid only while that aggregator remains registered.
+    function _ticketAggregatorOk(bytes32 ns, bytes32 key) private view returns (bool) {
+        address aggregator = address(uint160(_tload(bytes32(uint256(key) + 4))));
+        return aggregator == address(0) || _aggregatorOk(ns, aggregator);
     }
 
     function _consume(Frame memory f, bytes32 key, Execution[] memory calls) private {
@@ -442,7 +482,7 @@ contract Glaux7579Adapter is IERC7579Account, IUserOpExecution, IGlauxValidatorC
         uint256 identity = _tload(bytes32(uint256(key) + 1));
         address validator = address(uint160(identity));
         Record storage r = _installed(f.ns, 1, validator);
-        if (r.generation != uint64(identity >> 160)) revert InvalidTicket();
+        if (r.generation != uint64(identity >> 160) || !_ticketAggregatorOk(f.ns, key)) revert InvalidTicket();
         if (r.chargeable) {
             uint256 value;
             for (uint256 i; i < calls.length; ++i) {
