@@ -1,0 +1,379 @@
+# Transparent STARK aggregator for post-quantum daily authorization
+
+> **Status.** glaux is an unaudited reference implementation. Release `v0.7.0` is an unbroadcast candidate for the local test bench only, keeping `src/` contracts, `codehash.lock`, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`). Do not use the candidate to hold real funds.
+
+**Engineering specification for `v0.8+`.** The baseline is `v0.6.0` (`d7dfcb46`).
+The aggregator, batch verifier and daily module below are proposed contracts. None of
+them ships in `v0.7.0`, no network is qualified for them and the frozen contracts remain
+unchanged. Every cost figure in this document is an `analytical-model` estimate.
+
+## 1. Scope and status
+
+Two SLH-DSA-SHA2-128s signatures cost 15,778 B of proof data and roughly 0.8 M gas each
+to verify on chain ([reference corpus](pq-aa-matrix.md#scenarios-and-public-mempool-limits)).
+That suits rare reserve operations. It does not suit everyday spending. This specification
+moves signature verification off chain into a transparent, hash-based STARK and leaves one
+proof verification per batch on chain. Each user operation then carries only a Merkle path.
+
+The design has three parts.
+
+1. An off-chain prover checks every witness signature and proves the batch with a
+   transparent hash-based proof system, for example FRI-based Plonky3, circle-STARK Stwo,
+   WHIR or leanVM.
+2. A permissionless `StarkBatchAggregator` verifies the proof once and records the batch root.
+   It implements the ERC-4337 EntryPoint v0.7 `IAggregator` interface.
+3. A daily post-quantum module on each account accepts the aggregator for authorized keys.
+
+The frozen two-key SLH-DSA reserve, `MIGRA` and built-in `pqSpend` stay exactly as specified
+in [§6](spec/spec-part-02.md#6-post-quantum-reserve). The aggregator is a daily companion and
+never replaces reserve authority. If the prover, the aggregator or a bundler is unavailable,
+the holder keeps the native two-key path ([post-quantum design](post-quantum.md)).
+
+## 2. Canonical batch commitment and public inputs
+
+All hashes below are Keccak-256 over canonical `abi.encode` with a fixed type tag in the first
+word. Keccak-256 keeps every on-chain recomputation inside one native opcode. The prover must
+reproduce the same bytes inside its circuit.
+
+```text
+OP_TAG     = keccak256("glaux.stark.op.v1")
+HEADER_TAG = keccak256("glaux.stark.header.v1")
+SIG_TAG    = keccak256("glaux.stark.sig.v1")
+```
+
+### Operation commitment
+
+```solidity
+struct OpCommitment {
+    bytes32 userOpHash;  // EntryPoint v0.7 getUserOpHash(op); binds chainId, EntryPoint and every non-signature field
+    address sender;
+    uint256 nonce;
+    uint8   schemeId;    // 0x01 = SLH-DSA-SHA2-128s; 0x02 reserved for leanSPHINCS after its gates pass
+    uint8   signerCount; // 1 or 2, fixed by the daily module policy
+    bytes32 keySetHash;  // keccak256(abi.encode(bytes32[] keyIds)) in ascending signer order
+}
+
+opLeaf = keccak256(abi.encode(OP_TAG, userOpHash, sender, nonce, schemeId, signerCount, keySetHash))
+```
+
+Each signer key `i` signs the 32-byte digest `opDigest = keccak256(abi.encode(SIG_TAG, userOpHash, keySetHash))`.
+For SLH-DSA use Pure SLH-DSA-SHA2-128s with an empty context, as for the reserve
+([signature format](post-quantum.md#signature-scheme-and-fixed-format)). The circuit must
+enforce all of the following for every leaf.
+
+- `keccak256(pk_i) == keyIds[i]` for each signer, with distinct, strictly ascending `keyIds`.
+- `verify(schemeId, pk_i, opDigest, sig_i)` succeeds under the exact parameter set named by `schemeId`.
+- `signerCount` equals the number of signers, and `keySetHash` matches the ordered `keyIds`.
+
+`userOpHash` excludes `userOp.signature`, so the per-operation Merkle path carried there
+creates no circular dependency. Do not reuse daily keys as reserve keys. A reserve
+signature and a daily signature live in different domains and different custody tiers.
+
+### Merkle batch root
+
+`MerkleBatchRoot` is a binary Keccak-256 tree over the leaves in batch order, with
+domain-separated leaf and inner nodes.
+
+```text
+leafNode(i) = keccak256(0x00 || opLeaf_i)
+inner       = keccak256(0x01 || left || right)
+padding     = bytes32(0) for indices opCount .. 2^depth - 1
+depth       = ceil(log2(opCount)), 1 <= opCount <= 65,536
+```
+
+Leaves are never sorted. The leaf index fixes the left or right position at each level.
+A verifier must reject `leafIndex >= opCount` and paths whose length differs from `depth`.
+
+### Batch header and public inputs
+
+```solidity
+struct BatchHeader {
+    uint32  version;          // 1
+    uint64  chainId;          // must equal block.chainid
+    address entryPoint;       // pinned EntryPoint v0.7
+    address aggregator;       // address(this) of the verifying aggregator
+    uint64  batchSeq;         // lastSeq + 1
+    bytes32 prevHeaderHash;   // header hash recorded for lastSeq, zero for the first batch
+    uint32  opCount;
+    bytes32 merkleBatchRoot;
+    uint48  validUntil;       // block.timestamp < validUntil <= block.timestamp + MAX_BATCH_TTL
+    bytes32 programId;        // hash of the pinned AIR or guest program, field, hash and FRI/WHIR parameters
+    bytes32 daCommitment;     // availability metadata only (Section 3), zero if no archive is posted
+}
+
+headerHash   = keccak256(abi.encode(HEADER_TAG, header))
+publicValues = abi.encode(header)   // exactly 352 bytes
+```
+
+The proof's public values are exactly `publicValues`. The verifier must absorb `programId`
+and `keccak256(publicValues)` into the Fiat-Shamir transcript before the first commitment.
+A proof is valid only for one header, one program and one parameter set. No other public
+input exists. In particular, the proof cannot carry per-operation flags that the contract
+does not recompute.
+
+### EntryPoint v0.7 aggregator binding
+
+The aggregator implements the three EntryPoint v0.7 `IAggregator` functions and one
+proof-registration call.
+
+```solidity
+interface IStarkBatchAggregator /* is IAggregator */ {
+    // Proof verification transaction. Permissionless.
+    function submitBatch(BatchHeader calldata header, bytes calldata proof) external;
+
+    // IAggregator (EntryPoint v0.7)
+    function validateSignatures(PackedUserOperation[] calldata userOps, bytes calldata signature) external view;
+    function validateUserOpSignature(PackedUserOperation calldata userOp) external view returns (bytes memory);
+    function aggregateSignatures(PackedUserOperation[] calldata userOps) external view returns (bytes memory);
+}
+
+// userOp.signature
+abi.encode(bytes32 headerHash, uint32 leafIndex, uint8 schemeId, uint48 validUntil, bytes32[] keyIds, bytes32[] path)
+// UserOpsPerAggregator.signature
+abi.encode(bytes32 headerHash)
+```
+
+`submitBatch` is an ordinary transaction outside ERC-4337 validation. It must check `version`,
+`chainId`, `entryPoint`, `aggregator`, `programId`, `batchSeq`, `prevHeaderHash` and the
+`validUntil` window against `block.timestamp`, then verify the proof. On success it stores
+`(merkleBatchRoot, opCount, validUntil)` under `headerHash` and emits the full header.
+A failed proof writes nothing.
+
+`validateSignatures` loads the record for the aggregated `headerHash`. For each operation it
+requires the same `headerHash` and the stored `validUntil`, recomputes `userOpHash` locally with
+the EntryPoint v0.7 formula from the pinned EntryPoint address and `block.chainid`, rebuilds
+`opLeaf` and verifies the path against the stored root. Any mismatch reverts.
+`aggregateSignatures` returns `abi.encode(headerHash)` and reverts if the operations reference
+different headers. Replay protection is the EntryPoint nonce, which the leaf also binds.
+
+[ERC-7562](https://eips.ethereum.org/EIPS/eip-7562) shapes three choices for public-mempool
+admission.
+
+- Validation code must not read `TIMESTAMP`. The batch expiry therefore travels in
+  `userOp.signature`. The daily module returns it as `validUntil` in `validationData`, the
+  aggregator checks that it equals the stored value, and EntryPoint enforces the time.
+- Validation code must not call EntryPoint view functions, so `userOpHash` is recomputed locally.
+- The aggregator must be staked. Validation reads only the aggregator's own storage and the sender's storage.
+
+A per-operation signature at depth 16 with two keys is about 830 B, so aggregated operations
+fit `MAX_USEROP_SIZE` (8,192 B). A native SLH-DSA pair cannot fit
+([public-mempool limits](post-quantum.md#creation-with-fingerprints-uses-the-native-path-only)).
+A bundler can include an operation only after `submitBatch` for its header has landed.
+
+### Daily module integration
+
+In `MODE_PQ` the account delegates `validateUserOp` to an admissible module
+([optional post-quantum module](post-quantum.md#optional-post-quantum-module)). The daily
+module decodes `userOp.signature`, requires `schemeId` and `keyIds` to match its registered
+daily key set and policy, and returns `validationData` with the pinned aggregator address in
+the low 160 bits and the signature's `validUntil`. It never returns success without the aggregator. Installing, replacing or
+removing the module uses the existing two-key `SEL_PQ_MODULE` path under
+[§6.5](spec/spec-part-02.md#65-spending-after-migra). The module and aggregator need their
+own qualification. Neither changes core code or reserve rules.
+
+## 3. Post-quantum soundness rules
+
+### Admissible proof systems
+
+An aggregator proof counts as post-quantum authorization only if every cryptographic step is
+transparent and hash-based.
+
+1. **Commitments.** Merkle commitments over a collision-resistant hash with at least 256-bit
+   output (Keccak-256, SHA-256, Blake3), or an algebraic hash such as Poseidon2 with a published
+   analysis at the claimed level. No trusted setup and no structured reference string.
+2. **Proximity testing.** FRI, circle FRI or WHIR. Fix the field, blowup factor, query count,
+   grinding bits and folding schedule in `programId`.
+3. **Fiat-Shamir.** A transcript over the same hash family that absorbs `programId` and the
+   public values first and every prover message before deriving each challenge.
+4. **Security level.** State the target as at least 128 bits under the named conjectures,
+   publish the provable bound alongside it, and keep both in the qualification record.
+5. **Recursion.** Recursion and proof compression must use the same class of system. The
+   final on-chain proof is the transparent STARK itself.
+
+### Prohibited backends
+
+The following are **not admissible** as post-quantum authorization proofs, alone or as an
+outer wrapper around a STARK.
+
+| Excluded | Reason |
+|---|---|
+| Groth16, PLONK with KZG, any KZG polynomial commitment | Pairing-based and trusted setup. A discrete-logarithm break forges proofs. |
+| BN254 (`alt_bn128` precompiles `0x06`–`0x08`) | Elliptic-curve pairings. Shor's algorithm breaks the underlying assumption. |
+| BLS12-381 (EIP-2537 precompiles `0x0b`–`0x11`) | Same pairing assumption. |
+| STARK-to-SNARK wrapping | The common gas optimization replaces the hash-based outer proof with a pairing-based one. |
+| IPA or Bulletproofs over elliptic curves | Discrete-logarithm hardness. |
+| EIP-4844 point evaluation (`0x0A`) as an authorization check | KZG over BLS12-381. Acceptable for data availability only. |
+
+The aggregator must not accept any alternative verifier, selector or proof format. A replacement
+verifier requires a new aggregator address, a new `programId` and new module authorization.
+
+### Why contracts cannot read blob payloads
+
+An EIP-4844 blob lives in the consensus layer as a sidecar. It never enters execution state
+and no opcode returns its bytes. A contract sees only the versioned hash of each blob of the
+current transaction through `BLOBHASH` (`0x49`) and the blob base fee through `BLOBBASEFEE`.
+Consensus clients may prune sidecars after the 4,096-epoch retention window, about 18 days. The only on-chain link
+from a versioned hash to content is the point evaluation precompile, a KZG opening check over
+BLS12-381.
+
+Consequently a blob can make batch data **available**, but a contract cannot check an
+authorization witness stored there. Any binding from blob content to a hash-based root
+inherits KZG assumptions. `BatchHeader.daCommitment` therefore records availability metadata
+only. Authorization depends solely on the Keccak-256 `MerkleBatchRoot` and the STARK. A future
+KZG break could let an attacker equivocate about archived bytes. It cannot forge an operation
+that the aggregator accepts.
+
+### Settlement architectures
+
+| Architecture | Where operations execute | What the blob carries | Post-quantum boundary |
+|---|---|---|---|
+| **A. STARK proof in calldata, batch data in blob** | Ethereum L1 through EntryPoint v0.7 in chunked execution groups ([Section 4](#4-eip-7825-batch-splitting)) | Optional archive of the full batch preimage and witnesses so third parties can re-prove and audit | End to end, provided the archive stays availability-only |
+| **B. ZK-rollup settlement** | The rollup, through the same aggregator deployed there | Rollup transaction data, including the proof and operations | End to end only if the rollup's own validity proof to L1 is also transparent and hash-based. A rollup that wraps into Groth16 or PLONK-KZG gives post-quantum authorization on L2 but classical settlement |
+| **C. Ethereum native account abstraction** | Protocol validation frames under the draft [EIP-8141](https://eips.ethereum.org/EIPS/eip-8141) frame transactions, with draft scheme work such as EIP-8288 | Not required for authorization | Depends on the final EIPs. Adoption requires a scheduled fork, a final specification and client implementations |
+
+Architectures A and B can be built on today's EVM. Architecture C keeps the same
+`OpCommitment`, `MerkleBatchRoot` and `BatchHeader` ABI so a validation frame could verify the
+same batch without EntryPoint. The [specification](spec/spec-part-02.md#61-reserve-at-creation)
+already excludes draft EIP schemes from the reserve. That exclusion stands.
+
+## 4. EIP-7825 batch splitting
+
+[EIP-7825](https://eips.ethereum.org/EIPS/eip-7825) caps every transaction at
+`16,777,216` gas (`2^24`). The native reserve already fits only `2 + 2k + q <= 16` SLH-DSA
+verifications per transaction ([§4.3](spec/spec-part-01.md#43-continuous-integration-measurements)).
+An aggregated batch is therefore split into **one proof verification transaction** followed by
+**one or more execution groups**.
+
+```text
+tx 0          submitBatch(header, proof)                       -> records headerHash
+tx 1 .. k     EntryPoint.handleAggregatedOps([{ops_j, aggregator, abi.encode(headerHash)}], beneficiary)
+```
+
+1. **Proof transaction.** It carries the header and the proof in calldata and executes the
+   verifier. A proof cannot be split. If `21,000 + max(standard calldata + verifier gas,
+   calldata floor)` exceeds the planning limit, the parameter set is not qualified for that
+   network and the prover must shrink the proof by recursion.
+2. **Execution groups.** Each group references the same `headerHash`. The bundler chooses the
+   group size `m` as the largest value with `gas(m) <= floor(16,777,216 × (1 − headroom))`, where
+   `gas(m)` is the larger of standard pricing and the EIP-7623 floor over the group calldata.
+   Groups are balanced, so sizes differ by at most one.
+3. **Ordering and expiry.** Groups may land in any order and any block after `tx 0` and before
+   `validUntil`. An operation that misses the window fails validation. The witness signature
+   binds the operation, not the batch, and the EntryPoint nonce has not advanced. The same
+   signed operation can therefore be proven again in a later batch without re-signing.
+4. **Partial failure.** A reverted group affects only its own operations. The recorded root
+   stays valid for the remaining groups. No group may combine operations from two headers.
+5. **Simulation.** A bundler simulates each group separately against post-`tx 0` state and
+   applies ERC-7562 rules per group.
+
+With the default model parameters and a 5% headroom, an L1 execution group holds at most
+163 operations at batch depth 9. A 500-operation batch therefore splits into four groups of 125.
+Batches of up to 100 operations fit in one group, and 250 operations need two.
+
+## 5. Analytical cost model
+
+[`scripts/tools/pq_stark_batch_model.py`](../scripts/tools/pq_stark_batch_model.py) computes
+per-user USD cost for `N = 10, 50, 100, 250, 500` with SLH-DSA and leanSPHINCS witnesses.
+Every output row carries `source: "analytical-model"`. The tool refuses to emit
+any other provenance label. Its tests live in
+[`scripts/tools/test_pq_stark_batch_model.py`](../scripts/tools/test_pq_stark_batch_model.py).
+
+```sh
+python3 scripts/tools/pq_stark_batch_model.py --json-out stark-model.json --markdown-out stark-model.md
+```
+
+| Scenario | Settlement gas price | Calldata floor | Data availability |
+|---|---|---|---|
+| `l1-floor40` | L1 gas | 40 gas/B, [EIP-7623](https://eips.ethereum.org/EIPS/eip-7623) | Optional witness archive in blobs |
+| `l1-floor64` | L1 gas | 64 gas/B, proposed [EIP-7976](https://eips.ethereum.org/EIPS/eip-7976), charged on every byte | Optional witness archive in blobs |
+| `l2-blob1`, `l2-blob60`, `l2-blob100` | L2 gas | 40 gas/B on L2 execution | All L2 calldata posted in whole blobs at 1, 60 or 100 gwei |
+
+- **Transaction gas.** `21,000 + max(4 × tokens + execution, floor)`, with
+  `tokens = zero bytes + 4 × non-zero bytes`. Proof bytes, key IDs and Merkle paths are
+  high-entropy. Each operation carries its payload plus the `userOp.signature` framing above.
+  Under the 64 gas/B mode the proof transaction becomes floor-bound while it stays
+  standard-bound at 40 gas/B.
+- **Splitting.** Each row reports the proof transaction, the number and sizes of execution
+  groups and the gas of each. The model rejects any parameter set where the proof transaction
+  or a single operation exceeds the EIP-7825 planning limit.
+- **Blobs.** `126,976` usable bytes and `131,072` blob gas per blob, at most six blobs per
+  transaction. Blobs are bought whole for the batch, so small batches under blob stress pay for
+  unused space. This shows how batch size amortizes blob cost.
+- **Prover.** A fixed recursion cost plus a per-hash cost times the estimated hash calls per
+  verification. SLH-DSA uses an estimated 2,200 SHA-256 compressions per signature. leanSPHINCS
+  values are placeholders until its parameters freeze.
+
+The outputs serve to compare designs and choose parameters. They are not measurements, price
+forecasts or fee quotes. Measured evidence belongs in [evidence](evidence.md) under its own
+provenance label.
+
+## 6. Witness schemes and adoption gates
+
+### Frozen reserve
+
+FIPS 205 Pure SLH-DSA-SHA2-128s with an empty context remains the **only** reserve scheme
+([§6.1](spec/spec-part-02.md#61-reserve-at-creation)). The reserve vector, `MIGRA`, certificates
+and built-in `pqSpend` keep their native verification path. The aggregator never authorizes
+a reserve operation. `schemeId = 0x01` lets daily keys use the same standardized scheme inside
+the STARK.
+
+### leanSPHINCS qualification gates
+
+[`leanSPHINCS`](https://github.com/ethereum/lean-sphincs) is a stateless SPHINCS-family
+hash-based signature developed for proof-friendly verification. It is a candidate **daily
+companion** next to the frozen reserve. `schemeId = 0x02` stays reserved and rejected until
+every gate below passes for one exact parameter set.
+
+| Gate | Pass condition |
+|---|---|
+| Parameter freeze | One published, versioned parameter set with hash function, tree heights, Winternitz or FORS settings and encodings, fixed in `programId` and the module policy |
+| Audit completion | Independent audits of the specification, the reference signer and verifier and the in-circuit verifier, with every finding resolved or explicitly accepted |
+| Multi-user and QROM proof | A published security proof covering multi-user, multi-target attacks and the quantum random oracle model at the claimed level for the declared signing budget |
+| Mobile signer benchmark | Reproducible key generation and signing time, memory and battery figures on current iOS and Android devices with hardware-backed key sealing |
+| Test vectors | Deterministic known-answer vectors and a second independent implementation that agrees on them |
+
+Until then leanSPHINCS appears only in the analytical model, with provisional sizes. Passing
+the gates admits it as a daily witness scheme. It does not make it a reserve scheme.
+
+### Watchlist for the NIST additional signature process
+
+SQIsign (isogenies) and MAYO (multivariate, parameter set `MAYO-2`) offer small signatures.
+MAYO-2 has a public key of about 5 KB and a signature under 200 B. SQIsign at level I has a
+public key under 100 B and a signature of about 150 B. Their hardness assumptions are not
+hash-based and are newer than those of SLH-DSA. Both stay on a watchlist and can be considered
+as witness schemes only if all of the following hold.
+
+1. The scheme advances through the third round of the NIST additional digital signature
+   process to a final standard with fixed parameters.
+2. No published attack lowers the claimed security level for the selected parameter set.
+3. Constant-time signer implementations exist, with known-answer vectors.
+4. The in-circuit verification cost is measured and the prover still meets the batch latency target.
+5. Hardware or mobile signers support the scheme.
+
+A watchlist scheme never becomes a reserve scheme through this specification.
+
+## 7. Qualification before activation
+
+1. Differential-test leaf, root and header encodings across the prover, the aggregator and an
+   independent decoder, including padding, `leafIndex` bounds and path length.
+2. Test forged proofs, wrong `programId`, header replay across chains and aggregators, expired
+   roots, mixed-header bundles, duplicate operations and reordered groups.
+3. Measure `submitBatch` and each group size on every target fork, with the result labelled
+   `local-measured` or `live-probe` in the evidence record, separate from model output.
+4. Run bundler admission against the [PQ-AA matrix](pq-aa-matrix.md) for aggregated operations.
+5. Demonstrate native two-key recovery with the prover and aggregator offline.
+6. Publish the verifier bytecode, `programId`, soundness parameters and an independent audit
+   before any module points at the aggregator.
+
+## References
+
+- [ERC-4337](https://eips.ethereum.org/EIPS/eip-4337) and the EntryPoint v0.7 `IAggregator` interface
+- [ERC-7562](https://eips.ethereum.org/EIPS/eip-7562) validation rules
+- [EIP-4844](https://eips.ethereum.org/EIPS/eip-4844) blob transactions
+- [EIP-7623](https://eips.ethereum.org/EIPS/eip-7623) and [EIP-7976](https://eips.ethereum.org/EIPS/eip-7976) calldata floors
+- [EIP-7825](https://eips.ethereum.org/EIPS/eip-7825) transaction gas limit cap
+- [EIP-8141](https://eips.ethereum.org/EIPS/eip-8141) frame transactions (draft)
+- [FIPS 205](https://csrc.nist.gov/pubs/fips/205/final) SLH-DSA
+- [NIST additional digital signature schemes](https://csrc.nist.gov/projects/pqc-dig-sig)
+- [`ethereum/lean-sphincs`](https://github.com/ethereum/lean-sphincs)
+- Related: [post-quantum design](post-quantum.md), [L1→L2 keystore proofs](l1-l2-keystore-proofs.md#9-measurements-and-qualification), [threat model](threat-model.md), [milestones](milestones.md)
