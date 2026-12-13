@@ -23,7 +23,6 @@ import {
   bytesToHex,
   concatBytes,
   hexToBytes,
-  isBytes,
   toUint,
   uintToBytes,
   utf8ToBytes,
@@ -58,7 +57,7 @@ function readExactFields(params: unknown, allowed: readonly string[], name: stri
         throw new CodecError(`${name}.${key} is not a field of ${owner}`);
       }
       const descriptor = Object.getOwnPropertyDescriptor(cursor, key);
-      if (descriptor !== undefined && (descriptor.get !== undefined || descriptor.set !== undefined)) {
+      if (descriptor !== undefined && !Object.prototype.hasOwnProperty.call(descriptor, "value")) {
         throw new CodecError(`${name}.${key} must be a data property`);
       }
     }
@@ -104,7 +103,7 @@ function requireWord(value: unknown, name: string): Uint8Array {
   } catch {
     throw new CodecError(`${name} must be hex text or a Uint8Array`);
   }
-  if (!isBytes(value) || tag !== "Uint8Array") {
+  if (tag !== "Uint8Array") {
     throw new CodecError(`${name} must be hex text or a Uint8Array`);
   }
   let size: number;
@@ -116,10 +115,11 @@ function requireWord(value: unknown, name: string): Uint8Array {
   if (size !== WORD_LENGTH) {
     throw new CodecError(`${name} must be ${WORD_LENGTH} bytes, got ${size}`);
   }
+  const bytes = value as Uint8Array;
   const copy = new Uint8Array(WORD_LENGTH);
   let text = "0x";
   for (let index = 0; index < WORD_LENGTH; index++) {
-    const byte = value[index] as number;
+    const byte = bytes[index] as number;
     copy[index] = byte;
     text += (byte >> 4).toString(16) + (byte & 0x0f).toString(16);
   }

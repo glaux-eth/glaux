@@ -2,6 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import vm from "node:vm";
 
 import { keccak_256 } from "@noble/hashes/sha3";
 
@@ -472,6 +473,20 @@ test("an unknown key is refused whatever its value, enumerability or type", () =
   const authWithInheritedGetter = Object.assign(Object.create(inheritedProto) as DailyAuthorizationParams, baseWithoutChainId);
   assert.throws(() => encodeDailyAuthorization(authWithInheritedGetter), CodecError, "encode: inherited getter");
   assert.equal(invoked, false, "inherited getter must not be invoked");
+
+  // An empty accessor `{ get: undefined, set: undefined }` (own or inherited) is still an accessor and must fail.
+  const emptyAccessor = {
+    enumerable: true,
+    get: undefined,
+    set: undefined,
+  } as unknown as PropertyDescriptor;
+  const feeWithEmptyOwnAccessor = feeWith("maxFeeUsd", 3);
+  Object.defineProperty(feeWithEmptyOwnAccessor, "maxFeeUsd", emptyAccessor);
+  assert.throws(() => evaluateFeeCap(feeWithEmptyOwnAccessor), CodecError, "fee: empty own accessor");
+
+  const emptyAccessorProto = Object.defineProperty({}, "maxFeeUsd", emptyAccessor);
+  const feeWithInheritedEmptyAccessor = Object.assign(Object.create(emptyAccessorProto) as FeeCapParams, at({}));
+  assert.throws(() => evaluateFeeCap(feeWithInheritedEmptyAccessor), CodecError, "fee: inherited empty accessor");
 });
 
 test("a Uint8Array that overrides its iterator, length, constructor or methods cannot change the commitment", () => {
@@ -523,6 +538,32 @@ test("a Uint8Array that overrides its iterator, length, constructor or methods c
     assert.throws(() => hashDailyAuthorization(withField("policyHash", view)), CodecError, `hash: ${label}`);
     assert.throws(() => encodeDailyAuthorization(withField("policyHash", view)), CodecError, `encode: ${label}`);
   }
+
+  // A throwing Symbol.toStringTag getter on a forged view must fail with CodecError without invoking the getter.
+  const forgedThrowing = new Float32Array(32).fill(17.5);
+  Object.defineProperty(forgedThrowing, Symbol.toStringTag, {
+    get() {
+      throw new Error("custom tag getter invoked");
+    },
+  });
+  assert.throws(() => hashDailyAuthorization(withField("policyHash", forgedThrowing)), CodecError, "forged throwing tag");
+
+  // Genuine local and cross-realm Uint8Arrays remain accepted even when Symbol.toStringTag throws.
+  const localTagged = hexToBytes(base.policyHash as string);
+  Object.defineProperty(localTagged, Symbol.toStringTag, {
+    get() {
+      throw new Error("tag getter should not be read");
+    },
+  });
+  assert.equal(hashDailyAuthorization(withField("policyHash", localTagged)), honest, "local Uint8Array throwing tag");
+
+  const crossRealm = vm.runInNewContext("new Uint8Array(32).fill(0x11)") as Uint8Array;
+  Object.defineProperty(crossRealm, Symbol.toStringTag, {
+    get() {
+      throw new Error("tag getter should not be read");
+    },
+  });
+  assert.equal(hashDailyAuthorization(withField("policyHash", crossRealm)), honest, "cross-realm Uint8Array throwing tag");
 });
 
 // ---------------------------------------------------------------------------------------------------------------
