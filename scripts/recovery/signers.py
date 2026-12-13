@@ -403,6 +403,8 @@ def build_update_block(
     new_n = state.n
 
     if module_config is not None:
+        if state.legacy_protocol:
+            raise SignerError("OP_SET_MODULE is not supported on legacy protocol")
         if index != 0 or new_signer is not None:
             raise SignerError("SET_MODULE requires index zero and no new signer")
         subject = crypto.keccak(module_config.packed)

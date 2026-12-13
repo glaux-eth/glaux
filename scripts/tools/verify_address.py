@@ -1109,6 +1109,7 @@ def run(args):
         canonical = read_manifest(read_file(args.manifest), bindings, args.allow_non_canonical)
         trusted = trusted or canonical
     if "implementation" in bindings.values:
+        require(bindings.values["implementation"] not in (bytes(20), NICK), "ACCOUNT_IMPL_INVALID")
         bindings.bind_bytes("init_hash", clone_hash(bindings.values["implementation"]))
     if "init_hash" not in bindings.values:
         raise ValueError("supply --init-hash, --account-impl, or a trusted --manifest")

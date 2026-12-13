@@ -688,6 +688,15 @@ def test_descriptor_rejects_unknown_keys(field, tmp_path):
     assert json.loads(result.stdout)["error"] == f"unknown member in {field}"
 
 
+@pytest.mark.parametrize("bad_impl", [ZERO_ADDR, NICK], ids=["zero", "nick"])
+def test_rejects_zero_or_nick_account_implementation(bad_impl, tmp_path):
+    path = write_claim(tmp_path, hybrid("n3-mask0000").segment)
+    result = run_cli("--claim", path, "--account-impl", hx(bad_impl), "--proofs", "none", "--json")
+    assert result.returncode == 1
+    verdict = json.loads(result.stdout)
+    assert (verdict["status"], verdict["error"]) == ("FAILED", "ACCOUNT_IMPL_INVALID")
+
+
 def synthetic_manifest(canonical, **runtime):
     """A full manifest with CREATE2-consistent addresses that match no published deployment."""
     spec = (

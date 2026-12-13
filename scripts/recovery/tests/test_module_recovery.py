@@ -6,7 +6,7 @@ import eth_abi
 import pytest
 
 from scripts.oracle.glaux_oracle import slh
-from scripts.recovery import chain, codec, crypto, descriptor, signers
+from scripts.recovery import chain, cli, codec, crypto, descriptor, signers
 from scripts.recovery.tests.test_chain import (
     PINNED_LEGACY_DEPLOYMENTS,
     SIGNER_A,
@@ -152,8 +152,19 @@ def test_module_update_requires_current_protocol(version, dep):
         for verify in (True, False):
             with pytest.raises(descriptor.DescriptorError, match=f"protocol_version must match deployment {version}"):
                 descriptor.birth_state(relabelled, verify_signatures=verify)
+    if state.legacy_protocol:
+        with pytest.raises(signers.SignerError, match="OP_SET_MODULE is not supported on legacy protocol"):
+            signers.build_update_block(
+                state,
+                op=crypto.OP_SET_MODULE,
+                index=0,
+                new_salt=b"S" * 32,
+                voter0=(0, SIGNER_A),
+                voter1=(2, SIGNER_D),
+                module_config=crypto.ModuleConfig(MODULE, CODE, POLICY),
+            )
     block, signed_state = signers.build_update_block(
-        state,
+        replace(state, legacy_protocol=False),
         op=crypto.OP_SET_MODULE,
         index=0,
         new_salt=b"S" * 32,
@@ -178,13 +189,23 @@ def test_module_update_requires_current_protocol(version, dep):
 
 
 @pytest.mark.parametrize("dep", [V040, PRE_V040])
-def test_pending_legacy_birth_rejects_module_update(dep):
+def test_pending_legacy_birth_rejects_module_update(dep, tmp_path, monkeypatch, capsys):
     account, c, segment = signers.build_birth_segment((SIGNER_A, SIGNER_C, SIGNER_D), deployment=dep)
     view = chain.reconstruct_chain_state(FakeRpcClient(), account, dep)
     view = replace(view, birth=descriptor.BirthRecord(c, codec.encode_birth_segment(segment)))
     state = signers._start_state(view, dep, segment, classical=True)
+    with pytest.raises(signers.SignerError, match="OP_SET_MODULE is not supported on legacy protocol"):
+        signers.build_update_block(
+            state,
+            op=crypto.OP_SET_MODULE,
+            index=0,
+            new_salt=b"S" * 32,
+            voter0=(0, SIGNER_A),
+            voter1=(2, SIGNER_D),
+            module_config=crypto.ModuleConfig(MODULE, CODE, POLICY),
+        )
     block, _ = signers.build_update_block(
-        state,
+        replace(state, legacy_protocol=False),
         op=crypto.OP_SET_MODULE,
         index=0,
         new_salt=b"S" * 32,
@@ -194,6 +215,58 @@ def test_pending_legacy_birth_rejects_module_update(dep):
     )
     with pytest.raises(signers.SignerError, match="OP_SET_MODULE is not supported on legacy protocol"):
         signers.build_catchup_transactions(view, deployment=dep, updates=(block,))
+
+    desc = descriptor.RecoveryDescriptor(
+        descriptor.DESCRIPTOR_SCHEMA,
+        descriptor.protocol_version_for_deployment(dep.init_hash),
+        account,
+        dep,
+        view.birth,
+        (),
+        (),
+    )
+    desc_path = tmp_path / "legacy.json"
+    out_path = tmp_path / "out.json"
+    desc_path.write_text(descriptor.dump_descriptor_json(desc), encoding="utf-8")
+    monkeypatch.setenv("GLAUX_LEGACY_V0", "a1" * 32)
+    monkeypatch.setenv("GLAUX_LEGACY_V1", "c3" * 32)
+    rc = cli.main(
+        [
+            "sign-update",
+            "--descriptor",
+            str(desc_path),
+            "--out",
+            str(out_path),
+            "--op",
+            "SET_MODULE",
+            "--index",
+            "0",
+            "--new-salt",
+            "0x" + ("53" * 32),
+            "--module",
+            "0x" + MODULE.hex(),
+            "--module-code-hash",
+            "0x" + CODE.hex(),
+            "--init-policy-hash",
+            "0x" + POLICY.hex(),
+            "--voter0-index",
+            "0",
+            "--voter0-kind",
+            str(SIGNER_A.kind),
+            "--voter0-env",
+            "GLAUX_LEGACY_V0",
+            "--voter1-index",
+            "1",
+            "--voter1-kind",
+            str(SIGNER_C.kind),
+            "--voter1-env",
+            "GLAUX_LEGACY_V1",
+        ]
+    )
+    assert rc == 2
+    assert "OP_SET_MODULE is not supported on legacy protocol" in capsys.readouterr().err
+    assert not out_path.exists()
+    assert not (tmp_path / "legacy.sign-journal.json").exists()
 
 
 def test_pending_legacy_birth_rejects_native_pq(native_birth):
