@@ -10,6 +10,8 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
+from eth_hash.auto import keccak
+
 from scripts.tools import pq_stark_batch_model as model
 
 SLH = model.SCHEMES["slh-dsa-sha2-128s"]
@@ -162,7 +164,7 @@ class ValidationTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             model.validate_report({"source": "analytical-model", "rows": []})
 
-        # Schema version, types, missing/extra keys, row invariant drift and non-finite numbers must all fail.
+        # Schema version, types, missing/extra keys, nested bool/float coercion, grid completeness, and NaN/Inf.
         for mutate in (
             lambda r: r.__setitem__("schema_version", 1),
             lambda r: r.pop("constants"),
@@ -171,6 +173,8 @@ class ValidationTest(unittest.TestCase):
             lambda r: r["rows"][0]["usd"].__setitem__("per_user", float("nan")),
             lambda r: r["rows"][0]["usd"].__setitem__("total", float("inf")),
             lambda r: r["rows"][0].__setitem__("signer_count", 2),
+            lambda r: r["constants"].__setitem__("signer_counts", [True, 2]),
+            lambda r: r["schemes"][0].__setitem__("signature_bytes", 7856.0),
         ):
             tampered = json.loads(json.dumps(report))
             mutate(tampered)
@@ -178,6 +182,69 @@ class ValidationTest(unittest.TestCase):
                 model.validate_report(tampered)
             with self.assertRaises(ValueError):
                 model.report_to_json(tampered)
+
+        grid = model.build_report(
+            batch_sizes=[10, 50], schemes=["slh-dsa-sha2-128s", "lean-sphincs"], scenarios=[L1_40]
+        )
+        grid["rows"].pop()
+        with self.assertRaisesRegex(ValueError, "Cartesian grid"):
+            model.validate_report(grid)
+
+    def test_deterministic_commitment_golden_vectors(self):
+        def w32(value: int) -> bytes:
+            return value.to_bytes(32, "big")
+
+        def waddr(address: str) -> bytes:
+            return bytes.fromhex(address[2:].rjust(64, "0"))
+        op_tag = keccak(b"glaux.stark.op.v1")
+        header_tag = keccak(b"glaux.stark.header.v1")
+        sig_tag = keccak(b"glaux.stark.sig.v1")
+        self.assertEqual("0x" + op_tag.hex(), "0x04ec13d38610de185d93c0cfbd7703ab6a4b33d4c0880dc57dd0bf893c74d556")
+        self.assertEqual("0x" + header_tag.hex(), "0xf27cef9d1f288cfb44b1a880e1436a431dbeaa6496184b69d097fac8ce027244")
+        self.assertEqual("0x" + sig_tag.hex(), "0x5c4a29bde8a8773b7fc28ec23016a7228d456ae6874d6258a3f6625b23cbbcd1")
+
+        k0 = keccak(bytes.fromhex("11" * 32))
+        k1 = keccak(bytes.fromhex("22" * 32))
+        self.assertLess(k0, k1)
+        self.assertEqual("0x" + k0.hex(), "0xb569321de72d0af89c2fb48a484de3fc9343f31600ae1f3e13d633cb48cbf816")
+        self.assertEqual("0x" + k1.hex(), "0xc4bd59e1394781d1c7bf20a2c0b30c2acc9fbdd52dc5e0d76917de4034ebdf59")
+
+        key_set_hash = keccak(w32(0x20) + w32(2) + k0 + k1)
+        self.assertEqual(
+            "0x" + key_set_hash.hex(),
+            "0x8c0b79a1edacbef7a2b7192b469e2ce0291a8e1ed64edd247a9d562c7f878ea5",
+        )
+
+        op_hash = bytes.fromhex("aa" * 32)
+        op_digest = keccak(sig_tag + op_hash + key_set_hash)
+        self.assertEqual("0x" + op_digest.hex(), "0x0d181974b103203cd63366ac72469c87addf32f82a5bc45eb136cfd71cedb69a")
+
+        sender = "0x1000000000000000000000000000000000000001"
+        op_leaf = keccak(op_tag + op_hash + waddr(sender) + w32(7) + w32(1) + w32(2) + key_set_hash)
+        self.assertEqual("0x" + op_leaf.hex(), "0x138e9bf64ab59b1f0d4d55a9f0cd102c2735b598b52a98e8f52e78fc72267970")
+
+        leaf0 = keccak(b"\x00" + op_leaf)
+        self.assertEqual("0x" + leaf0.hex(), "0x6bd9db1064af993415473d805c33368c82c543b4a8bf19a103159fbeac535591")
+
+        inner = keccak(b"\x01" + leaf0 + b"\x00" * 32)
+        self.assertEqual("0x" + inner.hex(), "0x5e27d689a5c6593cf22203967b518d86fc59d2f2d2c77acdc29398896f6b5652")
+
+        header_bytes = (
+            w32(1)
+            + w32(1)
+            + waddr("0x0000000071727De22E5E9d8BAf0edAc6f37da032")
+            + waddr("0x2000000000000000000000000000000000000002")
+            + w32(1)
+            + w32(0)
+            + w32(1)
+            + inner
+            + w32(1_800_000_000)
+            + bytes.fromhex("bb" * 32)
+            + w32(0)
+        )
+        self.assertEqual(len(header_bytes), model.HEADER_BYTES)
+        header_hash = keccak(header_tag + header_bytes)
+        self.assertEqual("0x" + header_hash.hex(), "0xf42c19f80699ae7ec2744090a17a4626916e5cae954f9320062a6d4d57a5a8da")
 
 
 class CalldataFloorTest(unittest.TestCase):

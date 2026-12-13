@@ -138,49 +138,68 @@ abi.encode(bytes32 headerHash)
 
 `submitBatch` is an ordinary transaction outside ERC-4337 validation. It must check `version`,
 `chainId`, `entryPoint`, `aggregator`, `programId`, `batchSeq`, `prevHeaderHash` and the
-`validUntil` window against `block.timestamp`, then verify the proof. On success it stores
-`(merkleBatchRoot, opCount, validUntil)` under `headerHash` and emits the full header.
-A failed proof writes nothing.
+`validUntil` registration window (`block.timestamp < validUntil <= block.timestamp + MAX_BATCH_TTL`),
+then verify the proof. On success it stores `(merkleBatchRoot, opCount, validUntil)` under
+`headerHash` and emits the full header. A failed proof writes nothing.
 
-`validateUserOpSignature` performs admission checks for a single operation: it validates the
-canonical `userOp.signature` envelope, checks that `headerHash` is registered and still within its
-validity window, checks `leafIndex < opCount`, `path.length == depth`, and strictly ascending distinct
-`keyIds` (1 or 2 keys), and returns the canonical re-encoded per-operation signature
-`abi.encode(headerHash, leafIndex, schemeId, validUntil, keyIds, path)` so header, keys, expiry,
-and Merkle path stay preserved intact for `validateSignatures` and per-account validation.
+Both `validateUserOpSignature` and `validateSignatures` execute the exact same shared per-operation
+verification procedure `_verifyPerOp(userOp, expectedHeaderHash)` without reading `TIMESTAMP`:
 
-`validateSignatures` loads the record for the aggregated `headerHash`. For each operation it
-requires the same `headerHash` and stored `validUntil` (`!= 0`), enforces strictly ascending distinct
-`keyIds` matching `signerCount`, recomputes `userOpHash` locally with the EntryPoint v0.7 formula
-from the pinned EntryPoint address and `block.chainid`, rebuilds `opLeaf` and verifies the path
-against the stored root. Any mismatch reverts.
-`aggregateSignatures` returns `abi.encode(headerHash)` and reverts if the operations reference
-different headers or missing registrations. Replay protection is the EntryPoint nonce, which the leaf also binds.
+1. Decode `userOp.signature` canonically (rejecting non-canonical offsets/lengths or trailing bytes)
+   as `abi.encode(headerHash, leafIndex, schemeId, validUntil, keyIds, path)`. When called from
+   `validateSignatures`, require `headerHash == expectedHeaderHash`.
+2. Load the stored `BatchRecord` for `headerHash`; require `opCount != 0`, `storedValidUntil != 0`,
+   and **`validUntil == storedValidUntil`**. Expiry is never checked against `TIMESTAMP` inside
+   validation; EntryPoint and bundler simulation enforce `block.timestamp <= validUntil`.
+3. Require `leafIndex < opCount`, `path.length == ceil(log2(opCount))` (with `depth = 0` when
+   `opCount == 1`), and strictly ascending distinct `keyIds` matching `signerCount` (`1` or `2`).
+4. Recompute `userOpHash` locally using the EntryPoint v0.7 formula from the pinned `entryPoint`
+   and `block.chainid`, reconstruct `keySetHash` and `opLeaf`, and verify the binary Merkle `path` at
+   `leafIndex` against the stored `merkleBatchRoot`. Revert on any mismatch.
 
-[ERC-7562](https://eips.ethereum.org/EIPS/eip-7562) shapes three choices for public-mempool
-admission.
+`validateUserOpSignature(userOp)` runs `_verifyPerOp(userOp, headerHash)` and returns the canonical
+re-encoded replacement signature `abi.encode(headerHash, leafIndex, schemeId, validUntil, keyIds, path)`
+with header, keys, expiry, and Merkle path intact. `validateSignatures(userOps, signature)` decodes
+`headerHash = abi.decode(signature, (bytes32))` and verifies every operation in `userOps` with
+`_verifyPerOp(userOps[i], headerHash)`. `aggregateSignatures` verifies all operations reference the
+same registered `headerHash` and returns `abi.encode(headerHash)`. Replay protection is the EntryPoint
+nonce, which `opLeaf` binds.
+
+[ERC-7562](https://eips.ethereum.org/EIPS/eip-7562) and [ERC-7766](https://ercs.ethereum.org/ERCS/erc-7766)
+shape four constraints for public-mempool admission.
 
 - Validation code must not read `TIMESTAMP`. The batch expiry therefore travels in
-  `userOp.signature`. The daily module returns it as `validUntil` in `validationData`, the
-  aggregator checks that it equals the stored value, and EntryPoint enforces the time.
+  `userOp.signature`, the aggregator enforces exact equality with `storedValidUntil`, the daily module
+  returns it as `validUntil` in `validationData`, and EntryPoint plus bundler simulation enforce
+  `block.timestamp <= validUntil`.
 - Validation code must not call EntryPoint view functions, so `userOpHash` is recomputed locally.
 - The aggregator must be staked. Validation reads only the aggregator's own storage and the sender's storage.
+- Individual validation (`validateUserOpSignature` -> `account.validateUserOp` with the replacement
+  signature) and aggregated execution (`handleAggregatedOps` -> `account.validateUserOp` with the
+  identical replacement signature) both decode the same 6-field signature and produce the exact same
+  `validationData` return value per ERC-7766.
 
 A per-operation signature at depth 16 with canonical ABI framing is **832 B** for two keys
-(**800 B** for one key), so aggregated operations fit `MAX_USEROP_SIZE` (8,192 B). A native SLH-DSA pair cannot fit
-([public-mempool limits](post-quantum.md#creation-with-fingerprints-uses-the-native-path-only)).
-A bundler can include an operation only after `submitBatch` for its header has landed. Public-mempool
-bundles must also fit `MAX_BUNDLE_SIZE` (`262,144` B), which can cap public-mempool group size below the
-gas-feasible EIP-7825 ceiling when operation payloads are large.
+(**800 B** for one key), leaving at least `7,360 B` within ERC-7562's `MAX_USEROP_SIZE` (`8,192 B`)
+for the remainder of `PackedUserOperation`; public-mempool admission independently requires the full
+ABI-encoded `PackedUserOperation` to be `<= 8,192 B` (meaning `callData <= 6,912 B` when
+`initCode` and `paymasterAndData` are empty at depth 16 with 2 keys, or `8,224 B > 8,192 B` at
+`callData = 6,913 B`) and each group's bundle calldata `<= MAX_BUNDLE_SIZE` (`262,144 B`). The model's
+`public_mempool_admissible` field tracks full operation and bundle size eligibility. A native SLH-DSA
+pair cannot fit `MAX_USEROP_SIZE`
+([public-mempool limits](post-quantum.md#creation-with-fingerprints-uses-the-native-path-only)), and a
+bundler can include an operation only after `submitBatch` for its header has landed.
 
 ### Daily module integration
 
 In `MODE_PQ` the account delegates `validateUserOp` to an admissible module
-([optional post-quantum module](post-quantum.md#optional-post-quantum-module)). The daily
-module decodes `userOp.signature`, requires `schemeId` and `keyIds` to match its registered
-daily key set and policy, and returns `validationData` with the pinned aggregator address in
-the low 160 bits and the signature's `validUntil`. It never returns success without the aggregator. Installing, replacing or
-removing the module uses the existing two-key `SEL_PQ_MODULE` path under
+([optional post-quantum module](post-quantum.md#optional-post-quantum-module)). Both during
+individual validation and during repeated validation under `handleAggregatedOps` with the replacement
+signature returned by `validateUserOpSignature`, the daily module decodes the canonical 6-field
+`userOp.signature`, enforces `schemeId`, `keyIds`, policy caps, and positive `validUntil`, and returns
+identical `validationData = packValidationData(aggregator, validUntil, 0)` (with the pinned aggregator
+address in the low 160 bits and `validUntil` in bits `[160..207]`). It never returns success without
+the aggregator. Installing, replacing or removing the module uses the existing two-key `SEL_PQ_MODULE` path under
 [§6.5](spec/spec-part-02.md#65-spending-after-migra). The module and aggregator need their
 own qualification. Neither changes core code or reserve rules.
 
@@ -191,22 +210,30 @@ own qualification. Neither changes core code or reserve rules.
 An aggregator proof counts as post-quantum authorization only if every cryptographic step is
 transparent and hash-based.
 
-1. **Commitments.** Merkle commitments over a cryptographic hash or algebraic hash (such as
-   Keccak-256, SHA-256, Blake3, or Poseidon2) with a published QROM soundness analysis matched to the
-   claimed security property, with no trusted setup and no structured reference string. Because a
-   256-bit digest provides at most ~85.3-bit generic quantum collision security (BHT/CNS) or ~103-bit
-   depth-bounded security rather than 128-bit generic collision resistance, any 128-bit post-quantum
-   soundness claim using Keccak-256/SHA-256 must rely solely on **target/second-preimage/PRF/Fiat-Shamir**
-   properties in QROM (for instance `keccak256(pk_i)` binding and Merkle second-preimage resistance) or
-   instantiate a wider collision-resistant commitment (such as SHA-512/SHA3-512 where generic 128-bit
-   collision resistance is required).
+1. **Commitments.** Each hash primitive must match the security property needed by its reduction, with
+   no trusted setup and no structured reference string:
+   - *Target / second-preimage primitives (Keccak-256 admissible at 128-bit PQ target):* key bindings
+     `keccak256(pk_i)`, `keySetHash`, `opDigest`, `opLeaf`, and Merkle authentication against committed
+     witness signatures rely on target / second-preimage resistance under a `2^{128}` quantum query budget
+     (not generic collision finding on an attacker-chosen tree without a valid witness signature).
+   - *Collision-resistant STARK / recursive commitments:* a 256-bit digest provides at most ~85.3 bits of
+     generic BHT quantum collision security (or ~103 bits under CNS depth-bounded parallel queries of
+     sequential quantum depth `D <= 2^{50}` per `D * T^2 <= 2^{256}`). Any proof system or recursion
+     layer whose soundness proof requires generic `128`-bit quantum **collision resistance** (rather than
+     target/second-preimage or bounded-depth resistance) MUST instantiate a digest width of at least
+     `384`–`512` bits (`SHA3-512` / `SHA-512`, or algebraic Poseidon2 parameterized for `>= 256`-bit
+     quantum collision resistance), introducing a dedicated `HEADER_VERSION = 2` commitment profile
+     (e.g. truncated `bytes32` EVM storage root paired with wide `bytes` STARK proof commitments or a
+     64-byte root extension) before qualification.
 2. **Proximity testing.** FRI, circle FRI or WHIR. Fix the field, blowup factor, query count,
    grinding bits and folding schedule in `programId`.
 3. **Fiat-Shamir.** A transcript over the same hash family that absorbs `programId` and the
    public values first and every prover message before deriving each challenge.
-4. **Security level.** State the target as at least 128 bits for every signature, key-binding, and
-   soundness claim under explicit QROM assumptions (distinguishing second-preimage vs collision bounds),
-   publish the provable bound alongside it, and keep both in the qualification record.
+4. **Composed soundness budget.** Before qualification, publish an explicit composed QROM soundness proof
+   and error budget bounding total adversarial advantage across all components:
+   `eps_total <= eps_sig(SLH-DSA) + eps_keybind + eps_merkle + eps_proximity + eps_fiat_shamir + eps_recursion <= 2^{-128}`,
+   explicitly stating depth assumptions (if any) and every conjecture alongside the provable bound in the
+   qualification record.
 5. **Recursion.** Recursion and proof compression must use the same class of system. The
    final on-chain proof is the transparent STARK itself.
 
@@ -382,7 +409,8 @@ A watchlist scheme never becomes a reserve scheme through this specification.
 ## 7. Qualification before activation
 
 1. Differential-test leaf, root and header encodings across the prover, the aggregator and an
-   independent decoder, including padding, `leafIndex` bounds and path length.
+   independent decoder against the deterministic golden vectors below, including padding, `leafIndex`
+   bounds and path length.
 2. Test forged proofs, wrong `programId`, header replay across chains and aggregators, expired
    roots, mixed-header bundles, duplicate operations and reordered groups.
 3. Measure `submitBatch` and each group size on every target fork, with the result labelled
@@ -391,6 +419,28 @@ A watchlist scheme never becomes a reserve scheme through this specification.
 5. Demonstrate native two-key recovery with the prover and aggregator offline.
 6. Publish the verifier bytecode, `programId`, soundness parameters and an independent audit
    before any module points at the aggregator.
+
+### Deterministic commitment golden vectors
+
+Inputs: `pk0 = 0x11 * 32`, `pk1 = 0x22 * 32`, `userOpHash = 0xaa * 32`,
+`sender = 0x1000000000000000000000000000000000000001`, `nonce = 7`, `schemeId = 1`, `signerCount = 2`,
+`entryPoint = 0x0000000071727De22E5E9d8BAf0edAc6f37da032`, `aggregator = 0x2000000000000000000000000000000000000002`,
+`batchSeq = 1`, `prevHeaderHash = 0`, `opCount = 1` (padded right sibling `bytes32(0)` in 1-level test tree),
+`validUntil = 1800000000`, `programId = 0xbb * 32`, `daCommitment = 0`.
+
+| Vector | Value |
+|---|---|
+| `OP_TAG` | `0x04ec13d38610de185d93c0cfbd7703ab6a4b33d4c0880dc57dd0bf893c74d556` |
+| `HEADER_TAG` | `0xf27cef9d1f288cfb44b1a880e1436a431dbeaa6496184b69d097fac8ce027244` |
+| `SIG_TAG` | `0x5c4a29bde8a8773b7fc28ec23016a7228d456ae6874d6258a3f6625b23cbbcd1` |
+| `keyId(pk0)` | `0xb569321de72d0af89c2fb48a484de3fc9343f31600ae1f3e13d633cb48cbf816` |
+| `keyId(pk1)` | `0xc4bd59e1394781d1c7bf20a2c0b30c2acc9fbdd52dc5e0d76917de4034ebdf59` |
+| `keySetHash` | `0x8c0b79a1edacbef7a2b7192b469e2ce0291a8e1ed64edd247a9d562c7f878ea5` |
+| `opDigest` | `0x0d181974b103203cd63366ac72469c87addf32f82a5bc45eb136cfd71cedb69a` |
+| `opLeaf` | `0x138e9bf64ab59b1f0d4d55a9f0cd102c2735b598b52a98e8f52e78fc72267970` |
+| `leafNode(0)` (`0x00 \|\| opLeaf`) | `0x6bd9db1064af993415473d805c33368c82c543b4a8bf19a103159fbeac535591` |
+| `inner(leafNode(0), 0x00..00)` | `0x5e27d689a5c6593cf22203967b518d86fc59d2f2d2c77acdc29398896f6b5652` |
+| `headerHash` (`root = inner(...)`) | `0xf42c19f80699ae7ec2744090a17a4626916e5cae954f9320062a6d4d57a5a8da` |
 
 ## References
 

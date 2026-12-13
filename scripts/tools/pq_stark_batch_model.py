@@ -962,11 +962,25 @@ def _check_row_invariants(row: dict[str, Any], where: str, params: ModelParams) 
         raise ValueError(f"{where} USD per_user must equal total / batch_size")
 
 
+def _exact_equal(left: object, right: object) -> bool:
+    """Deep equality requiring identical Python types (rejects `True == 1` and `1.0 == 1`)."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict) and isinstance(right, dict):
+        return len(left) == len(right) and all(
+            key in right and _exact_equal(value, right[key]) for key, value in left.items()
+        )
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_exact_equal(a, b) for a, b in zip(left, right, strict=True))
+    return left == right
+
+
 def validate_report(report: dict[str, Any]) -> dict[str, Any]:
-    """Validate provenance, schema, finiteness and internal consistency of a report.
+    """Validate provenance, schema, finiteness, exact nested types, and grid completeness.
 
     Every row must also equal a fresh recomputation from the reported parameters, schemes and
-    scenarios, so a report cannot carry figures this model version does not produce.
+    scenarios, so a report cannot carry figures this model version does not produce. Reports must
+    cover the full Cartesian grid of declared `scenarios × schemes × batch_sizes`.
     """
     if not isinstance(report, dict):
         raise ValueError("report must be an object")
@@ -986,14 +1000,14 @@ def validate_report(report: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"report model must be {MODEL_ID!r}, got {report['model']!r}")
     if report["schema_version"] != SCHEMA_VERSION:
         raise ValueError(f"unsupported schema_version {report['schema_version']!r}; expected {SCHEMA_VERSION}")
-    if report["constants"] != report_constants():
+    if not _exact_equal(report["constants"], report_constants()):
         raise ValueError("report constants do not match this model version")
     params = _params_from_report(report["params"])
 
     schemes: dict[str, WitnessScheme] = {}
     for raw in report["schemes"]:
         key = raw.get("key")
-        if key not in SCHEMES or raw != asdict(SCHEMES[key]) or key in schemes:
+        if key not in SCHEMES or not _exact_equal(raw, asdict(SCHEMES[key])) or key in schemes:
             raise ValueError(f"report scheme {key!r} is unknown, altered or repeated")
         schemes[key] = SCHEMES[key]
     if not schemes:
@@ -1010,6 +1024,7 @@ def validate_report(report: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("report must carry its notes")
 
     seen: set[tuple[str, str, int]] = set()
+    batch_sizes: set[int] = set()
     for index, row in enumerate(rows):
         where = f"row {index}"
         _check_fields(row, _ROW_SCHEMA, where)
@@ -1023,10 +1038,14 @@ def validate_report(report: dict[str, Any]) -> dict[str, Any]:
         if identity in seen:
             raise ValueError(f"{where} repeats scenario, witness and batch size {identity!r}")
         seen.add(identity)
+        batch_sizes.add(row["batch_size"])
         _check_row_invariants(row, where, params)
         expected = model_batch(row["batch_size"], schemes[row["witness"]], scenarios[row["scenario"]], params)
-        if row != expected:
+        if not _exact_equal(row, expected):
             raise ValueError(f"{where} does not match the analytical model recomputation")
+
+    if len(seen) != len(scenarios) * len(schemes) * len(batch_sizes):
+        raise ValueError("report rows must cover the full scenarios x schemes x batch_sizes Cartesian grid")
 
     serialized = json.dumps(report, allow_nan=False)
     for label in sorted(FORBIDDEN_SOURCES):
