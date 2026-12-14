@@ -202,6 +202,14 @@
       "canonical": false
     },
     {
+      "name": "Poseidon2DeepFriBatchVerifier",
+      "runtime_keccak": "0x26119c5dda92790017842e5a6d8ee39cf646b6525af53dee4b3618e27851bd4c",
+      "initcode_keccak": "0x9d3595205c1939cce0cf38323d36383aee325ac167ff615ed57b31433aa20b34",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
       "name": "PqDailyRulesCode",
       "runtime_keccak": "0x43be0b2449beee248ad3cfb6ffcc039e10a439611a5dc2c37d70f162e5181b25",
       "initcode_keccak": "0x9d592244fe1ba774939a4e4fb5c19efe903fe813a1384d5f7492a53962314882",

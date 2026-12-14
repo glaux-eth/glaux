@@ -10,6 +10,12 @@ glaux contract sources import only other glaux contract sources. `scripts/tools/
 
 By project policy, MIT, Apache, BSD, and ISC are the default allowed licences for dependencies ([Specification §1.2](spec/spec-part-01.md#12-requirements)). With the installed toolchain, the source-only build runs offline using only `src/`. The committed release checkout contains the vendored libraries listed below. CI fetches and verifies the pinned `account-abstraction` test dependency before running the full Solidity build and tests offline. See [BUILDING.md](../BUILDING.md).
 
+The [Plonky3 contributors](https://github.com/Plonky3/Plonky3/blob/4faefa94a1b58c5693e7f1151034e23cd1d4cec6/goldilocks/src/poseidon2.rs)
+supply the width-8 Goldilocks Poseidon2 constants, diagonal and known-answer
+vector under MIT or Apache-2.0. The [Python generator](../scripts/stark/poseidon2_goldilocks.py)
+interpolates the 688-byte coefficient table embedded in
+[`Poseidon2DeepFriBatchVerifier.sol`](../src/modules/Poseidon2DeepFriBatchVerifier.sol).
+
 ## Solidity dependencies
 
 | Dependency | Version | Licence | Scope | Role |

@@ -20,6 +20,11 @@ Test data and specifications
   The ERC-4337 specification is published under CC0.
 
 Adapted third-party designs and interfaces
+  Plonky3 contributors (MIT or Apache-2.0) supply the width-8 Goldilocks
+  Poseidon2 constants, diagonal and known-answer vector. The Solidity
+  verifier uses interpolated coefficients derived from these constants.
+  Plonky3/Plonky3, goldilocks/src/poseidon2.rs,
+  commit 4faefa94a1b58c5693e7f1151034e23cd1d4cec6.
   sdk/src/preflightGuards.ts and sdk/src/sponsoredSweep.ts adapt MIT-licensed
   preflight address-poisoning, safe-destination, EIP-7702 delegate-pinning,
   post-sweep verification, and sponsored ERC-4337 sweep patterns from
