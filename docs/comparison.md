@@ -49,7 +49,7 @@ For implementation details, the [account matrix](#comparison-across-twelve-evm-s
 
 ## Comparison across twelve EVM smart accounts
 
-The table below compares glaux (`v0.8.0` candidate, frozen `v0.6.0` core) against the twelve EVM smart accounts and libraries covered in the 2026-11-24 evidence pass, with a December update for ZeroDev’s experimental post-quantum validator. The set includes the three ERC-4337 leaders by BundleBear activations (Safe, Coinbase Smart Wallet, ZeroDev Kernel), five modular frameworks and libraries (Biconomy Nexus, Alchemy Modular Account v2, MetaMask Smart Account, Etherspot Modular, OpenZeppelin Account), and four consumer or ecosystem accounts (Ambire, Sequence v3, Clave, thirdweb).
+The table below compares glaux (`v0.8.0` candidate, frozen `v0.6.0` core) against the twelve EVM smart accounts and libraries covered in the 2026-11-24 evidence pass, with December updates for the Coinbase Smart Wallet row (sources accessed 2026-12-14) and for ZeroDev’s experimental post-quantum validator. The set includes the three ERC-4337 leaders by BundleBear activations (Safe, Coinbase Smart Wallet, ZeroDev Kernel), five modular frameworks and libraries (Biconomy Nexus, Alchemy Modular Account v2, MetaMask Smart Account, Etherspot Modular, OpenZeppelin Account), and four consumer or ecosystem accounts (Ambire, Sequence v3, Clave, thirdweb).
 
 | Account (level) | Core threshold & modularity | Admin / upgrade / EIP-7702 root | External audits and bounty (as of 2026-11-24 unless dated separately) | Mainnet history and adoption | Verified standards | Vendor / bundler independence and recovery | Multi-network address and key sync | Post-quantum | Licence |
 |---|---|---|---|---|---|---|---|---|---|
@@ -97,7 +97,7 @@ No contract-level loss of user funds was found in DeFiLlama or rekt.news records
 
 ## Embedded wallets, MPC designs, and other accounts reviewed
 
-Beyond the twelve accounts above, the 2026-11-24 review examined MPC wallets, enclave-based embedded wallet infrastructure, and other smart-account ecosystems.
+Beyond the twelve accounts above, the 2026-11-24 review examined MPC wallets, enclave-based embedded wallet infrastructure, and other smart-account ecosystems. The Zengo, Argent Ethereum Vault, Ready, and Fuse Wallet entries use sources accessed on 2026-12-14.
 
 **MPC and enclave-based embedded wallets.** Zengo splits one key into a phone share and a server share [38]; Fireblocks signs with a quorum of endpoints in trusted execution environments [39]; Dynamic uses 2-of-2 or 2-of-3 threshold ECDSA MPC with device-plus-backup export and was acquired by Fireblocks in October 2025 [39], [40]. Privy generates keys in a trusted execution environment split into two shares and enforces m-of-n quorums as a service policy rather than on chain [41]; Turnkey enforces organisation quorums inside secure enclaves with passkey and hardware-key authenticators, AES-256-GCM at rest, and key export [42]; Openfort splits keys across three Shamir shares in an open-source signer and archived its unaudited EIP-7702 account [43]; Abstract Global Wallet operates only on the Abstract ZKsync chain and uses a Privy-backed Shamir split of one EOA key rather than an on-chain threshold [44].
 
@@ -207,7 +207,7 @@ Reducing everyday operation fees, mitigating data-fee rollup overhead, and quali
 
 ## Limits of this comparison
 
-- **Snapshot date and volatility.** The main evidence pass took place on 2026-11-24, with selected prior-art sources accessed on 2026-11-13 and 2026-11-20. On 2026-12-01, Safe Foundation listed its bug bounty as closed for an overhaul until 2026-12-07 [19]. Check the program status before submitting a report. Several repositories reviewed were archived or deprecated during 2025–2026, and several chains are shipping post-quantum upgrades.
+- **Snapshot date and volatility.** The main evidence pass took place on 2026-11-24, with selected prior-art sources accessed on 2026-11-13 and 2026-11-20. Source [61] was accessed on 2026-12-12, and sources [27], [38], [48], and [76]–[78] on 2026-12-14. On 2026-12-01, Safe Foundation listed its bug bounty as closed for an overhaul until 2026-12-07 [19]. Check the program status before submitting a report. Several repositories reviewed were archived or deprecated during 2025–2026, and several chains are shipping post-quantum upgrades.
 - **Limits of absence.** "Not found" in public documentation does not prove a feature does not exist unless the relevant contract source or scope was read directly.
 - **Excluded projects.** Products whose documentation was unreachable or visible only through search excerpts during the 2026-11-24 pass (including Web3Auth, Den, Obvious, Rabby, and Project Eleven) are omitted from feature claims. Non-English sources were not systematically surveyed.
 - **Data boundaries.** BundleBear covers a fixed window (2025-10-27 to 2026-11-16 for ERC-4337; to 2026-11-22 for EIP-7702), excludes ZKsync native accounts, and aggregates smaller factories under "Other" [11], [12]. Code size is not compared across accounts because public repository byte counts include tests and dependencies.
