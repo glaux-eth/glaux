@@ -1380,3 +1380,15 @@ export {
   validateClassicalPolicyKeys,
   verifyClassicalPolicyProof,
 } from "./classicalPolicy.js";
+
+export {
+  type DeepFriElement,
+  type DeepFriStatement,
+  DEEP_FRI_CONSTANTS_DIGEST,
+  DEEP_FRI_HEADER_BYTES,
+  DEEP_FRI_MONOMIAL_TABLE,
+  DEEP_FRI_PROGRAM_ID,
+  decodeDeepFriProof,
+  deriveDeepFriTranscript,
+  verifyDeepFri,
+} from "./starkDeepFri.js";
