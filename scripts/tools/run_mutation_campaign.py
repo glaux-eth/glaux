@@ -113,6 +113,8 @@ STARK_VALIDATOR = "src/modules/GlauxStarkDailyValidator.sol"
 DEEP_FRI = "src/modules/Poseidon2DeepFriBatchVerifier.sol"
 FRI_VERIFIER = "src/modules/TransparentFriBatchVerifier.sol"
 PQ_FACTS = "src/modules/GlauxPqAccountFactsLens.sol"
+MIGRATION = "src/modules/Glaux7851Migration.sol"
+VOUCH = "src/modules/Glaux8151VouchModule.sol"
 
 POLICY_TESTS = "test/modules/GlauxPqPolicyModule.t.sol"
 DAILY_TESTS = "test/modules/GlauxPqDailyModule.t.sol"
@@ -125,6 +127,8 @@ STARK_VALIDATOR_TESTS = "test/modules/GlauxStarkDailyValidator.t.sol"
 DEEP_FRI_TESTS = "test/modules/Poseidon2DeepFriBatchVerifier.t.sol"
 FRI_VERIFIER_TESTS = "test/modules/TransparentFriBatchVerifier.t.sol"
 PQ_FACTS_TESTS = "test/modules/GlauxPqAccountFactsLens.t.sol"
+MIGRATION_TESTS = "test/modules/eip7851/Glaux7851Migration.t.sol"
+VOUCH_TESTS = "test/modules/eip7851/Glaux8151Vouch.t.sol"
 
 CATALOG: tuple[Mutant, ...] = (
     # ------------------------------------------------------------------------------ GlauxPqPolicyModule
@@ -634,6 +638,185 @@ CATALOG: tuple[Mutant, ...] = (
         test_path=PQ_FACTS_TESTS,
         test_contracts=("GlauxPqAccountFactsLensTest",),
         test_names=("test_starvedRead_revertsWithProbeGasTooLow",),
+    ),
+    # Same-address migration and transient vouching
+    Mutant(
+        mutant_id="eip7851-shell",
+        path=MIGRATION,
+        original=_i(8, "if (EXPECTED_SHELL.codehash != _expectedShellHash()) revert G.BadState();"),
+        replacement="",
+        guard="only the pinned bootstrap shell can finish the migration",
+        test_path=MIGRATION_TESTS,
+        test_contracts=("MigrationGuardsTest",),
+        test_names=("test_selfAndShell",),
+    ),
+    Mutant(
+        mutant_id="eip7851-account-pin",
+        path=MIGRATION,
+        original=_i(
+            8,
+            "if (ACCOUNT.codehash != ACCOUNT_HASH || "
+            "CHECKS.codehash != CHECKS_HASH) revert G.BadState();",
+        ),
+        replacement=_i(8, "if (CHECKS.codehash != CHECKS_HASH) revert G.BadState();"),
+        guard="the account implementation must retain its pinned code",
+        test_path=MIGRATION_TESTS,
+        test_contracts=("MigrationGuardsTest",),
+        test_names=("test_pins",),
+    ),
+    Mutant(
+        mutant_id="eip7851-checks-pin",
+        path=MIGRATION,
+        original=_i(
+            8,
+            "if (ACCOUNT.codehash != ACCOUNT_HASH || "
+            "CHECKS.codehash != CHECKS_HASH) revert G.BadState();",
+        ),
+        replacement=_i(8, "if (ACCOUNT.codehash != ACCOUNT_HASH) revert G.BadState();"),
+        guard="the checks contract must retain its pinned code",
+        test_path=MIGRATION_TESTS,
+        test_contracts=("MigrationGuardsTest",),
+        test_names=("test_pins",),
+    ),
+    Mutant(
+        mutant_id="eip7851-anchor-pin",
+        path=MIGRATION,
+        original=_i(
+            8,
+            "if (ANCHOR.codehash != CLONE_CODE_HASH || "
+            "VOUCH_MODULE.codehash != VOUCH_MODULE_HASH) revert G.BadState();",
+        ),
+        replacement=_i(8, "if (VOUCH_MODULE.codehash != VOUCH_MODULE_HASH) revert G.BadState();"),
+        guard="the clone anchor must retain its pinned code",
+        test_path=MIGRATION_TESTS,
+        test_contracts=("MigrationGuardsTest",),
+        test_names=("test_pins",),
+    ),
+    Mutant(
+        mutant_id="eip7851-vouch-pin",
+        path=MIGRATION,
+        original=_i(
+            8,
+            "if (ANCHOR.codehash != CLONE_CODE_HASH || "
+            "VOUCH_MODULE.codehash != VOUCH_MODULE_HASH) revert G.BadState();",
+        ),
+        replacement=_i(8, "if (ANCHOR.codehash != CLONE_CODE_HASH) revert G.BadState();"),
+        guard="the vouch module must retain its pinned code",
+        test_path=MIGRATION_TESTS,
+        test_contracts=("MigrationGuardsTest",),
+        test_names=("test_pins",),
+    ),
+    Mutant(
+        mutant_id="eip7851-distinct",
+        path=MIGRATION,
+        original=_i(16, "if (h.keyIds[i] == h.keyIds[j]) revert G.BadConfig();"),
+        replacement="",
+        guard="two fingerprints must represent distinct keys",
+        test_path=MIGRATION_TESTS,
+        test_contracts=("MigrationBirthTest",),
+        test_names=("test_oneKeyAndDuplicates",),
+    ),
+    Mutant(
+        mutant_id="eip7851-possession",
+        path=MIGRATION,
+        original=_i(8, "if (verdict != 1) revert G.BadState();"),
+        replacement="",
+        guard="birth requires the affirmative proof verdict",
+        test_path=MIGRATION_TESTS,
+        test_contracts=("MigrationBirthTest",),
+        test_names=("test_zeroVerdict",),
+    ),
+    Mutant(
+        mutant_id="eip7851-published",
+        path=MIGRATION,
+        original=_i(12, "sstore(published, 0)"),
+        replacement="",
+        guard="the publication slot must not survive the transition",
+        test_path=MIGRATION_TESTS,
+        test_contracts=("MigrationStateTest",),
+        test_names=("test_dirtySlots",),
+    ),
+    Mutant(
+        mutant_id="eip7851-canary",
+        path=MIGRATION,
+        original=_i(8, "_dispatch(abi.encodeCall(GlauxAccount.state, ()), abi.encode(INITIAL | 1));"),
+        replacement="",
+        guard="the canary must advance the nonce to one",
+        test_path=MIGRATION_TESTS,
+        test_contracts=("MigrationCanaryTest",),
+        test_names=("test_readbackAndNonce",),
+    ),
+    Mutant(
+        mutant_id="eip7851-empty",
+        path=MIGRATION,
+        original=_i(
+            8, "if (canary.length != CALLS_AT + 1 || bytes4(canary) != G.SEL_PQ_SPEND || canary[CALLS_AT] != 0) {"
+        ),
+        replacement=_i(8, "if (bytes4(canary) != G.SEL_PQ_SPEND) {"),
+        guard="the canary cannot carry call items",
+        test_path=MIGRATION_TESTS,
+        test_contracts=("MigrationCanaryTest",),
+        test_names=("test_noCalls",),
+    ),
+    Mutant(
+        mutant_id="eip7851-root",
+        path="src/modules/Glaux7851AccountFactsLens.sol",
+        original=_i(8, "if (!ok || (mode == 1 && root == 0)) return (Base.PqAccountLabel.NotStated, facts);"),
+        replacement=_i(8, "if (!ok) return (Base.PqAccountLabel.NotStated, facts);"),
+        guard="a disabled account cannot claim PQ-only mode without a root",
+        test_path="test/modules/eip7851/Glaux7851Lens.t.sol",
+        test_contracts=("Glaux7851LensTest",),
+        test_names=("test_rawIndicators",),
+    ),
+    Mutant(
+        mutant_id="eip8151-self",
+        path=VOUCH,
+        original=_i(8, "if (msg.sender != address(this)) revert G.BadAuth();"),
+        replacement="",
+        guard="only a self-call can vouch",
+        test_path=VOUCH_TESTS,
+        test_contracts=("VouchGuardsTest",),
+        test_names=("test_selfAndLock",),
+    ),
+    Mutant(
+        mutant_id="eip8151-lock",
+        path=VOUCH,
+        original=_i(8, "if (GlauxState.loadState() & (required | G.UPGRADED) != required) revert G.BadState();"),
+        replacement="",
+        guard="the call must hold the unupgraded PQ spend lock",
+        test_path=VOUCH_TESTS,
+        test_contracts=("VouchGuardsTest",),
+        test_names=("test_selfAndLock",),
+    ),
+    Mutant(
+        mutant_id="eip8151-target",
+        path=VOUCH,
+        original=_i(8, "if (target == address(this) || target == address(0)) revert G.BadConfig();"),
+        replacement="",
+        guard="self and zero cannot be voucher targets",
+        test_path=VOUCH_TESTS,
+        test_contracts=("VouchGuardsTest",),
+        test_names=("test_targetsAndRecoveryId",),
+    ),
+    Mutant(
+        mutant_id="eip8151-word",
+        path=VOUCH,
+        original=_i(8, "bytes32 slot = keccak256(abi.encodePacked(VOUCH_PREFIX, hash, uint256(v), r, s));"),
+        replacement=_i(8, "bytes32 slot = keccak256(abi.encodePacked(VOUCH_PREFIX, hash, v, r, s));"),
+        guard="the recovery ID must occupy one full word",
+        test_path=VOUCH_TESTS,
+        test_contracts=("VouchGuardsTest",),
+        test_names=("test_exactSlotAndClear",),
+    ),
+    Mutant(
+        mutant_id="eip8151-clear",
+        path=VOUCH,
+        original=_i(12, "tstore(slot, 0)"),
+        replacement="",
+        guard="the voucher must expire before the next item",
+        test_path=VOUCH_TESTS,
+        test_contracts=("VouchGuardsTest",),
+        test_names=("test_exactSlotAndClear",),
     ),
 )
 

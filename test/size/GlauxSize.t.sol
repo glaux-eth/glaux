@@ -2,6 +2,7 @@
 pragma solidity =0.8.28;
 
 import {Test, console} from "forge-std/Test.sol";
+import {CoreTestBase} from "../GlauxV060Core.t.sol";
 import {GlauxPqDailyModule, DailyConfig, DailyRule} from "../../src/modules/GlauxPqDailyModule.sol";
 import {GlauxPqPolicyModule, PolicyConfig, PolicyRule} from "../../src/modules/GlauxPqPolicyModule.sol";
 import {ClassicalPolicyConfig} from "../../src/modules/GlauxClassicalPolicyModule.sol";
@@ -448,5 +449,32 @@ contract GlauxSizeTest is Test {
 
     function _eq(string memory a, string memory b) private pure returns (bool) {
         return keccak256(bytes(a)) == keccak256(bytes(b));
+    }
+}
+
+/// @dev Measure the deployed shell itself. The compiler's nominal runtime is replaced by its constructor.
+contract Glaux7851SizeTest is CoreTestBase {
+    function _bounded(string memory artifact, bytes memory args) private returns (address deployed) {
+        uint256 init = vm.getCode(artifact).length + args.length;
+        assertLe(init, 49_152);
+        deployed = deployCode(artifact, args);
+        assertGt(deployed.code.length, 0);
+        assertLe(deployed.code.length, 24_576);
+        console.log(artifact, deployed.code.length, init);
+    }
+
+    function test_EIP170_EIP3860_sameAddress() public {
+        address anchor = clone(bytes32("anchor"));
+        assertEq(anchor.code.length, 52);
+        _bounded("Glaux7851Migration.sol:Glaux7851ShellCode", "");
+        address vouch = _bounded("Glaux8151VouchModule.sol:Glaux8151VouchModule", "");
+        address predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
+        address logic =
+            _bounded("Glaux7851Migration.sol:Glaux7851Migration", abi.encode(IMPL, C, anchor, vouch, predicted));
+        address shell = _bounded("Glaux7851Migration.sol:Glaux7851Shell", abi.encode(logic, anchor));
+        assertEq(shell.code.length, 127);
+        assertEq(shell, predicted);
+        address base = vm.deployCode("GlauxPqAccountFactsLens.sol:GlauxPqAccountFactsLens", abi.encode(IMPL));
+        _bounded("Glaux7851AccountFactsLens.sol:Glaux7851AccountFactsLens", abi.encode(base));
     }
 }
