@@ -62,6 +62,25 @@ function evidence(plan: SponsoredSweepPlan): SponsoredSweepReceiptParams {
   };
 }
 
+/** The EntryPoint's UserOperationEvent for a plan built from `sponsored` unless changed. */
+function opEvent(plan: SponsoredSweepPlan, change: {
+  readonly address?: Address; readonly sender?: Address; readonly paymaster?: Address;
+  readonly nonce?: bigint; readonly success?: bigint;
+} = {}): PostSweepLog {
+  return {
+    address: change.address ?? plan.entryPoint,
+    topics: [
+      hashText("UserOperationEvent(bytes32,address,address,uint256,bool,uint256,uint256)"), plan.userOpHash,
+      `0x${word(change.sender ?? source)}`, `0x${word(change.paymaster ?? paymaster)}`,
+    ],
+    data: `0x${[change.nonce ?? 42n, change.success ?? 1n, 1_000n, 100n].map(n => word(n)).join("")}`,
+  };
+}
+
+function withLogs(plan: SponsoredSweepPlan, ...events: PostSweepLog[]): SponsoredSweepReceiptParams {
+  return { ...evidence(plan), receipt: { status: 1, logs: [transfer(), ...events] } };
+}
+
 function reject(params: unknown, error: RegExp | typeof CodecError | typeof CommitmentError = CodecError): void {
   assert.throws(() => planSponsoredVaultSweep(params as PlanSponsoredVaultSweepParams), error);
 }
@@ -337,6 +356,73 @@ for (const [label, change, reason] of [
     assert.throws(() => verifySponsoredSweepReceipt(plan, { ...evidence(plan), ...change }), reason);
   });
 }
+
+test("logs carrying only another operation's UserOperationEvent cannot stand in for the plan", () => {
+  const plan = planSponsoredVaultSweep(sponsored);
+  // An earlier sweep of the same account into the same vault: its transfers alone would satisfy the plan.
+  const earlier = planSponsoredVaultSweep({ ...sponsored, nonce: 41 });
+  assert.notEqual(earlier.userOpHash, plan.userOpHash);
+  assert.throws(() => verifySponsoredSweepReceipt(plan, withLogs(plan, opEvent(earlier, { nonce: 41n }))), /another operation/);
+  // The planned hash emitted by any contract but the planned EntryPoint binds nothing.
+  for (const address of [other, entryPointAddress("0.7")]) {
+    assert.throws(() => verifySponsoredSweepReceipt(plan, withLogs(plan, opEvent(plan, { address }))), /another operation/);
+  }
+  assert.throws(() => verifySponsoredSweepReceipt(plan, withLogs(plan, opEvent(earlier))), CommitmentError);
+});
+
+test("the planned UserOperationEvent binds the logs, alone or beside other operations of the bundle", () => {
+  const plan = planSponsoredVaultSweep(sponsored);
+  const earlier = planSponsoredVaultSweep({ ...sponsored, nonce: 41 });
+  const bare = verifySponsoredSweepReceipt(plan, evidence(plan));
+  assert.deepEqual(verifySponsoredSweepReceipt(plan, withLogs(plan, opEvent(plan))), bare);
+  assert.deepEqual(verifySponsoredSweepReceipt(plan, withLogs(plan, opEvent(earlier, { nonce: 41n }), opEvent(plan))), bare);
+  const selfFunded = planSponsoredVaultSweep(native);
+  const event = opEvent(selfFunded, { paymaster: ZERO_ADDRESS });
+  assert.ok(verifySponsoredSweepReceipt(selfFunded, {
+    ...evidence(selfFunded), receipt: { status: 1, logs: [event] }, recipientBalanceAfter: 16_500_012n,
+  }).safe);
+  assert.throws(() => verifySponsoredSweepReceipt(selfFunded, {
+    ...evidence(selfFunded), receipt: { status: 1, logs: [opEvent(selfFunded)] }, recipientBalanceAfter: 16_500_012n,
+  }), /contradicts/);
+});
+
+for (const [label, change, reason] of [
+  ["a failed operation", { success: 0n }, /failed according to/],
+  ["a non-boolean success word", { success: 2n }, CodecError],
+  ["another sender", { sender: other }, /contradicts/],
+  ["another paymaster", { paymaster: other }, /contradicts/],
+  ["no paymaster", { paymaster: ZERO_ADDRESS }, /contradicts/],
+  ["another nonce", { nonce: 43n }, /contradicts/],
+] as const) {
+  test(`receipt rejects a planned UserOperationEvent reporting ${label}`, () => {
+    const plan = planSponsoredVaultSweep(sponsored);
+    assert.throws(() => verifySponsoredSweepReceipt(plan, withLogs(plan, opEvent(plan, change))), reason);
+  });
+}
+
+test("receipt rejects a malformed, repeated or removed planned UserOperationEvent", () => {
+  const plan = planSponsoredVaultSweep(sponsored);
+  const event = opEvent(plan);
+  for (const malformed of [
+    { ...event, data: "0x" as Hex }, { ...event, data: `${event.data as Hex}00` as Hex },
+    { ...event, topics: event.topics.slice(0, 3) },
+  ]) assert.throws(() => verifySponsoredSweepReceipt(plan, withLogs(plan, malformed)), CodecError);
+  assert.throws(() => verifySponsoredSweepReceipt(plan, withLogs(plan, event, event)), /repeats/);
+  assert.throws(() => verifySponsoredSweepReceipt(plan, withLogs(plan, { ...event, removed: true })), /removed/);
+});
+
+test("the receipt is read once: malformed logs are refused before any event is trusted", () => {
+  const plan = planSponsoredVaultSweep(sponsored);
+  const getter = { get() { assert.fail("getter invoked"); } };
+  for (const logs of [
+    new Array(1), Object.defineProperty([opEvent(plan)], 0, getter), [Object.defineProperty(opEvent(plan), "data", getter)],
+    [{ ...opEvent(plan), extra: true }], [{ ...opEvent(plan), topics: new Array(5).fill(ZERO_WORD) }],
+    [Object.assign(Object.create({ address: token }), opEvent(plan))],
+  ]) {
+    const input = { ...evidence(plan), receipt: { status: 1, logs } } as unknown as SponsoredSweepReceiptParams;
+    assert.throws(() => verifySponsoredSweepReceipt(plan, input), CodecError);
+  }
+});
 
 test("preserving the pinned delegation requires exactly the expected final designator", () => {
   const plan = planSponsoredVaultSweep({ ...sponsored, expectedFinalDelegate: delegate });

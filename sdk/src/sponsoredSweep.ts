@@ -11,7 +11,7 @@
 
 import {
   type Address, type BytesLike, type Hex, type Hex32, type UintLike,
-  ADDRESS_LENGTH, WORD_LENGTH, bytesToHex, concatBytes, toUint,
+  ADDRESS_LENGTH, WORD_LENGTH, bytesToHex, bytesToUint, concatBytes, toUint,
 } from "./bytes.js";
 import { type EntryPointVersion, entryPointAddress } from "./constants.js";
 import {
@@ -24,7 +24,7 @@ import {
   assertNotPoisonedAddress, assertSafeDestination, verifyEip7702DelegatePin, verifyPostSweepState,
 } from "./preflightGuards.js";
 import {
-  type Snapshot, addressWord, bytesTail, readPlainArray, readPlainObject, requireAddress,
+  type Snapshot, addressWord, bytesTail, hashText, readPlainArray, readPlainObject, requireAddress,
   requireBytes, requireWord, selectorOf, uintWord,
 } from "./strict.js";
 import { requireChainId } from "./support.js";
@@ -103,6 +103,10 @@ export interface SponsoredSweepReceiptParams {
   /** From the landed operation receipt. Use logs scoped to this operation and the outer receipt status. */
   readonly userOpHash: Hex32;
   readonly success: boolean;
+  /**
+   * Keep the EntryPoint's UserOperationEvent among the logs when the source provides it: the logs then prove
+   * which operation they belong to. Logs that carry only another operation's event are refused.
+   */
   readonly receipt: PostSweepReceipt;
   readonly finalAccountCode: BytesLike;
   /** Required together for ETH. Read plan.destination immediately before and after the sweep. */
@@ -123,6 +127,11 @@ const RECEIPT_FIELDS = [
 const BPS = 10_000n;
 const BATCH = requireBytes(selectorOf("executeBatch((address,uint256,bytes)[])"), "executeBatch");
 const TRANSFER = requireBytes(selectorOf("transfer(address,uint256)"), "transfer");
+/** Identical in EntryPoint v0.7, v0.8 and v0.9. The data is nonce, success, actualGasCost, actualGasUsed. */
+const USER_OP_EVENT = hashText("UserOperationEvent(bytes32,address,address,uint256,bool,uint256,uint256)");
+/** The limits verifyPostSweepState applies to a receipt. */
+const MAX_RECEIPT_LOGS = 4096;
+const MAX_LOG_TOPICS = 4;
 // A copied object cannot silently replace the plan's frozen expectations.
 const plans = new WeakSet<SponsoredSweepPlan>();
 
@@ -317,9 +326,78 @@ export function planSponsoredVaultSweep(params: PlanSponsoredVaultSweepParams): 
   return plan;
 }
 
+interface ReceiptLog {
+  readonly address: Address;
+  readonly topics: readonly Hex32[];
+  readonly data: Uint8Array;
+  readonly removed?: boolean;
+}
+
+/** Read the receipt once into a plain copy, so the event binding and the post-sweep guard see the same logs. */
+function readReceipt(value: unknown): { readonly status: UintLike; readonly logs: readonly ReceiptLog[] } {
+  const name = "receiptParams.receipt";
+  const receipt = readPlainObject(value, ["status", "logs"], name, "a transaction receipt");
+  const logs = readPlainArray(receipt.logs, `${name}.logs`, MAX_RECEIPT_LOGS).map((item, index) => {
+    const label = `${name}.logs[${index}]`;
+    const log = readPlainObject(item, ["address", "topics", "data", "removed"], label, "a receipt log");
+    return {
+      address: requireAddress(log.address, `${label}.address`),
+      topics: readPlainArray(log.topics, `${label}.topics`, MAX_LOG_TOPICS)
+        .map((topic, at) => requireWord(topic, `${label}.topics[${at}]`)),
+      data: requireBytes(log.data, `${label}.data`),
+      // The guard checks status and removed, which are immutable primitives or refused.
+      ...(log.removed === undefined ? {} : { removed: log.removed as boolean }),
+    };
+  });
+  return { status: receipt.status as UintLike, logs };
+}
+
+function topicWord(hex: string): Hex32 {
+  return `0x${hex.padStart(2 * WORD_LENGTH, "0")}`;
+}
+
+/**
+ * Bind the logs to the planned operation through the EntryPoint's own event. The caller's userOpHash and success
+ * are assertions; this event is evidence carried by the logs. When any UserOperationEvent is present, the planned
+ * operation's must be among them, exactly once, and must report the planned sender, paymaster and nonce and
+ * success. Logs holding only another operation's event belong to that operation and are refused. Logs with no
+ * such event (some bundlers strip it from operation-scoped logs) rest on the caller's assertions alone.
+ */
+function bindOperationEvent(plan: SponsoredSweepPlan, logs: readonly ReceiptLog[]): void {
+  let bound = false;
+  let foreign = false;
+  for (const [index, log] of logs.entries()) {
+    if (log.topics[0] !== USER_OP_EVENT) continue;
+    if (log.address !== plan.entryPoint || log.topics[1] !== plan.userOpHash) {
+      foreign = true;
+      continue;
+    }
+    const name = `receiptParams.receipt.logs[${index}]`;
+    if (bound) throw new CommitmentError(`${name} repeats the UserOperationEvent of the planned operation`);
+    bound = true;
+    if (log.topics.length !== MAX_LOG_TOPICS || log.data.length !== 4 * WORD_LENGTH) {
+      throw new CodecError(`${name} is a malformed UserOperationEvent`);
+    }
+    const nonce = bytesToUint(log.data.subarray(0, WORD_LENGTH));
+    const success = bytesToUint(log.data.subarray(WORD_LENGTH, 2 * WORD_LENGTH));
+    if (success > 1n) throw new CodecError(`${name} has a UserOperationEvent success word that is not a boolean`);
+    // An empty paymasterAndData yields the zero word, which the EntryPoint emits for a self-funded operation.
+    const paymaster = topicWord(plan.userOp.paymasterAndData.slice(2, 2 + 2 * ADDRESS_LENGTH));
+    if (log.topics[2] !== topicWord(plan.source.slice(2)) || log.topics[3] !== paymaster ||
+        nonce !== plan.userOp.nonce) {
+      throw new CommitmentError(`${name} is a UserOperationEvent that contradicts the planned sender, paymaster or nonce`);
+    }
+    if (success !== 1n) throw new CommitmentError("User operation failed according to its UserOperationEvent");
+  }
+  if (foreign && !bound) {
+    throw new CommitmentError("Receipt logs carry the UserOperationEvent of another operation, not the planned one");
+  }
+}
+
 /**
  * Use the original frozen plan, or rebuild it from trusted inputs. The caller supplies authenticated
  * operation-scoped evidence. As with verifyPostSweepState, unrelated ETH inflows can affect balance deltas.
+ * A UserOperationEvent among the logs must agree with the plan. See SponsoredSweepReceiptParams.receipt.
  */
 export function verifySponsoredSweepReceipt(
   plan: SponsoredSweepPlan, receiptParams: SponsoredSweepReceiptParams,
@@ -331,6 +409,8 @@ export function verifySponsoredSweepReceipt(
   }
   if (typeof fields.success !== "boolean") throw new CodecError("receiptParams.success must be a boolean");
   if (!fields.success) throw new CommitmentError("User operation failed");
+  const receipt = readReceipt(fields.receipt);
+  bindOperationEvent(plan, receipt.logs);
   const { account, recipient, erc20 } = plan.postSweepExpectations;
   const expected = plan.postSweepExpectations;
   const before = fields.recipientBalanceBefore;
@@ -342,7 +422,7 @@ export function verifySponsoredSweepReceipt(
   return verifyPostSweepState({
     account, recipient, erc20,
     ...(Object.hasOwn(expected, "expectedFinalDelegate") ? { expectedFinalDelegate: expected.expectedFinalDelegate! } : {}),
-    receipt: fields.receipt as PostSweepReceipt,
+    receipt,
     finalAccountCode: fields.finalAccountCode as BytesLike,
     ...(native === undefined ? {} : { native: {
       minAmount: native.minAmount,
