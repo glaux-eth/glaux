@@ -334,7 +334,7 @@ Import these named exports from `@glaux-eth/sdk`. All three modules read plain d
 | `DAILY_AUTHORIZATION_DOMAIN_NAME`, `DAILY_AUTHORIZATION_DOMAIN_VERSION`, `DAILY_AUTHORIZATION_DOMAIN_SEPARATOR` | Domain `GlauxDailyAuthorization` / `1`. The struct binds the account and chain |
 | `hashDailyCalls`, `hashDailyAssetLimits`, `hashDailyGas` | Compute `callsHash`, `limitsHash` and `gasHash` |
 | `hashDailySignerSet` | Compute the separate signer root from one to four nonzero, strictly ascending key IDs |
-| `encodeDailyAuthorization`, `hashDailyAuthorization` | Encode the twelve words including the type hash and compute the EIP-712 digest. Supply `signerGeneration` and the live `policyHash` |
+| `encodeDailyAuthorization`, `hashDailyAuthorization` | Encode the thirteen words including the type hash and compute the EIP-712 digest. Supply `signerGeneration` and the live `policyHash` |
 | `validateDailyConfig`, `encodeDailyConfig` | Check and encode the deployment configuration including `0 < maxFeeWei <= maxPeriodFeeWei` |
 | `evaluateFeeCap`, `DEFAULT_MAX_FEE_USD` | Convert a dollar ceiling (default $3) into `maxFeeWei` and compare the estimated cost including L1 data fees |
 | `buildDailyAuthorization` | Return `params`, commitments, `encoding`, `digest`, `callData`, `maxOperationFeeWei` and `fee`. The worst-case gas cost must fit the signed ceiling even if `allowExceededFee` permits a higher estimate |
