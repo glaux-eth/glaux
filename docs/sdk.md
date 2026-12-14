@@ -57,7 +57,7 @@ The two outcomes have distinct static types. A call without options returns `Can
 
 The [v0.6.0 deployment manifest](../deploy/glaux-k1-testnet-candidate.json) is pre-canonical. Its raw JSON omits `chains`, which `loadDeploymentManifest` normalizes to `chains: {}`. Load it explicitly with `loadDeploymentManifest(raw, { allowNonCanonical: true })`. Its pins are `CHECKS_HASH = 0xb08ebf8c79fb1ce79dd4013face5b96bc148674ab6a6b3a09df7d916bb5ec351`, `COLD_HASH = 0x52d43c7c23cb019b86bef9188ba50fcb8cdc098f630e9a5214e6647b273a4cba`, `P256_SOFT_HASH = 0x861fcab33b8882c3e9d109fdeaf29d2c8b62a06079561b1c0b106c1ce04575f4`, `SLH_VERIFIER_HASH = 0xe12f569992d5fe0c2c122e12f661ee1af45c14df882f3c4f37258f42b4207039`.
 
-`TESTNET_CANDIDATE_MANIFESTS["0.6.0"]` is the same `NonCanonicalDeploymentManifest` as `TESTNET_CANDIDATE_K1_MANIFEST`. It contains the frozen v0.6.0 pins with `canonical: false` and `chains: {}`. Use `TESTNET_CANDIDATE_MANIFESTS["0.5.0"]` for the historical v0.5.0 candidate DAG and `TESTNET_CANDIDATE_MANIFESTS["0.4.0"]` for the historical v0.4.0 DAG and the 2026-12-10 deployments on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia. The historical implementations support classical birth. Native `n = 0` PQ birth requires a compatible implementation family such as the frozen v0.6.0 baseline. [Historical receipts and checks](evidence.md#public-testnet-candidate-deployment-canonical-false)
+`TESTNET_CANDIDATE_MANIFESTS["0.6.0"]` is the same `NonCanonicalDeploymentManifest` as `TESTNET_CANDIDATE_K1_MANIFEST`. It contains the frozen v0.6.0 pins with `canonical: false` and, after normalization of the raw file, `chains: {}`. Use `TESTNET_CANDIDATE_MANIFESTS["0.5.0"]` for the historical v0.5.0 candidate DAG and `TESTNET_CANDIDATE_MANIFESTS["0.4.0"]` for the historical v0.4.0 DAG and the 2026-12-10 deployments on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia. The historical implementations support classical birth. Native `n = 0` PQ birth requires a compatible implementation family such as the frozen v0.6.0 baseline. [Historical receipts and checks](evidence.md#public-testnet-candidate-deployment-canonical-false)
 
 `deploymentInitHash(manifest)` derives the clone creation hash for the supplied manifest. For v0.6.0, `I` is `0x91cc8B13A3860F6b35DDb2E6860825E833b0dC06` and `initHash(I)` is `0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6`.
 
@@ -76,6 +76,21 @@ const account = create2Address(c, deploymentInitHash(manifest)); // deployer def
 - `checkPqVector` enforces the epoch rule of a reserve vector. `checkModuleCode` refuses empty or EIP-7702-designator module code and returns the code hash that MIGRA and `pqSetModule` sign.
 
 The `BirthSegment` of an account is its opening plus one proof of possession per curve key (`birthDigest`, or the readable `GlauxBirth` struct for kind 4) and one SLH-DSA proof per non-empty reserve position (`birthpqDigest`). Do not show the address for receiving until every proof exists ([Specification §5.8](spec/spec-part-02.md#58-atomic-creation-with-full-proofs)).
+
+**Native PQ birth (`n = 0`).** A native account has no curve keys. `computePqBirthCommitment(config)` takes a `PqBirthConfig` (`keyIds`, `initialModule`, `initialModuleCodeHash`, `initPolicyHash`) and returns `keccak256(0x10 ‖ uint8(0) ‖ initialModule ‖ initialModuleCodeHash ‖ initPolicyHash ‖ X)`, with `X` taken over the epoch-one root and zero salt. It refuses fewer than two distinct nonzero fingerprints or an invalid module triple with `CommitmentError`. `predictPqBirthAddress(config, initCodeHash)` derives the CREATE2 address under `NICK`. `encodePqBirthSegment` and the `PqBirthOpening` / `PqBirthSegment` types encode the matching creation data, with one `birthpqDigest` proof per fingerprint. A zero module triple keeps the address independent of network-specific module code.
+
+## Address claim verification
+
+`verifyAddressClaim(input, options)` checks offline that an address claim, a recovery descriptor, or raw `BirthSegment` bytes (hex or binary) derive the claimed address. It works for hybrid and native births. It recomputes the slot hashes, key IDs, `pqRoot`, `X`, and commitment, then derives the CREATE2 address from an independently supplied manifest, implementation, or init hash. It also verifies the birth proofs (`proofs: "all"` by default; `"pq"` skips classical proofs and `"none"` skips all proofs). The result is an `AddressCertificate` whose `status` is `VERIFIED` only when every proof was checked, the deployment was pinned independently, every revealed key matches an independent expectation, and any committed module triple matches independent module expectations. Otherwise the status is `PARTIAL_VERIFIED` and `unverified` names each gap. The certificate covers birth only. It lists network contract code, manifest authenticity, key custody, and post-birth history under `limitations`.
+
+The `glaux-sdk` binary exposes the same check:
+
+```sh
+glaux-sdk verify-address --claim claim.json --init-hash 0x… --expect-pq-pk 0x… --expect-pq-pk 0x…
+glaux-sdk verify-address --claim - --manifest manifest.json --allow-non-canonical --json
+```
+
+Repeat `--expect-curve-key KIND:HEX` and `--expect-pq-pk HEX32` for every revealed key, and pass `--expect-module ADDR:HEX32` and `--expect-init-policy HEX32` for a committed module. `--address` compares the computed address with an independent expectation. Exit `0` prints the certificate, exit `1` reports a verification finding (for example `ACCOUNT_MISMATCH` or `BIRTH_PROOF_INVALID[i]`), and exit `2` reports invalid input or usage. See [Errors](#errors) for `AddressVerificationError`.
 
 ## Signing digests and typed data
 
@@ -320,7 +335,9 @@ The result includes `displayLines`, `risks`, the ordered `digests`, and `callsHa
 
 ## Post-quantum daily modules
 
-These helpers build the off-chain commitments for the opt-in `src/modules/` daily modules of `v0.8.0`. They sign nothing, send nothing, and read no chain state. The modules themselves are unaudited and qualified for the local test bench only. [Daily aggregation](pq-daily-aggregation.md), [STARK aggregator](pq-stark-aggregator-spec.md)
+These helpers build the off-chain commitments for the opt-in `src/modules/` daily modules of `v0.8.0`. They sign nothing, send nothing, and read no chain state. The modules themselves are unaudited and qualified for the local test bench only.
+
+The five opt-in contracts have different roles. `GlauxPqDailyModule`, `GlauxPqPolicyModule`, and `Glaux7579Adapter` occupy the account's `MODULE_SLOT` (one at a time) and run by `DELEGATECALL`. `FalconSessionValidator` is an ERC-7579 validator installed inside the adapter. `StarkBatchAggregator` is an external ERC-7766 aggregator. From `policy.ts`, `compute7579BootstrapPolicyHash` computes the adapter's bootstrap `initPolicyHash` for a module triple, and `compute7579Namespace` derives its active namespace from the account mode, module epoch, and policy hash. `computeCompactPolicyHash` and `encodeCompactEnrollment` encode the policy of the external `CompactModule v2`. `checkModuleCode` returns the code hash to sign for any module route. [Daily aggregation](pq-daily-aggregation.md), [STARK aggregator](pq-stark-aggregator-spec.md)
 
 ### Daily authorization
 
