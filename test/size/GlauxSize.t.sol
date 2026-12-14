@@ -4,6 +4,7 @@ pragma solidity =0.8.28;
 import {Test, console} from "forge-std/Test.sol";
 import {GlauxPqDailyModule, DailyConfig, DailyRule} from "../../src/modules/GlauxPqDailyModule.sol";
 import {GlauxPqPolicyModule, PolicyConfig, PolicyRule} from "../../src/modules/GlauxPqPolicyModule.sol";
+import {ClassicalPolicyConfig} from "../../src/modules/GlauxClassicalPolicyModule.sol";
 import {ChainCode} from "../base/ChainCode.sol";
 
 /// @notice Size limits of the deployed components: EIP-170 (runtime) and EIP-3860 (initcode), read from the compiled
@@ -223,6 +224,57 @@ contract GlauxSizeTest is Test {
         );
         assertEq(policy.MAX_RULES(), rules.length);
         _checkTable(policy.RULES(), abi.encode(rules));
+    }
+
+    function test_EIP170_EIP3860_classicalPolicyModule() public {
+        vm.etch(P256_SOFT_ADDR, vm.getDeployedCode(P256_SOFT_ARTIFACT));
+        ClassicalPolicyConfig memory config = ClassicalPolicyConfig(P256_SOFT_ADDR, 1 ether, 2 ether, 1 hours, 1 days);
+        _deployModule("GlauxClassicalPolicyModule.sol:GlauxClassicalPolicyModule", abi.encode(config));
+    }
+
+    function test_EIP170_EIP3860_keystoreAnchor() public {
+        _deployModule(
+            "GlauxKeystoreAnchor.sol:GlauxKeystoreAnchor",
+            abi.encode(address(this), address(this).codehash, address(this), keccak256("profile"))
+        );
+    }
+
+    function test_EIP170_EIP3860_l2KeystoreAdapter() public {
+        _deployModule(
+            "GlauxL2KeystoreAdapter.sol:GlauxL2KeystoreAdapter",
+            abi.encode(
+                address(this),
+                uint256(1),
+                address(this),
+                address(this).codehash,
+                keccak256("profile"),
+                keccak256("init")
+            )
+        );
+    }
+
+    function test_EIP170_EIP3860_starkDailyValidator() public {
+        address agg = _deployModule(
+            "StarkBatchAggregator.sol:StarkBatchAggregator",
+            abi.encode(address(0x4337), address(this), address(this).codehash, keccak256("program"), uint16(60))
+        );
+        _deployModule("GlauxStarkDailyValidator.sol:GlauxStarkDailyValidator", abi.encode(agg, agg.codehash));
+    }
+
+    function test_EIP170_EIP3860_transparentFriBatchVerifier() public {
+        _deployModule("TransparentFriBatchVerifier.sol:TransparentFriBatchVerifier", abi.encode(uint8(16), uint8(8)));
+    }
+
+    function test_EIP170_EIP3860_pqAccountFactsLens() public {
+        _deployModule("GlauxPqAccountFactsLens.sol:GlauxPqAccountFactsLens", abi.encode(address(this)));
+    }
+
+    function test_EIP170_EIP3860_pqAccountFactsShim() public {
+        _deployModule("GlauxPqAccountFactsLens.sol:GlauxPqAccountFactsShim", abi.encode(address(0xBEEF), address(this)));
+    }
+
+    function test_EIP170_EIP3860_pqAccountFactsAdapter() public {
+        _deployModule("GlauxPqAccountFactsLens.sol:GlauxPqAccountFactsAdapter", abi.encode(address(this)));
     }
 
     function _deployModule(string memory artifact, bytes memory args) private returns (address deployed) {

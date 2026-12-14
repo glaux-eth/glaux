@@ -1,0 +1,973 @@
+"""Deterministic mutation campaign over the security checks of `src/modules/`.
+
+Each mutant of the catalog weakens exactly one line of one module: it removes
+a check (the line is blanked, so line numbers stay stable) or replaces it with
+a weaker form. Every mutant names the targeted tests that must kill it. The
+campaign:
+
+1. validates the catalog against the tree: every original line occurs exactly
+   once in its file, every killer contract and test exists;
+2. copies the repository into a fresh temporary directory outside the tree
+   (build outputs, caches and `.git` are not copied);
+3. builds the vendored P-256 test fixture, then runs every distinct killer command once on the unmodified copy (the
+   baseline: each command exits 0 and reports a pass for every named test);
+4. applies each mutant to the copy alone, runs its killer command, classifies
+   the result and restores the file byte for byte;
+5. removes the copy and checks that `src/`, `test/` and the build
+   configuration of the real tree are unchanged.
+
+A mutant is killed when its command exits nonzero with at least one failing
+test, survived when the command passes, and invalid otherwise (a compiler
+error, a timeout or no test reported). The campaign succeeds only at a 100%
+kill rate. The catalog is the specification: no mutant is generated at random,
+so two runs on the same tree give the same report.
+
+Usage:
+    python scripts/tools/run_mutation_campaign.py --check-catalog
+    python scripts/tools/run_mutation_campaign.py [--only ID ...] [--json-out PATH] [--verbose]
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+if not __package__:
+    # Run as a file: make the repository root importable for the imports below.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from scripts.tools import cli  # noqa: E402
+
+TOOL = "run_mutation_campaign"
+
+#: Seconds allowed to one forge invocation.
+DEFAULT_TIMEOUT = 1800
+#: Return code that the forge runner reports for a timeout.
+TIMEOUT_RC = 124
+
+#: Names never copied, at any depth.
+ANY_IGNORED = frozenset({".git", "node_modules", "__pycache__", ".pytest_cache", ".ruff_cache"})
+#: Names never copied at the repository root: build outputs and local environments.
+ROOT_IGNORED = frozenset({"out", "out-osaka", "cache", "broadcast", ".venv"})
+#: Parts of the real tree whose content must be identical before and after a campaign.
+FINGERPRINT_PATHS = ("src", "test", "foundry.toml", "foundry.osaka.toml", "remappings.txt")
+#: Directories that forge tests write to (fs_permissions read-write); left out of the fingerprint.
+FINGERPRINT_SKIP = ("test/gas/out", "test/vectors/solidity_out")
+P256_ANCHOR = "test/base/P256Anchor.sol"
+
+_ID = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_TEST_RESULT = re.compile(r"^\[(PASS|FAIL)(?:: [^\r\n]*)?\] (\w+)\(", re.MULTILINE)
+
+
+@dataclass(frozen=True)
+class Mutant:
+    """One single-line mutation of a module and the tests that must kill it."""
+
+    mutant_id: str
+    path: str
+    original: str
+    replacement: str
+    guard: str
+    test_path: str
+    test_contracts: tuple[str, ...]
+    test_names: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """The classified result of one mutant."""
+
+    mutant_id: str
+    status: str
+    returncode: int
+    detail: str
+
+
+#: A runner executes forge with `args` in `cwd` and returns (return code, combined output).
+Runner = Callable[[Sequence[str], Path], tuple[int, str]]
+
+
+def _i(width: int, text: str) -> str:
+    """Return `text` indented by `width` spaces, as it appears in the module source."""
+    return " " * width + text
+
+
+POLICY = "src/modules/GlauxPqPolicyModule.sol"
+DAILY = "src/modules/GlauxPqDailyModule.sol"
+STARK = "src/modules/StarkBatchAggregator.sol"
+FALCON = "src/modules/FalconSessionValidator.sol"
+ADAPTER = "src/modules/Glaux7579Adapter.sol"
+CLASSICAL_POLICY = "src/modules/GlauxClassicalPolicyModule.sol"
+KEYSTORE_ANCHOR = "src/modules/GlauxKeystoreAnchor.sol"
+L2_KEYSTORE = "src/modules/GlauxL2KeystoreAdapter.sol"
+STARK_VALIDATOR = "src/modules/GlauxStarkDailyValidator.sol"
+FRI_VERIFIER = "src/modules/TransparentFriBatchVerifier.sol"
+PQ_FACTS = "src/modules/GlauxPqAccountFactsLens.sol"
+
+POLICY_TESTS = "test/modules/GlauxPqPolicyModule.t.sol"
+DAILY_TESTS = "test/modules/GlauxPqDailyModule.t.sol"
+STARK_TESTS = "test/modules/StarkBatchAggregatorProd.t.sol"
+ADAPTER_TESTS = "test/modules/Glaux7579Adapter.t.sol"
+ADAPTER_AGGREGATOR_TESTS = "test/modules/Glaux7579AdapterAggregator.t.sol"
+CLASSICAL_POLICY_TESTS = "test/modules/GlauxClassicalPolicyModule.t.sol"
+KEYSTORE_TESTS = "test/modules/GlauxKeystoreL1L2.t.sol"
+STARK_VALIDATOR_TESTS = "test/modules/GlauxStarkDailyValidator.t.sol"
+FRI_VERIFIER_TESTS = "test/modules/TransparentFriBatchVerifier.t.sol"
+PQ_FACTS_TESTS = "test/modules/GlauxPqAccountFactsLens.t.sol"
+
+CATALOG: tuple[Mutant, ...] = (
+    # ------------------------------------------------------------------------------ GlauxPqPolicyModule
+    Mutant(
+        mutant_id="policy-freeze-spend-admit",
+        path=POLICY,
+        original=_i(8, "if (_frozen(epoch)) revert Frozen();"),
+        replacement="",
+        guard="an emergency freeze blocks spend admission and execution",
+        test_path=POLICY_TESTS,
+        test_contracts=("GlauxPqPolicyModuleProdQueueTest",),
+        test_names=("test_emergencyFreezeBlocksSpendsButNotReserve", "test_freezeBetweenValidationAndExecution"),
+    ),
+    Mutant(
+        mutant_id="policy-freeze-refreeze",
+        path=POLICY,
+        original=_i(12, "if (_frozen(epoch)) revert Frozen();"),
+        replacement="",
+        guard="a frozen epoch rejects actions at validation",
+        test_path=POLICY_TESTS,
+        test_contracts=("PolicyFeeValidationTest",),
+        test_names=("test_frozenAndUnknownActionsRejectedAtValidation",),
+    ),
+    Mutant(
+        mutant_id="policy-gas-hash-binding",
+        path=POLICY,
+        original=_i(8, "o.gasHash = gasHash;"),
+        replacement=_i(8, "o.gasHash = bytes32(0);"),
+        guard="the policy signature binds the UserOperation gas fields",
+        test_path=POLICY_TESTS,
+        test_contracts=("PolicyFeeValidationTest",),
+        test_names=("test_gasTamperingInvalidatesPolicySignature",),
+    ),
+    Mutant(
+        mutant_id="policy-allowlist-counterparty",
+        path=POLICY,
+        original=_i(8, "_find(table, leg.asset, leg.counterparty);"),
+        replacement="",
+        guard="large spends and revocations need a listed asset and counterparty",
+        test_path=POLICY_TESTS,
+        test_contracts=("GlauxPqPolicyModuleProdWindowTest", "GlauxPqPolicyModuleProdQueueTest"),
+        test_names=(
+            "test_revocationRequiresListedTokenAndSpender",
+            "test_largeSpendRequiresListedTransfersAtProposalAndExecution",
+        ),
+    ),
+    Mutant(
+        mutant_id="policy-ticket-single-use",
+        path=POLICY,
+        original=_i(8, "_tstore(ticket, 0);"),
+        replacement="",
+        guard="a validation ticket is consumed by its execution",
+        test_path=POLICY_TESTS,
+        test_contracts=("GlauxPqPolicyModuleProdValidationTest",),
+        test_names=("test_ticketBindsAccountEpochGenerationNonceAndCallData",),
+    ),
+    Mutant(
+        mutant_id="policy-reserve-self-only",
+        path=POLICY,
+        original=_i(8, "if (msg.sender != address(this)) revert Unauthorized();"),
+        replacement="",
+        guard="reserve entry points accept the account itself only",
+        test_path=POLICY_TESTS,
+        test_contracts=("GlauxPqPolicyModuleProdFrameTest",),
+        test_names=("test_reserveEntryPointsRejectForeignCallers",),
+    ),
+    Mutant(
+        mutant_id="policy-zero-valid-until",
+        path=POLICY,
+        original=_i(8, "if (validUntil == 0 || !_verify(digest, authority, op.signature[6:])) return 1;"),
+        replacement=_i(8, "if (!_verify(digest, authority, op.signature[6:])) return 1;"),
+        guard="a zero validUntil is a signature failure",
+        test_path=POLICY_TESTS,
+        test_contracts=("GlauxPqPolicyModuleProdValidationTest",),
+        test_names=("test_signatureFailuresReturnOne",),
+    ),
+    Mutant(
+        mutant_id="policy-queue-delay",
+        path=POLICY,
+        original=_i(8, "if (block.timestamp < eta || block.timestamp > eta + EXPIRY) revert NotExecutable();"),
+        replacement=_i(8, "if (block.timestamp > eta + EXPIRY) revert NotExecutable();"),
+        guard="a queued large spend waits for its delay",
+        test_path=POLICY_TESTS,
+        test_contracts=("GlauxPqPolicyModuleProdQueueTest",),
+        test_names=("test_largeSpendDelayQueueLifecycle",),
+    ),
+    Mutant(
+        mutant_id="policy-fee-cap",
+        path=POLICY,
+        original=_i(12, "if (gas > budget || op.preVerificationGas > budget - gas) revert FeeCapExceeded();"),
+        replacement="",
+        guard="the signed fee ceiling covers every gas field",
+        test_path=POLICY_TESTS,
+        test_contracts=("GlauxPqPolicyModuleProdValidationTest",),
+        test_names=("test_feeCeilingCoversEveryGasField",),
+    ),
+    # ------------------------------------------------------------------------------- GlauxPqDailyModule
+    Mutant(
+        mutant_id="daily-nonzero-key-id",
+        path=DAILY,
+        original=_i(
+            8,
+            "if (n < THRESHOLD || n > MAX_SIGNERS || keyIds[0] == bytes32(0)) revert InvalidSignerSet();",
+        ),
+        replacement=_i(8, "if (n < THRESHOLD || n > MAX_SIGNERS) revert InvalidSignerSet();"),
+        guard="the signer set rejects a zero key id",
+        test_path=DAILY_TESTS,
+        test_contracts=("GlauxPqDailyModuleConfigTest",),
+        test_names=("test_signerSetRules",),
+    ),
+    Mutant(
+        mutant_id="daily-signers-self-only",
+        path=DAILY,
+        original=_i(8, "if (msg.sender != address(this)) revert Unauthorized();"),
+        replacement="",
+        guard="the signer set is replaced by the account itself only",
+        test_path=DAILY_TESTS,
+        test_contracts=("GlauxPqDailyModuleConfigTest",),
+        test_names=("test_signerSetRules",),
+    ),
+    Mutant(
+        mutant_id="daily-gas-hash-binding",
+        path=DAILY,
+        original=_i(8, "a.gasHash = c.gasHash;"),
+        replacement=_i(8, "a.gasHash = bytes32(0);"),
+        guard="the daily signature binds the UserOperation gas fields",
+        test_path=DAILY_TESTS,
+        test_contracts=("DailyFeeAndTargetTest",),
+        test_names=("test_gasTamperingInvalidatesDailySignature",),
+    ),
+    Mutant(
+        mutant_id="daily-ticket-single-use",
+        path=DAILY,
+        original=_i(8, "_tstore(ticket, 0);"),
+        replacement="",
+        guard="a validation ticket is consumed by its execution",
+        test_path=DAILY_TESTS,
+        test_contracts=("GlauxPqDailyModuleFrameTest",),
+        test_names=("test_ticketBindsAccountEpochGenerationNonceAndCalls",),
+    ),
+    Mutant(
+        mutant_id="daily-signed-limit",
+        path=DAILY,
+        original=_i(16, "leg.amount > limits[s].maxAmount - used[s]"),
+        replacement=_i(16, "false"),
+        guard="a spend stays within its signed per-token limit",
+        test_path=DAILY_TESTS,
+        test_contracts=("GlauxPqDailyModuleProdPolicyTest",),
+        test_names=("test_signedLimitsIntersectInstalledRules",),
+    ),
+    Mutant(
+        mutant_id="daily-installed-rule-limit",
+        path=DAILY,
+        original=_i(20, "|| leg.amount > table[_findRule(table, leg)].maxAmount - used[s]"),
+        replacement=_i(20, "|| false"),
+        guard="a spend stays within the installed rule limit",
+        test_path=DAILY_TESTS,
+        test_contracts=("GlauxPqDailyModuleProdPolicyTest",),
+        test_names=("test_signedLimitsIntersectInstalledRules",),
+    ),
+    Mutant(
+        mutant_id="daily-period-cap",
+        path=DAILY,
+        original=_i(8, "if (leg.amount > cap - spent) revert PeriodLimitExceeded();"),
+        replacement="",
+        guard="the per-period budget is enforced",
+        test_path=DAILY_TESTS,
+        test_contracts=("GlauxPqDailyModuleProdPolicyTest",),
+        test_names=("test_periodBudgetsAreSharedPerTokenAndReset",),
+    ),
+    Mutant(
+        mutant_id="daily-aggregator-pin",
+        path=DAILY,
+        original=_i(12, "if (!GlauxState.admissible(AGGREGATOR, AGGREGATOR_HASH)) return 1;"),
+        replacement="",
+        guard="an aggregator that loses its pinned code fails closed",
+        test_path=DAILY_TESTS,
+        test_contracts=("GlauxPqDailyModuleProdTest",),
+        test_names=("test_aggregatorLosingAdmissibilityFailsClosed",),
+    ),
+    Mutant(
+        mutant_id="daily-signer-root-binding",
+        path=DAILY,
+        original=_i(
+            8,
+            "if (!GlauxState.admissible(VERIFIER, VERIFIER_HASH) || keccak256(abi.encode(keyIds)) != root)"
+            " return false;",
+        ),
+        replacement=_i(8, "if (!GlauxState.admissible(VERIFIER, VERIFIER_HASH)) return false;"),
+        guard="the presented signer set matches the installed signer root",
+        test_path=DAILY_TESTS,
+        test_contracts=("GlauxPqDailyModuleProdTest",),
+        test_names=("test_directSignatureFailuresReturnOne",),
+    ),
+    Mutant(
+        mutant_id="daily-fee-cap",
+        path=DAILY,
+        original=_i(12, "if (gas > budget || op.preVerificationGas > budget - gas) revert FeeCapExceeded();"),
+        replacement="",
+        guard="the signed fee ceiling covers every gas field",
+        test_path=DAILY_TESTS,
+        test_contracts=("GlauxPqDailyModuleProdPolicyTest",),
+        test_names=("test_feeCeilingCoversEveryGasField",),
+    ),
+    # ------------------------------------------------------------------------------ StarkBatchAggregator
+    Mutant(
+        mutant_id="stark-duplicate-batch",
+        path=STARK,
+        original=_i(8, "if (batches[headerHash].opCount != 0) revert BatchAlreadySubmitted(headerHash);"),
+        replacement="",
+        guard="a batch header registers once, before any proof verification",
+        test_path=STARK_TESTS,
+        test_contracts=("StarkProdSubmissionTest",),
+        test_names=("test_duplicateRejectedBeforeProofVerification",),
+    ),
+    Mutant(
+        mutant_id="stark-nonzero-key-id",
+        path=STARK,
+        original=_i(
+            8,
+            "if (s.keyIds[0] == bytes32(0) || (s.keyIds.length == 2 && s.keyIds[0] >= s.keyIds[1]))"
+            " revert InvalidKeySet();",
+        ),
+        replacement=_i(8, "if (s.keyIds.length == 2 && s.keyIds[0] >= s.keyIds[1]) revert InvalidKeySet();"),
+        guard="the key set rejects a zero key id",
+        test_path=STARK_TESTS,
+        test_contracts=("StarkProdVerificationTest",),
+        test_names=("test_keySetShape",),
+    ),
+    Mutant(
+        mutant_id="stark-strict-key-order",
+        path=STARK,
+        original=_i(
+            8,
+            "if (s.keyIds[0] == bytes32(0) || (s.keyIds.length == 2 && s.keyIds[0] >= s.keyIds[1]))"
+            " revert InvalidKeySet();",
+        ),
+        replacement=_i(
+            8,
+            "if (s.keyIds[0] == bytes32(0) || (s.keyIds.length == 2 && s.keyIds[0] > s.keyIds[1]))"
+            " revert InvalidKeySet();",
+        ),
+        guard="two key ids are strictly ascending, so never equal",
+        test_path=STARK_TESTS,
+        test_contracts=("StarkProdVerificationTest",),
+        test_names=("test_keySetShape",),
+    ),
+    Mutant(
+        mutant_id="stark-expected-header",
+        path=STARK,
+        original=_i(8, "if (bound && s.headerHash != expected) revert HeaderHashMismatch();"),
+        replacement="",
+        guard="a bound signature names the expected batch header",
+        test_path=STARK_TESTS,
+        test_contracts=("StarkProdVerificationTest",),
+        test_names=("test_headerBinding",),
+    ),
+    Mutant(
+        mutant_id="stark-valid-until",
+        path=STARK,
+        original=_i(8, "if (s.validUntil != rec.validUntil) revert ValidUntilMismatch();"),
+        replacement="",
+        guard="the signature expiry equals the registered batch expiry",
+        test_path=STARK_TESTS,
+        test_contracts=("StarkProdVerificationTest",),
+        test_names=("test_batchRecordAndScheme",),
+    ),
+    Mutant(
+        mutant_id="stark-leaf-index-range",
+        path=STARK,
+        original=_i(8, "if (s.leafIndex >= rec.opCount) revert LeafIndexOutOfRange();"),
+        replacement="",
+        guard="the leaf index lies inside the registered batch",
+        test_path=STARK_TESTS,
+        test_contracts=("StarkProdVerificationTest",),
+        test_names=("test_batchRecordAndScheme",),
+    ),
+    Mutant(
+        mutant_id="stark-header-chain-id",
+        path=STARK,
+        original=_i(8, "if (h.chainId != block.chainid) revert InvalidHeader(2);"),
+        replacement="",
+        guard="a batch header is bound to the current chain",
+        test_path=STARK_TESTS,
+        test_contracts=("StarkProdSubmissionTest",),
+        test_names=("test_headerFieldGuards",),
+    ),
+    Mutant(
+        mutant_id="stark-exact-true-verdict",
+        path=STARK,
+        original=_i(12, "accepted := and(ok, and(eq(returndatasize(), 32), eq(mload(0), 1)))"),
+        replacement=_i(12, "accepted := ok"),
+        guard="only an exact 32-byte true verdict registers a batch",
+        test_path=STARK_TESTS,
+        test_contracts=("StarkProdSubmissionTest",),
+        test_names=("test_onlyAnExactTrueVerdictRegisters",),
+    ),
+    Mutant(
+        mutant_id="stark-verifier-pin",
+        path=STARK,
+        original=_i(8, "if (!GlauxState.admissible(address(VERIFIER), VERIFIER_HASH)) revert VerifierUnavailable();"),
+        replacement="",
+        guard="a verifier whose code changed fails closed",
+        test_path=STARK_TESTS,
+        test_contracts=("StarkProdSubmissionTest",),
+        test_names=("test_verifierCodeChangeFailsClosed",),
+    ),
+    Mutant(
+        mutant_id="stark-merkle-root",
+        path=STARK,
+        original=_i(8, "if (node != rec.merkleBatchRoot) revert MerkleRootMismatch();"),
+        replacement="",
+        guard="the Merkle path reaches the registered batch root",
+        test_path=STARK_TESTS,
+        test_contracts=("StarkProdVerificationTest",),
+        test_names=("test_rootBindsPathIndexAndKeys",),
+    ),
+    # ---------------------------------------------------------------------------- FalconSessionValidator
+    Mutant(
+        mutant_id="falcon-permission-allowlist",
+        path=FALCON,
+        original=_i(
+            12,
+            "if (!permissions[keccak256(abi.encode(key, item.target, bytes4(item.callData)))][msg.sender])"
+            " return false;",
+        ),
+        replacement="",
+        guard="a session call needs an allowlisted target and selector",
+        test_path=ADAPTER_TESTS,
+        test_contracts=("FalconPolicyTest",),
+        test_names=("testChecksSelectorTargetSignatureAndVerifierPin",),
+    ),
+    Mutant(
+        mutant_id="falcon-session-spend-limit",
+        path=FALCON,
+        original=_i(16, "|| valueSpent > s.perTx - maxGasCost || valueSpent > s.total - s.spent - reserved"),
+        replacement=_i(16, "|| false"),
+        guard="execution rechecks the per-transaction and total session value",
+        test_path=ADAPTER_TESTS,
+        test_contracts=("FalconPolicyTest",),
+        test_names=("testExecutionRechecksRemainingValueAndExpiry",),
+    ),
+    Mutant(
+        mutant_id="falcon-gas-reservation",
+        path=FALCON,
+        original=_i(8, "reservedGas[key][msg.sender] += cost;"),
+        replacement="",
+        guard="validation reserves the maximum gas cost against the session budget",
+        test_path=ADAPTER_TESTS,
+        test_contracts=("FalconPolicyTest",),
+        test_names=("testSessionStorageFollowsErc7562AssociatedSlot",),
+    ),
+    Mutant(
+        mutant_id="falcon-verifier-pin",
+        path=FALCON,
+        original=_i(8, "if (!GlauxState.admissible(VERIFIER, VERIFIER_HASH)) return 1;"),
+        replacement="",
+        guard="a verifier whose code changed fails closed",
+        test_path=ADAPTER_TESTS,
+        test_contracts=("FalconPolicyTest",),
+        test_names=("testChecksSelectorTargetSignatureAndVerifierPin",),
+    ),
+    # ----------------------------------------------------------------------------------- Glaux7579Adapter
+    Mutant(
+        mutant_id="adapter-aggregator-registration",
+        path=ADAPTER,
+        original=_i(8, "if (t.aggregator != address(0) && !_aggregatorOk(f.ns, t.aggregator)) revert Unauthorized();"),
+        replacement="",
+        guard="validation names only a registered live aggregator",
+        test_path=ADAPTER_AGGREGATOR_TESTS,
+        test_contracts=("AdapterAggregatorUnitTest",),
+        test_names=("test_validationNamesOnlyARegisteredLiveAggregator",),
+    ),
+    Mutant(
+        mutant_id="adapter-self-target",
+        path=ADAPTER,
+        original=_i(12, "if (calls[i].target == account) revert SelfTarget();"),
+        replacement="",
+        guard="a module batch never calls the account itself",
+        test_path=ADAPTER_TESTS,
+        test_contracts=("AdapterExecutionTest",),
+        test_names=("testBatchCanonicalitySelfTargetAndTryEventLayout",),
+    ),
+    Mutant(
+        mutant_id="adapter-reentrancy-guard",
+        path=ADAPTER,
+        original=_i(8, "if (_tload(GUARD) != 0) revert Reentrant();"),
+        replacement="",
+        guard="module callbacks cannot reenter state-changing entry points",
+        test_path=ADAPTER_TESTS,
+        test_contracts=("AdapterCallbackTest",),
+        test_names=("testBootstrapMarkerAndReadOnlyIntrospectionDuringInstall",),
+    ),
+    Mutant(
+        mutant_id="adapter-ticket-required",
+        path=ADAPTER,
+        original=_i(8, "if (count == 0) revert InvalidTicket();"),
+        replacement="",
+        guard="execution needs a live validation ticket",
+        test_path=ADAPTER_TESTS,
+        test_contracts=("AdapterExecutionTest",),
+        test_names=("testNativeExecuteAndWrappedExecuteShareHookEncoding",),
+    ),
+    # ----------------------------------------------------------------------- GlauxClassicalPolicyModule
+    Mutant(
+        mutant_id="classical-policy-freeze-gate",
+        path=CLASSICAL_POLICY,
+        original=_i(8, "if (frozen) revert Frozen();"),
+        replacement="",
+        guard="a frozen classical policy module blocks non-revocation execution",
+        test_path=CLASSICAL_POLICY_TESTS,
+        test_contracts=("ClassicalPolicyQueueTest",),
+        test_names=("test_freezeAfterValidationBlocksProposalExecution",),
+    ),
+    # ------------------------------------------------------------------------------ GlauxKeystoreAnchor
+    Mutant(
+        mutant_id="keystore-anchor-sequential-epoch",
+        path=KEYSTORE_ANCHOR,
+        original=_i(8, "if (uint256(update.newEpoch) != uint256(r.revocationEpoch) + 1) revert NonSequentialEpoch();"),
+        replacement="",
+        guard="checkpoint updates advance the revocation epoch strictly by one",
+        test_path=KEYSTORE_TESTS,
+        test_contracts=("GlauxKeystoreAnchorStepTest",),
+        test_names=("test_replayAndEpochOrderRevert",),
+    ),
+    # ---------------------------------------------------------------------------- GlauxL2KeystoreAdapter
+    Mutant(
+        mutant_id="l2-keystore-monotonic-epoch",
+        path=L2_KEYSTORE,
+        original=_i(8, "if (opening.revocationEpoch <= m.revocationEpoch) revert StaleCheckpoint();"),
+        replacement="",
+        guard="L2 mirror sync rejects stale or rollback revocation epochs",
+        test_path=KEYSTORE_TESTS,
+        test_contracts=("GlauxL2KeystoreAdapterFlowTest",),
+        test_names=("test_staleAndRollbackEpochsRevert",),
+    ),
+    # ------------------------------------------------------------------------- GlauxStarkDailyValidator
+    Mutant(
+        mutant_id="stark-validator-strict-order",
+        path=STARK_VALIDATOR,
+        original=_i(16, "if (id <= previous) revert InvalidSignerSet();"),
+        replacement="",
+        guard="daily signer set key IDs are strictly sorted without duplicates",
+        test_path=STARK_VALIDATOR_TESTS,
+        test_contracts=("StarkDailySignerSetTest",),
+        test_names=("test_invalidSignerSetsAreRejectedOnInstallAndOnRotation",),
+    ),
+    # ---------------------------------------------------------------------- TransparentFriBatchVerifier
+    Mutant(
+        mutant_id="fri-merkle-root-check",
+        path=FRI_VERIFIER,
+        original=_i(16, "if (_root(data, width, depth, q) != s.roots[r]) return false;"),
+        replacement="",
+        guard="each FRI query opening authenticates against its round Merkle root",
+        test_path=FRI_VERIFIER_TESTS,
+        test_contracts=("TransparentFriBatchVerifierTest",),
+        test_names=("test_leafPathAndFold",),
+    ),
+    # -------------------------------------------------------------------------- GlauxPqAccountFactsLens
+    Mutant(
+        mutant_id="pq-facts-probe-gas-floor",
+        path=PQ_FACTS,
+        original=_i(8, "if (gasleft() < PROBE_GAS_FLOOR) revert ProbeGasTooLow();"),
+        replacement="",
+        guard="fact probes revert instead of misclassifying under starved gas",
+        test_path=PQ_FACTS_TESTS,
+        test_contracts=("GlauxPqAccountFactsLensTest",),
+        test_names=("test_starvedRead_revertsWithProbeGasTooLow",),
+    ),
+)
+
+
+# ------------------------------------------------------------------------------------------- catalog checks
+
+
+def _indent(line: str) -> str:
+    """Return the leading whitespace of `line`."""
+    return line[: len(line) - len(line.lstrip(" \t"))]
+
+
+def _mutant_problems(root: Path, m: Mutant) -> list[str]:
+    """Return the problems of one catalog entry against the tree at `root`."""
+    problems: list[str] = []
+    parts = PurePosixPath(m.path).parts
+    if len(parts) != 3 or parts[:2] != ("src", "modules") or not parts[2].endswith(".sol") or ".." in parts:
+        problems.append(f"path {m.path} is not a module of src/modules")
+    for name, value in (("original", m.original), ("replacement", m.replacement)):
+        if "\n" in value or "\r" in value:
+            problems.append(f"{name} spans more than one line")
+    if not m.original.strip():
+        problems.append("original line is empty")
+    if m.original == m.replacement:
+        problems.append("replacement equals the original")
+    if m.replacement and _indent(m.replacement) != _indent(m.original):
+        problems.append("replacement changes the indentation")
+    if not m.guard.strip():
+        problems.append("guard description is empty")
+    if not m.test_contracts or not m.test_names:
+        problems.append("no killer test named")
+    for name in (*m.test_contracts, *m.test_names):
+        if not _IDENT.fullmatch(name):
+            problems.append(f"{name!r} is not an identifier")
+    if problems:
+        return problems
+
+    source = root / m.path
+    if not source.is_file():
+        return [f"source {m.path} not found"]
+    count = source.read_text(encoding="utf-8").split("\n").count(m.original)
+    if count != 1:
+        problems.append(f"original line occurs {count} times in {m.path}, expected exactly once")
+
+    tests = root / m.test_path
+    test_parts = PurePosixPath(m.test_path).parts
+    if not test_parts or test_parts[0] != "test" or ".." in test_parts or not m.test_path.endswith(".t.sol"):
+        return [*problems, f"test path {m.test_path} is not a test file"]
+    if not tests.is_file():
+        return [*problems, f"test file {m.test_path} not found"]
+    text = tests.read_text(encoding="utf-8")
+    for contract in m.test_contracts:
+        if not re.search(rf"\bcontract\s+{contract}\b", text):
+            problems.append(f"contract {contract} not found in {m.test_path}")
+    for test in m.test_names:
+        if not re.search(rf"\bfunction\s+{test}\s*\(", text):
+            problems.append(f"test {test} not found in {m.test_path}")
+    return problems
+
+
+def validate_catalog(root: Path, mutants: Sequence[Mutant]) -> list[str]:
+    """Return one `CATALOG: id: problem` finding per problem of `mutants` against `root`."""
+    findings: list[str] = []
+    seen: set[str] = set()
+    for m in mutants:
+        if not _ID.fullmatch(m.mutant_id):
+            findings.append(f"CATALOG: {m.mutant_id}: id is not lower-case kebab-case")
+        if m.mutant_id in seen:
+            findings.append(f"CATALOG: {m.mutant_id}: duplicate id")
+        seen.add(m.mutant_id)
+        findings.extend(f"CATALOG: {m.mutant_id}: {problem}" for problem in _mutant_problems(root, m))
+    return findings
+
+
+def select(mutants: Sequence[Mutant], only: Sequence[str]) -> list[Mutant]:
+    """Return the mutants named by `only` in catalog order, or all of them when `only` is empty."""
+    if not only:
+        return list(mutants)
+    known = {m.mutant_id for m in mutants}
+    unknown = sorted(set(only) - known)
+    if unknown:
+        raise cli.ToolError("UNKNOWN_MUTANT", ", ".join(unknown))
+    wanted = set(only)
+    return [m for m in mutants if m.mutant_id in wanted]
+
+
+# ------------------------------------------------------------------------------------- mutation and commands
+
+
+def apply_mutant(text: str, m: Mutant) -> str:
+    """Return `text` with the single line equal to `m.original` replaced by `m.replacement`."""
+    lines = text.split("\n")
+    hits = [index for index, line in enumerate(lines) if line == m.original]
+    if len(hits) != 1:
+        raise cli.ToolError("MUTANT_LINE", f"{m.mutant_id}: {len(hits)} matching lines in {m.path}, expected 1")
+    lines[hits[0]] = m.replacement
+    return "\n".join(lines)
+
+
+def killer_command(m: Mutant) -> list[str]:
+    """Return the forge arguments that run exactly the killer tests of `m`."""
+    contracts = "|".join(m.test_contracts)
+    tests = "|".join(m.test_names)
+    return [
+        "test",
+        "--offline",
+        "--color",
+        "never",
+        "--match-path",
+        m.test_path,
+        "--match-contract",
+        f"^({contracts})$",
+        "--match-test",
+        f"^({tests})(\\(|$)",
+    ]
+
+
+def classify(returncode: int, results: Sequence[tuple[str, str]], test_names: Sequence[str]) -> str:
+    """Classify a killer run from the reported results of its named tests."""
+    passed = {name for status, name in results if status == "PASS"}
+    failed = {name for status, name in results if status == "FAIL"}
+    if returncode == 0 and not failed and passed.issuperset(test_names):
+        return "survived"
+    if returncode not in (0, TIMEOUT_RC) and not failed.isdisjoint(test_names):
+        return "killed"
+    return "invalid"
+
+
+def forge_runner(forge: str, timeout: int) -> Runner:
+    """Return a runner that executes `forge` with a timeout and captures stdout and stderr."""
+
+    def run(args: Sequence[str], cwd: Path) -> tuple[int, str]:
+        env = dict(os.environ)
+        env["NO_COLOR"] = "1"
+        try:
+            proc = subprocess.run(
+                [forge, *args],
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return TIMEOUT_RC, "TIMEOUT"
+        return proc.returncode, proc.stdout + proc.stderr
+
+    return run
+
+
+# ---------------------------------------------------------------------------------------------- campaign
+
+
+def fingerprint(root: Path, parts: Sequence[str] = FINGERPRINT_PATHS) -> str:
+    """Return a SHA-256 over the relative paths and contents of `parts` under `root`."""
+    digest = hashlib.sha256()
+    for part in parts:
+        base = root / part
+        if base.is_file():
+            files = [base]
+        elif base.is_dir():
+            files = sorted((p for p in base.rglob("*") if p.is_file()), key=lambda p: p.as_posix())
+        else:
+            continue
+        for path in files:
+            rel = path.relative_to(root).as_posix()
+            if any(rel.startswith(skip + "/") for skip in FINGERPRINT_SKIP):
+                continue
+            digest.update(rel.encode("utf-8") + b"\0")
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def _ignore(root: Path) -> Callable[[str, list[str]], set[str]]:
+    """Return a copytree filter that skips build outputs, caches and version-control data."""
+
+    def ignore(directory: str, names: list[str]) -> set[str]:
+        skipped = {name for name in names if name in ANY_IGNORED}
+        if Path(directory) == root:
+            skipped |= {name for name in names if name in ROOT_IGNORED}
+        return skipped
+
+    return ignore
+
+
+def _target(copy: Path, m: Mutant) -> Path:
+    """Return the module file of `m` inside `copy`, refusing anything that leaves the copy."""
+    target = copy / m.path
+    if target.is_symlink() or not target.is_file() or not target.resolve().is_relative_to(copy.resolve()):
+        raise cli.ToolError("UNSAFE_TARGET", f"{m.mutant_id}: {m.path} is not a regular file of the copy")
+    return target
+
+
+def _last_line(output: str) -> str:
+    """Return the last non-empty line of `output`, shortened for a one-line finding."""
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    return (lines[-1] if lines else "no output")[:200]
+
+
+def _baseline(copy: Path, mutants: Sequence[Mutant], runner: Runner, log: Callable[[str], None] | None) -> None:
+    """Run every distinct killer command once on the unmodified copy; each must pass every named test."""
+    groups: dict[tuple[str, ...], list[Mutant]] = {}
+    for m in mutants:
+        groups.setdefault(tuple(killer_command(m)), []).append(m)
+    for command, group in groups.items():
+        if log:
+            log(f"baseline {group[0].test_path} ({len(group)} mutants)")
+        returncode, output = runner(list(command), copy)
+        names = sorted({name for m in group for name in m.test_names})
+        results = _TEST_RESULT.findall(output)
+        missing = sorted(set(names) - {name for status, name in results if status == "PASS"})
+        if classify(returncode, results, names) != "survived":
+            raise cli.ToolError(
+                "BASELINE",
+                f"{group[0].test_path}: return code {returncode}, tests not passing: {', '.join(missing) or 'none'}",
+            )
+
+
+def _run_one(copy: Path, m: Mutant, runner: Runner, log: Callable[[str], None] | None) -> Outcome:
+    """Apply `m` to the copy, run its killer command, restore the file and classify the result."""
+    target = _target(copy, m)
+    pristine = target.read_bytes()
+    mutated = apply_mutant(pristine.decode("utf-8"), m).encode("utf-8")
+    try:
+        target.write_bytes(mutated)
+        returncode, output = runner(killer_command(m), copy)
+    finally:
+        target.write_bytes(pristine)
+    if target.read_bytes() != pristine:
+        raise cli.ToolError("RESTORE", f"{m.mutant_id}: {m.path} was not restored")
+    results = _TEST_RESULT.findall(output)
+    status = classify(returncode, results, m.test_names)
+    if status == "killed":
+        failures = sum(status == "FAIL" and name in m.test_names for status, name in results)
+        detail = f"{failures} failing tests"
+    elif status == "survived":
+        detail = f"killer tests passed: {', '.join(m.test_names)}"
+    else:
+        detail = f"return code {returncode}: {_last_line(output)}"
+    if log:
+        log(f"{m.mutant_id}: {status}")
+    return Outcome(m.mutant_id, status, returncode, detail)
+
+
+def run_campaign(
+    root: Path,
+    mutants: Sequence[Mutant],
+    runner: Runner,
+    workdir_parent: Path | None = None,
+    keep: bool = False,
+    log: Callable[[str], None] | None = None,
+) -> list[Outcome]:
+    """Run `mutants` on an isolated copy of `root` and return one outcome per mutant, in order.
+
+    The real tree is never written: every mutation happens in a copy under a new
+    temporary directory outside `root`, and the tree is fingerprinted before and
+    after the campaign.
+    """
+    root = root.resolve()
+    problems = validate_catalog(root, mutants)
+    if problems:
+        raise cli.ToolError("CATALOG", f"{len(problems)} problems, first: {problems[0]}")
+    if not mutants:
+        raise cli.ToolError("CATALOG", "no mutant selected")
+    parent = (workdir_parent if workdir_parent is not None else Path(tempfile.gettempdir())).resolve()
+    if parent == root or parent.is_relative_to(root):
+        raise cli.ToolError("WORKDIR", "the work directory must be outside the repository")
+    if not parent.is_dir():
+        raise cli.ToolError("WORKDIR", f"{parent} is not a directory")
+    before = fingerprint(root)
+    work = Path(tempfile.mkdtemp(prefix="mutation-campaign-", dir=parent))
+    try:
+        copy = work / "repo"
+        shutil.copytree(root, copy, symlinks=True, ignore=_ignore(root))
+        # Path-filtered tests load the verifier by artifact name, so they do not compile its separate source unit.
+        if (copy / P256_ANCHOR).is_file():
+            returncode, output = runner(["build", "--offline", "--color", "never", P256_ANCHOR], copy)
+            if returncode != 0:
+                raise cli.ToolError("BASELINE_BUILD", f"P-256 fixture: return code {returncode}: {_last_line(output)}")
+        _baseline(copy, mutants, runner, log)
+        outcomes = [_run_one(copy, m, runner, log) for m in mutants]
+    finally:
+        if keep:
+            if log:
+                log(f"work directory kept: {work}")
+        else:
+            shutil.rmtree(work, ignore_errors=True)
+    if fingerprint(root) != before:
+        raise cli.ToolError("WORKTREE_CHANGED", "the repository tree changed during the campaign")
+    return outcomes
+
+
+def report(outcomes: Sequence[Outcome]) -> dict:
+    """Return the deterministic JSON report of a campaign."""
+    killed = sum(1 for o in outcomes if o.status == "killed")
+    return {
+        "tool": TOOL,
+        "total": len(outcomes),
+        "killed": killed,
+        "kill_rate": f"{killed}/{len(outcomes)}",
+        "mutants": [
+            {"id": o.mutant_id, "status": o.status, "returncode": o.returncode, "detail": o.detail} for o in outcomes
+        ],
+    }
+
+
+def findings_of(outcomes: Sequence[Outcome], mutants: Sequence[Mutant]) -> list[str]:
+    """Return one finding per mutant that was not killed."""
+    by_id = {m.mutant_id: m for m in mutants}
+    findings: list[str] = []
+    for o in outcomes:
+        if o.status == "survived":
+            m = by_id[o.mutant_id]
+            findings.append(f"SURVIVED: {o.mutant_id}: {m.guard} ({m.path}); {o.detail}")
+        elif o.status != "killed":
+            findings.append(f"INVALID: {o.mutant_id}: {o.detail}")
+    return findings
+
+
+# --------------------------------------------------------------------------------------------------- CLI
+
+
+def _positive_int(text: str) -> int:
+    """Parse a strictly positive integer argument."""
+    value = int(text)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be positive")
+    return value
+
+
+def _parser() -> cli.StrictArgumentParser:
+    parser = cli.StrictArgumentParser(TOOL)
+    parser.add_argument("--root", type=Path, default=cli.REPO_ROOT)
+    parser.add_argument("--forge", default="forge")
+    parser.add_argument("--only", action="append", default=[])
+    parser.add_argument("--check-catalog", action="store_true")
+    parser.add_argument("--workdir", type=Path)
+    parser.add_argument("--keep-workdir", action="store_true")
+    parser.add_argument("--timeout", type=_positive_int, default=DEFAULT_TIMEOUT)
+    parser.add_argument("--json-out", type=Path)
+    parser.add_argument("--verbose", action="store_true")
+    return parser
+
+
+def _log(message: str) -> None:
+    sys.stderr.write(cli.printable(f"{TOOL}: progress: {message}") + "\n")
+    sys.stderr.flush()
+
+
+def _run(args: argparse.Namespace) -> tuple[list[str], str]:
+    root = args.root.resolve()
+    mutants = select(CATALOG, args.only)
+    if args.check_catalog:
+        return validate_catalog(root, mutants), f"OK {len(mutants)} mutants in catalog"
+    forge = shutil.which(args.forge)
+    if forge is None:
+        raise cli.ToolError("FORGE_MISSING", f"{args.forge} not found on PATH")
+    outcomes = run_campaign(
+        root,
+        mutants,
+        forge_runner(forge, args.timeout),
+        workdir_parent=args.workdir,
+        keep=args.keep_workdir,
+        log=_log if args.verbose else None,
+    )
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(report(outcomes), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    killed = sum(1 for o in outcomes if o.status == "killed")
+    return findings_of(outcomes, mutants), f"OK {killed}/{len(outcomes)} mutants killed"
+
+
+def main(argv: list[str]) -> int:
+    """Run the tool on `argv` (without the program name) and return its exit code."""
+    return cli.run(TOOL, argv, _parser(), _run)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

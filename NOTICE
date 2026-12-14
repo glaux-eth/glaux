@@ -19,6 +19,17 @@ Test data and specifications
   NIST ACVP FIPS 205 sigVer vectors are used to test the SLH-DSA verifier.
   The ERC-4337 specification is published under CC0.
 
+Adapted third-party designs and interfaces
+  sdk/src/preflightGuards.ts and sdk/src/sponsoredSweep.ts adapt MIT-licensed
+  preflight address-poisoning, safe-destination, EIP-7702 delegate-pinning,
+  post-sweep verification, and sponsored ERC-4337 sweep patterns from
+  erc8441-ts (Copyright (c) 2026 SiriusTheMaster), ephemeral-client
+  (Copyright (c) 2026 ephemeral), and 7702-receive (Copyright (c) 2026 Sirius).
+  src/modules/GlauxPqAccountFactsLens.sol and sdk/src/pqAccountFacts.ts
+  implement the IPostQuantumAccount introspection interface proposed in
+  ethereum/ERCs PR #2327 (CC0-1.0) and credit the stealth-receive
+  account-facts reader by Sirius (@siriusthemaster).
+
 Python and compiler tooling
   eth-account, web3, eth-abi, eth-utils, pytest, and ruff use MIT.
   cryptography uses Apache-2.0 or BSD-3-Clause. Additional dependencies
