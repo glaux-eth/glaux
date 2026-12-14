@@ -37,7 +37,7 @@ from scripts.stark.goldilocks2 import (
 )
 from scripts.stark.merkle_multiproof import Tree
 
-VECTORS = Path(__file__).resolve().parents[2] / "test/vectors/stark-deep-fri.json"
+VECTORS = Path(__file__).resolve().parents[2] / "test/vectors/stark/stark-deep-fri.json"
 EXAMPLE_WITNESS = (1, 2, 3, 4)
 EXAMPLE_ADDRESS = (0xF112).to_bytes(20, "big")
 

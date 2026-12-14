@@ -26,7 +26,7 @@ interface Vector extends DeepFriStatement {
   beta: Hex;
 }
 
-const vectors = JSON.parse(readFileSync(new URL("../../test/vectors/stark-deep-fri.json", import.meta.url), "utf8")) as {
+const vectors = JSON.parse(readFileSync(new URL("../../test/vectors/stark/stark-deep-fri.json", import.meta.url), "utf8")) as {
   monomialTable: Hex;
   constantsDigest: Hex;
   programId: Hex;

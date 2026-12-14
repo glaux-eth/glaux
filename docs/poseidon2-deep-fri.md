@@ -160,7 +160,7 @@ all eight final points. The verifier needs no field inversions.
 Use `python scripts/stark/deep_fri_prover.py HASH --address ADDRESS --witness W --queries 16 --grinding-bits 0 --hex`
 with hex inputs of 32, 20 and 32 bytes respectively. Use `--json` for the derived
 target, proof and transcript. Run `python scripts/stark/deep_fri_prover.py --write-vectors` to rebuild
-[the vectors](../test/vectors/stark-deep-fri.json). Each compact negative
+[the vectors](../test/vectors/stark/stark-deep-fri.json). Each compact negative
 case replaces `remove` bytes at `offset` in valid proof `base` with `insert`.
 The authenticated negatives include complete proofs with fresh openings.
 Use `verifyDeepFri(statement, proof)` in the SDK for all checks.

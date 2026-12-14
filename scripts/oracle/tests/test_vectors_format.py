@@ -444,7 +444,9 @@ def test_reader_load_file_same_strict_contract(tmp_path: Path) -> None:
     assert (caught.value.reason, caught.value.pointer) == ("DUPLICATE_KEY", "/vectors/0/pre/offset")
 
 
-SEPARATELY_OWNED = frozenset({"solidity_out", "acvp", "slh-diff", "slh-gas", "birthpq", "migra", "migra-grid", "pqb"})
+SEPARATELY_OWNED = frozenset(
+    {"solidity_out", "acvp", "slh-diff", "slh-gas", "birthpq", "migra", "migra-grid", "pqb", "stark"}
+)
 
 
 def corpus_files(root: Path) -> dict[str, bytes]:
@@ -461,7 +463,8 @@ def corpus_files(root: Path) -> dict[str, bytes]:
     their own generator (`test/migra/gen/gen_migra_cap_grid_vectors.py`) and
     `MANIFEST.json`;
     `pqb` holds the manifest of the generated PQ account conformance vectors,
-    with its own generator and Solidity pin.
+    with its own generator and Solidity pin;
+    `stark` holds the DEEP-FRI proof vectors, with their own prover and parity tests.
     """
     assert root.is_dir(), "committed/generated vector corpus is missing"
     return {
