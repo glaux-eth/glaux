@@ -26,11 +26,11 @@ glaux is an **unaudited reference implementation**. Release `v0.9.0` (2026-12-14
 | 6 | [Configuration commitment with hash openings](#6-configuration-commitment-with-hash-openings) | Implemented since `v0.1.0`; formal audit pending | Not assessed |
 | 7 | [Proof of possession for every new key](#7-proof-of-possession-for-every-new-key) | Implemented since `v0.1.0`; formal audit pending | Known technique: glaux uses it |
 | 8 | [Key changes signed once and delivered to every network (lazy delivery)](#8-key-changes-signed-once-and-delivered-to-every-network-lazy-delivery) | Implemented since `v0.1.0`; formal audit pending | Known technique: glaux uses it |
-| 9 | [Recovery from the chain, without a project server](#9-recovery-from-the-chain-without-a-project-server) | Implemented since `v0.1.0`; alpha TypeScript SDK recovery modules in `v0.4.0` | Known technique: glaux uses it |
+| 9 | [Recovery from the chain, without a project server](#9-recovery-from-the-chain-without-a-project-server) | Implemented since `v0.1.0`; TypeScript SDK recovery modules in `@glaux-eth/sdk` `0.9.0` (since `v0.4.0`) | Known technique: glaux uses it |
 | 10 | [Post-quantum ready from day one: fingerprints in the address](#10-post-quantum-ready-from-day-one-fingerprints-in-the-address) | Implemented since `v0.1.0`; formal cryptographic qualification pending | Combination of known elements: glaux combines them |
 | 11 | [A post-quantum reserve with its own governance](#11-a-post-quantum-reserve-with-its-own-governance) | Implemented since `v0.1.0`; formal cryptographic qualification pending | Combination of known elements: glaux combines them |
 | 12 | [MIGRA: a post-quantum migration the user decides](#12-migra-a-post-quantum-migration-the-user-decides) | Implemented since `v0.1.0`; formal cryptographic qualification pending | Combination of known elements: glaux combines them |
-| 13 | [After MIGRA: built-in post-quantum spending and an optional module](#13-after-migra-built-in-post-quantum-spending-and-an-optional-module) | Built-in spend implemented in `v0.1.0`; everyday module on roadmap | Not assessed |
+| 13 | [After MIGRA: built-in post-quantum spending and an optional module](#13-after-migra-built-in-post-quantum-spending-and-an-optional-module) | Built-in spend implemented since `v0.1.0`; unaudited opt-in daily PQ modules in `src/modules/` for the local test bench; qualification of a production everyday scheme open | Not assessed |
 | 14 | [Votes bound to their slot](#14-votes-bound-to-their-slot) | Implemented since `v0.1.0`; formal cryptographic qualification pending | Not assessed |
 | 15 | [Signed batches with a per-call gas minimum](#15-signed-batches-with-a-per-call-gas-minimum) | Implemented since `v0.1.0`; per-network gas bound qualification pending | Not assessed |
 | 16 | [ERC-4337 support](#16-erc-4337-support) | Implemented since `v0.1.0`; runtime bundler acceptance on roadmap | Published standard: glaux implements it |
@@ -38,8 +38,8 @@ glaux is an **unaudited reference implementation**. Release `v0.9.0` (2026-12-14
 | 18 | [Receiving is always possible](#18-receiving-is-always-possible) | Implemented since `v0.1.0`; formal audit pending | Not assessed |
 | 19 | [An immutable core with no administrator](#19-an-immutable-core-with-no-administrator) | Implemented across three immutable core contracts; formal audit pending | Not assessed |
 | 20 | [P-256 on any EVM network: precompile first, software fallback](#20-p-256-on-any-evm-network-precompile-first-software-fallback) | Implemented since `v0.1.0`; non-precompile network qualification on roadmap | Not assessed (standard precompile interface) |
-| 21 | [Core upgrade channel](#21-core-upgrade-channel) | Implemented in the v0.6.0 candidate (since `v0.5.0`) | Replacement module qualification remains open |
-| 22 | [Client safeguards](#22-client-safeguards) | Specified in client guidance; partly implemented in the alpha TypeScript SDK (`v0.4.0`) | Known technique: glaux uses it |
+| 21 | [Core upgrade channel](#21-core-upgrade-channel) | Implemented on the frozen `v0.6.0` core (since `v0.5.0`); replacement module qualification remains open | Not assessed |
+| 22 | [Client safeguards](#22-client-safeguards) | Specified in client guidance; partly implemented in `@glaux-eth/sdk` `0.9.0` (since `v0.4.0`) | Known technique: glaux uses it |
 
 ---
 
@@ -457,7 +457,7 @@ glaux is an **unaudited reference implementation**. Release `v0.9.0` (2026-12-14
 - No everyday post-quantum module is qualified today; future everyday schemes are planned roadmap work ([milestones](milestones.md)).
 - A certificate delivered ahead of an in-flight built-in post-quantum spend changes `PQ_ROOT_SLOT` and invalidates that spend, requiring a fresh signature ([Specification §10.4](spec/spec-part-04.md#104-limits-and-qualification-gates)).
 
-**Status.** Built-in post-quantum spending and optional module management are implemented in `v0.1.0`. A cheaper everyday post-quantum module is planned work on the public roadmap ([milestones](milestones.md)); local-test-bench-only and unaudited.
+**Status.** Built-in post-quantum spending and optional module management are implemented since `v0.1.0`. Unaudited opt-in daily PQ modules exist in `src/modules/` for the local test bench, with builders in `@glaux-eth/sdk` `0.9.0`. Qualification of a production everyday post-quantum scheme remains open ([milestones](milestones.md)).
 
 **Cost.** Comparable-operation measurements pending publication ([cost comparison](comparison.md#cost-comparison)).
 

@@ -266,6 +266,11 @@ adapter requires a live code pin from `setAggregator`. The test uses an
 eight-slot account model and a mock verifier. A qualified validator must also
 enforce the account's signing policy.
 
+The `v0.9.0` [end-to-end suite](../test/modules/GlauxStarkDailyValidator.t.sol)
+runs `GlauxStarkDailyValidator` through the adapter and `StarkBatchAggregator`
+on the core account. It uses a mock proof verifier, so it exercises signer
+enrollment, threshold and batch membership, never proof soundness.
+
 The standalone `GlauxPqDailyModule` accepts exactly `0x01` for aggregated
 validation and takes its `uint40` expiry from the daily payload. Its
 [EIP-712 daily digest](pq-daily-aggregation.md#2-daily-authorization-commitment)

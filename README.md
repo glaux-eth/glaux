@@ -3,95 +3,82 @@
 [![ci](https://github.com/glaux-eth/glaux/actions/workflows/ci.yml/badge.svg)](https://github.com/glaux-eth/glaux/actions/workflows/ci.yml)
 [![Licence: MIT](https://img.shields.io/badge/Licence-MIT-blue.svg)](docs/licences.md)
 
-glaux is a **personal self-custody smart account** for Ethereum and compatible EVM networks. If a phone holds two of four keys and goes missing, the holder can use the other two to replace both lost keys at the same address. No wallet provider has to approve the change.
+**A personal Ethereum smart account designed for real-world self-custody: no master seed phrase, no wallet-provider lock-in, one address across EVM chains, and built to evolve over decades—including post-quantum birth and migration.**
 
-- **Hybrid (`n = 3` or `4`, `m = 0..4`).** Any two of three or four equal classical keys can spend or replace a key. Two usable keys from the optional post-quantum reserve can retire classical signing with `MIGRA`.
-- **Post-quantum from creation (`n = 0`, `m = 2..4`).** The account starts with two to four `SLH-DSA-SHA2-128s` keys and no classical keys. Any two authorize a built-in spend.
-
-Here `n` counts classical keys and `m` counts enrolled post-quantum keys. Neither model requires a master seed phrase. Individual signers can still have seeds. The design assumes one holder and excludes teams, DAOs and multi-party treasuries.
+- **Hybrid (`n = 3` or `4`, `m = 0..4`).** Everyday spending uses any two of three or four equal classical keys with single-slot hot storage and zero post-quantum gas. An optional `SLH-DSA-SHA2-128s` reserve (`m >= 2`) can permanently retire classical signing via `MIGRA` or replace the core (`SEL_UPGRADE`) at the same address.
+- **Post-quantum from creation (`n = 0`, `m = 2..4`).** Starts directly in `MODE_PQ` with two to four `SLH-DSA-SHA2-128s` keys and zero classical elliptic-curve exposure from block 0.
 
 ## Status
 
-**Unaudited reference implementation.** Release `v0.9.0` (2026-12-14) is an unbroadcast candidate for the local test bench only. **Do not use the candidate to hold real funds.**
+**Unaudited reference implementation.** Release `v0.9.0` (2026-12-14) is an unbroadcast candidate for the local test bench only. **Do not use this candidate to hold real funds.**
 
-The six core contracts and [candidate manifest](deploy/glaux-k1-testnet-candidate.json) remain frozen at `v0.6.0` (`d7dfcb46`). The manifest records `canonical: false` and omits `chains`. The SDK normalizes it to `chains: {}`. The [Sepolia deployments](docs/evidence.md#public-testnet-candidate-deployment-canonical-false) on Ethereum, Base and Arbitrum on 2026-12-10 used `v0.4.0`.
+The six core contracts and [candidate manifest](deploy/glaux-k1-testnet-candidate.json) remain frozen at `v0.6.0` (`d7dfcb46`, `canonical: false`, omitting `chains`, which the SDK normalizes to `chains: {}`). The [Sepolia deployments](docs/evidence.md#public-testnet-candidate-deployment-canonical-false) on Ethereum, Base and Arbitrum on 2026-12-10 used `v0.4.0`. Release `v0.9.0` expands the [opt-in modules](#opt-in-contracts-in-v090) and [TypeScript SDK](docs/sdk.md). Network qualification, physical device testing, live bundler acceptance, formal [quantum random oracle model (QROM) analysis](docs/post-quantum.md), and an external audit remain open.
 
-`v0.9.0` expands the [opt-in modules](#opt-in-contracts-in-v090) and [TypeScript SDK](docs/sdk.md). Network qualification, physical device tests, live bundler acceptance, formal [quantum random oracle model (QROM) analysis](docs/post-quantum.md) and an external audit remain open.
+## Why glaux exists
 
-## Why glaux
+True self-custody for an individual has long been stuck in a painful trade-off between real security and everyday convenience—and the root of that problem is the seed phrase.
 
-A seed phrase can restore a lost wallet. It can also restore that wallet on someone else's device. **Restoring a backup never revokes a stolen copy.** Once a transfer is final, restoring the seed cannot reverse it.
+Seed phrases are genuinely secure, yet deeply inconvenient in practice. Anyone who spends more than a few months in crypto does not keep everything in one wallet: you separate daily spending, experiments, and long-term savings, for the same reason you do not keep all your money in one bank. The difference is that if a bank account is compromised, payment networks and legal recourse can usually make you whole (deposit insurance covers bank failure rather than theft); when a crypto wallet is drained on chain, the transfer is final, and restoring a backup seed never revokes a stolen copy. That makes seed storage critical. Yet if you secure multiple wallets properly—writing each seed down, splitting it into pieces, duplicating each backup, and storing every fragment in a separate physical location—that extreme security turns into an operational weakness. Managing, remembering, and testing all those copies becomes so fragile that most people either cut corners (putting a full seed in a password manager or on a single sheet of paper) or abandon self-custody altogether for exchanges and ETFs, losing the core point of self-custody and decentralization.
 
-Consider a daily wallet, a wallet for trying new apps and a vault for long-term savings. Deriving all three from one seed leaves one backup that can expose all three. Separate seeds limit what one leak exposes, but each adds another secret to copy or split, store in separate places, locate and test. Keeping every seed in one file concentrates the risk again. Handing custody to a service makes access depend on that service.
+Smart accounts set out to remove the seed phrase and make daily signing comfortable, yet most existing categories trade seed-phrase friction for a different structural compromise:
 
-Smart accounts can simplify daily signing. The differences show up when a key leaks, a service closes or a holder changes devices.
-
-| Account design | What it makes easier | What happens when access changes |
+| Account category | What it makes easier | Structural compromise |
 |---|---|---|
-| Single-owner or `1-of-n` passkey account | One credential is enough to sign. | One compromised credential is enough to spend. Some designs also let one owner upgrade the account. |
-| EIP-7702 delegated externally owned account (EOA) | An existing address gains programmable features. | The original `secp256k1` key can replace the delegation and bypass its policy. |
-| Service-cosigned, MPC or enclave wallet with a required provider | A service helps with signing or recovery. | An outage, shutdown or refusal can block any path that needs the provider's share or approval. |
-| Chain-bound multisig | Several keys must agree on each network. | If each network needs a fresh vote, retiring keys on one can leave them in control elsewhere. Discarding them can strand funds there. |
+| Single-owner or `1-of-n` passkey account | One passkey or owner signs effortlessly. | One compromised credential can drain the entire balance and, in some designs, unilaterally upgrade the account. |
+| EIP-7702 delegated EOA | Adds programmable features to an existing EOA address. | The original `secp256k1` private key remains permanent root authority—able to overwrite the delegation and bypass any multisig or policy. |
+| Service-cosigned, MPC, or enclave wallet | Smooth onboarding with a provider sharing signing or recovery. | An outage, censorship, policy shift, or shutdown of the backend can block or delay sovereign recovery. |
+| Chain-bound multisig | Enforces a real on-chain threshold per network. | Key rotations execute per chain: retiring old keys on one network leaves them active on untouched chains, or strands funds there once discarded. |
 
-glaux puts the two-key rule in the account itself. The holder can change signers, switch wallet software and deliver the same signed key change on another network. The [wallet comparison](docs/comparison.md) documents individual designs. The [comparative fixtures](docs/e8-comparative-fixtures.md) test access on an untouched network.
+*(For dated, named evaluations across individual wallets and smart accounts, see [docs/comparison.md](docs/comparison.md); for comparative untouched-network recovery tests, see [docs/e8-comparative-fixtures.md](docs/e8-comparative-fixtures.md).)*
 
-## What sets glaux apart
+## How glaux works
 
-### Replace a key without moving assets
+glaux starts from a straightforward premise: **convenience and delegation are necessary for self-custody to actually be used, as long as you never give up a clean, sovereign way out.**
 
-- **Two equal votes, no master key.** Any two of three or four classical keys can replace a missing key without its seed, a waiting period or a provider cosigner. Each account is an EIP-1167-derived `CREATE2` clone. No underlying EOA key can override the quorum. The core has no administrator, global pause switch or protocol fee. Network gas still applies. [Account design](docs/spec/spec-part-02.md#51-components-and-addresses)
-- **Mix devices and change the mix later.** A phone secure element (`P256_RAW`), a synced passkey or roaming FIDO2 key (`P256_WEBAUTHN`), a software key (`SECP256K1_RAW`) and a hardware or software wallet signing typed data (`SECP256K1_EIP712`) can share one account. All slots can also use the same type. The core accepts only these four classical types. [Key formats](docs/spec/spec-part-02.md#52-key-types)
-- **Every incoming key signs.** The core checks possession proofs at creation, on `REPLACE` and `ADD`, and for new reserve keys in `INIT_RESERVE` and `pqCert`. It binds each classical vote to its slot. A proof shows that the key signed once. It cannot establish future access or independence from other keys. [Creation proofs](docs/spec/spec-part-02.md#58-atomic-creation-with-full-proofs)
+Built specifically for one individual (not teams, DAOs, or corporate treasuries), every glaux account is an immutable 52-byte EIP-1167 `CREATE2` clone controlled by **any 2 of 3 or 2 of 4 equal, independent classical keys**—or **2 to 4 `SLH-DSA-SHA2-128s` keys** from day one. There is no administrator, no vendor cosigner, no global pause switch, no protocol fee, and no underlying EOA private key.
 
-### Keep the address across wallets and networks
+### What sets glaux apart
 
-- **Recover with another client.** Keep the account address or creation record (`BirthSegment`) away from the signing devices. These public records cannot spend. With accessible events and transaction calldata, another client can rebuild published state without the original app or a project server. Save creation proofs and unpublished changes separately. Recovery still needs two usable keys from the same group and gas on the target network. [Recovery requirements](docs/spec/spec-part-03.md#79-recovery)
-- **Sign a change once.** Matching deployments and the same creation commitment give the same address on eligible networks. Classical key changes omit chain ID and expiry. Deliver them immediately with `config` or later in `updateNonce` order. Old keys retain their votes wherever delivery is pending. [Key replacement](docs/spec/spec-part-03.md#74-key-replacement-and-deferred-delivery)
-- **Catch up and spend in one transaction.** On an untouched network, `GlauxEntry` can create the account from the original proofs and forward `updateAndSpend`. It applies 1–255 ordered classical changes and executes a spend signed for that network by the current pair. No retired key needs to sign again. [Recovery walkthrough](docs/recovery-walkthrough.md)
-- **Verify an address before deployment.** The [offline Python verifier](#build-and-verify) checks the computed address and every classical and `SLH-DSA` creation proof without third-party packages. The SDK offers `verifyAddressClaim` and `glaux-sdk verify-address`. Check against independent deployment inputs and expected keys. The certificate covers creation only. [Verification guide](docs/client-guidance.md#14-verify-counterfactual-addresses-and-all-birth-proofs-offline-before-funding)
+- **Your backup becomes public data, not a secret.** Redundancy lives in independent signing keys rather than copied seed phrases (individual hardware wallets can still keep their own internal seeds). Lose a device, and any two surviving keys replace it at the same address without a mandatory waiting period. What you archive off-device is public data—your account address or creation record (`BirthSegment`)—never a secret that drains funds if found ([Specification §5.3](docs/spec/spec-part-02.md#53-configuration-commitment), [§7.9](docs/spec/spec-part-03.md#79-recovery)).
+- **Mix devices freely—and verify every incoming key on chain.** Each classical slot accepts a phone secure element (`P256_RAW`), a synced passkey or roaming FIDO2 security key (`P256_WEBAUTHN`), a raw `secp256k1` key (`SECP256K1_RAW`), or a hardware/software wallet signing readable chain-agnostic EIP-712 data (`SECP256K1_EIP712`), in any homogeneous or mixed combination. Every enrolled key—at birth, on `REPLACE`/`ADD`, or in `INIT_RESERVE`/`pqCert`—must verify a live possession proof on chain before entering the account, preventing bricked accounts from mistyped keys ([Specification §5.2](docs/spec/spec-part-02.md#52-key-types), [§5.8](docs/spec/spec-part-02.md#58-atomic-creation-with-full-proofs)).
+- **One address across EVM networks and 1-tx recovery on untouched chains.** Constructors read no `chainId`, so matching deployments yield the same `CREATE2` address everywhere. Classical key changes are signed once without chain ID or expiry and can be delivered immediately (`config`) or later (`updateAndSpend`). On an untouched network holding pre-creation funds, `GlauxEntry` deploys the account from original birth proofs, replays up to 255 ordered key changes in `O(1)` memory, and spends with your current keys in a single atomic transaction—without needing retired keys ([Recovery walkthrough](docs/recovery-walkthrough.md)).
+- **Recover without the original app, and verify addresses offline.** Given your account address or `BirthSegment` and accessible chain logs and calldata, any compatible client rebuilds published state without the original wallet app or a project server (keep creation proofs and unpublished changes saved). Before funding any counterfactual address, you can verify the address and every classical and `SLH-DSA` creation proof completely offline with zero third-party packages (`verify_address.py --proofs all`, or `verifyAddressClaim` / `glaux-sdk verify-address` in `@glaux-eth/sdk`) ([Verification guide](docs/client-guidance.md#14-verify-counterfactual-addresses-and-all-birth-proofs-offline-before-funding)).
+- **Modular when you want it, minimal and guarded by default.** ERC-7579 and spending policies are **off by default** (zero third-party `DELEGATECALL`s). When you opt in—via `Glaux7579Adapter` or a direct policy module for rolling 24-hour caps, transfer delays, emergency freeze, and guardian cancellation—the core checks eight protected storage slots on every return (`_moduleFrameFault`), rejects EIP-7702 delegation targets (`0xef0100`), and lets your keys revoke any module in `O(1)` without trusting `onUninstall` ([Module controls](docs/overview.md#opt-in-erc-7579-modularity-glaux7579adapter)).
+- **Built to last across decades: post-quantum readiness and holder-controlled upgrades.** Hybrid accounts check one storage word (`STATE_SLOT`) and pay zero post-quantum gas until two current `SLH-DSA-SHA2-128s` reserve keys (`m >= 2`) authorize chain-agnostic `MIGRA`—permanently retiring classical curves—or authorize a code-hash-pinned core replacement (`SEL_UPGRADE`) at the same address with a single bounded forwarding hop, so your account is never trapped in rigid legacy scaffolding as hardware and cryptography evolve ([Reserve and migration](docs/spec/spec-part-02.md#61-reserve-at-creation), [Core upgrade channel](docs/overview.md#core-upgrade-channel)).
 
-### Change policy, cryptography or code at the same address
+## One account, every custody profile
 
-- **Start with the core alone.** ERC-7579 is off by default. A default account makes no third-party `DELEGATECALL`. A holder can add validators, executors and hooks through `Glaux7579Adapter`, or select a direct spending module for caps, transfer delays and emergency freezes. A module policy governs its own operations. The two-key core path remains available.
-- **Revoke a module without its cooperation.** On return from a delegated call, the base core checks eight protected storage slots and reverts unauthorized changes (`_moduleFrameFault`). An active module can still move funds. Quorum-signed revocation or epoch rotation cuts off its authority in `O(1)` on each network once delivered. This works independently of `onUninstall`. [Module controls](docs/overview.md#opt-in-erc-7579-modularity-glaux7579adapter)
-- **Keep a dormant post-quantum reserve.** A hybrid address can commit to up to four `SLH-DSA-SHA2-128s` fingerprints at creation. Ordinary classical spending checks one storage word (`STATE_SLOT`) and verifies no post-quantum signatures. Two distinct current reserve keys (`m >= 2`) can authorize `MIGRA` once for delivery across networks without classical signatures. Each network permanently closes classical spending when it applies the migration. A native `n = 0` account starts directly in `MODE_PQ`. [Reserve and migration](docs/spec/spec-part-02.md#61-reserve-at-creation)
-- **Replace the core under reserve control.** Two usable current reserve keys can also authorize `SEL_UPGRADE` before or after migration, or on a native post-quantum account. Each authorization pins the replacement code hash. The immutable dispatcher routes to one current replacement, so successive upgrades never add a chain of forwarding calls. With `m < 2`, neither migration nor core replacement is available. [Core upgrade channel](docs/overview.md#core-upgrade-channel)
+Because the same contract supports any combination of device types in `2-of-3`, `2-of-4`, or `n = 0` PQ-only configurations, it adapts from effortless daily mobile use to an offline zero-seed cold vault or a cypherpunk hardware-wallet multisig. Specific commercial devices, prompt counts, and WebAuthn `rpId` domain survival remain unverified ([Custody profiles](docs/client-guidance.md#custody-profiles)).
 
-## Use cases and custody profiles
-
-Each built-in spend requires two keys from the active group. The examples below describe intended setups. Specific devices and prompt counts remain unverified. Every WebAuthn credential binds to a relying party ID (`rpId`). Access after the original domain disappears is unverified. [Client checks for each profile](docs/client-guidance.md#custody-profiles)
-
-| Custody profile | Example devices | What the holder can do | Limits |
+| Custody profile | Example devices | What you get | Key boundaries |
 |---|---|---|---|
-| **Everyday phone and independent exit** (`2-of-4`) | A device key and synced passkey on the phone. A hardware wallet and roaming security key elsewhere. | Use `A+B` daily. Use `C+D` to replace both if the phone and cloud account are lost. | One unlocked phone or sync account with access to both daily keys can authorize a full core spend. |
-| **Seedless FIDO2 vault** (`2-of-3` or `2-of-4`) | Three or four roaming security keys stored separately. | Replace one lost key without a paper seed or backup shares. | WebAuthn requires user presence and verification. The signer may show no call details. Check for a shared `rpId`. This setup needs separate `SLH-DSA` keys for a reserve. |
-| **Hardware wallets or mixed devices** (`2-of-3` or `2-of-4`) | Three or four wallets with separate seeds, or two wallets and two FIDO2 keys. | Sign role-specific EIP-712 fields and rotate one device without restoring its seed. | Hardware wallets can retain individual seeds. Display without a domain `chainId` is unverified. The batch appears as `callsHash` and needs independent decoding. |
-| **Native `100% PQ-only` vault** (`n = 0`, `m = 2..4`) | Two to four `SLH-DSA-SHA2-128s` keys. Three or more tolerate one loss. | Use two-key `pqSpend`, rotate the reserve or replace the core without `MIGRA`. Optionally commit a daily module at creation. | Native creation uses `GlauxEntry` and emits no `Discover` log. Retain the address or `BirthSegment`. With only two keys, losing one ends built-in spending. QROM analysis remains open. |
+| **Everyday mobile + independent exit (`2-of-4`)** | `A`: phone secure element + `B`: synced passkey for daily use; `C`: hardware wallet + `D`: roaming FIDO2 security key stored offline. | Smooth daily access without a vendor cosigner; if your phone, cloud account, and original wallet app all vanish, `C+D` replace `A+B` at the same address. Pair with `GlauxClassicalPolicyModule` for daily caps, delays, and freeze. | If one unlocked phone or sync account can trigger both `A` and `B`, they form a **single compromise domain** (covering loss, not unlocked-phone theft, since core keys retain full authority). |
+| **Zero-seed offline FIDO2 vault (`2-of-3` or `2-of-4`)** | Three or four roaming FIDO2 security keys (such as YubiKeys) stored offline in separate locations. | No paper seed phrases, no split backups; losing or exposing one key neither moves nor locks funds. | WebAuthn binds credentials to an `rpId`, requires user presence/verification, blind-signs without showing full calldata, and needs separate `SLH-DSA` keys for a PQ reserve. |
+| **Cypherpunk / hardware-wallet or mixed quorum (`2-of-3` or `2-of-4`)** | Three or four hardware wallets with independent seeds, or two hardware wallets + two security keys. | Readable role-specific EIP-712 fields (`GlauxSpendVote`, `GlauxConfigVote`); losing one device never requires touching its seed backup. | Each hardware wallet retains its internal seed; chainless EIP-712 display on commercial hardware is unverified and call batches appear as `callsHash`. |
+| **Native `100% PQ-only` vault (`n = 0`, `m = 2..4`)** | Two to four `SLH-DSA-SHA2-128s` keys (`m >= 3` tolerates losing one key), plus optional `MODE_PQ` policy module. | Zero classical curve exposure from block 0; two-key `pqSpend`, reserve rotation (`pqCert`), and `SEL_UPGRADE` without `MIGRA`. | Native creation uses `GlauxEntry` (outside ERC-4337 mempool limits) and emits no `Discover` log; retain the address or `BirthSegment`; formal QROM analysis remains open. |
 
 ### Why a fourth key matters
 
-If the phone holds `A+B`, losing both leaves a three-key account with just one classical vote. With four keys, the remaining two can still act. Keep `C+D` outside the phone, its sync account and the original wallet app. They can replace the two lost keys in two signed changes.
+If your phone and cloud hold `A+B`, losing both leaves a 3-key account with only one surviving classical vote. Adding a fourth key lets you keep an independent exit pair (`C+D`) completely off your phone, cloud sync account, and original wallet app—ready to replace both lost keys at the same address.
 
 ```mermaid
 flowchart TD
   subgraph Daily["A+B · Daily access"]
-    A["A · Phone key"]
+    A["A · Phone secure element"]
     B["B · Synced passkey"]
   end
   subgraph Exit["C+D · Independent exit"]
     C["C · Hardware wallet"]
-    D["D · Roaming security key"]
+    D["D · Roaming FIDO2 key"]
   end
-  A --> G["Any two of four equal keys"]
+  A --> G["Any 2 of 4 equal classical keys"]
   B --> G
   C --> G
   D --> G
-  G --> W["Same account address"]
+  G --> W["Same deterministic CREATE2 address"]
 ```
 
-**All six pairs have equal authority.** If one unlocked device or sync account can use both daily keys, `A+B` form a **single compromise domain**. The exit pair covers loss. Someone controlling both daily keys can still spend or replace keys first, even during a module freeze.
-
-A holder can add the fourth key later with `ADD` and two current votes plus the new key's proof, or remove slot 3 with `REMOVE`. [Fourth-key rules](docs/spec/spec-part-03.md#76-fourth-key-addition-and-removal)
+**All six classical pairs hold equal core authority.** If one unlocked device or sync account can trigger both daily keys, `A+B` form a single compromise domain—the exit pair covers loss, whereas someone controlling both daily keys can still spend through the core even during a module freeze. You can enroll the fourth key at birth, add it later (`ADD`), or remove slot 3 (`REMOVE`) ([Fourth-key rules](docs/spec/spec-part-03.md#76-fourth-key-addition-and-removal)).
 
 ## Architecture at a glance
 
