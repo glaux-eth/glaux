@@ -1,7 +1,5 @@
 # ERC-7579 module interoperability
 
-> **Status.** glaux is an unaudited reference implementation. Release `v0.9.0` (2026-12-14) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`). The raw candidate manifest omits `chains`. The SDK normalizes it to `chains: {}`. The expanded opt-in `src/modules/` suite is locked with `canonical: false`. Do not use the candidate to hold real funds.
-
 Glaux accounts can opt into the ERC-7579 adapter.
 A first installation uses the standard ERC-7579 module callbacks and the
 module's own initialization data. The account must authorize

@@ -54,7 +54,7 @@ The hash of a contract's deployed code, used to check that a contract is exactly
 
 ### CompactModule v2
 
-An optional external Falcon-512 singleton for day-to-day post-quantum spending through ERC-4337 v0.7, published in the separate experimental [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module) repository (unaudited, off by default). A holder can commit it at native PQ birth or authorize it through `MIGRA` or `SEL_PQ_MODULE`. See the [architecture overview](overview.md#components).
+An optional external Falcon-512 singleton for day-to-day post-quantum spending through ERC-4337 v0.7, published in the separate experimental [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module) repository (off by default). A holder can commit it at native PQ birth or authorize it through `MIGRA` or `SEL_PQ_MODULE`. See the [architecture overview](overview.md#components).
 
 ### Configuration
 
@@ -140,7 +140,7 @@ The time after which a signed spend, user operation or message is no longer vali
 
 ### FalconSessionValidator
 
-An opt-in ERC-7579 validator in `src/modules/` for account-scoped Falcon-512 sessions with a sealed destination, expiry and native spend limits. It is installed inside [`Glaux7579Adapter`](#glaux7579adapter), not in the account's module slot. It is unaudited, off by default and locked with `canonical: false` ([ERC-7579 interoperability](erc7579-interop.md)).
+An opt-in ERC-7579 validator in `src/modules/` for account-scoped Falcon-512 sessions with a sealed destination, expiry and native spend limits. It is installed inside [`Glaux7579Adapter`](#glaux7579adapter), not in the account's module slot. It is off by default and locked with `canonical: false` ([ERC-7579 interoperability](erc7579-interop.md)).
 
 ### Fingerprint
 
@@ -174,11 +174,11 @@ A stateless reader of the core’s post-quantum mode and reserve commitment. `Gl
 
 ### GlauxPqDailyModule
 
-An opt-in module in `src/modules/` for capped everyday post-quantum spending in `MODE_PQ`. The account installs it in its module slot and reaches it by `DELEGATECALL`. It verifies a daily authorization through a pinned verifier or a compatible one-byte [aggregation route](pq-daily-aggregation.md#aggregate-path) and enforces signed and installed limits. It is unaudited, off by default and locked with `canonical: false` ([Stateless post-quantum daily authorization](pq-daily-aggregation.md)).
+An opt-in module in `src/modules/` for capped everyday post-quantum spending in `MODE_PQ`. The account installs it in its module slot and reaches it by `DELEGATECALL`. It verifies a daily authorization through a pinned verifier or a compatible one-byte [aggregation route](pq-daily-aggregation.md#aggregate-path) and enforces signed and installed limits. It is off by default and locked with `canonical: false` ([Stateless post-quantum daily authorization](pq-daily-aggregation.md)).
 
 ### GlauxPqPolicyModule
 
-An opt-in anti-theft policy module in `src/modules/` for a personal account in `MODE_PQ`, installed in the module slot and reached by `DELEGATECALL`. A pinned verifier authenticates each operation of its operating key, and rolling fee and spending rings cap what it allows. It is unaudited, off by default and locked with `canonical: false` ([Implemented policies](pq-daily-aggregation.md#implemented-policies)).
+An opt-in anti-theft policy module in `src/modules/` for a personal account in `MODE_PQ`, installed in the module slot and reached by `DELEGATECALL`. A pinned verifier authenticates each operation of its operating key, and rolling fee and spending rings cap what it allows. It is off by default and locked with `canonical: false` ([Implemented policies](pq-daily-aggregation.md#implemented-policies)).
 
 ### GlauxStarkDailyValidator
 
@@ -318,7 +318,7 @@ A non-secret, versioned public record (protocol version, deployment manifest ref
 
 ### Reference implementation
 
-Code published to show and test the design. The `v0.4.0` deployments on three Sepolia testnets are historical. Release `v0.9.0` (with core contracts frozen at the unaudited `v0.6.0` baseline `d7dfcb46` and an expanded opt-in `src/modules/` suite) is computed and unbroadcast. Do not use real funds.
+Code published to show and test the design. The `v0.4.0` deployments on three Sepolia testnets are historical. The current release and its audit status are tracked in the [README](../README.md#status).
 
 ### Relayer
 

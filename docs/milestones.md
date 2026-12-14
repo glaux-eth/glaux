@@ -2,9 +2,9 @@
 
 This page records releases through `v0.9.0` and the qualification work required before mainnet use. Acceptance criteria for each claim live in [docs/evidence.md](evidence.md).
 
-## Status
+## Before mainnet use
 
-**Unaudited reference implementation.** Release `v0.9.0` (2026-12-14) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`; the raw manifest omits `chains`, which `@glaux-eth/sdk` normalizes to `chains: {}`), with the opt-in `src/modules/` suite expanded and locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified. End-to-end multi-testnet qualification, an external audit, and the post-audit canonical ceremony remain open. No canonical salts or deployment exist, and no bug bounty is active.
+The core contracts, their `codehash.lock` entries and `deploy/glaux-k1-testnet-candidate.json` remain at the `v0.6.0` baseline (`d7dfcb46`, `canonical: false`). The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia and Ethereum Sepolia deployed `v0.4.0`. End-to-end multi-testnet qualification, an external audit and the post-audit canonical ceremony remain open. No canonical salts or deployment exist yet. The [README status](../README.md#status) summarizes the current release.
 
 ## What v0.1.0 delivers
 
@@ -80,16 +80,16 @@ The `v0.6.0` candidate adds native PQ-only birth (`n = 0`), opt-in ERC-7579 modu
 
 ## What v0.7.0 adds
 
-Release `v0.7.0` keeps `src/` and `codehash.lock` frozen at the `v0.6.0` (`d7dfcb46`) unaudited audit baseline and expands SDK ergonomics, ERC-4337/ERC-7579 verification tooling, standalone recovery verification, and companion ecosystem repositories ([Changelog](../CHANGELOG.md#070---2026-12-13)):
+Release `v0.7.0` keeps `src/` and `codehash.lock` frozen at the `v0.6.0` (`d7dfcb46`) audit baseline and expands SDK ergonomics, ERC-4337/ERC-7579 verification tooling, standalone recovery verification, and companion ecosystem repositories ([Changelog](../CHANGELOG.md#070---2026-12-13)):
 
 - **SDK additions (`@glaux-eth/sdk` `0.7.0`).** Added the `GlauxVault` facade, EntryPoint `v0.8`/`v0.9` EIP-712 `userOpHash` helpers, EIP-7702 delegated EOA sweep source handling, `commitmentHigh` fanout verification, `@glaux-eth/sdk/node` `FileJournalStore`, and non-zero ERC-4337 fee profiles in the PQ demo.
 - **Bundler headroom and ERC-7579 interoperability.** `BundlerValidationMatrix.t.sol` enforces ERC-7562 `LIM-060` (`verificationGasLimit < 500,000`) for the `secp256k1` quorum, fee operations, and native `0x100` P-256, with `LIM-030` headroom checks for the profiled quorum and P-256 operations. The ERC-7579 suite exercises locally implemented third-party validator, executor, and hook patterns against `Glaux7579Adapter`. [Bundler validation matrix](bundler-and-erc6492.md#erc-7562-limits-and-post-quantum-creation), [ERC-7579 interop](erc7579-interop.md#offline-harness-and-upstream-deployments)
 - **Standalone verification & PQ-AA matrix tooling.** Added [`scripts/tools/verify_recovery_proof.py`](../scripts/tools/verify_recovery_proof.py) ([recovery proof runbook](recovery-proof-runbook.md)) and [`scripts/bundler/pq_aa_matrix.py`](../scripts/bundler/pq_aa_matrix.py) ([PQ-AA matrix](pq-aa-matrix.md)).
-- **Companion Falcon-512 repository.** Published [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module) as an experimental, unaudited, off-by-default companion repository for `CompactModuleV2`, `CompactKeyRegistry`, and Falcon-512 verifiers.
+- **Companion Falcon-512 repository.** Published [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module) as an experimental, off-by-default companion repository for `CompactModuleV2`, `CompactKeyRegistry`, and Falcon-512 verifiers.
 
 ## What v0.8.0 adds
 
-Release `v0.8.0` keeps the core contracts (`GlauxAccount`, `GlauxCold`, `GlauxChecks`, `GlauxEntry`, `GlauxSlhVerifier`, `P256Verifier`) and the optional `FalconSessionValidator` byte-identical to the `v0.6.0` (`d7dfcb46`) unaudited baseline. It expands the opt-in, OFF-by-default `src/modules/` suite, which stays `canonical: false` in `codehash.lock` and is a local test-bench artifact only ([Changelog](../CHANGELOG.md#080---2026-12-13)):
+Release `v0.8.0` keeps the core contracts (`GlauxAccount`, `GlauxCold`, `GlauxChecks`, `GlauxEntry`, `GlauxSlhVerifier`, `P256Verifier`) and the optional `FalconSessionValidator` byte-identical to the `v0.6.0` (`d7dfcb46`) baseline. It expands the opt-in, OFF-by-default `src/modules/` suite, which stays `canonical: false` in `codehash.lock` and is a local test-bench artifact only ([Changelog](../CHANGELOG.md#080---2026-12-13)):
 
 - **`Glaux7579Adapter` `1.1.0`.** `src/modules/Glaux7579Adapter.sol` (`glaux.Glaux7579Adapter.1.1.0`) accepts an ERC-4337 aggregator from a validator only after the account authorizes it with `setAggregator` (`isAggregatorAuthorized`). Adapter state stays bound to `G.INIT_POLICY_SLOT` under the 8-slot core frame guard. [Daily aggregation](pq-daily-aggregation.md#frozen-forwarding-path)
 - **STARK batch aggregation.** `src/modules/StarkBatchAggregator.sol` registers transparent STARK batches through `IStarkBatchVerifier.verifyProof(bytes32,bytes)` over `publicInputsHash(BatchHeader)` and serves the EntryPoint v0.7 `IAggregator` hooks. [STARK aggregator specification](pq-stark-aggregator-spec.md)
@@ -99,13 +99,13 @@ Release `v0.8.0` keeps the core contracts (`GlauxAccount`, `GlauxCold`, `GlauxCh
 
 ## What v0.9.0 adds
 
-The [opt-in contracts](overview.md#opt-in-contracts-in-v090) add a pre-`MIGRA` policy, an L1 keystore and L2 mirror, an ERC-7579 daily validator, an experimental FRI verifier and post-quantum account introspection. The [SDK](sdk.md#opt-in-contracts-and-client-checks) adds client helpers, preflight checks and sponsored sweep planning. The [Sepolia measurements](pq-aa-matrix.md) cover read-only calls and gas estimates against `v0.4.0`. Funded submission and inclusion remain open. [Changelog](../CHANGELOG.md#090---2026-12-14)
+The [opt-in contracts](overview.md#opt-in-contracts) add a pre-`MIGRA` policy, an L1 keystore and L2 mirror, an ERC-7579 daily validator, an experimental FRI verifier and post-quantum account introspection. The [SDK](sdk.md#opt-in-contracts-and-client-checks) adds client helpers, preflight checks and sponsored sweep planning. The [Sepolia measurements](pq-aa-matrix.md) cover read-only calls and gas estimates against `v0.4.0`. Funded submission and inclusion remain open. [Changelog](../CHANGELOG.md#090---2026-12-14)
 
 ### Next steps after v0.9.0
 
 - **Testnet qualification.** Per-network qualification records and end-to-end multi-testnet recovery and delivery demonstrations remain open.
 - **Device and bundler qualification ([Issue #26](https://github.com/glaux-eth/glaux/issues/26)).** Qualification of commercial hardware wallets, FIDO2/WebAuthn passkeys, and ERC-4337 bundlers.
-- **Optional modules.** All optional contracts are off by default. The [overview](overview.md#components) distinguishes delegated modules from validators, aggregators and external contracts. Independent audits, a qualified on-chain STARK verifier and proof program, ERC-7562 and public bundler admission of aggregated operations, and broader third-party module interoperability remain open. `CompactModule v2`, the external Falcon-512 daily PQ singleton, is published in the separate experimental [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module) repository (unaudited, off by default, pending qualification). Local tests in this repository use mocks and fixtures for the module interface. [Daily modules and qualification](post-quantum.md#daily-modules-and-qualification)
+- **Optional modules.** All optional contracts are off by default. The [overview](overview.md#components) distinguishes delegated modules from validators, aggregators and external contracts. Independent audits, a qualified on-chain STARK verifier and proof program, ERC-7562 and public bundler admission of aggregated operations, and broader third-party module interoperability remain open. `CompactModule v2`, the external Falcon-512 daily PQ singleton, is published in the separate experimental [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module) repository (off by default, pending qualification). Local tests in this repository use mocks and fixtures for the module interface. [Daily modules and qualification](post-quantum.md#daily-modules-and-qualification)
 - **Client tooling.** A recovery planner and a full end-user wallet application remain open, developed under the [glaux-eth](https://github.com/glaux-eth) GitHub organization.
 - **Audit.** Pre-audit red-team review and an independent external security audit, seeking funding with no dates.
 - **Canonical deployment.** Only after per-network qualification and the audit: the post-audit canonical ceremony produces canonical `P256_SOFT_HASH`, `SLH_VERIFIER_HASH`, `CHECKS_HASH`, and `COLD_HASH` literals, canonical salts and manifests, and canonical addresses ([network qualification](#network-qualification)).

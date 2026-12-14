@@ -2,7 +2,7 @@
 
 This page walks through the lifecycle of a personal glaux account from creation through key rotations, device and cloud loss, independent recovery, and later use on an untouched network. Sections 1 to 4 follow a hybrid account (classical keys plus a post-quantum reserve). A native post-quantum account (`n = 0`, no classical key) follows the shorter path in [Native post-quantum accounts](#native-post-quantum-accounts-n--0). Normative byte layouts and validation rules live in the [Specification](spec/README.md).
 
-> **Status:** glaux is an unaudited reference implementation. Release `v0.9.0` (2026-12-14) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`; the raw manifest omits `chains`, which `@glaux-eth/sdk` normalizes to `chains: {}`), with the opt-in `src/modules/` suite expanded and locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. End-to-end recovery with a separately implemented client on real devices and qualified networks remains open work in [evidence](evidence.md).
+End-to-end recovery with a separately implemented client on real devices and qualified networks remains open work in [evidence](evidence.md).
 
 ## 1. Account creation (`3` or `4` classical keys)
 

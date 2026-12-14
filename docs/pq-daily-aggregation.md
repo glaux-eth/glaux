@@ -1,13 +1,11 @@
 # Stateless post-quantum daily authorization
 
-> **Status.** glaux is an unaudited reference implementation. Release `v0.9.0` (2026-12-14) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`). The raw candidate manifest omits `chains`. The SDK normalizes it to `chains: {}`. The expanded opt-in `src/modules/` suite is locked with `canonical: false`. Do not use the candidate to hold real funds.
-
 **Opt-in modules in `v0.9.0`.**
 [`GlauxPqDailyModule`](../src/modules/GlauxPqDailyModule.sol),
 [`GlauxPqPolicyModule`](../src/modules/GlauxPqPolicyModule.sol),
 [`StarkBatchAggregator`](../src/modules/StarkBatchAggregator.sol) and
 [`Glaux7579Adapter`](../src/modules/Glaux7579Adapter.sol) `1.1.0` live in `src/modules/`.
-They are OFF by default, unaudited and locked in `codehash.lock` with `canonical: false`.
+They are OFF by default and locked in `codehash.lock` with `canonical: false`.
 The core contracts are unchanged. No transparent STARK verifier is qualified, and no
 network is qualified for this protocol.
 

@@ -2,7 +2,7 @@
 
 This page tracks what is specified, what has been exercised in the local test bench, and which real-world demonstrations and measurements are still required before claiming production readiness.
 
-> **Status:** glaux is an unaudited reference implementation. Release `v0.9.0` (2026-12-14) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`). The raw candidate manifest omits `chains`. The SDK normalizes it to `chains: {}`. The expanded opt-in `src/modules/` suite is locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet. See the [deployment record](#public-testnet-candidate-deployment-canonical-false) for the live checks and open qualification work.
+Release `v0.9.0` (2026-12-14) is unbroadcast. It keeps the core contracts, their `codehash.lock` entries and `deploy/glaux-k1-testnet-candidate.json` at the `v0.6.0` baseline (`d7dfcb46`, `canonical: false`). The raw candidate manifest omits `chains`, and the SDK normalizes it to `chains: {}`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia and Ethereum Sepolia deployed `v0.4.0`. No network is qualified. See the [deployment record](#public-testnet-candidate-deployment-canonical-false) for the live checks and open qualification work.
 
 ## Evidence levels
 
@@ -43,14 +43,16 @@ covers rejected registration and two successful operations per batch.
 See [local size and gas measurements](poseidon2-deep-fri.md#local-measurements).
 The [mutation catalog](../scripts/tools/run_mutation_campaign.py) now contains
 47 cases across 12 module sources. The four new cases remove the OOD, grinding,
-DEEP fold and Merkle root checks individually.
+DEEP fold and Merkle root checks individually. Branch coverage has not been
+re-recorded for the current tree. The last recorded run is the `v0.9.0` figure
+under [current CI scope](#current-ci-scope-and-exclusions).
 
 This non-zero-knowledge preimage proof can expose the witness. It does not
 verify SLH-DSA signatures. Never use it alone for authorization.
 
 ## v0.9.0 module and client evidence
 
-At `v0.9.0`, the 28 locked contracts included the [new opt-in contracts](overview.md#opt-in-contracts-in-v090). CI compares Prague and Osaka creation and runtime bytecode and runs the [strict Osaka size suite](../test/size/GlauxSize.t.sol). All pins remain `canonical: false`.
+At `v0.9.0`, the 28 locked contracts included the [new opt-in contracts](overview.md#opt-in-contracts). CI compares Prague and Osaka creation and runtime bytecode and runs the [strict Osaka size suite](../test/size/GlauxSize.t.sol). All pins remain `canonical: false`.
 
 | Check | Scope |
 |---|---|
@@ -60,7 +62,7 @@ At `v0.9.0`, the 28 locked contracts included the [new opt-in contracts](overvie
 
 ## v0.8.0 opt-in module evidence
 
-Release `v0.8.0` leaves the six-node core DAG, its constructor pins, and the core entries of [`codehash.lock`](../codehash.lock) unchanged from the [v0.6.0 candidate](#v060-pre-canonical-candidate). The opt-in `src/modules/` suite is expanded and its new or changed entries are locked with `canonical: false`. Every module below is unaudited, outside the core manifest, and exercised only in the local test bench.
+Release `v0.8.0` leaves the six-node core DAG, its constructor pins, and the core entries of [`codehash.lock`](../codehash.lock) unchanged from the [v0.6.0 candidate](#v060-pre-canonical-candidate). The opt-in `src/modules/` suite is expanded and its new or changed entries are locked with `canonical: false`. Every module below is outside the core manifest and exercised only in the local test bench.
 
 The production contract suites in `test/modules/` exercise the code under `src/modules/`. The proof-of-concept suites in `test/pq-daily/` exercise earlier designs with separate mocks and encodings. Their results describe those prototypes only.
 
@@ -207,7 +209,7 @@ The live verification used `scripts.testnet.qualify_network --manifest` with the
 
 With live RPCs, the [SDK multi-testnet demo](../sdk/examples/multi-testnet-demo.ts) matched `18/18` runtime code hashes. Its read-only ERC-6492 counterfactual signature probe returned `valid` on `3/3` networks using the deployed `GlauxEntry` address, live chain data, and local signature verification. The SDK adapter reported `supported` for EIP-5792 `wallet_getCapabilities` on `3/3` networks.
 
-The historical deployments and the computed candidate are unaudited and for testing only. Do not use it to hold real funds. No network is declared qualified. Per-network qualification, live ERC-4337 bundler acceptance, real-device tests, and an external security audit remain open.
+The historical deployments are for testing only, and no network is declared qualified. Per-network qualification, live ERC-4337 bundler acceptance, real-device tests, and an external security audit remain open.
 
 #### Earlier candidate measurements (2026-12-08)
 
@@ -228,7 +230,7 @@ The current [CI workflow](../.github/workflows/ci.yml) verifies reproducible `sr
 - **Branch coverage and parity.** The v0.9.0 Prague coverage run recorded 4,022 passed, 0 failed and 0 skipped. LCOV recorded 854/854 branches (100%) across 22 executable `src/` files outside inline assembly. The committed parity manifest lists 64 parity files with 15,057 vectors for the Prague and Osaka runs and 12 machine files, for 76 files total. See [build and test instructions](../BUILDING.md#run-the-tests).
 - **Solidity exclusions for v0.9.0.** `540` test methods on Prague and `615` on Osaka, including `132` `PqbProps` negative mutation tests (`3,262` signature mutation cases; `136` total `PqbPropsTest` methods), `13` `-vvv` trace tests (the `2` return-guard tests pass separately at `-vvv`), `CorpusReplayTest` (`52` methods) and `2` `PqaWorldsTest` cases, and the Solidity-to-oracle parity writer (`ParityRead` runs in full across 64 parity files / 15,057 vectors). The former `PqbProps` fixture-address collision on `0xa005`/`0xa006` is resolved now that `GlauxChecks` and `GlauxCold` sit at their deterministic NICK CREATE2 testnet-candidate addresses: locally, `PqbProps` runs `136/136` tests and all `3,262` signature mutation cases once the untracked PQB corpus is generated, while CI still excludes `PqbPropsTest` because the 7,585-file PQB corpus is untracked.
 - **Live Anvil recovery and comparative tests:** CI runs `scripts/recovery/tests/test_e2e_anvil.py` (recovery prototype evidence) live in the Solidity job after the full build, with `GLAUX_OUT_DIR=out`. In that run a missing `anvil` binary or missing artifacts fail the test instead of skipping it ([build instructions](../BUILDING.md#run-the-live-anvil-recovery-test)). The same file skips in the Python job, which has neither `anvil` nor compiled artifacts. The live test cases in `scripts/e8/tests/` (comparative fixtures) skip in CI because they also need out-of-tree upstream clones. The offline `scripts/e8/tests/` unit tests run in CI, and the live comparative suite runs locally when `GLAUX_OUT_DIR` and `E8_UPSTREAM_DIR` are provided.
-- **Leak scan coverage:** CI scans the tracked tree with `tree_scan.py` and runs `gitleaks` over a `git archive HEAD` export of that tree, in addition to the fixture checks for both scanners; `check_docs_consistency.py` checks root Markdown files, `docs/` and the SDK README for stale banners, broken links and anchors, unlinked specification references, factual regressions, internal references and first-person plural prose. Named wallet comparisons stay out of the root README and overview.
+- **Leak scan coverage:** CI scans the tracked tree with `tree_scan.py` and runs `gitleaks` over a `git archive HEAD` export of that tree, in addition to the fixture checks for both scanners; `check_docs_consistency.py` checks that the README status names the latest release and links the security policy and evidence, rejects per-guide status banners, and checks root Markdown files, `docs/` and the SDK README for stale release statements, broken links, anchors and repository paths, unlinked specification references, factual regressions, internal references and first-person plural prose. Named wallet comparisons stay out of the root README and overview.
 
 ## Open empirical and architectural questions
 

@@ -1,15 +1,16 @@
 # Security Policy
 
-**glaux is an unaudited reference implementation.** Release `v0.9.0` (2026-12-14) is an unbroadcast candidate for the local test bench only, with the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`; the raw manifest omits `chains`, which `@glaux-eth/sdk` normalizes to `chains: {}`). The opt-in `src/modules/` suite is expanded for `v0.9.0` and locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet.
+This policy covers the glaux contracts, the reference tooling and `@glaux-eth/sdk` in this repository. The current release, its deployment records and its audit status are summarized in the [README status](README.md#status). The core contracts, their `codehash.lock` entries and `deploy/glaux-k1-testnet-candidate.json` are frozen at `v0.6.0` (`d7dfcb46`, `canonical: false`). The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia and Ethereum Sepolia deployed `v0.4.0`.
 
 ## Supported versions
 
-| Version | Status | Supported for security reports |
+| Version | Contents | Supported for security reports |
 |---|---|---|
-| `v0.9.0` | Unaudited, unbroadcast candidate (core frozen at `v0.6.0`) with expanded opt-in `src/modules/` (`GlauxClassicalPolicyModule`, `GlauxKeystoreAnchor`, `GlauxL2KeystoreAdapter`, `GlauxStarkDailyValidator`, `TransparentFriBatchVerifier`, `GlauxPqAccountFactsLens`/`Shim`/`Adapter`, hardened `GlauxPqDailyModule`/`GlauxPqPolicyModule`) and `@glaux-eth/sdk` `0.9.0` | Yes |
-| `v0.8.0` | Unaudited, unbroadcast candidate (core frozen at `v0.6.0`) with opt-in `src/modules/` `Glaux7579Adapter` `1.1.0` (`IAggregator` support), `StarkBatchAggregator`, `GlauxPqDailyModule`, `GlauxPqPolicyModule`, and `@glaux-eth/sdk` `0.8.0` | Yes |
-| `v0.7.0` | Unaudited, unbroadcast candidate (`src/` frozen at `v0.6.0`) with `@glaux-eth/sdk` `0.7.0`, EntryPoint `v0.8`/`v0.9` helpers, `GlauxVault`, recovery proof verifier, and third-party ERC-7579 interop matrix | Yes |
-| `v0.6.0` | Unaudited, unbroadcast contract baseline (`d7dfcb46`) with native PQ birth, opt-in module configuration, and a sender-aware static ERC-1271 relay | Yes |
+| Repository tree after `v0.9.0` | `v0.9.0` plus the experimental `Poseidon2DeepFriBatchVerifier` | Yes |
+| `v0.9.0` | Unbroadcast candidate (core frozen at `v0.6.0`) with expanded opt-in `src/modules/` (`GlauxClassicalPolicyModule`, `GlauxKeystoreAnchor`, `GlauxL2KeystoreAdapter`, `GlauxStarkDailyValidator`, `TransparentFriBatchVerifier`, `GlauxPqAccountFactsLens`/`Shim`/`Adapter`, hardened `GlauxPqDailyModule`/`GlauxPqPolicyModule`) and `@glaux-eth/sdk` `0.9.0` | Yes |
+| `v0.8.0` | Unbroadcast candidate (core frozen at `v0.6.0`) with opt-in `src/modules/` `Glaux7579Adapter` `1.1.0` (`IAggregator` support), `StarkBatchAggregator`, `GlauxPqDailyModule`, `GlauxPqPolicyModule`, and `@glaux-eth/sdk` `0.8.0` | Yes |
+| `v0.7.0` | Unbroadcast candidate (`src/` frozen at `v0.6.0`) with `@glaux-eth/sdk` `0.7.0`, EntryPoint `v0.8`/`v0.9` helpers, `GlauxVault`, recovery proof verifier, and third-party ERC-7579 interop matrix | Yes |
+| `v0.6.0` | Unbroadcast contract baseline (`d7dfcb46`) with native PQ birth, opt-in module configuration, and a sender-aware static ERC-1271 relay | Yes |
 | `v0.5.0` | Historical pre-canonical candidate with the PQ-only core upgrade channel | No (superseded by `v0.9.0`) |
 | `v0.4.0` | Historical candidate deployed on three Sepolia testnets on 2026-12-10 | No (superseded by `v0.9.0`) |
 | `v0.3.0` | Superseded pre-canonical reference build (`O(1)` update memory + linearity gate, dead `ROTATED`/`UPGRADED` branch removal + branch coverage gate, ERC-4337 recovery unwrapping & offline signature verification, local ERC-6492 E2E, bundler probe, testnet manifest/qualifier, pre-audit assurance suite) | No (superseded by `v0.4.0`) |
@@ -64,8 +65,10 @@ Reports are triaged manually by the repository owner. This project does not publ
 
 When a report arrives, the maintainer reviews the reproduction against the specification and current code, develops and verifies a fix when confirmed, and coordinates public disclosure after a fix or advisory is ready.
 
-## Audit status and bug bounty
+## Audit status and mainnet policy
 
-- **External audit and red-team review:** Not performed. An external audit, red-team review, and an end-to-end multi-testnet recovery demonstration are planned, seeking funding, with no fixed dates.
-- **Bug bounty:** No bug bounty program exists.
-- **Mainnet policy:** Do not use glaux with real funds. Mainnet use is excluded until the assurance and qualification milestones in [docs/milestones.md](docs/milestones.md) are completed.
+No external security audit or red-team review has been performed on any glaux release, module or SDK version. An external audit, a red-team review and an end-to-end multi-testnet recovery demonstration are planned and seeking funding, with no fixed dates. No network is qualified and no canonical deployment exists. Until the assurance and qualification milestones in [docs/milestones.md](docs/milestones.md) are complete, do not use glaux to hold real funds on mainnet or any other network.
+
+## Bug bounty
+
+No bug bounty program exists.

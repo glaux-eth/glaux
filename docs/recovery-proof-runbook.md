@@ -2,7 +2,7 @@
 
 This is the collection and verification procedure for [issue #46](https://github.com/glaux-eth/glaux/issues/46). A funded testnet run supplies the public bundle separately. This page contains no broadcast results. The [recovery walkthrough](recovery-walkthrough.md) describes the account lifetime and failure boundaries.
 
-> **Status** — Release `v0.9.0` (2026-12-14) is an unaudited, unbroadcast candidate for the local test bench only (core contracts frozen at `v0.6.0` `d7dfcb46`, opt-in `src/modules/` expanded). Do not use it to hold real funds. The procedure below is for a separate funded testnet run with an explicitly pinned candidate.
+The procedure below is for a separate funded testnet run with an explicitly pinned `canonical: false` candidate.
 
 ## Verify a published bundle
 
@@ -108,7 +108,7 @@ Use the [compact encodings](spec/spec-part-02.md#56-compact-calldata-format) and
 
 ## Declared Limits
 
-- **Testnets and custody.** This unaudited demonstration requires `canonical: false`. Use test funds only. Signer class, simulated loss and independence of the recovery environment are operator disclosures. Signatures alone cannot establish physical device isolation.
+- **Testnets and custody.** This demonstration requires `canonical: false`. Use test funds only. Signer class, simulated loss and independence of the recovery environment are operator disclosures. Signatures alone cannot establish physical device isolation.
 - **Correlated domains.** A+B can share one compromise domain through a phone, session or sync account. C+D must remain available outside it. All pairs have equal on-chain authority.
 - **Gas and history.** A submitter needs native gas on each target network. Preserve the locator, birth proofs and complete ordered signed history independently. Missing artifacts, pruned RPC data or conflicting signed branches can prevent recovery.
 - **Lagging-chain race.** Old authority remains usable on a copy until replacement lands there. Atomic delivery closes the gap within the transaction. An earlier transaction can still win the race. Deliver promptly on every funded network.

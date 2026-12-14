@@ -10,26 +10,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-STATUS_DOCS = (
-    "README.md",
-    "SECURITY.md",
-    "docs/licences.md",
-    "docs/overview.md",
-    "docs/concepts.md",
-    "docs/primitives.md",
-    "docs/keys-and-signatures.md",
-    "docs/multichain.md",
-    "docs/post-quantum.md",
-    "docs/threat-model.md",
-    "docs/client-guidance.md",
-    "docs/comparison.md",
-    "docs/whitepaper.md",
-    "docs/milestones.md",
-    "docs/faq.md",
-    "docs/recovery-walkthrough.md",
-    "docs/evidence.md",
-    "docs/spec/README.md",
-)
+# Release status lives in one place: the README `## Status` section. SECURITY.md carries the audit and
+# mainnet policy, and docs/comparison.md links back to the README section. Technical guides carry no banner.
+CONTACT_EMAIL = "glaux-eth@protonmail.com"
+README_STATUS_TITLE = "Status"
+README_STATUS_LINKS = ("SECURITY.md", "docs/evidence.md")
+COMPARISON_STATUS_LINK = "../README.md#status"
 
 LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("internal decision ID", re.compile(r"\bD-\d+\b")),
@@ -49,7 +35,7 @@ LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 _AI_NAMES = ("Ge" + "mini", "Open" + "Code", "Clau" + "de", "Co" + "dex")
 ATTRIBUTION = (
-    f"{_AI_NAMES[0]}, {_AI_NAMES[1]}, {_AI_NAMES[2]}, and {_AI_NAMES[3]} assisted with implementation and review."
+    f"{_AI_NAMES[2]}, {_AI_NAMES[3]}, and {_AI_NAMES[0]} assisted with implementation and review."
 )
 PROSE_LEAK_RE = re.compile(
     rf"\b(?:review_pack|{'|'.join(_AI_NAMES)})\b|(?<![\w/])(?:/(?:Users|home)/|~/)[\w.-]+/",
@@ -62,15 +48,12 @@ HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 CHANGELOG_VERSION_RE = re.compile(r"^##\s+\[(\d+\.\d+\.\d+)\]")
 REFERENCE_DEFINITION_RE = re.compile(r"^ {0,3}\[([^\]]+)\]:\s*(\S+)\s*$")
 STATUS_VERSION = r"\d+\.\d+\.\d+(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?"
-STATUS_PHRASE_VERSION_RE = re.compile(
-    rf"(?:Release\s+`?v({STATUS_VERSION})`?(?:\s*\([^)]*\))?"
-    r"\s+(?:is\s+unaudited\s+and\s+)?runs\s+in\s+the\s+local\s+test\s+bench\s+only"
-    rf"|^>\s+\*\*(?:Status\.\*\*\s+)?Release\s+`?v({STATUS_VERSION})`?"
-    rf"|at\s+release\s+`?v({STATUS_VERSION})`?"
-    rf"|glaux\s+`?v({STATUS_VERSION})`?\s+is\s+an\s+\*\*unaudited"
-    rf"|`?v({STATUS_VERSION})`?,\s+local\s+test\s+bench\s+only)",
-    re.IGNORECASE,
-)
+RELEASE_VERSION_RE = re.compile(rf"\bv({STATUS_VERSION})(?![\w+-]|\.\d)")
+FUNDS_PROHIBITION_RE = re.compile(r"\b(?:do\s+not|don['’]t|never)\b[^.!?;]*\breal\s+funds\b", re.IGNORECASE)
+AUDIT_PENDING_RE = re.compile(r"\baudit\b[^.!?;]*\bpending\b|\bpending\b[^.!?;]*\baudit\b", re.IGNORECASE)
+AUDIT_HEADING_RE = re.compile(r"^#{2,3}\s+.*\baudit\b", re.IGNORECASE)
+# A boilerplate release banner at the top of a guide; release status belongs in README.md#status.
+GUIDE_STATUS_BANNER_RE = re.compile(r"^\s*>\s*\*\*Status\b", re.IGNORECASE)
 # Section titles and scope statements that describe a release as current; historical lineage such as
 # "included since v0.1.0", "+510 B vs v0.3.0", or "the v0.3.0 tag build" deliberately does not match.
 STATUS_SECTION_VERSION_RE = re.compile(
@@ -412,27 +395,113 @@ def _markdown_files(repo_root: Path) -> list[Path]:
     return files
 
 
-def _status_doc_paths(repo_root: Path) -> list[str]:
-    """Return mandatory STATUS_DOCS plus every top-level docs/*.md page except docs/glossary.md."""
-    paths = list(STATUS_DOCS)
-    seen = set(paths)
-    docs_dir = repo_root / "docs"
-    if docs_dir.is_dir():
-        for page in sorted(docs_dir.glob("*.md")):
-            if not page.is_file() or page.name == "glossary.md":
-                continue
-            rel = page.relative_to(repo_root).as_posix()
-            if rel not in seen:
-                paths.append(rel)
-                seen.add(rel)
-    return paths
+def _markdown_section(lines: list[str], title: str) -> tuple[int, list[str]] | None:
+    """Return the heading line and body lines of the first `## title` section outside code fences."""
+    start: int | None = None
+    body: list[str] = []
+    for line_no, line in _strip_fences(lines):
+        match = HEADING_RE.match(line)
+        if start is None:
+            if match and len(match[1]) == 2 and match[2].strip() == title:
+                start = line_no
+            continue
+        if match and len(match[1]) <= 2:
+            break
+        body.append(line)
+    return None if start is None else (start, body)
+
+
+def _link_targets(text: str) -> set[str]:
+    targets = set()
+    for match in LINK_RE.finditer(_strip_inline_code(text)):
+        target = match[1]
+        targets.add(target[2:] if target.startswith("./") else target)
+    return targets
+
+
+def _check_readme_status(repo_root: Path, latest_version: str, non_canonical: bool) -> list[Finding]:
+    """README.md#status is the single current-release assertion."""
+    rel = "README.md"
+    path = repo_root / rel
+    if not path.is_file():
+        return [Finding("MISSING_DOC", rel, 1, "expected documentation file README.md is missing")]
+    section = _markdown_section(path.read_text(encoding="utf-8").splitlines(), README_STATUS_TITLE)
+    if section is None:
+        return [Finding("README_STATUS", rel, 1, f"README.md needs a '## {README_STATUS_TITLE}' section")]
+    line_no, body = section
+    text = " ".join(body)
+    findings: list[Finding] = []
+    version = RELEASE_VERSION_RE.search(text)
+    if version is None or version[1] != latest_version:
+        found = f"v{version[1]}" if version else "no release"
+        findings.append(
+            Finding(
+                "STATUS_VERSION_DRIFT",
+                rel,
+                line_no,
+                f"## Status must name the latest release v{latest_version} first (found {found})",
+            )
+        )
+    targets = {target.partition("#")[0] for target in _link_targets(text)}
+    for required in README_STATUS_LINKS:
+        if required not in targets:
+            findings.append(Finding("README_STATUS_LINK", rel, line_no, f"## Status must link to {required}"))
+    if non_canonical and not (AUDIT_PENDING_RE.search(text) and FUNDS_PROHIBITION_RE.search(text)):
+        findings.append(
+            Finding(
+                "README_STATUS_DISCLOSURE",
+                rel,
+                line_no,
+                "## Status must say the external audit is pending and not to hold real funds (canonical: false)",
+            )
+        )
+    return findings
+
+
+def _check_security_policy(repo_root: Path, non_canonical: bool) -> list[Finding]:
+    """SECURITY.md keeps the disclosure contact and one audit and mainnet policy."""
+    rel = "SECURITY.md"
+    path = repo_root / rel
+    if not path.is_file():
+        return [Finding("MISSING_DOC", rel, 1, "expected documentation file SECURITY.md is missing")]
+    lines = _strip_fences(path.read_text(encoding="utf-8").splitlines())
+    findings: list[Finding] = []
+    if not any(CONTACT_EMAIL in line for _, line in lines):
+        findings.append(Finding("SECURITY_POLICY", rel, 1, f"missing disclosure contact {CONTACT_EMAIL}"))
+    if not any(AUDIT_HEADING_RE.match(line) for _, line in lines):
+        findings.append(Finding("SECURITY_POLICY", rel, 1, "missing audit and mainnet policy section"))
+    if non_canonical:
+        warnings = [line_no for line_no, line in _markdown_prose_blocks(lines) if FUNDS_PROHIBITION_RE.search(line)]
+        if not warnings:
+            findings.append(Finding("SECURITY_POLICY", rel, 1, "audit policy must say not to hold real funds"))
+        elif len(warnings) > 1:
+            findings.append(
+                Finding(
+                    "SECURITY_POLICY",
+                    rel,
+                    warnings[1],
+                    f"real-funds warning repeated {len(warnings)} times; keep one audit and mainnet policy",
+                )
+            )
+    return findings
+
+
+def _check_comparison_status_link(repo_root: Path) -> list[Finding]:
+    rel = "docs/comparison.md"
+    path = repo_root / rel
+    if not path.is_file():
+        return [Finding("MISSING_DOC", rel, 1, "expected documentation file docs/comparison.md is missing")]
+    lines = _strip_fences(path.read_text(encoding="utf-8").splitlines())
+    if any(COMPARISON_STATUS_LINK in _link_targets(line) for _, line in lines):
+        return []
+    return [Finding("COMPARISON_STATUS_LINK", rel, 1, f"comparison must link to {COMPARISON_STATUS_LINK}")]
 
 
 def _check_status_blocks(
     repo_root: Path,
     md_files: list[Path],
     latest_version: str | None,
-    require_bench_disclosure: bool,
+    non_canonical: bool,
 ) -> list[Finding]:
     findings: list[Finding] = []
     if latest_version is None:
@@ -446,62 +515,9 @@ def _check_status_blocks(
         UNRELEASED_VERSION_TEMPLATE.format(version=re.escape(latest_version)),
         re.IGNORECASE,
     )
-    for rel in _status_doc_paths(repo_root):
-        path = repo_root / rel
-        if not path.is_file():
-            findings.append(Finding("MISSING_DOC", rel, 1, f"expected documentation file {rel} is missing"))
-            continue
-        lines = path.read_text(encoding="utf-8").splitlines()
-        # A supported-version table or a historical bytecode tag cannot satisfy the banner.
-        status_idx = next(
-            (
-                i
-                for i, line in enumerate(lines[:25], 1)
-                if re.search(r"\brelease\s+`?v\d|\*\*Network boundary", line, re.I)
-            ),
-            1,
-        )
-        end = next((i for i in range(status_idx, len(lines)) if not lines[i].strip()), len(lines))
-        head_block = " ".join(lines[status_idx - 1 : end])
-        version = re.search(rf"\bv{STATUS_VERSION}", head_block)
-        if not version or version[0] != version_tag:
-            findings.append(
-                Finding(
-                    "STATUS_VERSION_DRIFT",
-                    rel,
-                    status_idx,
-                    f"status block does not reference latest release {version_tag}",
-                ),
-            )
-        if require_bench_disclosure:
-            lowered = head_block.lower()
-            warning = re.search(r"\b(?:do not|no mainnet use)\b[^.!?;]*\breal funds\b", lowered)
-            if "local test bench only" not in lowered or not warning:
-                findings.append(
-                    Finding(
-                        "STATUS_BENCH_DISCLOSURE",
-                        rel,
-                        status_idx,
-                        "status block must disclose 'local test bench only' and 'real funds' warning",
-                    ),
-                )
-
-    glossary = repo_root / "docs/glossary.md"
-    if glossary.is_file():
-        g_lines = glossary.read_text(encoding="utf-8").splitlines()
-        for idx, line in enumerate(g_lines, start=1):
-            if line.strip() == "### Reference implementation":
-                window = "\n".join(g_lines[idx - 1 : idx + 5])
-                if version_tag not in window:
-                    findings.append(
-                        Finding(
-                            "STATUS_VERSION_DRIFT",
-                            "docs/glossary.md",
-                            idx,
-                            f"Reference implementation entry does not reference {version_tag}",
-                        ),
-                    )
-                break
+    findings.extend(_check_readme_status(repo_root, latest_version, non_canonical))
+    findings.extend(_check_security_policy(repo_root, non_canonical))
+    findings.extend(_check_comparison_status_link(repo_root))
 
     for path in md_files:
         rel = path.relative_to(repo_root).as_posix()
@@ -509,18 +525,26 @@ def _check_status_blocks(
             continue
         lines = path.read_text(encoding="utf-8").splitlines()
         for idx, line in _strip_fences(lines):
-            for pattern in (STATUS_PHRASE_VERSION_RE, STATUS_SECTION_VERSION_RE):
-                for match in pattern.finditer(line):
-                    found_version = next(group for group in match.groups() if group is not None)
-                    if found_version != latest_version:
-                        findings.append(
-                            Finding(
-                                "STATUS_VERSION_DRIFT",
-                                rel,
-                                idx,
-                                f"stale v{found_version} status statement found (expected {version_tag})",
-                            ),
-                        )
+            if rel.startswith("docs/") and GUIDE_STATUS_BANNER_RE.match(line):
+                findings.append(
+                    Finding(
+                        "STATUS_BANNER",
+                        rel,
+                        idx,
+                        "release status belongs in README.md#status; keep only point-of-use technical limits here",
+                    ),
+                )
+            for match in STATUS_SECTION_VERSION_RE.finditer(line):
+                found_version = next(group for group in match.groups() if group is not None)
+                if found_version != latest_version:
+                    findings.append(
+                        Finding(
+                            "STATUS_VERSION_DRIFT",
+                            rel,
+                            idx,
+                            f"stale v{found_version} status statement found (expected {version_tag})",
+                        ),
+                    )
             if unreleased_re.search(line):
                 findings.append(
                     Finding(
@@ -1010,11 +1034,11 @@ def check_repo(repo_root: Path) -> list[Finding]:
     """Run all documentation consistency checks on repo_root."""
     root = repo_root.resolve()
     latest_version = _latest_changelog_version(root)
-    require_bench = _has_non_canonical_lock(root)
+    non_canonical = _has_non_canonical_lock(root)
     md_files = _markdown_files(root)
 
     findings: list[Finding] = []
-    findings.extend(_check_status_blocks(root, md_files, latest_version, require_bench))
+    findings.extend(_check_status_blocks(root, md_files, latest_version, non_canonical))
     findings.extend(_check_glossary(root))
     findings.extend(_check_links_and_spec_refs(root, md_files))
     findings.extend(_check_changelog_links(root, latest_version))

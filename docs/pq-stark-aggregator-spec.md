@@ -1,13 +1,11 @@
 # Transparent STARK aggregator for post-quantum daily authorization
 
-> **Status.** glaux is an unaudited reference implementation. Release `v0.9.0` (2026-12-14) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`). The raw candidate manifest omits `chains`. The SDK normalizes it to `chains: {}`. The expanded opt-in `src/modules/` suite is locked with `canonical: false`. Do not use the candidate to hold real funds.
-
 **Aggregator contract and proposed proof system for `v0.9.0`.** The core baseline is `v0.6.0` (`d7dfcb46`).
 `StarkBatchAggregator` is implemented in
 [`src/modules/StarkBatchAggregator.sol`](../src/modules/StarkBatchAggregator.sol) and the
 [standalone daily module](../src/modules/GlauxPqDailyModule.sol) uses a different
 [signature format](#daily-module-integration). Both are
-opt-in, OFF by default, unaudited and locked in `codehash.lock` with `canonical: false`. The core
+opt-in, OFF by default and locked in `codehash.lock` with `canonical: false`. The core
 contracts are unchanged. No transparent STARK verifier, proof program or parameter set is qualified,
 and no network is qualified for this protocol. The batch cost figures are `analytical-model` estimates.
 
