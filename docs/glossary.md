@@ -162,7 +162,7 @@ An opt-in module in `src/modules/` for capped everyday post-quantum spending in 
 
 ### GlauxPqPolicyModule
 
-An opt-in anti-theft policy module in `src/modules/` for a personal account in `MODE_PQ`, installed in the module slot and reached by `DELEGATECALL`. A pinned verifier authenticates each operation of its operating key, and rolling fee and spending rings cap what it allows. It is unaudited, off by default and locked with `canonical: false` ([Implemented policies](pq-daily-aggregation.md#implemented-policies-in-v080)).
+An opt-in anti-theft policy module in `src/modules/` for a personal account in `MODE_PQ`, installed in the module slot and reached by `DELEGATECALL`. A pinned verifier authenticates each operation of its operating key, and rolling fee and spending rings cap what it allows. It is unaudited, off by default and locked with `canonical: false` ([Implemented policies](pq-daily-aggregation.md#implemented-policies)).
 
 ## H
 
