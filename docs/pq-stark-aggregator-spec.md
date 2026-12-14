@@ -261,17 +261,18 @@ The standalone `GlauxPqDailyModule` accepts exactly `0x01` for aggregated
 validation and takes its `uint40` expiry from the daily payload. Its
 [EIP-712 daily digest](pq-daily-aggregation.md#2-daily-authorization-commitment)
 differs from `opDigest` above. The module cannot consume the STARK envelope,
-even with a zero-length prefix. The [daily tests](../test/modules/GlauxPqDailyModuleProd.t.sol)
+even with a zero-length prefix. The [daily tests](../test/modules/GlauxPqDailyModule.t.sol)
 use a separate mock aggregator. Neither route changes the frozen core or
 reserve rules.
 
-The [standalone spending policies](pq-daily-aggregation.md#implemented-policies-in-v080)
-bind `gasHash = keccak256(abi.encode(accountGasLimits, preVerificationGas, gasFees))`.
+The [standalone spending policies](pq-daily-aggregation.md#implemented-policies)
+bind `gasHash = keccak256(abi.encode(accountGasLimits, preVerificationGas, gasFees))`
+and `paymasterHash = keccak256(paymasterAndData)`.
 Daily `maxPeriodFeeWei` uses fixed windows, so the boundary can admit 2× the
 budget in quick succession. The policy vault uses a rolling fee ring and
-an allowlisted transfer-only queue with `MIN_DELAY = 1 hour`. Both require
-ERC-20 calls to return exactly one ABI word with `ret == 1`, excluding
-no-return tokens such as USDT on Ethereum.
+an allowlisted transfer-only queue with `MIN_DELAY = 1 hour`. Both modules
+accept successful ERC-20 calls to contracts with empty return data or one
+ABI word equal to `1`.
 
 The STARK hooks' lack of timestamp reads does not establish bundler compatibility
 for other modules. Their fee caps can read `block.timestamp` during validation,

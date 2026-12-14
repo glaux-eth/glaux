@@ -29,7 +29,7 @@ struct DailyRule {
     uint256 periodCap;
 }
 
-/// @notice Execution payload. The digest also binds the operation's packed gas fields.
+/// @notice Execution payload. The digest also binds the operation's packed gas fields and paymaster data.
 struct DailyPayload {
     uint64 nonce;
     uint40 validUntil;
@@ -49,6 +49,7 @@ struct DailyAuthorization {
     bytes32 limitsHash;
     bytes32 policyHash;
     bytes32 gasHash;
+    bytes32 paymasterHash;
     uint256 maxFeeWei;
     uint48 validUntil;
 }
@@ -112,6 +113,7 @@ contract GlauxPqDailyModule {
         uint40 validUntil;
         bytes32 callsHash;
         bytes32 gasHash;
+        bytes32 paymasterHash;
         uint256 maxOpFee;
         bytes32 digest;
         bytes32 root;
@@ -119,7 +121,8 @@ contract GlauxPqDailyModule {
 
     bytes32 public constant DAILY_AUTH_TYPEHASH = keccak256(
         "DailyAuthorization(address account,uint256 chainId,uint32 moduleEpoch,uint64 signerGeneration,uint256 nonce,"
-        "bytes32 callsHash,bytes32 limitsHash,bytes32 policyHash,bytes32 gasHash,uint256 maxFeeWei,uint48 validUntil)"
+        "bytes32 callsHash,bytes32 limitsHash,bytes32 policyHash,bytes32 gasHash,bytes32 paymasterHash,"
+        "uint256 maxFeeWei,uint48 validUntil)"
     );
     uint256 public constant MAX_SIGNERS = 4;
     uint256 public constant MAX_RULES = 16;
@@ -266,7 +269,7 @@ contract GlauxPqDailyModule {
                 }
             }
             (bool ok, bytes memory ret) = item.target.call{value: item.value}(item.data);
-            if (!ok || (item.data.length != 0 && (ret.length != 32 || uint256(bytes32(ret)) != 1))) {
+            if (!ok || (item.data.length != 0 && ret.length != 0 && (ret.length != 32 || uint256(bytes32(ret)) != 1))) {
                 revert CallFailed(i);
             }
         }
@@ -303,11 +306,13 @@ contract GlauxPqDailyModule {
         bytes calldata callData,
         bytes32 accountGasLimits,
         uint256 preVerificationGas,
-        bytes32 gasFees
+        bytes32 gasFees,
+        bytes calldata paymasterAndData
     ) external view returns (bytes32 digest, bytes32 root) {
         Check memory c;
         c.epoch = _epoch();
         c.gasHash = keccak256(abi.encode(accountGasLimits, preVerificationGas, gasFees));
+        c.paymasterHash = keccak256(paymasterAndData);
         DailyPayload memory p = _payload(callData);
         c.root = _load(_slot(ROOT_TAG, c.epoch));
         _digestOf(c, p);
@@ -333,7 +338,10 @@ contract GlauxPqDailyModule {
 
     function _check(PackedUserOperation calldata op) private view returns (Check memory c) {
         c.epoch = _epoch();
-        if (op.sender != address(this) || op.initCode.length != 0 || op.paymasterAndData.length != 0) {
+        if (op.sender != address(this) || op.initCode.length != 0) revert InvalidOperation();
+        bool sponsored = op.paymasterAndData.length != 0;
+        // EntryPoint v0.7 reads a 52-byte header and treats address(0) as self-funded.
+        if (sponsored && (op.paymasterAndData.length < 52 || bytes20(op.paymasterAndData[:20]) == bytes20(0))) {
             revert InvalidOperation();
         }
         DailyPayload memory p = _payload(op.callData);
@@ -352,9 +360,11 @@ contract GlauxPqDailyModule {
             uint256 limits = uint256(op.accountGasLimits);
             uint256 gas = (limits >> 128) + uint128(limits);
             if (gas > budget || op.preVerificationGas > budget - gas) revert FeeCapExceeded();
-            c.maxOpFee = (gas + op.preVerificationGas) * price;
+            // Apply the signed ceiling to the account gas fields in either funding mode.
+            if (!sponsored) c.maxOpFee = (gas + op.preVerificationGas) * price;
         }
         c.gasHash = keccak256(abi.encode(op.accountGasLimits, op.preVerificationGas, op.gasFees));
+        c.paymasterHash = keccak256(op.paymasterAndData);
         _checkLimits(p.calls, p.limits);
         _digestOf(c, p);
     }
@@ -495,6 +505,7 @@ contract GlauxPqDailyModule {
         a.moduleEpoch = c.epoch;
         a.signerGeneration = uint64(uint256(_load(_slot(GENERATION_TAG, c.epoch))));
         a.gasHash = c.gasHash;
+        a.paymasterHash = c.paymasterHash;
         a.nonce = c.nonce;
         a.validUntil = c.validUntil;
         a.callsHash = c.callsHash;

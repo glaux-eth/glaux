@@ -72,10 +72,11 @@ and [`sdk/src/pqDaily.ts`](../sdk/src/pqDaily.ts) compute the same digest:
 
 ```text
 DAILY_AUTHORIZATION_TYPE =
-  "DailyAuthorization(address account,uint256 chainId,uint32 moduleEpoch,uint64 signerGeneration,uint256 nonce,bytes32 callsHash,bytes32 limitsHash,bytes32 policyHash,bytes32 gasHash,uint256 maxFeeWei,uint48 validUntil)"
+  "DailyAuthorization(address account,uint256 chainId,uint32 moduleEpoch,uint64 signerGeneration,uint256 nonce,bytes32 callsHash,bytes32 limitsHash,bytes32 policyHash,bytes32 gasHash,bytes32 paymasterHash,uint256 maxFeeWei,uint48 validUntil)"
 DAILY_AUTH_TYPEHASH = keccak256(DAILY_AUTHORIZATION_TYPE)
-  = 0x7a5226b11eea41bd9f17245ab06a5756141ba9506ace60ae6ed20db2d0bc125f
+  = 0x262b393fb4c21279eaac1fd87f3e0fe5b16cf47eb8c864a01b7ec7f12f17df67
 gasHash = keccak256(abi.encode(accountGasLimits, preVerificationGas, gasFees))
+paymasterHash = keccak256(paymasterAndData)
 
 DAILY_DOMAIN_SEPARATOR = keccak256(abi.encode(
     keccak256("EIP712Domain(string name,string version)"),
@@ -90,7 +91,7 @@ digest = keccak256(0x19 || 0x01 || DAILY_DOMAIN_SEPARATOR
 The domain carries no `chainId` and no `verifyingContract`. The struct binds
 `account` and `chainId` instead, so the commitment does not depend on the
 wallet that displays it. Every member is a static type, so
-`abi.encode(DAILY_AUTH_TYPEHASH, a)` is the twelve-word EIP-712 struct
+`abi.encode(DAILY_AUTH_TYPEHASH, a)` is the thirteen-word EIP-712 struct
 encoding. The SDK exposes the type hash as `DAILY_AUTHORIZATION_TYPEHASH`, the separator as `DAILY_AUTHORIZATION_DOMAIN_SEPARATOR`
 and the digest as `hashDailyAuthorization`. A signature over this digest cannot
 be replayed as any other Glaux message.
@@ -106,6 +107,7 @@ be replayed as any other Glaux message.
 | `limitsHash` | `bytes32` | Hash of the signed limits in canonical order |
 | `policyHash` | `bytes32` | Hash of the deployment policy and current generation |
 | `gasHash` | `bytes32` | Hash of the two packed gas words and intervening `uint256` pre-verification gas |
+| `paymasterHash` | `bytes32` | Hash of the full packed paymaster data, or of empty bytes for a self-funded operation |
 | `maxFeeWei` | `uint256` | Signed ceiling for the gas calculation in section 4 |
 | `validUntil` | `uint48` | Last valid second, carried as a nonzero `uint40` in the payload |
 
@@ -136,10 +138,10 @@ and aggregator code hashes and the hash of the ABI-encoded rule table.
 Replacing the module advances the epoch, which selects fresh signer and
 budget storage.
 
-The account view `dailyAuthorization(callData, accountGasLimits, preVerificationGas, gasFees)`
+The account view `dailyAuthorization(callData, accountGasLimits, preVerificationGas, gasFees, paymasterAndData)`
 returns the digest and signer root. The proof envelope is outside the digest.
-Changing a gas limit, the pre-verification gas or either packed price requires
-a new signature even within the ceiling. Both paths use the same nonce lane.
+Any change to a packed gas field or to the paymaster data requires a new
+signature. Both paths use the same nonce lane.
 
 ## 3. Verification and delivery
 
@@ -163,7 +165,7 @@ The direct verifier is not called. EntryPoint checks the group through
 `IAggregator.validateSignatures` before account validation.
 
 A compatible aggregator must authenticate each daily digest against its
-signer set. The [daily module tests](../test/modules/GlauxPqDailyModuleProd.t.sol)
+signer set. The [daily module tests](../test/modules/GlauxPqDailyModule.t.sol)
 use `DailyProdAggregator`, a mock that hashes ordered tuples of sender,
 digest and signer root. It provides no cryptographic verification.
 
@@ -222,10 +224,13 @@ This trades persistent storage for witness data and verification work.
   does not revoke a token allowance. Account for an old allowance that the
   spender can consume before a replacement lands. Use zero-first changes,
   explicit revocation or a bounded one-use execution design where applicable.
-- **Token return value.** Both modules require a successful ERC-20 call and
-  exactly 32 bytes encoding `ret == 1`. No-return tokens such as USDT on
-  Ethereum fail this check. Native transfers require call success.
-- **Fees.** Both modules reject nonempty `initCode` and `paymasterAndData`.
+- **Token return value.** An ERC-20 call must target a contract and succeed
+  with either empty return data or exactly one word equal to `1`. This
+  supports void-returning tokens such as USDT. Native transfers require
+  call success.
+- **Fees.** Both modules require empty `initCode`. Sponsored operations
+  carry a nonzero paymaster address and both gas limits in the packed
+  EntryPoint v0.7 header. Obtain the final paymaster data before signing.
   For a nonzero `maxFeePerGas`, the sum of verification gas, call gas and
   `preVerificationGas` must fit in `floor(ceiling / maxFeePerGas)`. At a
   zero price the gas-budget division is skipped. The policy module uses
@@ -236,11 +241,15 @@ This trades persistent storage for witness data and verification work.
 
 Both constructors require `0 < maxFeeWei <= maxPeriodFeeWei`. On successful
 validation each nonzero worst-case fee consumes budget even if execution later
-reverts inside the bundle. The charge is
+reverts inside the bundle. Sponsored operations skip this debit while
+remaining subject to the per-operation ceiling on account gas fields. Policy
+emergency freeze and cancellation debit a separate emergency budget of the
+same size instead of the regular one. Paymaster verification and post-operation
+gas limits belong to the sponsor's prefund. The account fee bound is
 `(verificationGasLimit + callGasLimit + preVerificationGas) * maxFeePerGas`.
 The price is the low 128 bits of `gasFees`. Both halves enter `gasHash`.
 
-### Implemented policies in `v0.8.0`
+### Implemented policies
 
 **Daily spending.** The daily module sums amounts per limit key and enforces
 both the signed and installed maxima. All rules for a token share one
@@ -255,15 +264,23 @@ subject to per-operation limits and any carried reservations.
 `PolicyOperation` under the `GlauxPqPolicy` domain, version `1`.
 
 ```text
-PolicyOperation(address account,uint256 chainId,uint32 moduleEpoch,uint64 authorityGeneration,uint256 nonce,bytes32 callDataHash,bytes32 gasHash,uint48 validUntil)
-POLICY_OP_TYPEHASH = 0x5934a361a732e614b0b9153637cdd889111ab5a0386275b9ac0292702c81613c
+PolicyOperation(address account,uint256 chainId,uint32 moduleEpoch,uint64 authorityGeneration,uint256 nonce,bytes32 callDataHash,bytes32 gasHash,bytes32 paymasterHash,uint48 validUntil)
+POLICY_OP_TYPEHASH = 0x633c00d8a49ae1eb15fb8fb49c7d8505e9cbca77282a39357af6372df8cf82c0
 ```
 
 `callDataHash` covers the complete operation calldata. The policy uses
-the same `gasHash` formula as the daily module. A separate rolling 24-hour
+the same `gasHash` and `paymasterHash` formulas as the daily module. A separate rolling 24-hour
 ring in each module epoch holds up to eight live nonzero fees, capped in total by
 `MAX_PERIOD_FEE_WEI`. A slot expires at `timestamp + 86,400`. A ninth
 live fee fails with `WindowFull` even if budget remains.
+Self-funded `emergencyFreeze` and `cancelLargeSpend` operations debit a second
+ring with the same eight entries and the same cap, stored 16 words after the
+first. Regular fees cannot exhaust it, so both actions stay available when the
+regular ring is full. EntryPoint charges a validated operation even when its
+execution fails or repeats, so neither ring is optional: self-funded fees are
+bounded by `2 × MAX_PERIOD_FEE_WEI` in any 24 hours. A holder of the operating
+key can fill the emergency ring. A sponsored or zero-price operation and the
+reserve self-call need no budget.
 The signature contains the six-byte expiry followed by the proof.
 EntryPoint calls `validateUserOp` and `executeUserOp`. Two spending paths
 are available.
@@ -294,8 +311,8 @@ module epoch selects fresh `glaux.pqPolicy.*` storage.
 
 `PqDailyRulesCode` and `PolicyVaultRulesCode` store inert rule tables.
 The modules signal rule violations with custom errors. See the
-[daily tests](../test/modules/GlauxPqDailyModuleProd.t.sol) and
-[policy tests](../test/modules/GlauxPqPolicyModuleProd.t.sol). The latter
+[daily tests](../test/modules/GlauxPqDailyModule.t.sol) and
+[policy tests](../test/modules/GlauxPqPolicyModule.t.sol). The latter
 use `_isPolicySlot` to check the namespace of recorded writes. The
 [policy vault prototype](../test/pq-daily/GlauxPqPolicyVault.t.sol)
 has its own implementation.

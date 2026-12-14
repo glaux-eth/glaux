@@ -13,14 +13,17 @@
  *
  * where `action` is the calldata of `spend`, `proposeLargeSpend`, `executeLargeSpend`, `cancelLargeSpend` or
  * `emergencyFreeze` of `IGlauxPqPolicyActions`, and `proof` authenticates the EIP-712 digest of `PolicyOperation`
- * under the operating key committed to by `authority`. The operation carries no `initCode` and no
- * `paymasterAndData`. The digest binds its packed gas fields through
+ * under the operating key committed to by `authority`. The operation carries no `initCode`. The digest binds
+ * these commitments:
  *
  *     gasHash = keccak256(abi.encode(accountGasLimits, preVerificationGas, gasFees))
+ *     paymasterHash = keccak256(paymasterAndData)
  *
  * so a bundler cannot raise a gas limit or a fee of a signed operation. Validation caps the worst-case fee of one
- * operation by `MAX_FEE_WEI` and debits it from a rolling 24-hour budget of `MAX_PERIOD_FEE_WEI`, over a ring of
- * `RING` entries.
+ * operation's account gas fields by `MAX_FEE_WEI`. Self-funded operations debit a rolling 24-hour budget of
+ * `MAX_PERIOD_FEE_WEI` over `RING` entries. Emergency freeze and cancellation debit a second ring of the same size,
+ * so ordinary fees cannot exhaust it and the account pays at most `2 * MAX_PERIOD_FEE_WEI` in any 24 hours.
+ * Sponsored and zero-price operations debit neither ring.
  *
  * Execution enforces, per module epoch:
  *
@@ -67,6 +70,7 @@ import {
   hashText,
   readPlainArray,
   readPlainObject,
+  readPaymasterAndData,
   readUserOperation,
   requireAddress,
   requireBytes,
@@ -127,7 +131,7 @@ export const PQ_POLICY_DOMAIN_SEPARATOR: Hex32 = bytesToHex(
 /** The EIP-712 type of a policy operation: the preimage of `POLICY_OP_TYPEHASH` of the module. */
 export const PQ_POLICY_OPERATION_TYPE =
   "PolicyOperation(address account,uint256 chainId,uint32 moduleEpoch,uint64 authorityGeneration," +
-  "uint256 nonce,bytes32 callDataHash,bytes32 gasHash,uint48 validUntil)";
+  "uint256 nonce,bytes32 callDataHash,bytes32 gasHash,bytes32 paymasterHash,uint48 validUntil)";
 /** `POLICY_OP_TYPEHASH`. */
 export const PQ_POLICY_OPERATION_TYPEHASH: Hex32 = hashText(PQ_POLICY_OPERATION_TYPE);
 
@@ -153,7 +157,7 @@ export const PQ_POLICY_RULE_ABI = "(address,address,uint256)";
 /** The ABI tuple of `PolicyConfig(address verifier, uint256 maxFeeWei, uint256 maxPeriodFeeWei, uint256 delay, uint256 expiry)`. */
 export const PQ_POLICY_CONFIG_ABI = "(address,uint256,uint256,uint256,uint256)";
 /** The ABI tuple of `PolicyOperation`. */
-export const PQ_POLICY_OPERATION_ABI = "(address,uint256,uint32,uint64,uint256,bytes32,bytes32,uint48)";
+export const PQ_POLICY_OPERATION_ABI = "(address,uint256,uint32,uint64,uint256,bytes32,bytes32,bytes32,uint48)";
 
 function selectorsOf<K extends string>(signatures: Readonly<Record<K, string>>): Readonly<Record<K, Hex>> {
   const out = {} as Record<K, Hex>;
@@ -186,7 +190,7 @@ export const PQ_POLICY_SIGNATURES = Object.freeze({
   emergencyFreeze: "emergencyFreeze()",
   unfreeze: "unfreeze()",
   cancelLargeSpend: "cancelLargeSpend(uint256)",
-  operationDigest: "operationDigest(uint256,bytes,bytes32,uint256,bytes32,uint48)",
+  operationDigest: "operationDigest(uint256,bytes,bytes32,uint256,bytes32,bytes,uint48)",
   hashPolicyOperation: `hashPolicyOperation(${PQ_POLICY_OPERATION_ABI})`,
   policyState: "policyState()",
   largeSpend: "largeSpend(uint256)",
@@ -931,6 +935,8 @@ export interface PqPolicyOperationParams {
   readonly callDataHash: BytesLike;
   /** `hashPqPolicyGas(...)` of the user operation. */
   readonly gasHash: BytesLike;
+  /** Keccak-256 of the full packed paymaster data, including the hash of empty bytes for self-funded operations. */
+  readonly paymasterHash: BytesLike;
   /** A `uint48`. */
   readonly validUntil: UintLike;
 }
@@ -944,6 +950,7 @@ export interface PqPolicyOperation {
   readonly nonce: bigint;
   readonly callDataHash: Hex32;
   readonly gasHash: Hex32;
+  readonly paymasterHash: Hex32;
   readonly validUntil: bigint;
 }
 
@@ -955,6 +962,7 @@ const OPERATION_FIELDS: readonly string[] = [
   "nonce",
   "callDataHash",
   "gasHash",
+  "paymasterHash",
   "validUntil",
 ];
 
@@ -968,11 +976,12 @@ function readOperation(value: unknown, name: string): PqPolicyOperation {
     nonce: toUint(record["nonce"], 256, `${name}.nonce`),
     callDataHash: requireWord(record["callDataHash"], `${name}.callDataHash`),
     gasHash: requireWord(record["gasHash"], `${name}.gasHash`),
+    paymasterHash: requireWord(record["paymasterHash"], `${name}.paymasterHash`),
     validUntil: toUint(record["validUntil"], UINT48_BITS, `${name}.validUntil`),
   };
 }
 
-/** The eight static words of the struct, in its declared order. */
+/** The nine static words of the struct, in its declared order. */
 function operationWords(operation: PqPolicyOperation): Uint8Array {
   return concatBytes(
     addressWord(operation.account),
@@ -982,6 +991,7 @@ function operationWords(operation: PqPolicyOperation): Uint8Array {
     uintWord(operation.nonce),
     bytes32Word(operation.callDataHash),
     bytes32Word(operation.gasHash),
+    bytes32Word(operation.paymasterHash),
     uintWord(operation.validUntil),
   );
 }
@@ -1022,6 +1032,8 @@ export interface BuildPqPolicyOperationParams extends PqPolicyGasParams {
   readonly nonce: UintLike;
   /** The full call data of the user operation: `executeUserOp.selector || action`. */
   readonly callData: BytesLike;
+  /** Final packed paymaster data, empty when omitted. */
+  readonly paymasterAndData?: BytesLike;
   /** The last second of the signature: a `uint48`, not zero. */
   readonly validUntil: UintLike;
 }
@@ -1033,7 +1045,7 @@ export interface PqPolicyOperationBuild {
   readonly structHash: Hex32;
   /**
    * What the operating key signs: equal to `operationDigest(nonce, callData, accountGasLimits, preVerificationGas,
-   * gasFees, validUntil)` under the live state.
+   * gasFees, paymasterAndData, validUntil)` under the live state.
    */
   readonly digest: Hex32;
 }
@@ -1041,13 +1053,13 @@ export interface PqPolicyOperationBuild {
 /**
  * The digest that the operating key signs for a policy operation, as `operationDigest` computes it under the live
  * epoch and generation. The call data must decode as a canonical policy action for the given account, and the gas
- * fields must be those of the user operation: the module recomputes `gasHash` from the operation that it validates.
+ * fields and paymaster data must match the user operation that the module validates.
  * Self-targeted calls and a zero chain id, generation or `validUntil` are refused with `CommitmentError`.
  */
 export function buildPqPolicyOperation(params: BuildPqPolicyOperationParams): PqPolicyOperationBuild {
   const record = readPlainObject(
     params,
-    ["account", "chainId", "moduleEpoch", "authorityGeneration", "nonce", "callData", ...GAS_FIELDS, "validUntil"],
+    ["account", "chainId", "moduleEpoch", "authorityGeneration", "nonce", "callData", ...GAS_FIELDS, "paymasterAndData", "validUntil"],
     "params",
     "a policy operation",
   );
@@ -1061,6 +1073,7 @@ export function buildPqPolicyOperation(params: BuildPqPolicyOperationParams): Pq
       nonce: record["nonce"],
       callDataHash: hashBytes(callData),
       gasHash: gasHashOfRecord(record, "params"),
+      paymasterHash: hashBytes(readPaymasterAndData(record["paymasterAndData"], "params.paymasterAndData")),
       validUntil: record["validUntil"],
     },
     "params",
@@ -1177,8 +1190,8 @@ export interface PqPolicyFeeEvaluation {
   /** `MAX_FEE_WEI / maxFeePerGas`, rounded down; absent when `maxFeePerGas` is zero, which the module never caps. */
   readonly gasBudget?: bigint;
   /**
-   * `maxOpFee = gas * maxFeePerGas`: the most that the gas fields let the operation pay, in wei. Validation debits
-   * it from the rolling budget of `MAX_PERIOD_FEE_WEI`; a zero price debits nothing.
+   * `gas * maxFeePerGas`: the account gas bound in wei. A self-funded operation with a nonzero fee debits it from
+   * a rolling budget: the emergency ring for a freeze or a cancellation, the regular ring otherwise.
    */
   readonly maxOperationFeeWei: bigint;
   readonly allowed: boolean;
@@ -1387,21 +1400,32 @@ export interface CheckPqPolicyOperationParams {
    * whether `largeSpend(id)` answers a `callsHash` that is not zero.
    */
   readonly queued?: boolean;
-  /** The rolling fee budget. When given, its debit is replayed after the fee cap. */
+  /**
+   * The regular rolling fee budget (`pqPolicyFeeRingSlots`), which a spend, a proposal and a queued execution debit.
+   * When given, the debit is replayed after the fee cap.
+   */
   readonly period?: PqPolicyFeeRingParams;
+  /**
+   * The emergency rolling fee budget (`pqPolicyEmergencyFeeRingSlots`), which `emergencyFreeze` and
+   * `cancelLargeSpend` debit. When given, the debit is replayed after the fee cap.
+   */
+  readonly emergencyPeriod?: PqPolicyFeeRingParams;
 }
 
 /** The outcome of `checkPqPolicyOperation`. */
 export interface PqPolicyOperationCheck {
   readonly action: PqPolicyAction;
   readonly fee: PqPolicyFeeEvaluation;
-  /** The fee ring after the debit of this operation; present when `period` was given. */
+  /** The regular fee ring after this operation; present when `period` was given. */
   readonly feeRing?: readonly PqPolicyFeeEntry[];
+  /** The emergency fee ring after this operation; present when `emergencyPeriod` was given. */
+  readonly emergencyFeeRing?: readonly PqPolicyFeeEntry[];
 }
 
 /**
  * The checks of `_checkOperation` and `_admit`, in their order: the sender is the account and the operation has no
- * `initCode`, no `paymasterAndData` and the `executeUserOp` selector (`InvalidOperation`); then, by action:
+ * `initCode`. It must have the `executeUserOp` selector and valid packed paymaster data (`InvalidOperation`).
+ * The following checks apply by action:
  *
  * - `emergencyFreeze` is refused while the policy is already frozen (`Frozen`);
  * - `cancelLargeSpend` must be exactly its selector and one word (`InvalidOperation`) and name a queued spend
@@ -1409,8 +1433,11 @@ export interface PqPolicyOperationCheck {
  * - `spend`, `proposeLargeSpend` and `executeLargeSpend` are refused while frozen (`Frozen`);
  * - any other selector is `UnsupportedAction`.
  *
- * Then the fee cap holds (`FeeCapExceeded`) and, when `period` is given, the worst-case fee fits the rolling budget
- * (`FeeCapExceeded`, `WindowFull`). Refusals are `CommitmentError`.
+ * The fee cap applies to every action (`FeeCapExceeded`). When `period` is given, a self-funded spend, proposal
+ * or queued execution must also fit the regular rolling budget (`FeeCapExceeded`, `WindowFull`). When
+ * `emergencyPeriod` is given, a self-funded freeze or cancellation must fit the emergency rolling budget in the same
+ * way. The EntryPoint charges a validated operation even when its execution fails, so no self-funded action is
+ * free of a budget. A sponsored or zero-price operation debits neither ring.
  *
  * Like validation, this reads only the action selector, and the id of a cancellation: the other arguments are decoded
  * at execution. The module debits the rolling budget only once the signature has verified.
@@ -1418,7 +1445,7 @@ export interface PqPolicyOperationCheck {
 export function checkPqPolicyOperation(params: CheckPqPolicyOperationParams): PqPolicyOperationCheck {
   const record = readPlainObject(
     params,
-    ["userOp", "account", "maxFeeWei", "frozen", "queued", "period"],
+    ["userOp", "account", "maxFeeWei", "frozen", "queued", "period", "emergencyPeriod"],
     "params",
     "checkPqPolicyOperation",
   );
@@ -1430,21 +1457,23 @@ export function checkPqPolicyOperation(params: CheckPqPolicyOperationParams): Pq
   if (queued !== undefined && typeof queued !== "boolean") {
     throw new CodecError("params.queued must be a boolean");
   }
-  const period =
-    record["period"] === undefined
+  const readBudget = (field: "period" | "emergencyPeriod", owner: string): FeeRing | undefined =>
+    record[field] === undefined
       ? undefined
-      : readFeeRing(readPlainObject(record["period"], FEE_RING_FIELDS, "params.period", "the rolling fee budget"), "params.period");
+      : readFeeRing(readPlainObject(record[field], FEE_RING_FIELDS, `params.${field}`, owner), `params.${field}`);
+  const period = readBudget("period", "the rolling fee budget");
+  const emergencyPeriod = readBudget("emergencyPeriod", "the emergency rolling fee budget");
   const callData = requireBytes(op.callData, "params.userOp.callData");
   const head = new Uint8Array(8);
   head.set(callData.subarray(0, 8));
   if (
     op.sender !== account ||
     op.initCode !== "0x" ||
-    op.paymasterAndData !== "0x" ||
     bytesToHex(head.subarray(0, 4)) !== PQ_POLICY_SELECTORS.executeUserOp
   ) {
-    refuse("params.userOp must be sent by the account with no initCode, no paymaster and the executeUserOp selector", "InvalidOperation");
+    refuse("params.userOp must be sent by the account with no initCode and the executeUserOp selector", "InvalidOperation");
   }
+  const sponsored = readPaymasterAndData(op.paymasterAndData, "params.userOp.paymasterAndData").length !== 0;
   const action = actionOfSelector(bytesToHex(head.subarray(4, 8)));
   if (action === undefined) {
     refuse("params.userOp names no action of the policy", "UnsupportedAction");
@@ -1471,19 +1500,30 @@ export function checkPqPolicyOperation(params: CheckPqPolicyOperationParams): Pq
   if (!fee.allowed) {
     refuse("params.userOp may pay more than MAX_FEE_WEI", "FeeCapExceeded");
   }
-  if (period === undefined) {
-    return { action, fee };
-  }
-  const debit = debitFeeRing(period, fee.maxOperationFeeWei);
-  if (!debit.ok) {
-    refuse(
-      debit.error === "WindowFull"
-        ? "params.userOp: the rolling fee ring has no free entry in this window"
-        : "params.userOp may take the fees of the window above MAX_PERIOD_FEE_WEI",
-      debit.error,
-    );
-  }
-  return { action, fee, feeRing: debit.ring };
+  // `_feeRing`: a freeze and a cancellation debit the emergency ring, every other action the regular ring.
+  const emergency = action === "emergencyFreeze" || action === "cancelLargeSpend";
+  const owed = sponsored ? 0n : fee.maxOperationFeeWei;
+  const replay = (budget: FeeRing | undefined, amount: bigint, label: string): readonly PqPolicyFeeEntry[] | undefined => {
+    if (budget === undefined) return undefined;
+    const debit = debitFeeRing(budget, amount);
+    if (!debit.ok) {
+      refuse(
+        debit.error === "WindowFull"
+          ? `params.userOp: the ${label} has no free entry in this window`
+          : `params.userOp may take the fees of the ${label} above MAX_PERIOD_FEE_WEI`,
+        debit.error,
+      );
+    }
+    return debit.ring;
+  };
+  const feeRing = replay(period, emergency ? 0n : owed, "rolling fee ring");
+  const emergencyFeeRing = replay(emergencyPeriod, emergency ? owed : 0n, "emergency fee ring");
+  return {
+    action,
+    fee,
+    ...(feeRing === undefined ? {} : { feeRing }),
+    ...(emergencyFeeRing === undefined ? {} : { emergencyFeeRing }),
+  };
 }
 
 /** The inputs of `pqPolicyValidationData`. */
@@ -1596,31 +1636,37 @@ export interface PqPolicyOperationDigestQueryParams extends PqPolicyGasParams {
   readonly nonce: UintLike;
   /** `userOp.callData`: `executeUserOp.selector || action`. */
   readonly callData: BytesLike;
+  /** Final packed paymaster data, empty when omitted. */
+  readonly paymasterAndData?: BytesLike;
   /** A `uint48`. */
   readonly validUntil: UintLike;
 }
 
 /**
- * `operationDigest(nonce, callData, accountGasLimits, preVerificationGas, gasFees, validUntil)`: the view that
- * answers the digest to sign under the live epoch and generation.
+ * `operationDigest(nonce, callData, accountGasLimits, preVerificationGas, gasFees, paymasterAndData, validUntil)`
+ * returns the digest to sign under the live epoch and generation.
  */
 export function encodePqPolicyOperationDigestCalldata(params: PqPolicyOperationDigestQueryParams): Hex {
-  const record = readPlainObject(params, ["nonce", "callData", ...GAS_FIELDS, "validUntil"], "params", "operationDigest");
+  const record = readPlainObject(params, ["nonce", "callData", ...GAS_FIELDS, "paymasterAndData", "validUntil"], "params", "operationDigest");
+  const callData = bytesTail(requireBytes(record["callData"], "params.callData"));
+  const paymaster = readPaymasterAndData(record["paymasterAndData"], "params.paymasterAndData");
   return bytesToHex(
     concatBytes(
       selectorBytes(PQ_POLICY_SELECTORS.operationDigest),
       uintWord(toUint(record["nonce"], 256, "params.nonce")),
-      uintWord(6 * WORD_LENGTH),
+      uintWord(7 * WORD_LENGTH),
       bytes32Word(requireWord(record["accountGasLimits"], "params.accountGasLimits")),
       uintWord(toUint(record["preVerificationGas"], 256, "params.preVerificationGas")),
       bytes32Word(requireWord(record["gasFees"], "params.gasFees")),
+      uintWord(7 * WORD_LENGTH + callData.length),
       uintWord(toUint(record["validUntil"], UINT48_BITS, "params.validUntil")),
-      bytesTail(requireBytes(record["callData"], "params.callData")),
+      callData,
+      bytesTail(paymaster),
     ),
   );
 }
 
-/** `hashPolicyOperation(o)`: the selector and the eight static words of the struct. */
+/** `hashPolicyOperation(o)`: the selector and the nine static words of the struct. */
 export function encodePqPolicyHashOperationCalldata(operation: PqPolicyOperationParams): Hex {
   return bytesToHex(concatBytes(selectorBytes(PQ_POLICY_SELECTORS.hashPolicyOperation), operationWords(readOperation(operation, "operation"))));
 }
@@ -1712,21 +1758,39 @@ export function pqPolicyFrozenSlot(moduleEpoch: UintLike): Hex32 {
   return slotOf(bytes32Word(PQ_POLICY_FROZEN_TAG), epochWord(moduleEpoch, "moduleEpoch"));
 }
 
-/** The slots of the rolling fee budget of an epoch. */
+/**
+ * The slots of one rolling fee budget of an epoch. With `base = keccak256(abi.encode(FEE_RING_TAG, moduleEpoch))`, the
+ * regular ring starts at `base` and the emergency ring at `base + 2 * RING`.
+ */
 export interface PqPolicyFeeRingSlots {
-  /** `base + 0 .. base + RING - 1`, with `base = keccak256(abi.encode(FEE_RING_TAG, moduleEpoch))`: the fees, one full word each. */
+  /** The first `RING` words of the ring: the fees, one full word each. */
   readonly amounts: readonly Hex32[];
-  /** `base + RING .. base + 2 * RING - 1`: the timestamp of each fee. */
+  /** The next `RING` words: the timestamp of each fee. */
   readonly timestamps: readonly Hex32[];
 }
 
-/** The slots of the rolling fee budget: a fee and its timestamp take one word each, so a fee keeps the full `uint256` range. */
-export function pqPolicyFeeRingSlots(moduleEpoch: UintLike): PqPolicyFeeRingSlots {
+function feeRingSlots(moduleEpoch: UintLike, offset: bigint): PqPolicyFeeRingSlots {
   const base = slotOf(bytes32Word(PQ_POLICY_FEE_RING_TAG), epochWord(moduleEpoch, "moduleEpoch"));
   return {
-    amounts: Array.from({ length: PQ_POLICY_RING }, (_, index) => offsetSlot(base, BigInt(index))),
-    timestamps: Array.from({ length: PQ_POLICY_RING }, (_, index) => offsetSlot(base, RING + BigInt(index))),
+    amounts: Array.from({ length: PQ_POLICY_RING }, (_, index) => offsetSlot(base, offset + BigInt(index))),
+    timestamps: Array.from({ length: PQ_POLICY_RING }, (_, index) => offsetSlot(base, offset + RING + BigInt(index))),
   };
+}
+
+/**
+ * The slots of the regular rolling fee budget, which a spend, a proposal and a queued execution debit: a fee and its
+ * timestamp take one word each, so a fee keeps the full `uint256` range.
+ */
+export function pqPolicyFeeRingSlots(moduleEpoch: UintLike): PqPolicyFeeRingSlots {
+  return feeRingSlots(moduleEpoch, 0n);
+}
+
+/**
+ * The slots of the emergency rolling fee budget, which `emergencyFreeze` and `cancelLargeSpend` debit: the same layout
+ * as the regular ring, `2 * RING` words after it.
+ */
+export function pqPolicyEmergencyFeeRingSlots(moduleEpoch: UintLike): PqPolicyFeeRingSlots {
+  return feeRingSlots(moduleEpoch, 2n * RING);
 }
 
 /** The queue slots of a large spend. */
@@ -2088,9 +2152,9 @@ export type PqPolicySimulation =
  *   approval, which also records `1 + aggregateSlot * RING + counterpartySlot` as the pair's reservation.
  *
  * An executed approval sets the modelled allowance. The replay assumes every call succeeds and that every token
- * target has code; the module reverts `CallFailed(i)` when a call fails or a token call does not return exactly
- * one word equal to 1, which excludes a token that returns nothing. Malformed input is a `CodecError` and an invalid
- * rule table a `CommitmentError`.
+ * target has code; the module reverts `CallFailed(i)` when a call fails or a token call returns data other than
+ * exactly one word equal to 1. A token that returns nothing is accepted. Malformed input is a `CodecError` and an
+ * invalid rule table a `CommitmentError`.
  */
 export function simulatePqPolicyCalls(params: SimulatePqPolicyCallsParams): PqPolicySimulation {
   const record = readPlainObject(params, ["rules", "action", "calls", "state", "account", "queue"], "params", "simulatePqPolicyCalls");

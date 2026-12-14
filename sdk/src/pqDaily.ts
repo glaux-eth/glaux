@@ -5,17 +5,17 @@
  *
  * Every encoding follows `GlauxPqDailyModule` byte for byte:
  *
- *     gasHash    = keccak256(abi.encode(accountGasLimits, preVerificationGas, gasFees))
+ *     gasHash       = keccak256(abi.encode(accountGasLimits, preVerificationGas, gasFees))
+ *     paymasterHash = keccak256(paymasterAndData)
  *     callsHash  = keccak256(abi.encode(DailyCall[] calls))
  *     limitsHash = keccak256(abi.encode(DailyAssetLimit[] limits))
  *     structHash = keccak256(abi.encode(DAILY_AUTH_TYPEHASH, account, chainId, moduleEpoch, signerGeneration, nonce,
- *                                       callsHash, limitsHash, policyHash, gasHash, maxFeeWei, validUntil))
+ *                                       callsHash, limitsHash, policyHash, gasHash, paymasterHash, maxFeeWei, validUntil))
  *     digest     = keccak256(0x19 || 0x01 || DAILY_DOMAIN_SEPARATOR || structHash)
  *     callData   = executeDaily(DailyPayload(nonce, validUntil, maxFeeWei, calls, limits))
  *
- * The digest binds the packed gas fields of the user operation through `gasHash`, so a bundler cannot raise a gas
- * limit or a fee of a signed operation. The module also refuses an operation whose gas fields let it pay more than
- * `maxFeeWei`, and debits that worst-case fee against `maxPeriodFeeWei` of its `DailyConfig` in every period.
+ * The digest binds the packed gas fields and final paymaster data. The account gas fields must fit `maxFeeWei`
+ * in either funding mode. Self-funded operations debit that worst-case fee against the fixed-period budget.
  *
  * `encodeDailyAuthorization` and `hashDailyAuthorization` give the struct encoding and the EIP-712 digest, under a
  * domain of their own, so a signature over it cannot be replayed as any other Glaux message. `evaluateFeeCap` is the
@@ -49,6 +49,7 @@ import {
   gasHashOf,
   hashText,
   maxOperationFeeOf,
+  readPaymasterAndData,
   readPlainArray,
   readPlainObject,
   requireAddress,
@@ -77,7 +78,8 @@ export const DAILY_AUTHORIZATION_DOMAIN_VERSION = "1";
 /** The EIP-712 type string of a daily authorization: the preimage of `DAILY_AUTH_TYPEHASH` of the module. */
 export const DAILY_AUTHORIZATION_TYPE =
   "DailyAuthorization(address account,uint256 chainId,uint32 moduleEpoch,uint64 signerGeneration,uint256 nonce," +
-  "bytes32 callsHash,bytes32 limitsHash,bytes32 policyHash,bytes32 gasHash,uint256 maxFeeWei,uint48 validUntil)";
+  "bytes32 callsHash,bytes32 limitsHash,bytes32 policyHash,bytes32 gasHash,bytes32 paymasterHash," +
+  "uint256 maxFeeWei,uint48 validUntil)";
 
 /** `keccak256` of `DAILY_AUTHORIZATION_TYPE`: `DAILY_AUTH_TYPEHASH` of the module. */
 export const DAILY_AUTHORIZATION_TYPEHASH: Hex32 = hashText(DAILY_AUTHORIZATION_TYPE);
@@ -122,7 +124,7 @@ export const DAILY_RULE_ABI = "(address,bytes4,address,uint256,uint256)";
 /** The ABI tuple of `DailyPayload`. */
 export const DAILY_PAYLOAD_ABI = `(uint64,uint40,uint256,${DAILY_CALL_ABI}[],${DAILY_ASSET_LIMIT_ABI}[])`;
 /** The ABI tuple of `DailyAuthorization`. */
-export const DAILY_AUTHORIZATION_ABI = "(address,uint256,uint32,uint64,uint256,bytes32,bytes32,bytes32,bytes32,uint256,uint48)";
+export const DAILY_AUTHORIZATION_ABI = "(address,uint256,uint32,uint64,uint256,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,uint48)";
 /** The ABI tuple of `DailyConfig`. */
 export const DAILY_CONFIG_ABI = "(address,address,uint32,uint256,uint256,uint256,uint256)";
 
@@ -130,7 +132,7 @@ export const DAILY_CONFIG_ABI = "(address,address,uint32,uint256,uint256,uint256
 export const DAILY_SIGNATURES = Object.freeze({
   executeDaily: `executeDaily(${DAILY_PAYLOAD_ABI})`,
   setDailySigners: "setDailySigners(bytes32[])",
-  dailyAuthorization: "dailyAuthorization(bytes,bytes32,uint256,bytes32)",
+  dailyAuthorization: "dailyAuthorization(bytes,bytes32,uint256,bytes32,bytes)",
   policyHash: "policyHash()",
   hashDailyAuthorization: `hashDailyAuthorization(${DAILY_AUTHORIZATION_ABI})`,
   installedRules: "installedRules()",
@@ -236,6 +238,8 @@ export interface DailyAuthorizationParams {
   readonly policyHash: BytesLike;
   /** `hashDailyGas(...)` of the user operation, 32 bytes. */
   readonly gasHash: BytesLike;
+  /** Keccak-256 of the full packed paymaster data, including the hash of empty bytes for self-funded operations. */
+  readonly paymasterHash: BytesLike;
   /** The most that the operation may pay in fees, in wei: a `uint256`, at most `MAX_FEE_WEI` of the module. */
   readonly maxFeeWei: UintLike;
   /** The last second at which the authorization holds. The payload carries it as a `uint40` that is not zero. */
@@ -252,11 +256,12 @@ const DAILY_AUTHORIZATION_FIELDS: readonly string[] = [
   "limitsHash",
   "policyHash",
   "gasHash",
+  "paymasterHash",
   "maxFeeWei",
   "validUntil",
 ];
 
-/** The twelve words of `abi.encode(DAILY_AUTH_TYPEHASH, authorization)`. */
+/** The thirteen words of `abi.encode(DAILY_AUTH_TYPEHASH, authorization)`. */
 function authorizationWords(params: unknown): Uint8Array {
   const record = readPlainObject(params, DAILY_AUTHORIZATION_FIELDS, "params", "a daily authorization");
   const word = (field: string): Uint8Array => bytes32Word(requireWord(record[field], `params.${field}`));
@@ -271,6 +276,7 @@ function authorizationWords(params: unknown): Uint8Array {
     word("limitsHash"),
     word("policyHash"),
     word("gasHash"),
+    word("paymasterHash"),
     uintWord(toUint(record["maxFeeWei"], 256, "params.maxFeeWei")),
     uintWord(requireValidUntil(record["validUntil"], "params.validUntil")),
   );
@@ -278,7 +284,7 @@ function authorizationWords(params: unknown): Uint8Array {
 
 /**
  * The struct encoding of a daily authorization: `abi.encode(DAILY_AUTH_TYPEHASH, account, chainId, moduleEpoch,
- * signerGeneration, nonce, callsHash, limitsHash, policyHash, gasHash, maxFeeWei, validUntil)`, twelve words.
+ * signerGeneration, nonce, callsHash, limitsHash, policyHash, gasHash, paymasterHash, maxFeeWei, validUntil)`.
  *
  * Every field is checked before anything is encoded, and a field that the struct does not have is refused. Anything
  * out of range is a `CodecError`. The input must be a plain object: an instance of a class, an object with a foreign
@@ -696,24 +702,29 @@ export function encodeDailyExecuteCalldata(payload: DailyPayloadParams): Hex {
 export interface DailyAuthorizationQueryParams extends DailyGasParams {
   /** `userOp.callData`: `encodeDailyExecuteCalldata(payload)`. */
   readonly callData: BytesLike;
+  /** Final packed paymaster data, empty when omitted. */
+  readonly paymasterAndData?: BytesLike;
 }
 
 /**
- * `dailyAuthorization(callData, accountGasLimits, preVerificationGas, gasFees)`: the view that answers the digest to
+ * `dailyAuthorization(callData, accountGasLimits, preVerificationGas, gasFees, paymasterAndData)` returns the digest to
  * sign and the signer-set root, from the live epoch, generation and policy of the account.
  */
 export function encodeDailyAuthorizationQueryCalldata(params: DailyAuthorizationQueryParams): Hex {
-  const record = readPlainObject(params, ["callData", ...GAS_FIELDS], "params", "the dailyAuthorization view");
-  const callData = requireBytes(record["callData"], "params.callData");
+  const record = readPlainObject(params, ["callData", ...GAS_FIELDS, "paymasterAndData"], "params", "the dailyAuthorization view");
+  const callData = bytesTail(requireBytes(record["callData"], "params.callData"));
+  const paymaster = readPaymasterAndData(record["paymasterAndData"], "params.paymasterAndData");
   const gas = readGas(record, "params");
   return bytesToHex(
     concatBytes(
       requireBytes(DAILY_SELECTORS.dailyAuthorization, "selector", 4),
-      uintWord(4 * WORD_LENGTH),
+      uintWord(5 * WORD_LENGTH),
       bytes32Word(gas.accountGasLimits),
       uintWord(gas.preVerificationGas),
       bytes32Word(gas.gasFees),
-      bytesTail(callData),
+      uintWord(5 * WORD_LENGTH + callData.length),
+      callData,
+      bytesTail(paymaster),
     ),
   );
 }
@@ -825,6 +836,8 @@ export interface BuildDailyAuthorizationParams extends DailyGasParams {
   readonly calls: readonly DailyAuthorizedCall[];
   /** 1 to 16 signed limits; every call must fall under one of them. */
   readonly assetLimits: readonly DailyAssetLimit[];
+  /** Final packed paymaster data, empty when omitted. */
+  readonly paymasterAndData?: BytesLike;
   /** The fee test: the ceiling of the authorization is its `maxFeeWei`. */
   readonly feeCap: FeeCapParams;
   /** Build the authorization although the estimated fee is above the ceiling. */
@@ -849,7 +862,7 @@ export interface DailyAuthorizationBuild {
   readonly gasHash: Hex32;
   /** `userOp.callData`: `executeDaily` of the payload that the digest covers. */
   readonly callData: Hex;
-  /** The most that the gas fields let the operation pay, in wei. The module debits it from the period fee budget. */
+  /** The native fee reserved from the account's period budget, zero for sponsored operations. */
   readonly maxOperationFeeWei: bigint;
   readonly fee: FeeCapEvaluation;
 }
@@ -934,6 +947,7 @@ const BUILD_DAILY_AUTHORIZATION_FIELDS: readonly string[] = [
   "accountGasLimits",
   "preVerificationGas",
   "gasFees",
+  "paymasterAndData",
   "feeCap",
   "allowExceededFee",
 ];
@@ -987,6 +1001,7 @@ export function buildDailyAuthorization(params: BuildDailyAuthorizationParams): 
   const nonce = toUint(record["nonce"], 64, "params.nonce");
   const validUntil = requireValidUntil(record["validUntil"], "params.validUntil");
   const gas = readGas(record, "params");
+  const paymaster = readPaymasterAndData(record["paymasterAndData"], "params.paymasterAndData");
   const maxOperationFeeWei = maxOperationFeeOf(gas.accountGasLimits, gas.preVerificationGas, gas.gasFees);
   if (maxOperationFeeWei > fee.maxFeeWei) {
     throw new CommitmentError(
@@ -1007,6 +1022,7 @@ export function buildDailyAuthorization(params: BuildDailyAuthorizationParams): 
     limitsHash,
     policyHash: requireWord(record["policyHash"], "params.policyHash"),
     gasHash,
+    paymasterHash: bytesToHex(keccak_256(paymaster)),
     maxFeeWei: fee.maxFeeWei,
     validUntil,
   };
@@ -1019,7 +1035,7 @@ export function buildDailyAuthorization(params: BuildDailyAuthorizationParams): 
     limitsHash,
     gasHash,
     callData: executeCalldata(nonce, validUntil, fee.maxFeeWei, calls, limits),
-    maxOperationFeeWei,
+    maxOperationFeeWei: paymaster.length === 0 ? maxOperationFeeWei : 0n,
     fee,
   };
 }

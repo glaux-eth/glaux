@@ -192,6 +192,16 @@ test("daily-auth refuses calls that the module would not execute", () => {
   }
 });
 
+test("daily-auth binds the packed paymaster data and reports zero native fee for sponsorship", () => {
+  const paymasterAndData = `0x${"11".repeat(20)}${"00".repeat(32)}ab` as const;
+  const expected = buildDailyAuthorization({ ...libraryParams(), paymasterAndData });
+  const result = run(["daily-auth", "--input", "-", "--json"], JSON.stringify(inputOf({ paymasterAndData })));
+  assert.equal(result.status, 0, result.stderr);
+  const out = JSON.parse(result.stdout) as { digest: string; maxOperationFeeWei: string };
+  assert.equal(out.digest, expected.digest);
+  assert.equal(out.maxOperationFeeWei, "0");
+});
+
 test("daily-auth reads standard input with --input - and prints one JSON line with --json", () => {
   const expected = buildDailyAuthorization(libraryParams());
   const result = run(["daily-auth", "--input", "-", "--json"], JSON.stringify(inputOf()));

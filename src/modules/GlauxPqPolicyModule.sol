@@ -39,6 +39,7 @@ struct PolicyOperation {
     uint256 nonce;
     bytes32 callDataHash;
     bytes32 gasHash;
+    bytes32 paymasterHash;
     uint48 validUntil;
 }
 
@@ -79,7 +80,9 @@ contract PolicyVaultRulesCode {
 /// @dev Runs by DELEGATECALL from the frozen account's module route. The EntryPoint v0.7 reaches it through
 /// `validateUserOp` and `executeUserOp`. An operating key, committed to by `authority`, signs each operation.
 /// Validation charges the worst-case fee to a rolling 24-hour budget and leaves a one-use transient ticket over (account, moduleEpoch, authorityGeneration, nonce,
-/// keccak256(callData)), which only the EntryPoint can consume. Execution then enforces:
+/// keccak256(callData)), which only the EntryPoint can consume. `emergencyFreeze` and `cancelLargeSpend` charge a
+/// second budget of the same size, so the account pays at most 2 * MAX_PERIOD_FEE_WEI in any 24 hours.
+/// Execution then enforces:
 /// - rolling 24-hour caps per asset and per allowlisted counterparty, over ring buffers of `RING` entries;
 /// - zero-first ERC-20 approvals (`ApprovalOutstanding`), with capped approvals reserved until explicitly revoked
 ///   and charged for a full window from revocation;
@@ -107,7 +110,7 @@ contract GlauxPqPolicyModule {
     uint256 public constant MAX_DELAY = 30 days;
     bytes32 public constant POLICY_OP_TYPEHASH = keccak256(
         "PolicyOperation(address account,uint256 chainId,uint32 moduleEpoch,uint64 authorityGeneration,"
-        "uint256 nonce,bytes32 callDataHash,bytes32 gasHash,uint48 validUntil)"
+        "uint256 nonce,bytes32 callDataHash,bytes32 gasHash,bytes32 paymasterHash,uint48 validUntil)"
     );
 
     bytes4 private constant TRANSFER = 0xa9059cbb;
@@ -268,10 +271,11 @@ contract GlauxPqPolicyModule {
         bytes32 accountGasLimits,
         uint256 preVerificationGas,
         bytes32 gasFees,
+        bytes calldata paymasterAndData,
         uint48 validUntil
     ) external view returns (bytes32) {
         bytes32 gasHash = keccak256(abi.encode(accountGasLimits, preVerificationGas, gasFees));
-        return _digest(_epoch(), nonce, keccak256(callData), gasHash, validUntil);
+        return _digest(_epoch(), nonce, keccak256(callData), gasHash, keccak256(paymasterAndData), validUntil);
     }
 
     /// @notice The EIP-712 digest of a policy operation.
@@ -313,7 +317,7 @@ contract GlauxPqPolicyModule {
         uint48 validUntil = uint48(bytes6(op.signature[:6]));
         bytes32 callDataHash = keccak256(op.callData);
         bytes32 gasHash = keccak256(abi.encode(op.accountGasLimits, op.preVerificationGas, op.gasFees));
-        bytes32 digest = _digest(epoch, op.nonce, callDataHash, gasHash, validUntil);
+        bytes32 digest = _digest(epoch, op.nonce, callDataHash, gasHash, keccak256(op.paymasterAndData), validUntil);
         if (validUntil == 0 || !_verify(digest, authority, op.signature[6:])) return 1;
         uint256 validAfter;
         if (kind == EXECUTE) {
@@ -324,8 +328,10 @@ contract GlauxPqPolicyModule {
             uint256 end = validAfter + EXPIRY;
             if (end < validUntil) validUntil = uint48(end);
         }
+        // Every self-funded fee is debited. Emergency defenses draw on their own ring, so ordinary fees cannot
+        // exhaust it, and a validated freeze or cancellation that fails or repeats at execution stays bounded.
         if (maxOpFee != 0) {
-            _debitRing(uint256(_slot(FEE_RING_TAG, epoch)), MAX_PERIOD_FEE_WEI, maxOpFee, false, true);
+            _debitRing(_feeRing(epoch, kind), MAX_PERIOD_FEE_WEI, maxOpFee, false, true);
         }
         _tstore(_ticket(epoch, op.nonce, callDataHash), 1);
         return (validAfter << 208) | (uint256(validUntil) << 160);
@@ -337,9 +343,14 @@ contract GlauxPqPolicyModule {
         returns (uint256 kind, uint256 maxOpFee)
     {
         if (
-            op.sender != address(this) || op.initCode.length != 0 || op.paymasterAndData.length != 0
+            op.sender != address(this) || op.initCode.length != 0
                 || bytes4(op.callData) != GlauxPqPolicyModule.executeUserOp.selector
         ) revert InvalidOperation();
+        bool sponsored = op.paymasterAndData.length != 0;
+        // EntryPoint v0.7 reads a 52-byte header and treats address(0) as self-funded.
+        if (sponsored && (op.paymasterAndData.length < 52 || bytes20(op.paymasterAndData[:20]) == bytes20(0))) {
+            revert InvalidOperation();
+        }
         kind = _admit(epoch, op.callData[4:]);
         uint256 price = uint128(uint256(op.gasFees));
         if (price != 0) {
@@ -347,7 +358,8 @@ contract GlauxPqPolicyModule {
             uint256 limits = uint256(op.accountGasLimits);
             uint256 gas = (limits >> 128) + uint128(limits);
             if (gas > budget || op.preVerificationGas > budget - gas) revert FeeCapExceeded();
-            maxOpFee = (gas + op.preVerificationGas) * price;
+            // Apply the per-operation ceiling to the account gas fields in either funding mode.
+            if (!sponsored) maxOpFee = (gas + op.preVerificationGas) * price;
         }
     }
 
@@ -408,7 +420,7 @@ contract GlauxPqPolicyModule {
                 _charge(epoch, table, leg);
             }
             (bool ok, bytes memory ret) = item.target.call{value: item.value}(item.data);
-            if (!ok || (item.data.length != 0 && (ret.length != 32 || uint256(bytes32(ret)) != 1))) {
+            if (!ok || (item.data.length != 0 && ret.length != 0 && (ret.length != 32 || uint256(bytes32(ret)) != 1))) {
                 revert CallFailed(i);
             }
         }
@@ -556,6 +568,12 @@ contract GlauxPqPolicyModule {
         }
     }
 
+    /// @dev The fee ring of an action kind. FREEZE and CANCEL sort below SPEND and use the emergency ring, which
+    /// follows the 2 * RING words of the regular ring. Each ring is capped by MAX_PERIOD_FEE_WEI over RING entries.
+    function _feeRing(uint32 epoch, uint256 kind) private pure returns (uint256) {
+        return uint256(_slot(FEE_RING_TAG, epoch)) + (1 - kind / SPEND) * 2 * RING;
+    }
+
     function _find(PolicyRule[] memory table, address asset, address counterparty) private pure returns (uint256) {
         for (uint256 i; i < table.length; ++i) {
             if (table[i].asset == asset && table[i].counterparty == counterparty) return i;
@@ -565,11 +583,14 @@ contract GlauxPqPolicyModule {
 
     // ------------------------------------------------------------------------------------------ commitments
 
-    function _digest(uint32 epoch, uint256 nonce, bytes32 callDataHash, bytes32 gasHash, uint48 validUntil)
-        private
-        view
-        returns (bytes32)
-    {
+    function _digest(
+        uint32 epoch,
+        uint256 nonce,
+        bytes32 callDataHash,
+        bytes32 gasHash,
+        bytes32 paymasterHash,
+        uint48 validUntil
+    ) private view returns (bytes32) {
         PolicyOperation memory o;
         o.account = address(this);
         o.chainId = block.chainid;
@@ -578,6 +599,7 @@ contract GlauxPqPolicyModule {
         o.nonce = nonce;
         o.callDataHash = callDataHash;
         o.gasHash = gasHash;
+        o.paymasterHash = paymasterHash;
         o.validUntil = validUntil;
         return _hash(o);
     }

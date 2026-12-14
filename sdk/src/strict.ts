@@ -28,7 +28,7 @@ import {
 } from "./bytes.js";
 import { checksumAddress } from "./deployments.js";
 import type { PackedUserOperation } from "./erc4337.js";
-import { CodecError } from "./errors.js";
+import { CodecError, CommitmentError } from "./errors.js";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Objects and arrays.
@@ -185,6 +185,15 @@ export function requireBytes(value: unknown, name: string, length?: number): Uin
 /** A 32-byte word as canonical hex text. */
 export function requireWord(value: unknown, name: string): Hex32 {
   return bytesToHex(requireBytes(value, name, WORD_LENGTH));
+}
+
+/** EntryPoint v0.7 sponsorship requires a nonzero address and both packed gas limits. */
+export function readPaymasterAndData(value: unknown, name: string): Uint8Array {
+  const bytes = requireBytes(value === undefined ? "0x" : value, name);
+  if (bytes.length !== 0 && (bytes.length < 52 || bytesToUint(bytes.subarray(0, ADDRESS_LENGTH)) === 0n)) {
+    throw new CommitmentError(`${name} must be empty or include a nonzero paymaster and both gas limits (InvalidOperation)`);
+  }
+  return bytes;
 }
 
 const ADDRESS_TEXT_PATTERN = /^0x[0-9a-fA-F]{40}$/;
