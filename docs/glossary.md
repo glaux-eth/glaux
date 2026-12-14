@@ -234,7 +234,7 @@ The core-guarded storage slot that packs the installed module address with its 3
 
 ### n = 0
 
-Native post-quantum birth with no classical slots, two to four SLH-DSA fingerprints, and an optional initial module triple committed into the address. Creation sets `ANCHORED | MODE_PQ` with `ROTATED` clear and `commitmentHigh == 0`, emits `Configured` followed by `Migrated` and no `Discover`, and never needs MIGRA. See [atomic creation](spec/spec-part-02.md#58-atomic-creation-with-full-proofs).
+Native post-quantum birth with no classical slots, two to four SLH-DSA fingerprints, and an optional initial module triple committed into the address. Creation sets `ANCHORED | MODE_PQ` with `ROTATED` clear and `commitmentHigh == 0`, emits `Configured` followed by `Migrated` and no `Discover`, and never needs MIGRA. The core stores `initPolicyHash` in `INIT_POLICY_SLOT`. `publishConfig` reverts because the account has no classical commitment. See [atomic creation](spec/spec-part-02.md#58-atomic-creation-with-full-proofs).
 
 ### Native path
 

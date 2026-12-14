@@ -25,16 +25,20 @@ The documented toolchain pins:
 
 The source-only Solidity build runs offline with the installed toolchain. For the full build and tests, CI fetches `account-abstraction` at a pinned commit, verifies its Git tree, and installs the locked Python packages from PyPI. The subsequent Solidity builds and tests run offline.
 
-Commands currently specified in the project documentation:
+After the [full build](BUILDING.md#build-the-full-tree), these commands report sizes and run the Osaka return-guard and strict size checks. For the full test suite, use the [CI commands and exclusion filters](BUILDING.md#run-the-tests).
 
 ```sh
 forge build --sizes
-FOUNDRY_CONFIG=foundry.osaka.toml forge test --offline --out out-osaka --cache-path cache/osaka --code-size-limit 300000
+FOUNDRY_CONFIG=foundry.osaka.toml forge test --offline -vvv \
+  --out out-osaka --cache-path cache/osaka --code-size-limit 300000 \
+  --match-path 'test/account/UpgradedDispatchMatrix.t.sol' \
+  --match-contract '^UpgradedDispatchMatrixTest$' \
+  --match-test '^test_returnGuard_(precedesCopyInCore|traceWitnessOnModel)\('
 FOUNDRY_CONFIG=foundry.osaka.toml forge test --offline --out out-osaka --cache-path cache/osaka --match-path 'test/size/GlauxSize.t.sol'
 ```
 
 - `forge build --sizes` builds the contracts and reports creation and runtime bytecode sizes ([Specification §11.5](docs/spec/spec-part-04.md#115-gas)).
-- `FOUNDRY_CONFIG=foundry.osaka.toml` selects Osaka execution rules under Foundry `1.7.1`. That profile sets `isolate = true`, so no `--isolate` flag is needed. The default `foundry.toml` uses Prague. The raised size limit accommodates larger test contracts. CI also excludes some test methods from these runs; [BUILDING.md](BUILDING.md) lists the exact filters. [Specification §4.1](docs/spec/spec-part-01.md#41-measurement-method), [§11.5](docs/spec/spec-part-04.md#115-gas)
+- `FOUNDRY_CONFIG=foundry.osaka.toml` selects Osaka execution rules under Foundry `1.7.1`. That profile sets `isolate = true`, so no `--isolate` flag is needed. The default `foundry.toml` uses Prague. The raised size limit accommodates larger test contracts. The trace tests run separately because they require `-vvv`. [Specification §4.1](docs/spec/spec-part-01.md#41-measurement-method), [§11.5](docs/spec/spec-part-04.md#115-gas)
 - The last command is the strict size check. It omits `--code-size-limit`, so the Osaka profile keeps the EIP-170 limit of 24,576 bytes. `test/size/GlauxSize.t.sol` checks the runtime and initcode of 11 contracts: the six core components (`GlauxAccount`, `GlauxCold`, `GlauxChecks`, `GlauxEntry`, `P256SoftVerifier`, `GlauxSlhVerifier`) and the five opt-in modules (`Glaux7579Adapter`, `FalconSessionValidator`, `StarkBatchAggregator`, `GlauxPqDailyModule`, `GlauxPqPolicyModule`).
 
 Follow [BUILDING.md](BUILDING.md) for clean-checkout setup, builds, and tests, including the Python oracle and parity checks. The [CI workflow](.github/workflows/ci.yml) defines the automated setup and verification steps.
