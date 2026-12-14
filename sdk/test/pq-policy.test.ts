@@ -23,12 +23,14 @@ import {
   PQ_POLICY_ERROR_SIGNATURES,
   PQ_POLICY_EVENT_SIGNATURES,
   PQ_POLICY_EVENT_TOPICS,
+  PQ_POLICY_FEE_RING_TAG,
   PQ_POLICY_FROZEN_TAG,
   PQ_POLICY_GENERATION_TAG,
   PQ_POLICY_MAX_CALLS,
   PQ_POLICY_MAX_CAP,
   PQ_POLICY_MAX_DELAY,
   PQ_POLICY_MAX_RULES,
+  PQ_POLICY_MIN_DELAY,
   PQ_POLICY_NATIVE_ASSET,
   PQ_POLICY_OPERATION_TYPE,
   PQ_POLICY_OPERATION_TYPEHASH,
@@ -75,6 +77,7 @@ import {
   evaluatePqPolicyFee,
   evaluatePqPolicyUserOpFee,
   hashPqPolicyCalls,
+  hashPqPolicyGas,
   hashPqPolicyOperation,
   hashPqPolicyOperationStruct,
   hexToBytes,
@@ -84,6 +87,7 @@ import {
   packPqPolicyWindowEntry,
   pqLargeSpendStatus,
   pqPolicyAuthoritySlot,
+  pqPolicyFeeRingSlots,
   pqPolicyFrozenSlot,
   pqPolicyGenerationSlot,
   pqPolicyHeadroom,
@@ -93,6 +97,7 @@ import {
   pqPolicyValidationData,
   pqPolicyWindowSlots,
   simulatePqPolicyCalls,
+  simulatePqPolicyFeeDebit,
   utf8ToBytes,
   validatePqPolicyConfig,
   validatePqPolicyRules,
@@ -101,6 +106,7 @@ import {
   type PackedUserOperation,
   type PqPolicyCallParams,
   type PqPolicyConfigParams,
+  type PqPolicyFeeEntryParams,
   type PqPolicyFeeParams,
   type PqPolicyRuleParams,
   type PqPolicySimulation,
@@ -167,7 +173,13 @@ const rules: readonly PqPolicyRuleParams[] = [
   { asset: TOKEN, counterparty: PAYEE, dailyCap: 800n },
   { asset: TOKEN, counterparty: SPENDER, dailyCap: 300n },
 ];
-const config: PqPolicyConfigParams = { verifier: VERIFIER, maxFeeWei: 10n ** 16n, delay: DELAY, expiry: EXPIRY };
+const config: PqPolicyConfigParams = {
+  verifier: VERIFIER,
+  maxFeeWei: 10n ** 16n,
+  maxPeriodFeeWei: 10n ** 17n,
+  delay: DELAY,
+  expiry: EXPIRY,
+};
 
 const nat = (amount: bigint, to: string = PAYEE): PqPolicyCallParams => ({ target: to, value: amount, data: "0x" });
 const xfer = (amount: bigint, to: string = PAYEE, token: string = TOKEN): PqPolicyCallParams => ({
@@ -204,6 +216,7 @@ test("the constants and storage tags mirror GlauxPqPolicyModule", () => {
   assert.equal(PQ_POLICY_RING, 8);
   assert.equal(PQ_POLICY_MAX_RULES, 32);
   assert.equal(PQ_POLICY_MAX_CALLS, 8);
+  assert.equal(PQ_POLICY_MIN_DELAY, 3600);
   assert.equal(PQ_POLICY_MAX_DELAY, 30 * 24 * 3600);
   assert.equal(PQ_POLICY_MAX_CAP, (1n << 192n) - 1n);
   assert.equal(PQ_POLICY_NATIVE_ASSET, ZERO_ADDR);
@@ -213,6 +226,7 @@ test("the constants and storage tags mirror GlauxPqPolicyModule", () => {
   assert.equal(PQ_POLICY_AUTHORITY_TAG, keccakText("glaux.pqPolicy.authority"));
   assert.equal(PQ_POLICY_GENERATION_TAG, keccakText("glaux.pqPolicy.authorityGeneration"));
   assert.equal(PQ_POLICY_FROZEN_TAG, keccakText("glaux.pqPolicy.frozen"));
+  assert.equal(PQ_POLICY_FEE_RING_TAG, keccakText("glaux.pqPolicy.feeRing"));
   assert.equal(PQ_POLICY_WINDOW_TAG, keccakText("glaux.pqPolicy.window"));
   assert.equal(PQ_POLICY_QUEUE_TAG, keccakText("glaux.pqPolicy.queue"));
   assert.equal(PQ_POLICY_TICKET_TAG, keccakText("glaux.pqPolicy.ticket"));
@@ -221,10 +235,12 @@ test("the constants and storage tags mirror GlauxPqPolicyModule", () => {
 test("the EIP-712 type and domain match the constructor", () => {
   assert.equal(
     PQ_POLICY_OPERATION_TYPE,
-    "GlauxPqPolicyOperation(address account,uint256 chainId,uint32 moduleEpoch,uint64 authorityGeneration," +
-      "uint256 nonce,bytes32 callDataHash,uint48 validUntil)",
+    "PolicyOperation(address account,uint256 chainId,uint32 moduleEpoch,uint64 authorityGeneration," +
+      "uint256 nonce,bytes32 callDataHash,bytes32 gasHash,uint48 validUntil)",
   );
   assert.equal(PQ_POLICY_OPERATION_TYPEHASH, keccakText(PQ_POLICY_OPERATION_TYPE));
+  // `POLICY_OP_TYPEHASH` of the deployed module.
+  assert.equal(PQ_POLICY_OPERATION_TYPEHASH, "0x5934a361a732e614b0b9153637cdd889111ab5a0386275b9ac0292702c81613c");
   assert.equal(PQ_POLICY_DOMAIN_NAME, "GlauxPqPolicy");
   assert.equal(PQ_POLICY_DOMAIN_VERSION, "1");
   assert.equal(
@@ -251,8 +267,8 @@ test("the actions, entry points, views, verifier, errors and events have their c
     emergencyFreeze: "emergencyFreeze()",
     unfreeze: "unfreeze()",
     cancelLargeSpend: "cancelLargeSpend(uint256)",
-    operationDigest: "operationDigest(uint256,bytes,uint48)",
-    hashPolicyOperation: "hashPolicyOperation((address,uint256,uint32,uint64,uint256,bytes32,uint48))",
+    operationDigest: "operationDigest(uint256,bytes,bytes32,uint256,bytes32,uint48)",
+    hashPolicyOperation: "hashPolicyOperation((address,uint256,uint32,uint64,uint256,bytes32,bytes32,uint48))",
     policyState: "policyState()",
     largeSpend: "largeSpend(uint256)",
     installedRules: "installedRules()",
@@ -260,11 +276,13 @@ test("the actions, entry points, views, verifier, errors and events have their c
     RING: "RING()",
     MAX_RULES: "MAX_RULES()",
     MAX_CALLS: "MAX_CALLS()",
+    MIN_DELAY: "MIN_DELAY()",
     MAX_DELAY: "MAX_DELAY()",
-    POLICY_OPERATION_TYPEHASH: "POLICY_OPERATION_TYPEHASH()",
+    POLICY_OP_TYPEHASH: "POLICY_OP_TYPEHASH()",
     POLICY_DOMAIN_SEPARATOR: "POLICY_DOMAIN_SEPARATOR()",
     VERIFIER: "VERIFIER()",
     MAX_FEE_WEI: "MAX_FEE_WEI()",
+    MAX_PERIOD_FEE_WEI: "MAX_PERIOD_FEE_WEI()",
     DELAY: "DELAY()",
     EXPIRY: "EXPIRY()",
     RULES: "RULES()",
@@ -280,7 +298,7 @@ test("the actions, entry points, views, verifier, errors and events have their c
   assert.ok(Object.isFrozen(PQ_POLICY_SELECTORS) && Object.isFrozen(PQ_POLICY_ACTION_SELECTORS));
 
   assert.deepEqual(Object.keys(PQ_POLICY_ERROR_SIGNATURES), [
-    "Unauthorized", "InvalidPolicy", "InvalidOperation", "UnsupportedAction", "Frozen", "NotConfigured",
+    "Unauthorized", "InvalidConfig", "InvalidOperation", "UnsupportedAction", "Frozen", "NotConfigured",
     "FeeCapExceeded", "InvalidTicket", "InvalidCalls", "UnsupportedCall", "NotAllowed", "ApprovalOutstanding",
     "WindowCapExceeded", "WindowFull", "UnknownSpend", "NotExecutable", "CallFailed", "InvalidAuthority",
     "Overflow", "NoModule",
@@ -316,12 +334,22 @@ const RULES_ARRAY =
 
 test("the constructor arguments, the rule table and its inert code match an independent ABI encoding", () => {
   const built = buildPqPolicyDeployment({ config, rules });
-  assert.equal(built.constructorArgs, `0x${A(VERIFIER)}${W(10n ** 16n)}${W(DELAY)}${W(EXPIRY)}${W(160)}${RULES_ARRAY}`);
+  // PolicyConfig is five static words, so the rule array starts after six: the config and its own offset.
+  assert.equal(
+    built.constructorArgs,
+    `0x${A(VERIFIER)}${W(10n ** 16n)}${W(10n ** 17n)}${W(DELAY)}${W(EXPIRY)}${W(192)}${RULES_ARRAY}`,
+  );
   assert.equal(built.rulesEncoding, `0x${W(0x20)}${RULES_ARRAY}`);
   assert.equal(built.rulesCode, `0x00${W(0x20)}${RULES_ARRAY}`);
   assert.equal(built.rulesCodeHash, keccakHex(`00${W(0x20)}${RULES_ARRAY}`));
   assert.equal(encodePqPolicyRules(rules), built.rulesEncoding);
-  assert.deepEqual(built.config, { verifier: VERIFIER, maxFeeWei: 10n ** 16n, delay: BigInt(DELAY), expiry: BigInt(EXPIRY) });
+  assert.deepEqual(built.config, {
+    verifier: VERIFIER,
+    maxFeeWei: 10n ** 16n,
+    maxPeriodFeeWei: 10n ** 17n,
+    delay: BigInt(DELAY),
+    expiry: BigInt(EXPIRY),
+  });
   assert.deepEqual(built.rules, [
     { asset: ZERO_ADDR, counterparty: ZERO_ADDR, dailyCap: ETH },
     { asset: ZERO_ADDR, counterparty: PAYEE, dailyCap: ETH / 2n },
@@ -337,7 +365,7 @@ test("the constructor arguments, the rule table and its inert code match an inde
   assert.equal(encodePqPolicyRules([...spelled.slice(0, 2), { ...spelled[2]!, dailyCap: 1_000 }, ...spelled.slice(3)]), built.rulesEncoding);
 });
 
-test("a rule table that the constructor refuses is a CommitmentError (InvalidPolicy)", () => {
+test("a rule table that the constructor refuses is a CommitmentError (InvalidConfig)", () => {
   const rows = (count: number): PqPolicyRuleParams[] =>
     Array.from({ length: count }, (_, i) => ({ asset: ZERO_ADDR, counterparty: `0x${i.toString(16).padStart(40, "0")}`, dailyCap: 1n }));
   const [nativeAll, nativePayee, tokenAll, tokenPayee, tokenSpender] = rules as [
@@ -353,8 +381,8 @@ test("a rule table that the constructor refuses is a CommitmentError (InvalidPol
     ["duplicate row", [nativeAll, nativePayee, nativePayee]],
   ];
   for (const [label, table] of bad) {
-    assert.throws(() => validatePqPolicyRules(table), refusal("InvalidPolicy"), label);
-    assert.throws(() => buildPqPolicyDeployment({ config, rules: table }), refusal("InvalidPolicy"), label);
+    assert.throws(() => validatePqPolicyRules(table), refusal("InvalidConfig"), label);
+    assert.throws(() => buildPqPolicyDeployment({ config, rules: table }), refusal("InvalidConfig"), label);
   }
   assert.doesNotThrow(() => validatePqPolicyRules(rows(32)));
   assert.doesNotThrow(() => validatePqPolicyRules([{ ...nativeAll, dailyCap: (1n << 192n) - 1n }]));
@@ -362,26 +390,29 @@ test("a rule table that the constructor refuses is a CommitmentError (InvalidPol
 
 test("deployment checks require aggregate rows after validating the constructor ordering", () => {
   const [nativeAll, , , tokenPayee] = rules as [PqPolicyRuleParams, PqPolicyRuleParams, PqPolicyRuleParams, PqPolicyRuleParams];
-  assert.throws(() => validatePqPolicyRules([nativeAll, tokenPayee]), refusal("NotAllowed"));
-  assert.throws(() => buildPqPolicyDeployment({ config, rules: [tokenPayee] }), refusal("NotAllowed"));
-  assert.throws(() => validatePqPolicyRules([tokenPayee, nativeAll]), refusal("InvalidPolicy"));
-  assert.throws(() => validatePqPolicyRules([{ asset: ZERO_ADDR, counterparty: PAYEE, dailyCap: 1n }]), refusal("NotAllowed"));
+  assert.throws(() => validatePqPolicyRules([nativeAll, tokenPayee]), refusal("InvalidConfig"));
+  assert.throws(() => buildPqPolicyDeployment({ config, rules: [tokenPayee] }), refusal("InvalidConfig"));
+  assert.throws(() => validatePqPolicyRules([tokenPayee, nativeAll]), refusal("InvalidConfig"));
+  assert.throws(() => validatePqPolicyRules([{ asset: ZERO_ADDR, counterparty: PAYEE, dailyCap: 1n }]), refusal("InvalidConfig"));
   // An aggregate row alone is accepted.
   assert.doesNotThrow(() => validatePqPolicyRules([nativeAll]));
 });
 
-test("a configuration that the constructor refuses is a CommitmentError (InvalidPolicy)", () => {
+test("a configuration that the constructor refuses is a CommitmentError (InvalidConfig)", () => {
   const bad: Array<[string, Record<string, unknown>]> = [
     ["zero verifier", { verifier: ZERO_ADDR }],
     ["zero fee cap", { maxFeeWei: 0 }],
+    ["period below one operation", { maxPeriodFeeWei: 10n ** 16n - 1n }],
     ["zero delay", { delay: 0 }],
+    ["delay below one hour", { delay: 3599 }],
     ["delay above 30 days", { delay: PQ_POLICY_MAX_DELAY + 1 }],
     ["zero expiry", { expiry: 0 }],
     ["expiry above 30 days", { expiry: PQ_POLICY_MAX_DELAY + 1 }],
   ];
   for (const [label, patch] of bad) {
-    assert.throws(() => validatePqPolicyConfig({ ...config, ...patch } as PqPolicyConfigParams), refusal("InvalidPolicy"), label);
+    assert.throws(() => validatePqPolicyConfig({ ...config, ...patch } as PqPolicyConfigParams), refusal("InvalidConfig"), label);
   }
+  assert.doesNotThrow(() => validatePqPolicyConfig({ ...config, delay: 3600, maxPeriodFeeWei: config.maxFeeWei }));
   assert.doesNotThrow(() => validatePqPolicyConfig({ ...config, delay: PQ_POLICY_MAX_DELAY, expiry: PQ_POLICY_MAX_DELAY }));
 });
 
@@ -406,7 +437,7 @@ test("rules and configurations of the wrong shape or width are CodecError", () =
     assert.throws(run, CodecError, label);
   }
   // A decoded table is held to the rules of the constructor.
-  assert.throws(() => decodePqPolicyRules(`0x${W(0x20)}${W(0)}`), refusal("InvalidPolicy"));
+  assert.throws(() => decodePqPolicyRules(`0x${W(0x20)}${W(0)}`), refusal("InvalidConfig"));
 });
 
 test("policy input must be plain data: accessors, class instances and prototype pollution are refused", () => {
@@ -592,6 +623,13 @@ test("the action decoder accepts only the canonical encoding", () => {
 // ---------------------------------------------------------------------------------------------------------------
 
 const spendCallData = encodePqPolicyUserOpCallData(encodePqPolicySpendCalldata([pay]));
+const gas = {
+  accountGasLimits: packAccountGasLimits(1_000_000, 900_000),
+  preVerificationGas: 100_000n,
+  gasFees: packGasFees(1n, GWEI),
+};
+const gasWords = D(gas.accountGasLimits) + W(gas.preVerificationGas) + D(gas.gasFees);
+const gasHash = keccakHex(gasWords);
 const operation = {
   account: ACCOUNT,
   chainId: 8453,
@@ -599,18 +637,20 @@ const operation = {
   authorityGeneration: 2,
   nonce: 7n,
   callDataHash: keccakHex(D(spendCallData)),
+  gasHash,
   validUntil: NOW,
 };
 const STRUCT_HASH = keccakHex(
-  D(keccakText(PQ_POLICY_OPERATION_TYPE)) + A(ACCOUNT) + W(8453) + W(3) + W(2) + W(7) + D(keccakHex(D(spendCallData))) + W(NOW),
+  D(keccakText(PQ_POLICY_OPERATION_TYPE)) + A(ACCOUNT) + W(8453) + W(3) + W(2) + W(7) + D(keccakHex(D(spendCallData))) + D(gasHash) + W(NOW),
 );
 const DIGEST = keccakHex(`1901${D(PQ_POLICY_DOMAIN_SEPARATOR)}${D(STRUCT_HASH)}`);
 
-test("the operation digest is the EIP-712 hash of GlauxPqPolicyOperation under the GlauxPqPolicy domain", () => {
+test("the operation digest is the EIP-712 hash of PolicyOperation under the GlauxPqPolicy domain", () => {
   assert.equal(hashPqPolicyOperationStruct(operation), STRUCT_HASH);
   assert.equal(hashPqPolicyOperation(operation), DIGEST);
-  const { callDataHash: _hashed, ...fields } = operation;
-  const built = buildPqPolicyOperation({ ...fields, callData: spendCallData });
+  assert.equal(hashPqPolicyGas(gas), gasHash);
+  const { callDataHash: _hashed, gasHash: _gasHash, ...fields } = operation;
+  const built = buildPqPolicyOperation({ ...fields, ...gas, callData: spendCallData });
   assert.equal(built.structHash, STRUCT_HASH);
   assert.equal(built.digest, DIGEST);
   assert.deepEqual(built.operation, {
@@ -620,6 +660,7 @@ test("the operation digest is the EIP-712 hash of GlauxPqPolicyOperation under t
     authorityGeneration: 2n,
     nonce: 7n,
     callDataHash: keccakHex(D(spendCallData)),
+    gasHash,
     validUntil: BigInt(NOW),
   });
   assert.equal(built.action.action, "spend");
@@ -630,6 +671,7 @@ test("the operation digest is the EIP-712 hash of GlauxPqPolicyOperation under t
     authorityGeneration: 3,
     nonce: 8n,
     callDataHash: ZERO32,
+    gasHash: ZERO32,
     validUntil: NOW + 1,
   };
   const digests = new Set([DIGEST]);
@@ -645,7 +687,7 @@ test("the operation digest is the EIP-712 hash of GlauxPqPolicyOperation under t
 });
 
 test("buildPqPolicyOperation refuses what can never validate", () => {
-  const base = { account: ACCOUNT, chainId: 8453, moduleEpoch: 3, authorityGeneration: 2, nonce: 7n, callData: spendCallData, validUntil: NOW };
+  const base = { account: ACCOUNT, chainId: 8453, moduleEpoch: 3, authorityGeneration: 2, nonce: 7n, callData: spendCallData, ...gas, validUntil: NOW };
   assert.doesNotThrow(() => buildPqPolicyOperation(base));
   assert.throws(() => buildPqPolicyOperation({ ...base, chainId: 0 }), CommitmentError, "chain 0");
   assert.throws(() => buildPqPolicyOperation({ ...base, authorityGeneration: 0 }), refusal("NotConfigured"), "no key");
@@ -667,12 +709,12 @@ test("buildPqPolicyOperation refuses what can never validate", () => {
 
 test("the view calldata of operationDigest and hashPolicyOperation", () => {
   assert.equal(
-    encodePqPolicyOperationDigestCalldata({ nonce: 7n, callData: spendCallData, validUntil: NOW }),
-    `0x${D(selector("operationDigest(uint256,bytes,uint48)"))}${W(7)}${W(0x60)}${W(NOW)}${bytesTailHex(spendCallData)}`,
+    encodePqPolicyOperationDigestCalldata({ nonce: 7n, callData: spendCallData, ...gas, validUntil: NOW }),
+    `0x${D(selector("operationDigest(uint256,bytes,bytes32,uint256,bytes32,uint48)"))}${W(7)}${W(0xc0)}${gasWords}${W(NOW)}${bytesTailHex(spendCallData)}`,
   );
   assert.equal(
     encodePqPolicyHashOperationCalldata(operation),
-    `0x${D(PQ_POLICY_SELECTORS.hashPolicyOperation)}${A(ACCOUNT)}${W(8453)}${W(3)}${W(2)}${W(7)}${D(keccakHex(D(spendCallData)))}${W(NOW)}`,
+    `0x${D(PQ_POLICY_SELECTORS.hashPolicyOperation)}${A(ACCOUNT)}${W(8453)}${W(3)}${W(2)}${W(7)}${D(keccakHex(D(spendCallData)))}${D(gasHash)}${W(NOW)}`,
   );
 });
 
@@ -720,6 +762,7 @@ test("the fee cap divides MAX_FEE_WEI by the price and bounds the gas by the rou
     maxFeePerGas: GWEI,
     gas: 2_100_000n,
     gasBudget: 2_100_000n,
+    maxOperationFeeWei: 2_100_000n * GWEI,
     allowed: true,
   });
   assert.deepEqual(evaluatePqPolicyFee({ ...fee, preVerificationGas: 100_001 }), {
@@ -727,6 +770,7 @@ test("the fee cap divides MAX_FEE_WEI by the price and bounds the gas by the rou
     maxFeePerGas: GWEI,
     gas: 2_100_001n,
     gasBudget: 2_100_000n,
+    maxOperationFeeWei: 2_100_001n * GWEI,
     allowed: false,
     reason: "FeeCapExceeded",
   });
@@ -741,6 +785,7 @@ test("the fee cap divides MAX_FEE_WEI by the price and bounds the gas by the rou
     maxFeeWei: 2_100_000n * GWEI,
     maxFeePerGas: 0n,
     gas: 2_000_000n + UINT256_MAX,
+    maxOperationFeeWei: 0n,
     allowed: true,
   });
   const huge = evaluatePqPolicyFee({
@@ -751,7 +796,7 @@ test("the fee cap divides MAX_FEE_WEI by the price and bounds the gas by the rou
     maxFeeWei: UINT256_MAX,
   });
   assert.equal(huge.allowed, false);
-  assert.throws(() => evaluatePqPolicyFee({ ...fee, maxFeeWei: 0 }), refusal("InvalidPolicy"));
+  assert.throws(() => evaluatePqPolicyFee({ ...fee, maxFeeWei: 0 }), refusal("InvalidConfig"));
   for (const [field, value] of [["verificationGasLimit", 1n << 128n], ["maxFeePerGas", 1n << 128n], ["preVerificationGas", -1], ["maxFeeWei", "1"]] as const) {
     assert.throws(() => evaluatePqPolicyFee({ ...fee, [field]: value } as never), CodecError, field);
   }
@@ -804,11 +849,47 @@ test("checkPqPolicyOperation applies _checkOperation and _admit in order", () =>
   ]) {
     assert.throws(() => check({ ...userOp, callData: action(data) }, true), refusal("Frozen"));
   }
-  assert.equal(check({ ...userOp, callData: action(encodePqPolicyEmergencyFreezeCalldata()) }, true).action, "emergencyFreeze");
-  assert.equal(check({ ...userOp, callData: action(encodePqPolicyCancelLargeSpendCalldata(1)) }, true).action, "cancelLargeSpend");
+  const freeze = { ...userOp, callData: action(encodePqPolicyEmergencyFreezeCalldata()) };
+  assert.equal(check(freeze).action, "emergencyFreeze");
+  assert.throws(() => check(freeze, true), refusal("Frozen"));
+  const cancel = { ...userOp, callData: action(encodePqPolicyCancelLargeSpendCalldata(1)) };
+  const params = { userOp: cancel, account: ACCOUNT, maxFeeWei: fee.maxFeeWei, frozen: true };
+  assert.throws(() => check(cancel), CodecError);
+  assert.throws(() => checkPqPolicyOperation({ ...params, queued: false }), refusal("UnknownSpend"));
+  assert.equal(checkPqPolicyOperation({ ...params, queued: true }).action, "cancelLargeSpend");
+  assert.throws(() => check({ ...cancel, callData: `${cancel.callData}00` }), refusal("InvalidOperation"));
   const expensive = { ...userOp, gasFees: packGasFees(0, GWEI + 1n) };
   assert.throws(() => check(expensive), refusal("FeeCapExceeded"));
   assert.throws(() => check(expensive, true), refusal("Frozen"), "the freeze is checked before the fee");
+});
+
+test("rolling fees use the full amount, expire at WINDOW and skip zero debits", () => {
+  const maxPeriodFeeWei = 1n << 200n;
+  const period = { maxPeriodFeeWei, now: NOW };
+  const debit = simulatePqPolicyFeeDebit({ ...period, fee: maxPeriodFeeWei - 1n });
+  assert.ok(debit.ok);
+  assert.equal(debit.slot, 7);
+  assert.equal(debit.remaining, 1n);
+  const next = { ...period, ring: debit.ring };
+  assert.equal(simulatePqPolicyFeeDebit({ ...next, fee: 1n }).ok, true);
+  assert.deepEqual(simulatePqPolicyFeeDebit({ ...next, now: NOW + WINDOW - 1, fee: 2n }),
+    { ok: false, error: "FeeCapExceeded", used: maxPeriodFeeWei - 1n });
+  assert.equal(simulatePqPolicyFeeDebit({ ...next, now: NOW + WINDOW, fee: maxPeriodFeeWei }).ok, true);
+  const full: PqPolicyFeeEntryParams[] = Array.from({ length: 8 }, () => ({ amount: 1n, timestamp: BigInt(NOW) }));
+  assert.deepEqual(simulatePqPolicyFeeDebit({ ...period, ring: full, fee: 1n }), { ok: false, error: "WindowFull", used: 8n });
+  const free = simulatePqPolicyFeeDebit({ ...period, ring: full, fee: 0 });
+  assert.ok(free.ok);
+  assert.deepEqual(free.ring, full);
+  assert.throws(() => simulatePqPolicyFeeDebit({ ...period, ring: full.slice(1), fee: 1n }), CodecError);
+});
+
+test("validation accumulates the operation fee across the epoch fee ring", () => {
+  const params = { userOp, account: ACCOUNT, maxFeeWei: fee.maxFeeWei };
+  const period = { now: NOW, maxPeriodFeeWei: fee.maxFeeWei };
+  const { feeRing } = checkPqPolicyOperation({ ...params, period });
+  assert.ok(feeRing);
+  assert.equal(feeRing[7]!.amount, fee.maxFeeWei);
+  assert.throws(() => checkPqPolicyOperation({ ...params, period: { ...period, ring: feeRing } }), refusal("FeeCapExceeded"));
 });
 
 test("the validation data intersects the signed interval with the queue window of a large spend", () => {
@@ -900,6 +981,11 @@ test("every persistent word lives under a glaux.pqPolicy namespace keyed by the 
   assert.equal(pqPolicyGenerationSlot(3), keccakHex(D(keccakText("glaux.pqPolicy.authorityGeneration")) + W(3)));
   assert.equal(pqPolicyFrozenSlot(3), keccakHex(D(keccakText("glaux.pqPolicy.frozen")) + W(3)));
   const id = (2n << 64n) | 9n;
+  const base = keccakHex(D(PQ_POLICY_FEE_RING_TAG) + W(3));
+  assert.deepEqual(pqPolicyFeeRingSlots(3), {
+    amounts: Array.from({ length: 8 }, (_, i) => plus(base, i)),
+    timestamps: Array.from({ length: 8 }, (_, i) => plus(base, i + 8)),
+  });
   const queue = keccakHex(D(keccakText("glaux.pqPolicy.queue")) + W(3) + W(2) + W(id));
   assert.deepEqual(pqPolicyQueueSlots({ moduleEpoch: 3, authorityGeneration: 2, id }), { callsHash: queue, eta: plus(queue, 1) });
   const window = keccakHex(D(keccakText("glaux.pqPolicy.window")) + W(3) + A(TOKEN) + A(SPENDER));
@@ -945,15 +1031,33 @@ function windowOf(result: PqPolicySimulation, asset: Address, counterparty: Addr
   return okOf(result).windows.find((window) => window.asset === asset && window.counterparty === counterparty);
 }
 
-test("an installed table can lack an aggregate row without blocking unrelated calls or revocations", () => {
-  const table = [rules[0]!, rules[1]!, rules[4]!];
-  const encoded = encodePqPolicyRules(table);
-  assert.deepEqual(decodePqPolicyRules(encoded), table);
-  assert.deepEqual(decodePqPolicyRulesCode(`0x00${D(encoded)}`), table);
-  assert.equal(sim([pay, appr(0n)], { now: NOW }, { rules: table }).ok, true);
-  assert.deepEqual(sim([appr(1n)], { now: NOW }, { rules: table }), { ok: false, error: "NotAllowed", index: 0 });
-  const queue = { callsHash: hashPqPolicyCalls([appr(1n)]), eta: NOW, expiry: EXPIRY };
-  assert.equal(sim([appr(1n)], { now: NOW }, { rules: table, action: "executeLargeSpend", queue }).ok, true);
+test("proposals, executions and revocations require an allowlisted pair", () => {
+  for (const call of [nat(1n, OTHER), xfer(1n, OTHER), xfer(1n, PAYEE, OTHER_TOKEN)]) {
+    const calls = [pay, call];
+    const queue = { callsHash: hashPqPolicyCalls(calls), eta: NOW, expiry: EXPIRY };
+    const denied = { ok: false, error: "NotAllowed", index: 1 };
+    assert.deepEqual(sim(calls, { now: NOW }, { action: "proposeLargeSpend" }), denied);
+    assert.deepEqual(sim(calls, { now: NOW }, { action: "executeLargeSpend", queue }), denied);
+  }
+  assert.deepEqual(sim([appr(0n, OTHER)]), { ok: false, error: "NotAllowed", index: 0 });
+});
+
+test("the queue refuses approvals including revocations before signing and during replay", () => {
+  for (const amount of [0n, 1n]) {
+    const calls = [pay, appr(amount)];
+    const queue = { callsHash: hashPqPolicyCalls(calls), eta: NOW, expiry: EXPIRY };
+    const denied = { ok: false, error: "UnsupportedCall", index: 1 };
+    assert.deepEqual(sim(calls, { now: NOW }, { action: "proposeLargeSpend" }), denied);
+    assert.deepEqual(sim(calls, { now: NOW }, { action: "executeLargeSpend", queue }), denied);
+    assert.throws(() => encodePqPolicyProposeLargeSpendCalldata(calls), refusal("UnsupportedCall"));
+    assert.throws(() => encodePqPolicyExecuteLargeSpendCalldata(1, calls), refusal("UnsupportedCall"));
+    const proposal = `${PQ_POLICY_ACTION_SELECTORS.proposeLargeSpend}${W(32)}${arrayHex(calls)}` as Hex;
+    const execute = `${PQ_POLICY_ACTION_SELECTORS.executeLargeSpend}${W(1)}${W(64)}${arrayHex(calls)}` as Hex;
+    for (const data of [proposal, execute]) {
+      assert.throws(() => decodePqPolicyActionCalldata(data), refusal("UnsupportedCall"));
+      assert.throws(() => encodePqPolicyUserOpCallData(data), refusal("UnsupportedCall"));
+    }
+  }
 });
 
 test("a capped spend debits the aggregate row, then the counterparty row, in the highest free slot", () => {
@@ -1049,13 +1153,7 @@ test("a revocation converts the reservation in place and charges it for a full w
     sim([appr(0n), appr(1n)], { now: T, windows: approved.windows, allowances: approved.allowances }),
     { ok: false, error: "WindowCapExceeded", index: 1 },
   );
-  // A revocation without a reservation is never capped and writes no window, even for an unlisted spender.
-  assert.deepEqual(okOf(sim([appr(0n, OTHER)])), {
-    ok: true,
-    legs: [{ asset: TOKEN, counterparty: OTHER, amount: 0n, approval: true }],
-    windows: [],
-    allowances: [{ asset: TOKEN, spender: OTHER, amount: 0n }],
-  });
+  assert.deepEqual(okOf(sim([appr(0n)])).windows, []);
 });
 
 test("revocation uses the two distinct reservation indices even in full rings", () => {
@@ -1075,7 +1173,8 @@ test("revocation uses the two distinct reservation indices even in full rings", 
 });
 
 test("a queued large spend runs uncapped within [eta, eta + EXPIRY] and only with its exact calls", () => {
-  const big = [nat(5n * ETH), appr(5_000n)];
+  const big = [nat(5n * ETH), xfer(5_000n)];
+  assert.equal(sim(big, { now: NOW }, { action: "proposeLargeSpend" }).ok, true);
   const queue = { callsHash: hashPqPolicyCalls(big), eta: NOW, expiry: EXPIRY };
   const execute = (now: number, calls: readonly PqPolicyCallParams[] = big, frozen = false) =>
     simulatePqPolicyCalls({ rules, action: "executeLargeSpend", calls, state: { now, frozen }, queue });
@@ -1085,17 +1184,12 @@ test("a queued large spend runs uncapped within [eta, eta + EXPIRY] and only wit
   assert.throws(() => atEta(UINT48_MAX), refusal("Overflow"));
   assert.throws(() => atEta(UINT48_MAX + 1n), CodecError);
   assert.deepEqual(done.windows, [], "an uncapped run writes no window and no reservation");
-  assert.deepEqual(done.allowances, [{ asset: TOKEN, spender: SPENDER, amount: 5_000n }]);
+  assert.deepEqual(done.allowances, []);
   assert.equal(execute(NOW + EXPIRY).ok, true);
   assert.deepEqual(execute(NOW - 1), { ok: false, error: "NotExecutable" });
   assert.deepEqual(execute(NOW + EXPIRY + 1), { ok: false, error: "NotExecutable" });
   assert.deepEqual(execute(NOW, [nat(5n * ETH)]), { ok: false, error: "UnknownSpend" });
   assert.deepEqual(execute(NOW - 1, [nat(5n * ETH)], true), { ok: false, error: "Frozen" });
-  // The live allowance of the uncapped approval blocks a capped one; its revocation converts nothing.
-  const after = { now: NOW, allowances: done.allowances };
-  assert.deepEqual(sim([appr(1n)], after), { ok: false, error: "ApprovalOutstanding", index: 0 });
-  const cleared = okOf(sim([appr(0n), appr(1n)], after));
-  assert.deepEqual(windowOf(cleared, TOKEN, SPENDER)?.ring, ring({ 7: reserved(1n) }));
   assert.throws(() => simulatePqPolicyCalls({ rules, action: "executeLargeSpend", calls: big, state: { now: NOW } }), CodecError);
   assert.throws(() => sim([pay], { now: NOW }, { queue }), CodecError);
 });
@@ -1122,8 +1216,8 @@ test("the replayed state must be well formed", () => {
   for (const [label, state] of bad) {
     assert.throws(() => sim([pay], state), CodecError, label);
   }
-  assert.throws(() => sim([pay], { now: NOW }, { action: "proposeLargeSpend" as never }), CodecError);
-  assert.throws(() => simulatePqPolicyCalls({ rules: [], action: "spend", calls: [pay], state: { now: NOW } }), refusal("InvalidPolicy"));
+  assert.throws(() => sim([pay], { now: NOW }, { action: "unknown" as never }), CodecError);
+  assert.throws(() => simulatePqPolicyCalls({ rules: [], action: "spend", calls: [pay], state: { now: NOW } }), refusal("InvalidConfig"));
   // Storage words may be given as 32-byte hex.
   const windows = [{ asset: ZERO_ADDR, counterparty: PAYEE, ring: ring({ 0: stamp(NOW, ETH / 2n) }).map((word) => `0x${W(word)}` as Hex) }];
   assert.deepEqual(sim([nat(1n)], { now: NOW, windows }), { ok: false, error: "WindowCapExceeded", index: 0 });

@@ -2,7 +2,14 @@
 
 This page records live two-chain local Anvil comparative measurements for four pinned smart-account stacks executing two untouched-network recovery scenarios: three-key sequential key retirement and four-key simultaneous loss of two initial keys ([comparison](comparison.md#common-untouched-network-recovery-scenario), [evidence](evidence.md)). Two single-chain sub-scenarios complete the harness: WebAuthn P-256 accounts on both P-256 backends, and an ERC-4337 value transfer to an empty recipient.
 
-> **Status:** glaux is an unaudited reference implementation. Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`), with the opt-in `src/modules/` suite expanded and locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet. The comparative tables below were measured on v0.1.1 bytecode in local Anvil.
+> **Status:** glaux is an unaudited reference implementation. Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`). The raw candidate manifest omits `chains`. The SDK normalizes it to `chains: {}`. The expanded opt-in `src/modules/` suite is locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet. The recovery figures come from local Anvil runs.
+
+| Scope | Glaux version | Evidence |
+|---|---|---|
+| Current `scripts/e8/manifest.json` | `v0.6.0` | Six pinned core contracts for new runs |
+| Scenario 1 and Scenario 2 | `v0.1.1` | Historical recovery gas, calldata and transaction counts |
+| Earlier deployment and WebAuthn notes | `v0.5.0` | Historical harness configuration |
+| Pending reruns | `v0.6.0` | Both recovery scenarios and publication of the WebAuthn and empty-recipient results |
 
 ## Pinned configurations and out-of-tree build boundary
 
@@ -36,7 +43,7 @@ Before any Anvil process starts, the runner hashes every compiled artifact again
 
 ## How to reproduce
 
-Use a `v0.6.0` checkout for the checked-in harness pins. Run from a clean checkout after building the local Glaux contracts (`forge build`). The WebAuthn sub-scenario launches Anvil with `--hardfork prague` and `--hardfork osaka`, so the installed Anvil must support both forks.
+Use a checkout matching the `v0.6.0` core pins for a new run. Run from a clean checkout after building the local Glaux contracts (`forge build`). The WebAuthn sub-scenario launches Anvil with `--hardfork prague` and `--hardfork osaka`, so the installed Anvil must support both forks.
 
 ```bash
 # 1. Clone, checkout exact commits, compile out-of-tree, and verify SHA-256 and keccak256 pins
@@ -61,13 +68,13 @@ E8_UPSTREAM_DIR=/tmp/e8-upstream GLAUX_OUT_DIR=out pytest scripts/e8/tests -v -r
 
 - **Two isolated live chains:** each stack runs on a fresh pair of local Anvil instances — Chain A (`chainId = 31337`, active) and Chain B (`chainId = 31338`, untouched) — launched with a fixed genesis timestamp (`--timestamp 1700000000`) so block-time-dependent fields (such as Glaux `validUntil`) start from a fixed base.
 - **Identical keys and amounts:** all four stacks use the same deterministic `secp256k1` private keys (`A`–`F`), fund `1.0 ETH` on Chain A, spend `0.25 ETH` on Chain A, send a `2.0 ETH` receive-only deposit to the undeployed counterfactual address on Chain B (verified `eth_getCode == 0x`), and attempt a `0.5 ETH` recovery spend on Chain B.
-- **Counterfactual address parity:** shared infrastructure is placed identically on both chains, and every fixture asserts `address_chain_a == address_chain_b`. The harness deploys Glaux at the deterministic addresses pinned in its `v0.5.0` manifest. Sequence v3, Safe, and Coinbase factories, singletons, and implementations are deployed by the same deterministic deployer account. Only code that already exists at a fixed address on public chains is placed with `anvil_setCode`: Nick's factory and EntryPoint v0.7 with its SenderCreator (runtimes from `test/base/ChainCode.sol`, checked by keccak256), and the EntryPoint v0.6 runtime (Coinbase, checked by SHA-256).
+- **Counterfactual address parity:** shared infrastructure is placed identically on both chains, and every fixture asserts `address_chain_a == address_chain_b`. The harness deploys Glaux at the deterministic addresses pinned in its `v0.6.0` manifest. Sequence v3, Safe, and Coinbase factories, singletons, and implementations are deployed by the same deterministic deployer account. Only code that already exists at a fixed address on public chains is placed with `anvil_setCode`: Nick's factory and EntryPoint v0.7 with its SenderCreator (runtimes from `test/base/ChainCode.sol`, checked by keccak256), and the EntryPoint v0.6 runtime (Coinbase, checked by SHA-256).
 - **Relayer-funded transactions and gas accounting:** a neutral funder account submits every account-level transaction (deployments, spends, rotations, deposits) on Chain A and Chain B; signing keys only sign off-chain. Reported `Chain B Gas` is the exact sum of Anvil `receipt["gasUsed"]` across every Chain B account deploy, catch-up, and recovery spend transaction (intrinsic transaction gas and calldata gas are already included); shared infrastructure setup and the `2.0 ETH` pre-fund deposit are excluded for every stack.
 - **Symmetric pre-sync window:** every adapter executes a live `eth_call` probe on Chain B *before* recovery to confirm that the birth key set (`A+B` on Glaux, Sequence v3, and Safe; `A` alone on Coinbase) is still accepted on an untouched network before history is delivered. This pre-sync window exists on every stack, not only Safe.
 - **Authority-model difference:** Glaux, Sequence v3, and Safe enforce a `2-of-3` (Scenario 1) or `2-of-4` (Scenario 2) quorum. Coinbase Smart Wallet `MultiOwnable` enforces a fixed `1-of-n` threshold (`1`), meaning any single owner can rotate keys or spend unilaterally.
 - **Mandatory archive vs portable artifact bytes:** the tables separate *mandatory off-chain archive* bytes (data that cannot be reconstructed from Chain A public data in the tested flow) from *portable artifact* bytes (the full serialized bundle carried to Chain B, such as Glaux's optional pretty-printed JSON descriptor or Coinbase's ABI-encoded `UserOperation` pair).
 
-> **Measurement provenance:** the Scenario 1 and Scenario 2 tables below are the published `v0.1.1` run, in which the Glaux support contracts were still placed with `anvil_setCode` at fixed test-world addresses. The published measurements predate the harness that deploys the `v0.5.0` Nick CREATE2 DAG. The upstream Sequence v3, Safe, and Coinbase pins are unchanged since that run. Step 2 of [How to reproduce](#how-to-reproduce) regenerates every table.
+> **Measurement provenance:** the Scenario 1 and Scenario 2 tables below are the published `v0.1.1` run, in which the Glaux support contracts were still placed with `anvil_setCode` at fixed test-world addresses. The published measurements predate the harness that deploys the `v0.5.0` Nick CREATE2 DAG. The upstream Sequence v3, Safe, and Coinbase pins are unchanged since that run. Step 2 of [How to reproduce](#how-to-reproduce) runs the current pins. New results must be reported separately.
 
 ## Scenario 1: Three-key sequential retirement (`three_key_sequential_retirement`)
 
@@ -150,7 +157,7 @@ The figures in this section come from the `v0.1.1` run ([measurement provenance]
 
 ## Open comparative measurements
 
-- Reproducing the Scenario 1 and Scenario 2 tables on the v0.5.0 candidate and publishing the WebAuthn and empty-recipient sub-scenario results.
+- Reproducing the Scenario 1 and Scenario 2 tables on the pinned `v0.6.0` candidate and publishing the WebAuthn and empty-recipient sub-scenario results.
 - Public multi-testnet runs (non-local RPCs and live rollup L1 data-fee accounting).
 - WebAuthn comparators for Sequence v3 and Safe, and WebAuthn keys in the two-chain recovery scenarios (the WebAuthn sub-scenario covers Glaux and Coinbase on a single chain).
 - Running the comparative scenarios against Safe `v1.4.1`, the version of the specification's cost comparator ([Safe version alignment](#safe-version-alignment)).

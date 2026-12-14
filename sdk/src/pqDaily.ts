@@ -1,12 +1,26 @@
 // SPDX-License-Identifier: MIT
 
 /**
- * The daily authorization of a post-quantum account and the fee ceiling that a wallet applies before it asks for one.
+ * The daily authorization of `GlauxPqDailyModule` and the fee ceiling that a wallet applies before it asks for one.
  *
- * `encodeDailyAuthorization` and `hashDailyAuthorization` give the canonical commitment over one bounded batch of
- * calls: an EIP-712 style struct under its own domain, so a signature over it cannot be replayed as any other Glaux
- * message. `evaluateFeeCap` is the exact fee test of the wallet: a transaction whose estimated fee is above the
- * ceiling, three US dollars by default, is deferred.
+ * Every encoding follows `GlauxPqDailyModule` byte for byte:
+ *
+ *     gasHash    = keccak256(abi.encode(accountGasLimits, preVerificationGas, gasFees))
+ *     callsHash  = keccak256(abi.encode(DailyCall[] calls))
+ *     limitsHash = keccak256(abi.encode(DailyAssetLimit[] limits))
+ *     structHash = keccak256(abi.encode(DAILY_AUTH_TYPEHASH, account, chainId, moduleEpoch, signerGeneration, nonce,
+ *                                       callsHash, limitsHash, policyHash, gasHash, maxFeeWei, validUntil))
+ *     digest     = keccak256(0x19 || 0x01 || DAILY_DOMAIN_SEPARATOR || structHash)
+ *     callData   = executeDaily(DailyPayload(nonce, validUntil, maxFeeWei, calls, limits))
+ *
+ * The digest binds the packed gas fields of the user operation through `gasHash`, so a bundler cannot raise a gas
+ * limit or a fee of a signed operation. The module also refuses an operation whose gas fields let it pay more than
+ * `maxFeeWei`, and debits that worst-case fee against `maxPeriodFeeWei` of its `DailyConfig` in every period.
+ *
+ * `encodeDailyAuthorization` and `hashDailyAuthorization` give the struct encoding and the EIP-712 digest, under a
+ * domain of their own, so a signature over it cannot be replayed as any other Glaux message. `evaluateFeeCap` is the
+ * exact fee test of the wallet: a transaction whose estimated fee is above the ceiling, three US dollars by default,
+ * is deferred.
  *
  * Nothing here signs, sends or reads the chain.
  */
@@ -18,142 +32,59 @@ import {
   type Hex,
   type Hex32,
   type UintLike,
-  ADDRESS_LENGTH,
   WORD_LENGTH,
   bytesToHex,
+  bytesToUint,
   concatBytes,
-  hexToBytes,
   toUint,
-  uintToBytes,
-  utf8ToBytes,
 } from "./bytes.js";
-import { checksumAddress } from "./deployments.js";
-import { CodecError, GlauxError } from "./errors.js";
-import { requireChainId, requireRecord, requireValidUntil } from "./support.js";
-
-// ---------------------------------------------------------------------------------------------------------------
-// Strict argument reading.
-// ---------------------------------------------------------------------------------------------------------------
+import { ZERO_ADDRESS, ZERO_WORD } from "./constants.js";
+import { CodecError, CommitmentError, GlauxError } from "./errors.js";
+import {
+  type Snapshot,
+  addressWord,
+  bytes32Word,
+  bytes4Word,
+  bytesTail,
+  gasHashOf,
+  hashText,
+  maxOperationFeeOf,
+  readPlainArray,
+  readPlainObject,
+  requireAddress,
+  requireBytes,
+  requireSmallUint,
+  requireWord,
+  selectorOf,
+  uintWord,
+} from "./strict.js";
+import { requireChainId, requireValidUntil } from "./support.js";
 
 /** The largest `uint256`. */
 const UINT256_MAX = (1n << 256n) - 1n;
 
-/**
- * Read an object that has exactly the fields of `allowed`, each as a plain data property.
- *
- * Every own (and non-`Object.prototype` inherited) key counts, whatever its value or its enumerability: unknown
- * keys, symbol keys, and accessor descriptors (getters/setters) are refused with `CodecError` without invoking any
- * accessor. Each allowed field is read once into a plain snapshot.
- */
-function readExactFields(params: unknown, allowed: readonly string[], name: string, owner: string): Readonly<Record<string, unknown>> {
-  const record = requireRecord(params, name);
-  const snapshot = Object.create(null) as Record<string, unknown>;
-  let cursor: object | null = record;
-  while (cursor !== null && cursor !== Object.prototype) {
-    for (const key of Reflect.ownKeys(cursor)) {
-      if (typeof key === "symbol") {
-        throw new CodecError(`${name} must not have a symbol key`);
-      }
-      if (!allowed.includes(key)) {
-        throw new CodecError(`${name}.${key} is not a field of ${owner}`);
-      }
-      const descriptor = Object.getOwnPropertyDescriptor(cursor, key);
-      if (descriptor === undefined || !Object.hasOwn(descriptor, "value")) {
-        throw new CodecError(`${name}.${key} must be a data property`);
-      }
-      if (!Object.hasOwn(snapshot, key)) snapshot[key] = descriptor.value;
-    }
-    cursor = Object.getPrototypeOf(cursor) as object | null;
-  }
-  return snapshot;
-}
-
-const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype) as object;
-
-/** The intrinsic `%TypedArray%.prototype[Symbol.toStringTag]` getter, returning `[[TypedArrayName]]` unforgeably. */
-const typedArrayTag = (
-  Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag) as {
-    readonly get: (this: unknown) => string | undefined;
-  }
-).get;
-
-/** The getter behind `length` of every typed array, taken once: an own `length` of a value cannot replace it. */
-const typedArrayLength = (
-  Object.getOwnPropertyDescriptor(typedArrayPrototype, "length") as {
-    readonly get: (this: unknown) => number;
-  }
-).get;
-
-/**
- * A fresh 32-byte word from canonical hex text or from a genuine `Uint8Array`.
- *
- * Checks internal `[[TypedArrayName]] === "Uint8Array"` (refusing `Float32Array`/`Int8Array`/`Uint8ClampedArray` even
- * when spoofed with `Symbol.toStringTag`) and reads by index and intrinsic length only. The copy is encoded to hex
- * and checked to be `0x` and 64 digits.
- */
-function requireWord(value: unknown, name: string): Uint8Array {
-  return requireBytes(value, name, WORD_LENGTH);
-}
-
-/** Like `requireWord`, for `length` bytes, or for any length when `length` is omitted. */
-function requireBytes(value: unknown, name: string, length?: number): Uint8Array {
-  if (typeof value === "string") {
-    return hexToBytes(value, name, length);
-  }
-  let tag: string | undefined;
-  try {
-    tag = typedArrayTag.call(value);
-  } catch {
-    throw new CodecError(`${name} must be hex text or a Uint8Array`);
-  }
-  if (tag !== "Uint8Array") {
-    throw new CodecError(`${name} must be hex text or a Uint8Array`);
-  }
-  let size: number;
-  try {
-    size = typedArrayLength.call(value);
-  } catch {
-    throw new CodecError(`${name} must be a Uint8Array`);
-  }
-  if (length !== undefined && size !== length) {
-    throw new CodecError(`${name} must be ${length} bytes, got ${size}`);
-  }
-  const bytes = value as Uint8Array;
-  const copy = new Uint8Array(size);
-  let text = "0x";
-  for (let index = 0; index < size; index++) {
-    const byte = bytes[index] as number;
-    copy[index] = byte;
-    text += (byte >> 4).toString(16) + (byte & 0x0f).toString(16);
-  }
-  if (text.length !== 2 + 2 * size) {
-    throw new CodecError(`${name} must encode to 0x followed by ${2 * size} hex digits`);
-  }
-  return copy;
-}
+/** The longest array read before its length is judged: a bound on work, not a rule of the module. */
+const READ_BOUND = 64;
 
 // ---------------------------------------------------------------------------------------------------------------
-// The daily authorization.
+// Constants.
 // ---------------------------------------------------------------------------------------------------------------
 
 /** Name of the EIP-712 domain of a daily authorization. */
 export const DAILY_AUTHORIZATION_DOMAIN_NAME = "GlauxDailyAuthorization";
 /** Version of the EIP-712 domain of a daily authorization. */
 export const DAILY_AUTHORIZATION_DOMAIN_VERSION = "1";
-/** The EIP-712 type string of a daily authorization. */
+/** The EIP-712 type string of a daily authorization: the preimage of `DAILY_AUTH_TYPEHASH` of the module. */
 export const DAILY_AUTHORIZATION_TYPE =
-  "DailyAuthorization(address account,uint256 chainId,bytes32 policyHash,uint32 moduleEpoch,uint32 schemeId," +
-  "bytes32 signerSetRoot,uint64 nonce,uint40 validUntil,bytes32 callsHash,bytes32 assetLimitsHash,uint256 maxFeeWei)";
+  "DailyAuthorization(address account,uint256 chainId,uint32 moduleEpoch,uint64 signerGeneration,uint256 nonce," +
+  "bytes32 callsHash,bytes32 limitsHash,bytes32 policyHash,bytes32 gasHash,uint256 maxFeeWei,uint48 validUntil)";
 
-function hashText(text: string): Uint8Array {
-  return keccak_256(utf8ToBytes(text));
-}
-
-/** `keccak256` of `DAILY_AUTHORIZATION_TYPE`. */
-export const DAILY_AUTHORIZATION_TYPEHASH: Hex32 = bytesToHex(hashText(DAILY_AUTHORIZATION_TYPE));
+/** `keccak256` of `DAILY_AUTHORIZATION_TYPE`: `DAILY_AUTH_TYPEHASH` of the module. */
+export const DAILY_AUTHORIZATION_TYPEHASH: Hex32 = hashText(DAILY_AUTHORIZATION_TYPE);
 
 /**
- * `keccak256(abi.encode(keccak256("EIP712Domain(string name,string version)"), keccak256(name), keccak256(version)))`.
+ * `keccak256(abi.encode(keccak256("EIP712Domain(string name,string version)"), keccak256(name), keccak256(version)))`:
+ * `DAILY_DOMAIN_SEPARATOR` of the module.
  *
  * The domain carries neither a chain nor a contract: `account` and `chainId` are members of the struct, so every
  * commitment is bound to them whatever the wallet that shows it.
@@ -161,119 +92,210 @@ export const DAILY_AUTHORIZATION_TYPEHASH: Hex32 = bytesToHex(hashText(DAILY_AUT
 export const DAILY_AUTHORIZATION_DOMAIN_SEPARATOR: Hex32 = bytesToHex(
   keccak_256(
     concatBytes(
-      hashText("EIP712Domain(string name,string version)"),
-      hashText(DAILY_AUTHORIZATION_DOMAIN_NAME),
-      hashText(DAILY_AUTHORIZATION_DOMAIN_VERSION),
+      bytes32Word(hashText("EIP712Domain(string name,string version)")),
+      bytes32Word(hashText(DAILY_AUTHORIZATION_DOMAIN_NAME)),
+      bytes32Word(hashText(DAILY_AUTHORIZATION_DOMAIN_VERSION)),
     ),
   ),
 );
 
-/** The fields of a daily authorization. */
+/** `MAX_SIGNERS`: the most key ids of a signer set. */
+export const DAILY_MAX_SIGNERS = 4;
+/** `MAX_RULES`: the most installed rules, and so the most signed limits of one authorization. */
+export const DAILY_MAX_RULES = 16;
+/** `MAX_CALLS`: the most calls of one authorization. */
+export const DAILY_MAX_CALLS = 8;
+
+/** The action of a native ether leg: the zero selector, with the zero token. */
+export const DAILY_NATIVE_ACTION: Hex = "0x00000000";
+/** `transfer(address,uint256)`. */
+export const DAILY_TRANSFER_SELECTOR: Hex = "0xa9059cbb";
+/** `approve(address,uint256)`. */
+export const DAILY_APPROVE_SELECTOR: Hex = "0x095ea7b3";
+
+/** The ABI tuple of `DailyCall`. */
+export const DAILY_CALL_ABI = "(address,uint256,bytes)";
+/** The ABI tuple of `DailyAssetLimit`. */
+export const DAILY_ASSET_LIMIT_ABI = "(address,bytes4,address,uint256)";
+/** The ABI tuple of `DailyRule`. */
+export const DAILY_RULE_ABI = "(address,bytes4,address,uint256,uint256)";
+/** The ABI tuple of `DailyPayload`. */
+export const DAILY_PAYLOAD_ABI = `(uint64,uint40,uint256,${DAILY_CALL_ABI}[],${DAILY_ASSET_LIMIT_ABI}[])`;
+/** The ABI tuple of `DailyAuthorization`. */
+export const DAILY_AUTHORIZATION_ABI = "(address,uint256,uint32,uint64,uint256,bytes32,bytes32,bytes32,bytes32,uint256,uint48)";
+/** The ABI tuple of `DailyConfig`. */
+export const DAILY_CONFIG_ABI = "(address,address,uint32,uint256,uint256,uint256,uint256)";
+
+/** The functions of `GlauxPqDailyModule` that a wallet, a prover or an indexer calls. */
+export const DAILY_SIGNATURES = Object.freeze({
+  executeDaily: `executeDaily(${DAILY_PAYLOAD_ABI})`,
+  setDailySigners: "setDailySigners(bytes32[])",
+  dailyAuthorization: "dailyAuthorization(bytes,bytes32,uint256,bytes32)",
+  policyHash: "policyHash()",
+  hashDailyAuthorization: `hashDailyAuthorization(${DAILY_AUTHORIZATION_ABI})`,
+  installedRules: "installedRules()",
+  DAILY_AUTH_TYPEHASH: "DAILY_AUTH_TYPEHASH()",
+  DAILY_DOMAIN_SEPARATOR: "DAILY_DOMAIN_SEPARATOR()",
+  MAX_FEE_WEI: "MAX_FEE_WEI()",
+  MAX_PERIOD_FEE_WEI: "MAX_PERIOD_FEE_WEI()",
+} as const);
+
+/** The selector of each function of `DAILY_SIGNATURES`. */
+export const DAILY_SELECTORS: Readonly<Record<keyof typeof DAILY_SIGNATURES, Hex>> = Object.freeze(
+  Object.fromEntries(Object.entries(DAILY_SIGNATURES).map(([name, signature]) => [name, selectorOf(signature)])) as Record<
+    keyof typeof DAILY_SIGNATURES,
+    Hex
+  >,
+);
+
+/** The custom errors of `GlauxPqDailyModule`. */
+export const DAILY_ERROR_SIGNATURES = Object.freeze({
+  Unauthorized: "Unauthorized()",
+  InvalidConfig: "InvalidConfig()",
+  InvalidOperation: "InvalidOperation()",
+  NotConfigured: "NotConfigured()",
+  FeeCapExceeded: "FeeCapExceeded()",
+  InvalidLimits: "InvalidLimits()",
+  UnsupportedCall: "UnsupportedCall()",
+  NotAllowed: "NotAllowed()",
+  LimitExceeded: "LimitExceeded()",
+  InvalidTicket: "InvalidTicket()",
+  PeriodLimitExceeded: "PeriodLimitExceeded()",
+  ApprovalOutstanding: "ApprovalOutstanding()",
+  CallFailed: "CallFailed(uint256)",
+  InvalidSignerSet: "InvalidSignerSet()",
+} as const);
+
+/** The selector of each custom error of `GlauxPqDailyModule`. */
+export const DAILY_ERROR_SELECTORS: Readonly<Record<keyof typeof DAILY_ERROR_SIGNATURES, Hex>> = Object.freeze(
+  Object.fromEntries(
+    Object.entries(DAILY_ERROR_SIGNATURES).map(([name, signature]) => [name, selectorOf(signature)]),
+  ) as Record<keyof typeof DAILY_ERROR_SIGNATURES, Hex>,
+);
+
+// ---------------------------------------------------------------------------------------------------------------
+// The gas fields.
+// ---------------------------------------------------------------------------------------------------------------
+
+/** The packed gas fields of a user operation, which the digest binds. */
+export interface DailyGasParams {
+  /** `verificationGasLimit (high 128 bits) || callGasLimit (low 128 bits)`, 32 bytes. */
+  readonly accountGasLimits: BytesLike;
+  /** `preVerificationGas`: a `uint256`. */
+  readonly preVerificationGas: UintLike;
+  /** `maxPriorityFeePerGas (high 128 bits) || maxFeePerGas (low 128 bits)`, 32 bytes. */
+  readonly gasFees: BytesLike;
+}
+
+interface DailyGas {
+  readonly accountGasLimits: Hex32;
+  readonly preVerificationGas: bigint;
+  readonly gasFees: Hex32;
+}
+
+const GAS_FIELDS: readonly string[] = ["accountGasLimits", "preVerificationGas", "gasFees"];
+
+function readGas(record: Snapshot, name: string): DailyGas {
+  return {
+    accountGasLimits: requireWord(record["accountGasLimits"], `${name}.accountGasLimits`),
+    preVerificationGas: toUint(record["preVerificationGas"], 256, `${name}.preVerificationGas`),
+    gasFees: requireWord(record["gasFees"], `${name}.gasFees`),
+  };
+}
+
+/**
+ * `gasHash = keccak256(abi.encode(accountGasLimits, preVerificationGas, gasFees))`: the commitment of a daily
+ * authorization to the gas fields of its user operation, exactly as they stand in the `PackedUserOperation`.
+ */
+export function hashDailyGas(params: DailyGasParams): Hex32 {
+  const gas = readGas(readPlainObject(params, GAS_FIELDS, "params", "the gas fields"), "params");
+  return gasHashOf(gas.accountGasLimits, gas.preVerificationGas, gas.gasFees);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The daily authorization.
+// ---------------------------------------------------------------------------------------------------------------
+
+/** The fields of a daily authorization, in the order of the `DailyAuthorization` struct. */
 export interface DailyAuthorizationParams {
   /** The account that the authorization spends from: 20 bytes of hex text, lowercase or with a valid EIP-55 checksum. */
   readonly account: string;
   /** The chain of the account: at least 1. */
   readonly chainId: UintLike;
-  /** The policy of the account, 32 bytes. */
-  readonly policyHash: BytesLike;
   /** The module epoch of the account: a `uint32`. */
   readonly moduleEpoch: UintLike;
-  /** The post-quantum scheme: a `uint32`, so every `uint8` scheme number is valid. */
-  readonly schemeId: UintLike;
-  /** The root of the set of signers that may answer, 32 bytes. */
-  readonly signerSetRoot: BytesLike;
-  /** The position of the authorization in its sequence: a `uint64`. */
+  /** The authority generation of the signer set: a `uint64`, advanced by every `setDailySigners`. */
+  readonly signerGeneration: UintLike;
+  /** The EntryPoint nonce of the operation. The payload carries it as a `uint64`, so its nonce key is zero. */
   readonly nonce: UintLike;
-  /** The last second at which the authorization holds: a `uint40` that is not zero. */
-  readonly validUntil: UintLike;
-  /** The commitment over the calls that it allows, 32 bytes. */
+  /** `hashDailyCalls(calls)`, 32 bytes. */
   readonly callsHash: BytesLike;
-  /** The commitment over the asset limits that it allows, 32 bytes. */
-  readonly assetLimitsHash: BytesLike;
-  /** The most that the transaction may pay in fees, in wei: a `uint256`. */
+  /** `hashDailyAssetLimits(limits)`, 32 bytes. */
+  readonly limitsHash: BytesLike;
+  /** `policyHash()` of the module: its pinned identities and rules under the current generation, 32 bytes. */
+  readonly policyHash: BytesLike;
+  /** `hashDailyGas(...)` of the user operation, 32 bytes. */
+  readonly gasHash: BytesLike;
+  /** The most that the operation may pay in fees, in wei: a `uint256`, at most `MAX_FEE_WEI` of the module. */
   readonly maxFeeWei: UintLike;
+  /** The last second at which the authorization holds. The payload carries it as a `uint40` that is not zero. */
+  readonly validUntil: UintLike;
 }
 
 const DAILY_AUTHORIZATION_FIELDS: readonly string[] = [
   "account",
   "chainId",
-  "policyHash",
   "moduleEpoch",
-  "schemeId",
-  "signerSetRoot",
+  "signerGeneration",
   "nonce",
-  "validUntil",
   "callsHash",
-  "assetLimitsHash",
+  "limitsHash",
+  "policyHash",
+  "gasHash",
   "maxFeeWei",
+  "validUntil",
 ];
 
-const ADDRESS_TEXT_PATTERN = /^0x[0-9a-fA-F]{40}$/;
-
-/**
- * An address as canonical lowercase hex text.
- *
- * Hex text of one case is accepted as it is. Hex text of mixed case must carry the EIP-55 checksum of its address:
- * a single wrong letter is refused.
- */
-function requireAccount(value: unknown, name: string): Hex {
-  if (typeof value !== "string" || !ADDRESS_TEXT_PATTERN.test(value)) {
-    throw new CodecError(`${name} must be 0x followed by ${2 * ADDRESS_LENGTH} hex digits`);
-  }
-  const digits = value.slice(2);
-  const lower = `0x${digits.toLowerCase()}`;
-  if (digits !== digits.toLowerCase() && digits !== digits.toUpperCase() && value !== checksumAddress(lower as Hex)) {
-    throw new CodecError(`${name} does not carry a valid EIP-55 checksum`);
-  }
-  return lower as Hex;
-}
-
-function word(value: bigint, name: string): Uint8Array {
-  return uintToBytes(value, WORD_LENGTH, name);
-}
-
-function readDailyAuthorization(params: unknown): readonly Uint8Array[] {
-  const record = readExactFields(params, DAILY_AUTHORIZATION_FIELDS, "params", "a daily authorization");
-  const account = hexToBytes(requireAccount(record["account"], "params.account"), "params.account", ADDRESS_LENGTH);
-  const accountWord = new Uint8Array(WORD_LENGTH);
-  accountWord.set(account, WORD_LENGTH - ADDRESS_LENGTH);
-  const bytes32 = (field: string): Uint8Array => requireWord(record[field], `params.${field}`);
-  return [
-    hexToBytes(DAILY_AUTHORIZATION_TYPEHASH),
-    accountWord,
-    word(requireChainId(record["chainId"], "params.chainId"), "params.chainId"),
-    bytes32("policyHash"),
-    word(toUint(record["moduleEpoch"], 32, "params.moduleEpoch"), "params.moduleEpoch"),
-    word(toUint(record["schemeId"], 32, "params.schemeId"), "params.schemeId"),
-    bytes32("signerSetRoot"),
-    word(toUint(record["nonce"], 64, "params.nonce"), "params.nonce"),
-    word(requireValidUntil(record["validUntil"], "params.validUntil"), "params.validUntil"),
-    bytes32("callsHash"),
-    bytes32("assetLimitsHash"),
-    word(toUint(record["maxFeeWei"], 256, "params.maxFeeWei"), "params.maxFeeWei"),
-  ];
+/** The twelve words of `abi.encode(DAILY_AUTH_TYPEHASH, authorization)`. */
+function authorizationWords(params: unknown): Uint8Array {
+  const record = readPlainObject(params, DAILY_AUTHORIZATION_FIELDS, "params", "a daily authorization");
+  const word = (field: string): Uint8Array => bytes32Word(requireWord(record[field], `params.${field}`));
+  return concatBytes(
+    bytes32Word(DAILY_AUTHORIZATION_TYPEHASH),
+    addressWord(requireAddress(record["account"], "params.account")),
+    uintWord(requireChainId(record["chainId"], "params.chainId")),
+    uintWord(toUint(record["moduleEpoch"], 32, "params.moduleEpoch")),
+    uintWord(toUint(record["signerGeneration"], 64, "params.signerGeneration")),
+    uintWord(toUint(record["nonce"], 64, "params.nonce")),
+    word("callsHash"),
+    word("limitsHash"),
+    word("policyHash"),
+    word("gasHash"),
+    uintWord(toUint(record["maxFeeWei"], 256, "params.maxFeeWei")),
+    uintWord(requireValidUntil(record["validUntil"], "params.validUntil")),
+  );
 }
 
 /**
- * The struct encoding of a daily authorization: `abi.encode(DAILY_AUTHORIZATION_TYPEHASH, account, chainId,
- * policyHash, moduleEpoch, schemeId, signerSetRoot, nonce, validUntil, callsHash, assetLimitsHash, maxFeeWei)`,
- * twelve words.
+ * The struct encoding of a daily authorization: `abi.encode(DAILY_AUTH_TYPEHASH, account, chainId, moduleEpoch,
+ * signerGeneration, nonce, callsHash, limitsHash, policyHash, gasHash, maxFeeWei, validUntil)`, twelve words.
  *
  * Every field is checked before anything is encoded, and a field that the struct does not have is refused. Anything
- * out of range is a `CodecError`.
+ * out of range is a `CodecError`. The input must be a plain object: an instance of a class, an object with a foreign
+ * prototype, an accessor and an inherited field are refused.
  */
 export function encodeDailyAuthorization(params: DailyAuthorizationParams): Hex {
-  return bytesToHex(concatBytes(...readDailyAuthorization(params)));
+  return bytesToHex(authorizationWords(params));
 }
 
 /**
- * The commitment to sign: `keccak256(0x19 || 0x01 || DAILY_AUTHORIZATION_DOMAIN_SEPARATOR ||
- * keccak256(encodeDailyAuthorization(params)))`.
+ * The digest that the signers approve: `keccak256(0x19 || 0x01 || DAILY_AUTHORIZATION_DOMAIN_SEPARATOR ||
+ * keccak256(encodeDailyAuthorization(params)))`, as `hashDailyAuthorization` of the module answers it.
  */
 export function hashDailyAuthorization(params: DailyAuthorizationParams): Hex32 {
-  const structHash = keccak_256(concatBytes(...readDailyAuthorization(params)));
+  const structHash = keccak_256(authorizationWords(params));
   return bytesToHex(
-    keccak_256(concatBytes(new Uint8Array([0x19, 0x01]), hexToBytes(DAILY_AUTHORIZATION_DOMAIN_SEPARATOR), structHash)),
+    keccak_256(concatBytes(new Uint8Array([0x19, 0x01]), bytes32Word(DAILY_AUTHORIZATION_DOMAIN_SEPARATOR), structHash)),
   );
 }
 
@@ -384,6 +406,8 @@ function ceilDiv(numerator: bigint, denominator: bigint): bigint {
   return (numerator + denominator - 1n) / denominator;
 }
 
+const FEE_CAP_FIELDS: readonly string[] = ["maxFeeUsd", "ethUsd", "executionGas", "gasPriceGwei", "l1DataFeeWei"];
+
 /**
  * Test an estimated fee against the ceiling, exactly.
  *
@@ -394,12 +418,7 @@ function ceilDiv(numerator: bigint, denominator: bigint): bigint {
  * largest `uint256` is refused, so the `maxFeeWei` of every answer is accepted by `encodeDailyAuthorization`.
  */
 export function evaluateFeeCap(params: FeeCapParams): FeeCapEvaluation {
-  const record = readExactFields(
-    params,
-    ["maxFeeUsd", "ethUsd", "executionGas", "gasPriceGwei", "l1DataFeeWei"],
-    "params",
-    "the fee test",
-  );
+  const record = readPlainObject(params, FEE_CAP_FIELDS, "params", "the fee test");
   const maxFeeUsd = requirePositive(record["maxFeeUsd"] === undefined ? DEFAULT_MAX_FEE_USD : record["maxFeeUsd"], "params.maxFeeUsd");
   const ethUsd = requirePositive(record["ethUsd"], "params.ethUsd");
   const executionGas = requireWholeNumber(record["executionGas"], "params.executionGas");
@@ -428,45 +447,383 @@ export function evaluateFeeCap(params: FeeCapParams): FeeCapEvaluation {
 // The commitments over signers, calls and asset limits.
 // ---------------------------------------------------------------------------------------------------------------
 
-/** The most signers of a signer set. */
-const MAX_DAILY_SIGNERS = 4;
-
-/** One call that a daily authorization allows. */
+/** One call of a daily authorization (`DailyCall` of the module), in execution order. */
 export interface DailyAuthorizedCall {
   /** The callee: 20 bytes of hex text, lowercase or with a valid EIP-55 checksum. */
   readonly target: string;
   /** The value sent with the call, in wei: a `uint256`. */
   readonly value: UintLike;
-  /** The calldata of the call. */
+  /** The calldata of the call: empty for native ether, or exactly `transfer` or `approve` of an ERC-20 token. */
   readonly data: BytesLike;
 }
 
-/** One limit of a daily authorization on the amount of an asset moved by an action. */
+/** One signed limit of a daily authorization (`DailyAssetLimit` of the module). */
 export interface DailyAssetLimit {
   /** The token, or the zero address for native ether. */
   readonly token: string;
-  /** The action: a 4-byte selector. */
+  /** `DAILY_NATIVE_ACTION` with the zero token; `DAILY_TRANSFER_SELECTOR` or `DAILY_APPROVE_SELECTOR` with a token. */
   readonly action: BytesLike;
-  /** The counterparty of the action. */
+  /** The recipient of a transfer or the spender of an approval: not the zero address. */
   readonly counterparty: string;
-  /** The most that the action may move: a `uint256`. */
+  /** The most that the calls of the authorization may move under this limit: a `uint256` above zero. */
   readonly maxAmount: UintLike;
 }
 
+interface Call {
+  readonly target: Hex;
+  readonly value: bigint;
+  readonly data: Uint8Array;
+}
+
+interface Limit {
+  readonly token: Hex;
+  readonly action: Hex;
+  readonly counterparty: Hex;
+  readonly maxAmount: bigint;
+}
+
+function readSignerSet(keyIds: unknown, name: string): readonly Hex32[] {
+  const items = readPlainArray(keyIds, name, READ_BOUND);
+  if (items.length < 1 || items.length > DAILY_MAX_SIGNERS) {
+    throw new CodecError(`${name} must have 1 to ${DAILY_MAX_SIGNERS} entries, got ${items.length} (InvalidSignerSet)`);
+  }
+  const words = items.map((item, index) => requireWord(item, `${name}[${index}]`));
+  if (words[0] === ZERO_WORD) {
+    throw new CommitmentError(`${name}[0] must not be zero (InvalidSignerSet)`);
+  }
+  for (let index = 1; index < words.length; index++) {
+    if ((words[index - 1] as Hex32) >= (words[index] as Hex32)) {
+      throw new CodecError(
+        `${name} must be strictly ascending: ${name}[${index}] is not above ${name}[${index - 1}] (InvalidSignerSet)`,
+      );
+    }
+  }
+  return words;
+}
+
+function wordArray(words: readonly Hex32[]): Uint8Array {
+  return concatBytes(uintWord(words.length), ...words.map(bytes32Word));
+}
+
+/**
+ * The signer-set root that `setDailySigners` stores: `keccak256(abi.encode(bytes32[] keyIds))` of 1 to 4 key ids in
+ * strictly ascending order, the first one not zero. With the order, a zero first id is the only way for any id to be
+ * zero.
+ *
+ * The module also requires at least `THRESHOLD` key ids; the threshold is a deployment parameter that this function
+ * does not know.
+ */
+export function hashDailySignerSet(keyIds: readonly BytesLike[]): Hex32 {
+  return bytesToHex(keccak_256(concatBytes(uintWord(0x20), wordArray(readSignerSet(keyIds, "keyIds")))));
+}
+
+const ASSET_LIMIT_FIELDS: readonly string[] = ["token", "action", "counterparty", "maxAmount"];
+
+/** True for the two shapes of an installed rule: native ether, or `transfer` or `approve` of a token. */
+function isDailyAsset(token: Hex, action: Hex): boolean {
+  if (token === ZERO_ADDRESS) return action === DAILY_NATIVE_ACTION;
+  return action === DAILY_TRANSFER_SELECTOR || action === DAILY_APPROVE_SELECTOR;
+}
+
+/** The sort key of a limit: `(token, action, counterparty)`, compared as bytes. */
+function limitKey(limit: Pick<Limit, "token" | "action" | "counterparty">): string {
+  return `${limit.token.slice(2)}${limit.action.slice(2)}${limit.counterparty.slice(2)}`;
+}
+
+function readLimits(value: unknown, name: string): readonly Limit[] {
+  const items = readPlainArray(value, name, READ_BOUND);
+  if (items.length < 1 || items.length > DAILY_MAX_RULES) {
+    throw new CodecError(`${name} must have 1 to ${DAILY_MAX_RULES} entries, got ${items.length}`);
+  }
+  let previous: string | undefined;
+  return items.map((item, index) => {
+    const at = `${name}[${index}]`;
+    const record = readPlainObject(item, ASSET_LIMIT_FIELDS, at, "an asset limit");
+    const limit: Limit = {
+      token: requireAddress(record["token"], `${at}.token`),
+      action: bytesToHex(requireBytes(record["action"], `${at}.action`, 4)),
+      counterparty: requireAddress(record["counterparty"], `${at}.counterparty`),
+      maxAmount: toUint(record["maxAmount"], 256, `${at}.maxAmount`),
+    };
+    if (!isDailyAsset(limit.token, limit.action)) {
+      throw new CommitmentError(
+        `${at} must be native ether (the zero token with action ${DAILY_NATIVE_ACTION}) or a token with action ` +
+          `${DAILY_TRANSFER_SELECTOR} (transfer) or ${DAILY_APPROVE_SELECTOR} (approve): no rule can match it (NotAllowed)`,
+      );
+    }
+    if (limit.counterparty === ZERO_ADDRESS) {
+      throw new CommitmentError(`${at}.counterparty must not be the zero address: no rule can match it (NotAllowed)`);
+    }
+    if (limit.maxAmount === 0n) {
+      throw new CommitmentError(`${at}.maxAmount must be greater than zero`);
+    }
+    const key = limitKey(limit);
+    if (previous !== undefined && previous >= key) {
+      throw new CodecError(
+        `${name} must be strictly ascending by (token, action, counterparty): ${at} is out of order or a duplicate (InvalidLimits)`,
+      );
+    }
+    previous = key;
+    return limit;
+  });
+}
+
+/** The ABI array of `DailyAssetLimit`: its length, then four static words for each limit. */
+function limitsArray(limits: readonly Limit[]): Uint8Array {
+  return concatBytes(
+    uintWord(limits.length),
+    ...limits.flatMap((limit) => [
+      addressWord(limit.token),
+      bytes4Word(limit.action),
+      addressWord(limit.counterparty),
+      uintWord(limit.maxAmount),
+    ]),
+  );
+}
+
+/**
+ * `limitsHash = keccak256(abi.encode(DailyAssetLimit[] limits))` with `DailyAssetLimit(address token, bytes4 action,
+ * address counterparty, uint256 maxAmount)`.
+ *
+ * The limits are held to the rules that the module and its installed table impose: 1 to 16 limits, strictly
+ * ascending and unique by `(token, action, counterparty)`; each one native ether (`(0, 0x00000000)`) or a token with
+ * `transfer` or `approve`; a counterparty that is not the zero address; an amount above zero.
+ */
+export function hashDailyAssetLimits(limits: readonly DailyAssetLimit[]): Hex32 {
+  return bytesToHex(keccak_256(concatBytes(uintWord(0x20), limitsArray(readLimits(limits, "limits")))));
+}
+
+const AUTHORIZED_CALL_FIELDS: readonly string[] = ["target", "value", "data"];
+
+function readCalls(value: unknown, name: string): readonly Call[] {
+  const items = readPlainArray(value, name, READ_BOUND);
+  if (items.length < 1 || items.length > DAILY_MAX_CALLS) {
+    throw new CodecError(`${name} must have 1 to ${DAILY_MAX_CALLS} entries, got ${items.length} (InvalidOperation)`);
+  }
+  return items.map((item, index) => {
+    const at = `${name}[${index}]`;
+    const record = readPlainObject(item, AUTHORIZED_CALL_FIELDS, at, "an authorized call");
+    return {
+      target: requireAddress(record["target"], `${at}.target`),
+      value: toUint(record["value"], 256, `${at}.value`),
+      data: requireBytes(record["data"], `${at}.data`),
+    };
+  });
+}
+
+/** The ABI array of `DailyCall`: its length, the offsets of its elements, then the elements. */
+function callsArray(calls: readonly Call[]): Uint8Array {
+  const tuples = calls.map((call) =>
+    concatBytes(addressWord(call.target), uintWord(call.value), uintWord(3 * WORD_LENGTH), bytesTail(call.data)),
+  );
+  const offsets: Uint8Array[] = [];
+  let offset = tuples.length * WORD_LENGTH;
+  for (const tuple of tuples) {
+    offsets.push(uintWord(offset));
+    offset += tuple.length;
+  }
+  return concatBytes(uintWord(tuples.length), ...offsets, ...tuples);
+}
+
+/**
+ * `callsHash = keccak256(abi.encode(DailyCall[] calls))` with `DailyCall(address target, uint256 value, bytes data)`,
+ * 1 to 8 calls in execution order.
+ *
+ * This is the commitment alone. `buildDailyAuthorization` also holds every call to the shapes that the module
+ * executes and to the signed limits.
+ */
+export function hashDailyCalls(calls: readonly DailyAuthorizedCall[]): Hex32 {
+  return bytesToHex(keccak_256(concatBytes(uintWord(0x20), callsArray(readCalls(calls, "calls")))));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The payload and the view.
+// ---------------------------------------------------------------------------------------------------------------
+
+/** The `DailyPayload` struct: the argument of `executeDaily`, and so the whole `callData` of a daily operation. */
+export interface DailyPayloadParams {
+  /** The EntryPoint nonce of the operation: a `uint64`, so its nonce key is zero. */
+  readonly nonce: UintLike;
+  /** The last second at which the authorization holds: a `uint40` that is not zero. */
+  readonly validUntil: UintLike;
+  /** The most that the operation may pay in fees, in wei: a `uint256`. */
+  readonly maxFeeWei: UintLike;
+  /** 1 to 8 calls, in execution order. */
+  readonly calls: readonly DailyAuthorizedCall[];
+  /** 1 to 16 signed limits, strictly ascending by `(token, action, counterparty)`. */
+  readonly limits: readonly DailyAssetLimit[];
+}
+
+const PAYLOAD_FIELDS: readonly string[] = ["nonce", "validUntil", "maxFeeWei", "calls", "limits"];
+
+/** `executeDaily(payload)`: the selector, the offset of the payload, its five head words and its two arrays. */
+function executeCalldata(nonce: bigint, validUntil: bigint, maxFeeWei: bigint, calls: readonly Call[], limits: readonly Limit[]): Hex {
+  const callsTail = callsArray(calls);
+  const headLength = 5 * WORD_LENGTH;
+  return bytesToHex(
+    concatBytes(
+      requireBytes(DAILY_SELECTORS.executeDaily, "selector", 4),
+      uintWord(WORD_LENGTH),
+      uintWord(nonce),
+      uintWord(validUntil),
+      uintWord(maxFeeWei),
+      uintWord(headLength),
+      uintWord(headLength + callsTail.length),
+      callsTail,
+      limitsArray(limits),
+    ),
+  );
+}
+
+/**
+ * `userOp.callData` of a daily operation: `abi.encodeWithSelector(executeDaily.selector, payload)`.
+ *
+ * The module accepts only this canonical encoding (`InvalidOperation` otherwise), and compares `payload.nonce` with
+ * the nonce of the user operation.
+ */
+export function encodeDailyExecuteCalldata(payload: DailyPayloadParams): Hex {
+  const record = readPlainObject(payload, PAYLOAD_FIELDS, "payload", "a daily payload");
+  return executeCalldata(
+    toUint(record["nonce"], 64, "payload.nonce"),
+    requireValidUntil(record["validUntil"], "payload.validUntil"),
+    toUint(record["maxFeeWei"], 256, "payload.maxFeeWei"),
+    readCalls(record["calls"], "payload.calls"),
+    readLimits(record["limits"], "payload.limits"),
+  );
+}
+
+/** The arguments of the `dailyAuthorization` view. */
+export interface DailyAuthorizationQueryParams extends DailyGasParams {
+  /** `userOp.callData`: `encodeDailyExecuteCalldata(payload)`. */
+  readonly callData: BytesLike;
+}
+
+/**
+ * `dailyAuthorization(callData, accountGasLimits, preVerificationGas, gasFees)`: the view that answers the digest to
+ * sign and the signer-set root, from the live epoch, generation and policy of the account.
+ */
+export function encodeDailyAuthorizationQueryCalldata(params: DailyAuthorizationQueryParams): Hex {
+  const record = readPlainObject(params, ["callData", ...GAS_FIELDS], "params", "the dailyAuthorization view");
+  const callData = requireBytes(record["callData"], "params.callData");
+  const gas = readGas(record, "params");
+  return bytesToHex(
+    concatBytes(
+      requireBytes(DAILY_SELECTORS.dailyAuthorization, "selector", 4),
+      uintWord(4 * WORD_LENGTH),
+      bytes32Word(gas.accountGasLimits),
+      uintWord(gas.preVerificationGas),
+      bytes32Word(gas.gasFees),
+      bytesTail(callData),
+    ),
+  );
+}
+
+/** The answer of the `dailyAuthorization` view: exactly two words, `(bytes32 digest, bytes32 root)`. */
+export function decodeDailyAuthorizationQueryResult(returnData: BytesLike): { readonly digest: Hex32; readonly root: Hex32 } {
+  const bytes = requireBytes(returnData, "returnData", 2 * WORD_LENGTH);
+  return { digest: bytesToHex(bytes.subarray(0, WORD_LENGTH)), root: bytesToHex(bytes.subarray(WORD_LENGTH)) };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The deployment configuration.
+// ---------------------------------------------------------------------------------------------------------------
+
+/** The `DailyConfig` struct of the constructor, as given by a caller. */
+export interface DailyConfigParams {
+  /** The direct verifier of a signature quorum (`IDailyPqVerifier`): not the zero address. */
+  readonly verifier: string;
+  /** The ERC-7766 aggregator, or the zero address when the module has none. */
+  readonly aggregator: string;
+  /** The post-quantum scheme passed to the verifier: a `uint32`. */
+  readonly schemeId: UintLike;
+  /** The quorum: 1 to `DAILY_MAX_SIGNERS`. */
+  readonly threshold: UintLike;
+  /** The length of a budget period in seconds: at least 1. */
+  readonly period: UintLike;
+  /** `MAX_FEE_WEI`: the most that one operation may pay, above zero. */
+  readonly maxFeeWei: UintLike;
+  /** `MAX_PERIOD_FEE_WEI`: the most that all operations of one period may pay, at least `maxFeeWei`. */
+  readonly maxPeriodFeeWei: UintLike;
+}
+
+/** The canonical form of a `DailyConfig`. */
+export interface DailyConfig {
+  readonly verifier: Hex;
+  readonly aggregator: Hex;
+  readonly schemeId: number;
+  readonly threshold: number;
+  readonly period: bigint;
+  readonly maxFeeWei: bigint;
+  readonly maxPeriodFeeWei: bigint;
+}
+
+const CONFIG_FIELDS: readonly string[] = ["verifier", "aggregator", "schemeId", "threshold", "period", "maxFeeWei", "maxPeriodFeeWei"];
+
+/**
+ * The canonical form of a `DailyConfig`, after every check of the constructor that needs no chain state
+ * (`InvalidConfig` otherwise): a verifier, a threshold of 1 to 4, a period of at least one second, a fee ceiling
+ * above zero and a period fee ceiling that is not below it.
+ *
+ * The constructor also requires the verifier, and the aggregator when there is one, to hold plain code.
+ */
+export function validateDailyConfig(config: DailyConfigParams): DailyConfig {
+  const record = readPlainObject(config, CONFIG_FIELDS, "config", "a daily configuration");
+  const verifier = requireAddress(record["verifier"], "config.verifier");
+  const aggregator = requireAddress(record["aggregator"], "config.aggregator");
+  const schemeId = requireSmallUint(record["schemeId"], 32, "config.schemeId");
+  const threshold = toUint(record["threshold"], 256, "config.threshold");
+  const period = toUint(record["period"], 256, "config.period");
+  const maxFeeWei = toUint(record["maxFeeWei"], 256, "config.maxFeeWei");
+  const maxPeriodFeeWei = toUint(record["maxPeriodFeeWei"], 256, "config.maxPeriodFeeWei");
+  const fail = (message: string): never => {
+    throw new CommitmentError(`config.${message} (InvalidConfig)`);
+  };
+  if (verifier === ZERO_ADDRESS) fail("verifier must not be the zero address");
+  if (threshold === 0n || threshold > BigInt(DAILY_MAX_SIGNERS)) fail(`threshold must be 1 to ${DAILY_MAX_SIGNERS}`);
+  if (period === 0n) fail("period must be at least one second");
+  if (maxFeeWei === 0n) fail("maxFeeWei must be greater than zero");
+  if (maxPeriodFeeWei < maxFeeWei) fail("maxPeriodFeeWei must not be below maxFeeWei");
+  return { verifier, aggregator, schemeId, threshold: Number(threshold), period, maxFeeWei, maxPeriodFeeWei };
+}
+
+/** `abi.encode(DailyConfig)`: seven static words, in the order of the struct. */
+export function encodeDailyConfig(config: DailyConfigParams): Hex {
+  const c = validateDailyConfig(config);
+  return bytesToHex(
+    concatBytes(
+      addressWord(c.verifier),
+      addressWord(c.aggregator),
+      uintWord(c.schemeId),
+      uintWord(c.threshold),
+      uintWord(c.period),
+      uintWord(c.maxFeeWei),
+      uintWord(c.maxPeriodFeeWei),
+    ),
+  );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Building an authorization.
+// ---------------------------------------------------------------------------------------------------------------
+
 /** The inputs of `buildDailyAuthorization`. Exactly one of `signerKeyIds` and `signerSetRoot` is given. */
-export interface BuildDailyAuthorizationParams {
+export interface BuildDailyAuthorizationParams extends DailyGasParams {
   readonly account: string;
   readonly chainId: UintLike;
+  /** `policyHash()` of the module, read from the account. */
   readonly policyHash: BytesLike;
   readonly moduleEpoch: UintLike;
-  readonly schemeId: UintLike;
-  /** The key ids of the signers, 1 to 4, strictly ascending. */
+  /** The authority generation of the signer set, read from the account. */
+  readonly signerGeneration: UintLike;
+  /** The key ids of the signers, 1 to 4, the first one not zero, strictly ascending. */
   readonly signerKeyIds?: readonly BytesLike[];
   /** The root of the signer set, when it is already known. */
   readonly signerSetRoot?: BytesLike;
   readonly nonce: UintLike;
   readonly validUntil: UintLike;
+  /** 1 to 8 calls. None may target the account itself. */
   readonly calls: readonly DailyAuthorizedCall[];
+  /** 1 to 16 signed limits; every call must fall under one of them. */
   readonly assetLimits: readonly DailyAssetLimit[];
   /** The fee test: the ceiling of the authorization is its `maxFeeWei`. */
   readonly feeCap: FeeCapParams;
@@ -480,144 +837,86 @@ export interface DailyAuthorizationBuild {
   readonly params: DailyAuthorizationParams;
   /** `encodeDailyAuthorization(params)`. */
   readonly encoding: Hex;
-  /** `hashDailyAuthorization(params)`: the commitment to sign. */
+  /** `hashDailyAuthorization(params)`: the digest that the signers approve. */
   readonly digest: Hex32;
+  /**
+   * The root of the signer set, as the `dailyAuthorization` view answers it beside the digest. The struct has no
+   * such member: the digest binds the signer set through `signerGeneration` and `policyHash`.
+   */
   readonly signerSetRoot: Hex32;
   readonly callsHash: Hex32;
-  readonly assetLimitsHash: Hex32;
+  readonly limitsHash: Hex32;
+  readonly gasHash: Hex32;
+  /** `userOp.callData`: `executeDaily` of the payload that the digest covers. */
+  readonly callData: Hex;
+  /** The most that the gas fields let the operation pay, in wei. The module debits it from the period fee budget. */
+  readonly maxOperationFeeWei: bigint;
   readonly fee: FeeCapEvaluation;
 }
 
-/** The elements of an array, read once each as plain data properties. */
-function readArray(value: unknown, name: string): readonly unknown[] {
-  if (!Array.isArray(value)) {
-    throw new CodecError(`${name} must be an array`);
-  }
-  const length = value.length;
-  const out: unknown[] = [];
-  for (let index = 0; index < length; index++) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, index);
-    if (descriptor === undefined || !Object.prototype.hasOwnProperty.call(descriptor, "value")) {
-      throw new CodecError(`${name}[${index}] must be a data property`);
-    }
-    out.push(descriptor.value);
-  }
-  return out;
-}
-
-function compareBytes(left: Uint8Array, right: Uint8Array): number {
-  const size = Math.min(left.length, right.length);
-  for (let index = 0; index < size; index++) {
-    const difference = (left[index] as number) - (right[index] as number);
-    if (difference !== 0) {
-      return difference;
-    }
-  }
-  return left.length - right.length;
-}
-
-function padLeft(bytes: Uint8Array): Uint8Array {
-  const out = new Uint8Array(WORD_LENGTH);
-  out.set(bytes, WORD_LENGTH - bytes.length);
-  return out;
-}
-
-function padRight(bytes: Uint8Array): Uint8Array {
-  const out = new Uint8Array(Math.ceil(bytes.length / WORD_LENGTH) * WORD_LENGTH);
-  out.set(bytes, 0);
-  return out;
-}
-
-function addressBytes(value: unknown, name: string): Uint8Array {
-  return hexToBytes(requireAccount(value, name), name, ADDRESS_LENGTH);
-}
-
-function signerSetWords(keyIds: unknown): Uint8Array[] {
-  const items = readArray(keyIds, "keyIds");
-  if (items.length < 1 || items.length > MAX_DAILY_SIGNERS) {
-    throw new CodecError(`keyIds must have 1 to ${MAX_DAILY_SIGNERS} entries, got ${items.length}`);
-  }
-  const words = items.map((item, index) => requireWord(item, `keyIds[${index}]`));
-  for (let index = 1; index < words.length; index++) {
-    if (compareBytes(words[index - 1] as Uint8Array, words[index] as Uint8Array) >= 0) {
-      throw new CodecError(`keyIds must be strictly ascending: keyIds[${index}] is not above keyIds[${index - 1}]`);
-    }
-  }
-  return words;
+interface Leg {
+  readonly token: Hex;
+  readonly action: Hex;
+  readonly counterparty: Hex;
+  readonly amount: bigint;
 }
 
 /**
- * `keccak256(abi.encode(bytes32[] keyIds))` of a signer set of 1 to 4 key ids in strictly ascending order.
+ * `_classify` of the module. Native ether is a call with empty data; a token call is exactly `transfer` or `approve`
+ * with a clean address word and no value.
+ *
+ * A call to the account itself is refused in both shapes. The module refuses it for a token call
+ * (`UnsupportedCall`); for native ether it is a rule of this builder, since such a leg moves nothing and still
+ * spends a period budget.
  */
-export function hashDailySignerSet(keyIds: readonly BytesLike[]): Hex32 {
-  const words = signerSetWords(keyIds);
-  return bytesToHex(keccak_256(concatBytes(word(0x20n, "offset"), word(BigInt(words.length), "length"), ...words)));
+function classifyCall(call: Call, account: Hex, name: string): Leg {
+  if (call.target === account) {
+    throw new CommitmentError(
+      call.data.length === 0
+        ? `${name}.target must not be the account itself: a self-call is never authorized`
+        : `${name}.target must not be the account itself (UnsupportedCall)`,
+    );
+  }
+  if (call.data.length === 0) {
+    return { token: ZERO_ADDRESS, action: DAILY_NATIVE_ACTION, counterparty: call.target, amount: call.value };
+  }
+  const action = bytesToHex(call.data.subarray(0, Math.min(4, call.data.length)));
+  if (call.data.length !== 4 + 2 * WORD_LENGTH || (action !== DAILY_TRANSFER_SELECTOR && action !== DAILY_APPROVE_SELECTOR)) {
+    throw new CommitmentError(
+      `${name}.data must be empty (native ether) or exactly transfer(address,uint256) or approve(address,uint256) (UnsupportedCall)`,
+    );
+  }
+  if (call.value !== 0n) {
+    throw new CommitmentError(`${name}.value must be zero for a token call (UnsupportedCall)`);
+  }
+  if (call.data.subarray(4, 16).some((byte) => byte !== 0)) {
+    throw new CommitmentError(`${name}.data carries an address word with dirty high bits (UnsupportedCall)`);
+  }
+  return {
+    token: call.target,
+    action,
+    counterparty: bytesToHex(call.data.subarray(16, 4 + WORD_LENGTH)),
+    amount: bytesToUint(call.data.subarray(4 + WORD_LENGTH)),
+  };
 }
 
-const ASSET_LIMIT_FIELDS: readonly string[] = ["token", "action", "counterparty", "maxAmount"];
-
-function assetLimitWords(limits: unknown): Uint8Array[] {
-  const items = readArray(limits, "limits");
-  const words: Uint8Array[] = [];
-  let previous: Uint8Array | undefined;
-  items.forEach((item, index) => {
-    const name = `limits[${index}]`;
-    const record = readExactFields(item, ASSET_LIMIT_FIELDS, name, "an asset limit");
-    const token = addressBytes(record["token"], `${name}.token`);
-    const action = requireBytes(record["action"], `${name}.action`, 4);
-    const counterparty = addressBytes(record["counterparty"], `${name}.counterparty`);
-    const maxAmount = word(toUint(record["maxAmount"], 256, `${name}.maxAmount`), `${name}.maxAmount`);
-    const key = concatBytes(token, action, counterparty);
-    if (previous !== undefined && compareBytes(previous, key) >= 0) {
-      throw new CodecError(`limits must be strictly ascending by (token, action, counterparty): ${name} is out of order or a duplicate`);
+/** `_checkLimits` of the module, for the part that needs no installed table: one limit per call, and its sum. */
+function checkCalls(calls: readonly Call[], limits: readonly Limit[], account: Hex, name: string): void {
+  const used = limits.map(() => 0n);
+  calls.forEach((call, index) => {
+    const at = `${name}[${index}]`;
+    const leg = classifyCall(call, account, at);
+    const key = limitKey(leg);
+    const position = limits.findIndex((limit) => limitKey(limit) === key);
+    if (position < 0) {
+      throw new CommitmentError(`${at} falls under no signed limit (NotAllowed)`);
     }
-    previous = key;
-    words.push(padLeft(token), padRight(action), padLeft(counterparty), maxAmount);
+    const spent = used[position] as bigint;
+    if (leg.amount > (limits[position] as Limit).maxAmount - spent) {
+      throw new CommitmentError(`${at} takes its limit above maxAmount (LimitExceeded)`);
+    }
+    used[position] = spent + leg.amount;
   });
-  return words;
-}
-
-/**
- * `keccak256(abi.encode(AssetLimit[] limits))` with `AssetLimit(address token, bytes4 action, address counterparty,
- * uint256 maxAmount)`, the limits strictly ascending and unique by `(token, action, counterparty)`.
- */
-export function hashDailyAssetLimits(limits: readonly DailyAssetLimit[]): Hex32 {
-  const words = assetLimitWords(limits);
-  return bytesToHex(
-    keccak_256(concatBytes(word(0x20n, "offset"), word(BigInt(words.length / 4), "length"), ...words)),
-  );
-}
-
-const AUTHORIZED_CALL_FIELDS: readonly string[] = ["target", "value", "data"];
-
-function callsEncoding(calls: unknown): Uint8Array {
-  const items = readArray(calls, "calls");
-  if (items.length < 1) {
-    throw new CodecError("calls must have at least one entry");
-  }
-  const tuples = items.map((item, index) => {
-    const name = `calls[${index}]`;
-    const record = readExactFields(item, AUTHORIZED_CALL_FIELDS, name, "an authorized call");
-    const target = addressBytes(record["target"], `${name}.target`);
-    const value = word(toUint(record["value"], 256, `${name}.value`), `${name}.value`);
-    const data = requireBytes(record["data"], `${name}.data`);
-    return concatBytes(padLeft(target), value, word(0x60n, "offset"), word(BigInt(data.length), "length"), padRight(data));
-  });
-  const offsets: Uint8Array[] = [];
-  let offset = tuples.length * WORD_LENGTH;
-  for (const tuple of tuples) {
-    offsets.push(word(BigInt(offset), "offset"));
-    offset += tuple.length;
-  }
-  return concatBytes(word(0x20n, "offset"), word(BigInt(tuples.length), "length"), ...offsets, ...tuples);
-}
-
-/**
- * `keccak256(abi.encode(AuthorizedCall[] calls))` with `AuthorizedCall(address target, uint256 value, bytes data)`,
- * at least one call.
- */
-export function hashDailyCalls(calls: readonly DailyAuthorizedCall[]): Hex32 {
-  return bytesToHex(keccak_256(callsEncoding(calls)));
 }
 
 const BUILD_DAILY_AUTHORIZATION_FIELDS: readonly string[] = [
@@ -625,26 +924,41 @@ const BUILD_DAILY_AUTHORIZATION_FIELDS: readonly string[] = [
   "chainId",
   "policyHash",
   "moduleEpoch",
-  "schemeId",
+  "signerGeneration",
   "signerKeyIds",
   "signerSetRoot",
   "nonce",
   "validUntil",
   "calls",
   "assetLimits",
+  "accountGasLimits",
+  "preVerificationGas",
+  "gasFees",
   "feeCap",
   "allowExceededFee",
 ];
 
 /**
- * Build a daily authorization from its parts: the commitments over the signers, calls and asset limits, the fee
- * ceiling, the struct encoding and the digest to sign.
+ * Build a daily authorization from its parts: the commitments over the calls, the limits and the gas fields, the fee
+ * ceiling, the struct encoding, the digest to sign and the `callData` of the user operation.
+ *
+ * The parts are held to the rules of the module that need no chain state:
+ *
+ * - 1 to 8 calls, none to the account itself, each native ether or exactly `transfer` or `approve` of a token;
+ * - 1 to 16 limits, canonical and ordered, each call under one limit and within its amount;
+ * - 1 to 4 signer key ids, the first one not zero, strictly ascending;
+ * - gas fields that cannot pay more than `maxFeeWei`:
+ *   `(verificationGasLimit + callGasLimit + preVerificationGas) * maxFeePerGas <= maxFeeWei` (`FeeCapExceeded`).
+ *
+ * The installed rule table, the period budgets, `MAX_FEE_WEI` and `MAX_PERIOD_FEE_WEI` are chain state: the module
+ * checks them, this function cannot.
  *
  * Fails closed: when the estimated fee is above the ceiling a `GlauxError` is thrown, unless `allowExceededFee` is
- * `true`. Exactly one of `signerKeyIds` and `signerSetRoot` must be given.
+ * `true`. That switch never lifts the bound on the gas fields, which the module enforces. Exactly one of
+ * `signerKeyIds` and `signerSetRoot` must be given.
  */
 export function buildDailyAuthorization(params: BuildDailyAuthorizationParams): DailyAuthorizationBuild {
-  const record = readExactFields(params, BUILD_DAILY_AUTHORIZATION_FIELDS, "params", "a daily authorization build");
+  const record = readPlainObject(params, BUILD_DAILY_AUTHORIZATION_FIELDS, "params", "a daily authorization build");
   const allowExceededFee = record["allowExceededFee"];
   if (allowExceededFee !== undefined && typeof allowExceededFee !== "boolean") {
     throw new CodecError("params.allowExceededFee must be a boolean");
@@ -658,23 +972,43 @@ export function buildDailyAuthorization(params: BuildDailyAuthorizationParams): 
   if (!fee.allowed && allowExceededFee !== true) {
     throw new GlauxError("the estimated fee is above the fee cap (FEE_CAP_EXCEEDED)");
   }
+
+  const account = requireAddress(record["account"], "params.account");
   const signerSetRoot = hasKeyIds
-    ? hashDailySignerSet(record["signerKeyIds"] as readonly BytesLike[])
-    : bytesToHex(requireWord(record["signerSetRoot"], "params.signerSetRoot"));
-  const callsHash = hashDailyCalls(record["calls"] as readonly DailyAuthorizedCall[]);
-  const assetLimitsHash = hashDailyAssetLimits(record["assetLimits"] as readonly DailyAssetLimit[]);
+    ? bytesToHex(keccak_256(concatBytes(uintWord(0x20), wordArray(readSignerSet(record["signerKeyIds"], "params.signerKeyIds")))))
+    : requireWord(record["signerSetRoot"], "params.signerSetRoot");
+  if (signerSetRoot === ZERO_WORD) {
+    throw new CommitmentError("params.signerSetRoot must not be zero: the account has no signer set (NotConfigured)");
+  }
+  const calls = readCalls(record["calls"], "params.calls");
+  const limits = readLimits(record["assetLimits"], "params.assetLimits");
+  checkCalls(calls, limits, account, "params.calls");
+
+  const nonce = toUint(record["nonce"], 64, "params.nonce");
+  const validUntil = requireValidUntil(record["validUntil"], "params.validUntil");
+  const gas = readGas(record, "params");
+  const maxOperationFeeWei = maxOperationFeeOf(gas.accountGasLimits, gas.preVerificationGas, gas.gasFees);
+  if (maxOperationFeeWei > fee.maxFeeWei) {
+    throw new CommitmentError(
+      `the gas fields let the operation pay ${maxOperationFeeWei} wei, above maxFeeWei ${fee.maxFeeWei} (FeeCapExceeded)`,
+    );
+  }
+
+  const callsHash = bytesToHex(keccak_256(concatBytes(uintWord(0x20), callsArray(calls))));
+  const limitsHash = bytesToHex(keccak_256(concatBytes(uintWord(0x20), limitsArray(limits))));
+  const gasHash = gasHashOf(gas.accountGasLimits, gas.preVerificationGas, gas.gasFees);
   const resolved: DailyAuthorizationParams = {
-    account: requireAccount(record["account"], "params.account"),
+    account,
     chainId: requireChainId(record["chainId"], "params.chainId"),
-    policyHash: bytesToHex(requireWord(record["policyHash"], "params.policyHash")),
     moduleEpoch: toUint(record["moduleEpoch"], 32, "params.moduleEpoch"),
-    schemeId: toUint(record["schemeId"], 32, "params.schemeId"),
-    signerSetRoot,
-    nonce: toUint(record["nonce"], 64, "params.nonce"),
-    validUntil: requireValidUntil(record["validUntil"], "params.validUntil"),
+    signerGeneration: toUint(record["signerGeneration"], 64, "params.signerGeneration"),
+    nonce,
     callsHash,
-    assetLimitsHash,
+    limitsHash,
+    policyHash: requireWord(record["policyHash"], "params.policyHash"),
+    gasHash,
     maxFeeWei: fee.maxFeeWei,
+    validUntil,
   };
   return {
     params: resolved,
@@ -682,7 +1016,10 @@ export function buildDailyAuthorization(params: BuildDailyAuthorizationParams): 
     digest: hashDailyAuthorization(resolved),
     signerSetRoot,
     callsHash,
-    assetLimitsHash,
+    limitsHash,
+    gasHash,
+    callData: executeCalldata(nonce, validUntil, fee.maxFeeWei, calls, limits),
+    maxOperationFeeWei,
     fee,
   };
 }

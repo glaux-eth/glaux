@@ -1,6 +1,6 @@
 # TypeScript SDK
 
-> **Status.** glaux is an unaudited reference implementation. Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`), with the opt-in `src/modules/` suite expanded and locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet.
+> **Status.** glaux is an unaudited reference implementation. Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`). The raw candidate manifest omits `chains`. The SDK normalizes it to `chains: {}`. The expanded opt-in `src/modules/` suite is locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet.
 
 This page is the technical reference for `@glaux-eth/sdk`, the TypeScript client library in [sdk/](../sdk/README.md). It covers the public interface exported from `sdk/src/index.ts`, the embedded testnet candidate manifest, the runnable multi-network example, and the CI job that guards the package. For the operational rules every wallet must follow, read [client guidance](client-guidance.md) first. This page describes the tools, and that page defines how to use them safely.
 
@@ -23,7 +23,7 @@ Byte values cross the interface as lowercase `0x` hex text (`Hex`, `Hex32`, `Add
 
 ### Errors
 
-Every error the SDK throws on purpose is a `GlauxError` with a stable string `code`, so it can be recognized across the ESM and CommonJS builds:
+Use `isGlauxErrorLike(error)` to recognize the following `GlauxError` subclasses by their stable string `code` across ESM and CommonJS builds.
 
 | Class | `code` | Raised for |
 | --- | --- | --- |
@@ -34,7 +34,9 @@ Every error the SDK throws on purpose is a `GlauxError` with a stable string `co
 | `NonCanonicalManifestError` | `NON_CANONICAL_MANIFEST` | A manifest with `canonical: false` loaded without `allowNonCanonical: true` |
 | `Eip5792Error` / `Eip5792RpcError` | `EIP5792` | A refused EIP-5792 request. `rpcCode` carries the JSON-RPC error code. |
 
-Verification helpers do not throw on invalid signatures: `verifyErc1271Onchain` and `verifyErc6492Offchain` return a result with `valid` and an optional `reason`, while signature predicates (`verifyCurveSig`, `verifyPqSig`, `verifyPqPair`, and the per-kind `verify*` functions) return `false`.
+`verifyAddressClaim` has a separate `AddressVerificationError` class extending `Error`. Its string `code` identifies the finding. An `exitCode` of `1` indicates a verification finding such as `ACCOUNT_MISMATCH`, and `2` indicates an input problem such as `BAD_INPUT` or `NONCANONICAL_MANIFEST`. Use `isAddressVerificationErrorLike(error)` when catching errors across builds. It checks the error name, string code and exit code because each build defines its own class.
+
+For signature checks, `verifyErc1271Onchain` and `verifyErc6492Offchain` return a result with `valid` and an optional `reason`, while signature predicates (`verifyCurveSig`, `verifyPqSig`, `verifyPqPair`, and the per-kind `verify*` functions) return `false`.
 
 ## Deployment manifests
 
@@ -53,7 +55,7 @@ A manifest is a JSON document of schema `create2-dag-manifest/1` (`DEPLOYMENT_MA
 
 The two outcomes have distinct static types. A call without options returns `CanonicalDeploymentManifest` and throws `NonCanonicalManifestError` for a test deployment. A call with `{ allowNonCanonical: true }` returns `DeploymentManifest`, whose `canonical` member must be checked before its addresses are treated as canonical.
 
-The [v0.6.0 deployment manifest](../deploy/glaux-k1-testnet-candidate.json) is pre-canonical and has no `chains` entries. Load it explicitly with `loadDeploymentManifest(raw, { allowNonCanonical: true })`. Its pins are `CHECKS_HASH = 0xb08ebf8c79fb1ce79dd4013face5b96bc148674ab6a6b3a09df7d916bb5ec351`, `COLD_HASH = 0x52d43c7c23cb019b86bef9188ba50fcb8cdc098f630e9a5214e6647b273a4cba`, `P256_SOFT_HASH = 0x861fcab33b8882c3e9d109fdeaf29d2c8b62a06079561b1c0b106c1ce04575f4`, `SLH_VERIFIER_HASH = 0xe12f569992d5fe0c2c122e12f661ee1af45c14df882f3c4f37258f42b4207039`.
+The [v0.6.0 deployment manifest](../deploy/glaux-k1-testnet-candidate.json) is pre-canonical. Its raw JSON omits `chains`, which `loadDeploymentManifest` normalizes to `chains: {}`. Load it explicitly with `loadDeploymentManifest(raw, { allowNonCanonical: true })`. Its pins are `CHECKS_HASH = 0xb08ebf8c79fb1ce79dd4013face5b96bc148674ab6a6b3a09df7d916bb5ec351`, `COLD_HASH = 0x52d43c7c23cb019b86bef9188ba50fcb8cdc098f630e9a5214e6647b273a4cba`, `P256_SOFT_HASH = 0x861fcab33b8882c3e9d109fdeaf29d2c8b62a06079561b1c0b106c1ce04575f4`, `SLH_VERIFIER_HASH = 0xe12f569992d5fe0c2c122e12f661ee1af45c14df882f3c4f37258f42b4207039`.
 
 `TESTNET_CANDIDATE_MANIFESTS["0.6.0"]` is the same `NonCanonicalDeploymentManifest` as `TESTNET_CANDIDATE_K1_MANIFEST`. It contains the frozen v0.6.0 pins with `canonical: false` and `chains: {}`. Use `TESTNET_CANDIDATE_MANIFESTS["0.5.0"]` for the historical v0.5.0 candidate DAG and `TESTNET_CANDIDATE_MANIFESTS["0.4.0"]` for the historical v0.4.0 DAG and the 2026-12-10 deployments on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia. The historical implementations support classical birth. Native `n = 0` PQ birth requires a compatible implementation family such as the frozen v0.6.0 baseline. [Historical receipts and checks](evidence.md#public-testnet-candidate-deployment-canonical-false)
 
@@ -197,7 +199,7 @@ Only a missing journal starts empty. Malformed records, duplicate reservations, 
 
 `GlauxEip5792Adapter` implements `wallet_getCapabilities`, `wallet_sendCalls`, and `wallet_getCallsStatus` at `EIP5792_VERSION` `2.0.0` for the accounts of one integrator. Every option is explicit:
 
-- `chains`: per network, a `chainId`, an EIP-1193 `provider` (its `eth_chainId` is checked before each use), a `manifest` that records a deployment on that network (`allowNonCanonical: true` is required for a non-canonical manifest), and optionally a paymaster. A manifest whose `chains` does not name the `chainId` is refused with `CodecError`. The v0.6.0 candidate has `chains: {}`, so it cannot configure a live adapter. The historical v0.4.0 manifest records chain IDs `421614`, `84532`, and `11155111`.
+- `chains`: per network, a `chainId`, an EIP-1193 `provider` (its `eth_chainId` is checked before each use), a `manifest` that records a deployment on that network (`allowNonCanonical: true` is required for a non-canonical manifest), and optionally a paymaster. A manifest whose `chains` does not name the `chainId` is refused with `CodecError`. The normalized v0.6.0 candidate has `chains: {}`, so it cannot configure a live adapter. The historical v0.4.0 manifest records chain IDs `421614`, `84532`, and `11155111`.
 - `getAccountStatus(account, chainId)`: whether the account is anchored, how many post-quantum fingerprints its birth holds, and whether the network lags the signing configuration. It also supplies `qualifiedCoreHash` and `qualifiedSchemeHash` for supported replacement cores and PQ schemes. It returns `undefined` for accounts the adapter does not act for.
 - `sendNativeSpend`, `sendUpdateAndSpend`, `sendUserOperation`: integrator callbacks that sign and submit. At least one is required. The adapter itself holds no key and sends nothing.
 
@@ -322,29 +324,46 @@ These helpers build the off-chain commitments for the opt-in `src/modules/` dail
 
 ### Daily authorization
 
-`sdk/src/pqDaily.ts` matches the `DailyAuthorization` digest of `GlauxPqDailyModule` ([daily authorization commitment](pq-daily-aggregation.md#2-daily-authorization-commitment)).
+Import these named exports from `@glaux-eth/sdk`. All three modules read plain data objects with declared fields and dense arrays. Unknown keys and accessor properties raise `CodecError`.
+
+`sdk/src/pqDaily.ts` builds the [daily authorization commitment](pq-daily-aggregation.md#2-daily-authorization-commitment). Both daily and policy operations bind `gasHash = keccak256(abi.encode(accountGasLimits, preVerificationGas, gasFees))`. Supply the two packed 32-byte words and the `uint256` pre-verification gas from the final user operation. Rebuild and sign again if any field changes.
 
 | Export | Purpose |
 | --- | --- |
-| `DAILY_AUTHORIZATION_TYPE`, `DAILY_AUTHORIZATION_TYPEHASH` | The EIP-712 type string and its `keccak256` |
-| `DAILY_AUTHORIZATION_DOMAIN_NAME`, `DAILY_AUTHORIZATION_DOMAIN_VERSION`, `DAILY_AUTHORIZATION_DOMAIN_SEPARATOR` | The `EIP712Domain(string name,string version)` domain `GlauxDailyAuthorization` / `1`, with no chain or verifying contract |
-| `encodeDailyAuthorization`, `hashDailyAuthorization` | The twelve-word struct encoding and the digest `keccak256(0x19 0x01 ‖ DAILY_AUTHORIZATION_DOMAIN_SEPARATOR ‖ keccak256(encoding))` |
-| `hashDailyCalls`, `hashDailyAssetLimits`, `hashDailySignerSet` | `callsHash`, `assetLimitsHash`, and `signerSetRoot` |
-| `evaluateFeeCap`, `DEFAULT_MAX_FEE_USD` | Converts a dollar ceiling (default $3) into `maxFeeWei` and reports whether the estimate fits. Equality is allowed |
-| `buildDailyAuthorization` | Resolves the commitments, the fee test, the encoding, and the digest in one call. It throws `GlauxError` when the estimated fee exceeds the ceiling unless `allowExceededFee` is `true` |
+| `DAILY_AUTHORIZATION_TYPE`, `DAILY_AUTHORIZATION_TYPEHASH` | EIP-712 type and hash matching `DAILY_AUTH_TYPEHASH` |
+| `DAILY_AUTHORIZATION_DOMAIN_NAME`, `DAILY_AUTHORIZATION_DOMAIN_VERSION`, `DAILY_AUTHORIZATION_DOMAIN_SEPARATOR` | Domain `GlauxDailyAuthorization` / `1`. The struct binds the account and chain |
+| `hashDailyCalls`, `hashDailyAssetLimits`, `hashDailyGas` | Compute `callsHash`, `limitsHash` and `gasHash` |
+| `hashDailySignerSet` | Compute the separate signer root from one to four nonzero, strictly ascending key IDs |
+| `encodeDailyAuthorization`, `hashDailyAuthorization` | Encode the twelve words including the type hash and compute the EIP-712 digest. Supply `signerGeneration` and the live `policyHash` |
+| `validateDailyConfig`, `encodeDailyConfig` | Check and encode the deployment configuration including `0 < maxFeeWei <= maxPeriodFeeWei` |
+| `evaluateFeeCap`, `DEFAULT_MAX_FEE_USD` | Convert a dollar ceiling (default $3) into `maxFeeWei` and compare the estimated cost including L1 data fees |
+| `buildDailyAuthorization` | Return `params`, commitments, `encoding`, `digest`, `callData`, `maxOperationFeeWei` and `fee`. The worst-case gas cost must fit the signed ceiling even if `allowExceededFee` permits a higher estimate |
+| `encodeDailyAuthorizationQueryCalldata`, `decodeDailyAuthorizationQueryResult` | Encode the view call with `callData` and all three gas fields, then read `digest` and `root` |
 
-Each reader accepts only the exact fields of its type, refuses accessor properties and unknown keys with `CodecError`, and range-checks every integer against its Solidity width (`uint32` `moduleEpoch` and `schemeId`, `uint64` `nonce`, nonzero `uint40` `validUntil`). The `glaux-sdk daily-auth --input FILE|- [--json] [--allow-exceeded-fee]` command prints the commitments and digest for a JSON description.
+The daily payload restricts `nonce` to `uint64` and `validUntil` to a nonzero `uint40`. The signer root and deployment scheme are separate from the signed fields. Check the deployed limits and remaining fixed-period budget before submission.
+
+#### Daily CLI
+
+```sh
+glaux-sdk daily-auth --help
+glaux-sdk daily-auth --input daily-auth.json --json
+```
+
+Pass one file or `-` for stdin, either positionally or via `--input`. Include `account`, `chainId`, `policyHash`, `moduleEpoch`, `signerGeneration`, exactly one of `signerKeyIds` or `signerSetRoot`, `nonce`, `validUntil`, `calls`, `assetLimits`, `accountGasLimits`, `preVerificationGas`, `gasFees` and `feeCap`. The fee object takes `ethUsd`, `executionGas`, `gasPriceGwei`, `l1DataFeeWei` and optional `maxFeeUsd`. Use decimal or `0x` strings for large unsigned integers.
+
+Exit `0` prints the build, including `gasHash` and `maxOperationFeeWei`. Exit `1` means the estimate exceeds the ceiling. `--allow-exceeded-fee` overrides that estimate only. Invalid input, including a gas bound above the signed ceiling, exits `2`.
 
 ### Policy vault and STARK batches
 
-- **`sdk/src/pqPolicy.ts`** builds the commitments and calldata inputs consumed by `GlauxPqPolicyModule`. Tests are in `sdk/test/pq-policy.test.ts`.
-- **`sdk/src/starkBatch.ts`** reproduces the `StarkBatchAggregator` operation, key-set, signature-digest, and batch-header commitments, the domain-separated Merkle tree, and the per-operation signature framing. It agrees with `scripts/tools/pq_stark_batch_codec.py`. Tests are in `sdk/test/stark-batch.test.ts`.
-- **`sdk/src/strict.ts`** holds the shared strict readers used by both modules.
+**Policy vault.** `sdk/src/pqPolicy.ts` uses `hashPqPolicyGas` for the three gas fields. `buildPqPolicyOperation` takes those fields and the full `executeUserOp` calldata and returns the decoded action, operation, struct hash and digest. `hashPqPolicyOperation` takes `callDataHash` and `gasHash` directly. `encodePqPolicyOperationDigestCalldata` queries the live digest with `nonce`, `callData`, the gas fields and `validUntil`.
 
-Import named exports from `@glaux-eth/sdk`. The [package entry point](../sdk/src/index.ts) lists the public API.
-For policy operations, `buildPqPolicyOperation`, `evaluatePqPolicyUserOpFee` and `simulatePqPolicyCalls` cover signing inputs, fees and local simulation.
-For STARK batches, `buildStarkOpLeaf`, `buildStarkMerkleTree`, `hashStarkPublicInputs` and `encodeStarkUserOpSignature` cover commitments and the signature envelope.
-The STARK envelope and digest differ from the [daily module's aggregate format](pq-daily-aggregation.md#aggregate-path).
+- `buildPqPolicyDeployment` requires `0 < maxFeeWei <= maxPeriodFeeWei`, `delay` from `PQ_POLICY_MIN_DELAY` (3,600 seconds) to 30 days and positive `expiry` up to 30 days.
+- `evaluatePqPolicyUserOpFee` computes the maximum fee. Use `pqPolicyFeeRingSlots` and `simulatePqPolicyFeeDebit` to replay the eight-entry rolling 24-hour fee ring, or pass `period` to `checkPqPolicyOperation`. The latter requires `queued` for cancellations and rejects unknown IDs and repeat freezes.
+- `simulatePqPolicyCalls` checks installed rules for `spend`, `proposeLargeSpend` and `executeLargeSpend`. Queued calls must be allowlisted transfers. Even `approve(spender, 0)` requires an allowlisted pair on the immediate path. Supply `queue` with `callsHash`, `eta` and `expiry` for execution.
+
+**STARK batches.** In `sdk/src/starkBatch.ts`, `buildStarkOpLeaf` commits one or two strictly ascending nonzero key IDs. `buildStarkMerkleTree` rejects duplicate operation leaves and returns `root`, `depth` and `paths` after padding the leaf level to a power of two with zero words. `hashStarkBatchHeader(header)` and `hashStarkPublicInputs({ programId, header })` match the Python codec. `starkHeaderRejection` checks the domain and time window. Any `batchSeq >= 1` and any `prevHeaderHash` are permitted. Check `batches(headerHash)` separately for `BatchAlreadySubmitted`.
+
+`encodeStarkPerOpSignature` produces the bare ABI body. `encodeStarkUserOpSignature(envelope, signature)` prepends the account envelope. Pass `{ sigPrefixLength: 60 }` to `decodeStarkPerOpSignature` for the adapter. The [daily module's aggregate format](pq-daily-aggregation.md#aggregate-path) accepts only `0x01` and uses a separate digest.
 
 ## Multi-testnet example
 
@@ -375,7 +394,7 @@ The `sdk` job in `.github/workflows/ci.yml` uses Node.js 22, runs SDK commands f
 2. `npm ci --ignore-scripts`, then `npm run typecheck`, which runs `tsc` on the library and on the library plus tests.
 3. It type-checks both multi-testnet examples with the SDK compiler settings and Node.js types.
 4. `npm run build` produces the ESM, CommonJS, and declaration outputs.
-5. `npm test` runs `node --import tsx --test test/*.test.ts`. The SDK has 733 tests across 55 suites. It covers the codecs against `test/vectors/codec/`, constants and deployment parity against the Solidity sources and the candidate manifest, the built ESM and CommonJS exports, signers and SLH-DSA vectors, ERC-4337, ERC-1271, ERC-6492, the journal, EIP-5792, `GlauxPqPolicyModule` and `StarkBatchAggregator` codecs/evaluators, and recovery (descriptors, chain reconstruction, and discovery). `sdk/test/cross-language.test.ts` pipes TypeScript encodings through the Python oracle and recovery codecs. It finds the interpreter through `GLAUX_PYTHON`, which the job points at `.venv`. A missing Python dependency fails the test.
+5. `npm test` runs `node --import tsx --test test/*.test.ts`. The SDK has 764 tests across 56 suites. It covers the codecs against `test/vectors/codec/`, constants and deployment parity against the Solidity sources and the candidate manifest, the built ESM and CommonJS exports, signers and SLH-DSA vectors, ERC-4337, ERC-1271, ERC-6492, the journal, EIP-5792, `GlauxPqPolicyModule` and `StarkBatchAggregator` codecs/evaluators, and recovery (descriptors, chain reconstruction, and discovery). `sdk/test/cross-language.test.ts` compares TypeScript encodings with the Python oracle, recovery and STARK batch codecs and checks both EIP-712 type hashes against the Solidity sources. It finds the interpreter through `GLAUX_PYTHON`, which the job points at `.venv`. A missing Python dependency fails the test.
 6. It runs both multi-testnet examples offline with simulated providers.
 7. It uses `npm pack --offline` to rebuild and pack the SDK, checks the tarball contents, and exercises the CLI and the ESM and CommonJS exports from an external consumer directory.
 

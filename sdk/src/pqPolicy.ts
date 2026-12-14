@@ -12,9 +12,15 @@
  *     signature = validUntil (6 bytes, not zero) || proof
  *
  * where `action` is the calldata of `spend`, `proposeLargeSpend`, `executeLargeSpend`, `cancelLargeSpend` or
- * `emergencyFreeze` of `IGlauxPqPolicyActions`, and `proof` authenticates the EIP-712 digest of
- * `GlauxPqPolicyOperation` under the operating key committed to by `authority`. The operation carries no `initCode`
- * and no `paymasterAndData`, and its gas is capped by `MAX_FEE_WEI`.
+ * `emergencyFreeze` of `IGlauxPqPolicyActions`, and `proof` authenticates the EIP-712 digest of `PolicyOperation`
+ * under the operating key committed to by `authority`. The operation carries no `initCode` and no
+ * `paymasterAndData`. The digest binds its packed gas fields through
+ *
+ *     gasHash = keccak256(abi.encode(accountGasLimits, preVerificationGas, gasFees))
+ *
+ * so a bundler cannot raise a gas limit or a fee of a signed operation. Validation caps the worst-case fee of one
+ * operation by `MAX_FEE_WEI` and debits it from a rolling 24-hour budget of `MAX_PERIOD_FEE_WEI`, over a ring of
+ * `RING` entries.
  *
  * Execution enforces, per module epoch:
  *
@@ -22,7 +28,9 @@
  *   ring buffers of `RING` entries;
  * - zero-first ERC-20 approvals: a capped approval stays reserved against both caps until `approve(spender, 0)`
  *   revokes it, and is then charged for a full window from the revocation;
- * - a delay queue for spends above the caps, executable from `eta` through `eta + EXPIRY`;
+ * - a delay queue for transfers above the caps, executable from `eta` through `eta + EXPIRY`, with `DELAY` of at
+ *   least `MIN_DELAY`. A queued spend carries no approval, and every leg of it must name an allowlisted
+ *   counterparty of an asset of the table;
  * - `emergencyFreeze`, which blocks every spend until the reserve lifts it with `unfreeze`.
  *
  * The reserve calls `setAuthority`, `emergencyFreeze`, `unfreeze` and `cancelLargeSpend` on the account itself from a
@@ -55,6 +63,7 @@ import {
   bytes32Word,
   bytesTail,
   calldataBody,
+  gasHashOf,
   hashText,
   readPlainArray,
   readPlainObject,
@@ -82,6 +91,8 @@ export const PQ_POLICY_RING = 8;
 export const PQ_POLICY_MAX_RULES = 32;
 /** `MAX_CALLS`: the most calls of a spend or a proposal. */
 export const PQ_POLICY_MAX_CALLS = 8;
+/** `MIN_DELAY`: the shortest queue delay, in seconds: 1 hour. */
+export const PQ_POLICY_MIN_DELAY = 3_600;
 /** `MAX_DELAY`: the longest queue delay and execution window, in seconds: 30 days. */
 export const PQ_POLICY_MAX_DELAY = 30 * 86_400;
 /** The largest daily cap of a rule: `type(uint192).max`. */
@@ -113,11 +124,11 @@ export const PQ_POLICY_DOMAIN_SEPARATOR: Hex32 = bytesToHex(
     ),
   ),
 );
-/** The EIP-712 type of a policy operation. */
+/** The EIP-712 type of a policy operation: the preimage of `POLICY_OP_TYPEHASH` of the module. */
 export const PQ_POLICY_OPERATION_TYPE =
-  "GlauxPqPolicyOperation(address account,uint256 chainId,uint32 moduleEpoch,uint64 authorityGeneration," +
-  "uint256 nonce,bytes32 callDataHash,uint48 validUntil)";
-/** `POLICY_OPERATION_TYPEHASH`. */
+  "PolicyOperation(address account,uint256 chainId,uint32 moduleEpoch,uint64 authorityGeneration," +
+  "uint256 nonce,bytes32 callDataHash,bytes32 gasHash,uint48 validUntil)";
+/** `POLICY_OP_TYPEHASH`. */
 export const PQ_POLICY_OPERATION_TYPEHASH: Hex32 = hashText(PQ_POLICY_OPERATION_TYPE);
 
 /** `keccak256("glaux.pqPolicy.authority")`: the namespace of the operating key of an epoch. */
@@ -126,6 +137,8 @@ export const PQ_POLICY_AUTHORITY_TAG: Hex32 = hashText("glaux.pqPolicy.authority
 export const PQ_POLICY_GENERATION_TAG: Hex32 = hashText("glaux.pqPolicy.authorityGeneration");
 /** `keccak256("glaux.pqPolicy.frozen")`: the namespace of the freeze flag of an epoch. */
 export const PQ_POLICY_FROZEN_TAG: Hex32 = hashText("glaux.pqPolicy.frozen");
+/** `keccak256("glaux.pqPolicy.feeRing")`: the namespace of the rolling fee budget of an epoch. */
+export const PQ_POLICY_FEE_RING_TAG: Hex32 = hashText("glaux.pqPolicy.feeRing");
 /** `keccak256("glaux.pqPolicy.window")`: the namespace of the rolling windows. */
 export const PQ_POLICY_WINDOW_TAG: Hex32 = hashText("glaux.pqPolicy.window");
 /** `keccak256("glaux.pqPolicy.queue")`: the namespace of the delay queue. */
@@ -137,10 +150,10 @@ export const PQ_POLICY_TICKET_TAG: Hex32 = hashText("glaux.pqPolicy.ticket");
 export const PQ_POLICY_CALL_ABI = "(address,uint256,bytes)";
 /** The ABI tuple of `PolicyRule(address asset, address counterparty, uint256 dailyCap)`. */
 export const PQ_POLICY_RULE_ABI = "(address,address,uint256)";
-/** The ABI tuple of `PolicyConfig(address verifier, uint256 maxFeeWei, uint256 delay, uint256 expiry)`. */
-export const PQ_POLICY_CONFIG_ABI = "(address,uint256,uint256,uint256)";
+/** The ABI tuple of `PolicyConfig(address verifier, uint256 maxFeeWei, uint256 maxPeriodFeeWei, uint256 delay, uint256 expiry)`. */
+export const PQ_POLICY_CONFIG_ABI = "(address,uint256,uint256,uint256,uint256)";
 /** The ABI tuple of `PolicyOperation`. */
-export const PQ_POLICY_OPERATION_ABI = "(address,uint256,uint32,uint64,uint256,bytes32,uint48)";
+export const PQ_POLICY_OPERATION_ABI = "(address,uint256,uint32,uint64,uint256,bytes32,bytes32,uint48)";
 
 function selectorsOf<K extends string>(signatures: Readonly<Record<K, string>>): Readonly<Record<K, Hex>> {
   const out = {} as Record<K, Hex>;
@@ -173,7 +186,7 @@ export const PQ_POLICY_SIGNATURES = Object.freeze({
   emergencyFreeze: "emergencyFreeze()",
   unfreeze: "unfreeze()",
   cancelLargeSpend: "cancelLargeSpend(uint256)",
-  operationDigest: "operationDigest(uint256,bytes,uint48)",
+  operationDigest: "operationDigest(uint256,bytes,bytes32,uint256,bytes32,uint48)",
   hashPolicyOperation: `hashPolicyOperation(${PQ_POLICY_OPERATION_ABI})`,
   policyState: "policyState()",
   largeSpend: "largeSpend(uint256)",
@@ -182,11 +195,13 @@ export const PQ_POLICY_SIGNATURES = Object.freeze({
   RING: "RING()",
   MAX_RULES: "MAX_RULES()",
   MAX_CALLS: "MAX_CALLS()",
+  MIN_DELAY: "MIN_DELAY()",
   MAX_DELAY: "MAX_DELAY()",
-  POLICY_OPERATION_TYPEHASH: "POLICY_OPERATION_TYPEHASH()",
+  POLICY_OP_TYPEHASH: "POLICY_OP_TYPEHASH()",
   POLICY_DOMAIN_SEPARATOR: "POLICY_DOMAIN_SEPARATOR()",
   VERIFIER: "VERIFIER()",
   MAX_FEE_WEI: "MAX_FEE_WEI()",
+  MAX_PERIOD_FEE_WEI: "MAX_PERIOD_FEE_WEI()",
   DELAY: "DELAY()",
   EXPIRY: "EXPIRY()",
   RULES: "RULES()",
@@ -206,7 +221,7 @@ export const PQ_POLICY_VERIFIER_SELECTOR: Hex = selectorOf(PQ_POLICY_VERIFIER_SI
 /** The custom errors of `GlauxPqPolicyModule`. `Overflow()` and `NoModule()` come from the core constants. */
 export const PQ_POLICY_ERROR_SIGNATURES = Object.freeze({
   Unauthorized: "Unauthorized()",
-  InvalidPolicy: "InvalidPolicy()",
+  InvalidConfig: "InvalidConfig()",
   InvalidOperation: "InvalidOperation()",
   UnsupportedAction: "UnsupportedAction()",
   Frozen: "Frozen()",
@@ -303,13 +318,22 @@ function readBoolean(value: unknown, name: string): boolean {
   return value;
 }
 
-/** A queue delay or execution window: `1..MAX_DELAY` seconds. */
-function requirePeriod(value: unknown, name: string): bigint {
+/** `EXPIRY`, the execution window of a queued spend: `1..MAX_DELAY` seconds. */
+function requireExpiry(value: unknown, name: string): bigint {
   const period = toUint(value, 256, name);
   if (period === 0n || period > BigInt(PQ_POLICY_MAX_DELAY)) {
-    refuse(`${name} must be 1 to ${PQ_POLICY_MAX_DELAY} seconds, got ${period}`, "InvalidPolicy");
+    refuse(`${name} must be 1 to ${PQ_POLICY_MAX_DELAY} seconds, got ${period}`, "InvalidConfig");
   }
   return period;
+}
+
+/** `DELAY`, the queue delay of a large spend: `MIN_DELAY..MAX_DELAY` seconds. */
+function requireDelay(value: unknown, name: string): bigint {
+  const delay = toUint(value, 256, name);
+  if (delay < BigInt(PQ_POLICY_MIN_DELAY) || delay > BigInt(PQ_POLICY_MAX_DELAY)) {
+    refuse(`${name} must be ${PQ_POLICY_MIN_DELAY} to ${PQ_POLICY_MAX_DELAY} seconds, got ${delay}`, "InvalidConfig");
+  }
+  return delay;
 }
 
 function requireValidUntil(value: unknown, name: string): bigint {
@@ -355,19 +379,26 @@ function ruleKey(rule: PqPolicyRule): string {
   return `${rule.asset}${rule.counterparty.slice(2)}`;
 }
 
-/** The constructor accepts a table without an aggregate row. Only a capped debit needs that row. */
+/**
+ * `_checkRules` of the constructor, for the part that needs no chain state: 1 to `MAX_RULES` rows, each cap in
+ * `1..2^192 - 1`, strictly ascending by `(asset, counterparty)`, and the aggregate row (`counterparty = 0`) first in
+ * the group of each asset.
+ */
 function checkRules(rules: readonly PqPolicyRule[], name: string): readonly PqPolicyRule[] {
   if (rules.length === 0 || rules.length > PQ_POLICY_MAX_RULES) {
-    refuse(`${name} must have 1 to ${PQ_POLICY_MAX_RULES} rules, got ${rules.length}`, "InvalidPolicy");
+    refuse(`${name} must have 1 to ${PQ_POLICY_MAX_RULES} rules, got ${rules.length}`, "InvalidConfig");
   }
   rules.forEach((rule, index) => {
     const label = `${name}[${index}]`;
     if (rule.dailyCap === 0n || rule.dailyCap > PQ_POLICY_MAX_CAP) {
-      refuse(`${label}.dailyCap must be 1 to 2^192 - 1`, "InvalidPolicy");
+      refuse(`${label}.dailyCap must be 1 to 2^192 - 1`, "InvalidConfig");
     }
     const previous = index === 0 ? undefined : rules[index - 1];
     if (previous !== undefined && ruleKey(previous) >= ruleKey(rule)) {
-      refuse(`${name} must be strictly ascending by (asset, counterparty): ${label} is out of order or a duplicate`, "InvalidPolicy");
+      refuse(`${name} must be strictly ascending by (asset, counterparty): ${label} is out of order or a duplicate`, "InvalidConfig");
+    }
+    if (previous?.asset !== rule.asset && rule.counterparty !== ZERO_ADDRESS) {
+      refuse(`${label}: the first row of asset ${rule.asset} must be its aggregate row (counterparty 0)`, "InvalidConfig");
     }
   });
   return rules;
@@ -387,36 +418,27 @@ function readRules(value: unknown, name: string): readonly PqPolicyRule[] {
   return checkRules(rules, name);
 }
 
-/** For new deployments, also require a usable aggregate cap for every asset. */
-function deploymentRules(value: unknown, name: string): readonly PqPolicyRule[] {
-  const rules = readRules(value, name);
-  rules.forEach((rule, index) => {
-    if ((index === 0 || rules[index - 1]?.asset !== rule.asset) && rule.counterparty !== ZERO_ADDRESS) {
-      refuse(`${name}[${index}]: asset ${rule.asset} has no aggregate row (counterparty 0), so every capped spend of it reverts`, "NotAllowed");
-    }
-  });
-  return rules;
-}
-
 /**
- * The canonical form of a rule table for deployment.
+ * The canonical form of a rule table, held to the constructor of the module.
  *
- * Refused with `CommitmentError`: no rule or more than `PQ_POLICY_MAX_RULES` (`InvalidPolicy`); a cap of zero or above
- * `2^192 - 1` (`InvalidPolicy`); rows that are not strictly ascending by `(asset, counterparty)` (`InvalidPolicy`); an
- * asset whose first row is not its aggregate row. This last check is specific to SDK deployment. The constructor
- * also requires every token asset to have code, which only the chain can tell.
+ * Refused with `CommitmentError` (`InvalidConfig`): no rule or more than `PQ_POLICY_MAX_RULES`; a cap of zero or
+ * above `2^192 - 1`; rows that are not strictly ascending by `(asset, counterparty)`; an asset whose first row is not
+ * its aggregate row (`counterparty = 0`). The constructor also requires every token asset to have code, which only
+ * the chain can tell.
  */
 export function validatePqPolicyRules(rules: readonly PqPolicyRuleParams[]): readonly PqPolicyRule[] {
-  return deploymentRules(rules, "rules");
+  return readRules(rules, "rules");
 }
 
-/** The deployment parameters of a policy module, as given by a caller. */
+/** The deployment parameters of a policy module, as given by a caller: the `PolicyConfig` struct. */
 export interface PqPolicyConfigParams {
-  /** The verifier of the operating key, pinned by code hash: not the zero address. */
+  /** The verifier of the operating key (`IPqPolicyVerifier`), pinned by code hash: not the zero address. */
   readonly verifier: string;
-  /** The fee cap in wei, greater than zero. */
+  /** `MAX_FEE_WEI`: the most that one operation may pay, in wei, greater than zero. */
   readonly maxFeeWei: UintLike;
-  /** The queue delay of a large spend: `1..PQ_POLICY_MAX_DELAY` seconds. */
+  /** `MAX_PERIOD_FEE_WEI`: the most that the operations of any 24 hours may pay, in wei, at least `maxFeeWei`. */
+  readonly maxPeriodFeeWei: UintLike;
+  /** The queue delay of a large spend: `PQ_POLICY_MIN_DELAY..PQ_POLICY_MAX_DELAY` seconds. */
   readonly delay: UintLike;
   /** The execution window of a queued spend after its `eta`: `1..PQ_POLICY_MAX_DELAY` seconds. */
   readonly expiry: UintLike;
@@ -426,31 +448,41 @@ export interface PqPolicyConfigParams {
 export interface PqPolicyConfig {
   readonly verifier: Address;
   readonly maxFeeWei: bigint;
+  readonly maxPeriodFeeWei: bigint;
   readonly delay: bigint;
   readonly expiry: bigint;
 }
 
+const CONFIG_FIELDS: readonly string[] = ["verifier", "maxFeeWei", "maxPeriodFeeWei", "delay", "expiry"];
+
 function readConfig(value: unknown, name: string): PqPolicyConfig {
-  const record = readPlainObject(value, ["verifier", "maxFeeWei", "delay", "expiry"], name, "a policy configuration");
+  const record = readPlainObject(value, CONFIG_FIELDS, name, "a policy configuration");
   const verifier = requireAddress(record["verifier"], `${name}.verifier`);
   if (verifier === ZERO_ADDRESS) {
-    refuse(`${name}.verifier must be a deployed contract, not the zero address`, "InvalidPolicy");
+    refuse(`${name}.verifier must be a deployed contract, not the zero address`, "InvalidConfig");
   }
   const maxFeeWei = toUint(record["maxFeeWei"], 256, `${name}.maxFeeWei`);
   if (maxFeeWei === 0n) {
-    refuse(`${name}.maxFeeWei must be greater than zero`, "InvalidPolicy");
+    refuse(`${name}.maxFeeWei must be greater than zero`, "InvalidConfig");
+  }
+  const maxPeriodFeeWei = toUint(record["maxPeriodFeeWei"], 256, `${name}.maxPeriodFeeWei`);
+  if (maxPeriodFeeWei < maxFeeWei) {
+    refuse(`${name}.maxPeriodFeeWei must not be below maxFeeWei`, "InvalidConfig");
   }
   return {
     verifier,
     maxFeeWei,
-    delay: requirePeriod(record["delay"], `${name}.delay`),
-    expiry: requirePeriod(record["expiry"], `${name}.expiry`),
+    maxPeriodFeeWei,
+    delay: requireDelay(record["delay"], `${name}.delay`),
+    expiry: requireExpiry(record["expiry"], `${name}.expiry`),
   };
 }
 
 /**
- * The canonical form of `PolicyConfig`: a non-zero verifier (the constructor also pins its code hash), a non-zero fee
- * cap, and a delay and an expiry of `1..PQ_POLICY_MAX_DELAY` seconds. Refusals are `CommitmentError` (`InvalidPolicy`).
+ * The canonical form of `PolicyConfig`, after every check of the constructor that needs no chain state: a non-zero
+ * verifier (the constructor also pins its code hash), a fee cap above zero, a rolling fee cap that is not below it, a
+ * delay of `PQ_POLICY_MIN_DELAY..PQ_POLICY_MAX_DELAY` seconds and an expiry of `1..PQ_POLICY_MAX_DELAY` seconds.
+ * Refusals are `CommitmentError` (`InvalidConfig`).
  */
 export function validatePqPolicyConfig(config: PqPolicyConfigParams): PqPolicyConfig {
   return readConfig(config, "config");
@@ -463,7 +495,7 @@ function rulesArray(rules: readonly PqPolicyRule[]): Uint8Array {
   );
 }
 
-/** Encode the answer of `installedRules()`, including tables without aggregate rows. */
+/** `abi.encode(PolicyRule[] rules)`: the answer of `installedRules()`, for a table that the constructor accepts. */
 export function encodePqPolicyRules(rules: readonly PqPolicyRuleParams[]): Hex {
   return bytesToHex(concatBytes(uintWord(WORD_LENGTH), rulesArray(readRules(rules, "rules"))));
 }
@@ -492,7 +524,7 @@ export interface PqPolicyDeployment {
 export function buildPqPolicyDeployment(params: PqPolicyDeploymentParams): PqPolicyDeployment {
   const record = readPlainObject(params, ["config", "rules"], "params", "a policy deployment");
   const config = readConfig(record["config"], "params.config");
-  const rules = deploymentRules(record["rules"], "params.rules");
+  const rules = readRules(record["rules"], "params.rules");
   const array = rulesArray(rules);
   const rulesEncoding = concatBytes(uintWord(WORD_LENGTH), array);
   const rulesCode = concatBytes(new Uint8Array([0x00]), rulesEncoding);
@@ -503,9 +535,10 @@ export function buildPqPolicyDeployment(params: PqPolicyDeploymentParams): PqPol
       concatBytes(
         addressWord(config.verifier),
         uintWord(config.maxFeeWei),
+        uintWord(config.maxPeriodFeeWei),
         uintWord(config.delay),
         uintWord(config.expiry),
-        uintWord(5 * WORD_LENGTH),
+        uintWord(6 * WORD_LENGTH),
         array,
       ),
     ),
@@ -638,21 +671,25 @@ export function classifyPqPolicyCall(call: PqPolicyCallParams, options?: PqPolic
   return requireLeg(readCall(call, "call"), accountOption(options), "call");
 }
 
-function readCalls(value: unknown, name: string, account: Address | undefined): readonly PqPolicyCall[] {
+function readCalls(value: unknown, name: string, account: Address | undefined, transfersOnly = false): readonly PqPolicyCall[] {
   const items = readPlainArray(value, name, READ_BOUND);
-  if (items.length === 0 || items.length > PQ_POLICY_MAX_CALLS) {
-    refuse(`${name} must have 1 to ${PQ_POLICY_MAX_CALLS} calls, got ${items.length}`, "InvalidCalls");
-  }
+  requireCallCount(items, name);
   const calls = items.map((item, index) => readCall(item, `${name}[${index}]`));
-  calls.forEach((call, index) => requireLeg(call, account, `${name}[${index}]`));
-  return calls;
+  return checkLegs(calls, name, account, transfersOnly);
 }
 
-function checkCalls(calls: readonly PqPolicyCall[], name: string, account: Address | undefined): readonly PqPolicyCall[] {
+function requireCallCount(calls: readonly unknown[], name: string): void {
   if (calls.length === 0 || calls.length > PQ_POLICY_MAX_CALLS) {
     refuse(`${name} must have 1 to ${PQ_POLICY_MAX_CALLS} calls, got ${calls.length}`, "InvalidCalls");
   }
-  calls.forEach((call, index) => requireLeg(call, account, `${name}[${index}]`));
+}
+
+function checkLegs(calls: readonly PqPolicyCall[], name: string, account: Address | undefined, transfersOnly: boolean): readonly PqPolicyCall[] {
+  calls.forEach((call, index) => {
+    const label = `${name}[${index}]`;
+    const leg = requireLeg(call, account, label);
+    if (transfersOnly && leg.approval) refuse(`${label} must be a transfer in the large-spend queue`, "UnsupportedCall");
+  });
   return calls;
 }
 
@@ -730,11 +767,11 @@ export function encodePqPolicySpendCalldata(calls: readonly PqPolicyCallParams[]
 }
 
 /**
- * `proposeLargeSpend(calls)`: queue 1 to 8 supported calls above the caps. The queue id is the EntryPoint nonce of
+ * `proposeLargeSpend(calls)`: queue 1 to 8 allowlisted transfers above the caps. The queue id is the EntryPoint nonce of
  * the proposing operation, and the spend becomes executable at `block.timestamp + DELAY`.
  */
 export function encodePqPolicyProposeLargeSpendCalldata(calls: readonly PqPolicyCallParams[], options?: PqPolicyAccountOptions): Hex {
-  return actionCalldata("proposeLargeSpend", callsEncoding(readCalls(calls, "calls", accountOption(options))));
+  return actionCalldata("proposeLargeSpend", callsEncoding(readCalls(calls, "calls", accountOption(options), true)));
 }
 
 /** `executeLargeSpend(id, calls)`: the calls must be exactly those queued under `id`, the proposing nonce. */
@@ -748,7 +785,7 @@ export function encodePqPolicyExecuteLargeSpendCalldata(
     "executeLargeSpend",
     uintWord(queueId),
     uintWord(2 * WORD_LENGTH),
-    callsArray(readCalls(calls, "calls", accountOption(options))),
+    callsArray(readCalls(calls, "calls", accountOption(options), true)),
   );
 }
 
@@ -805,7 +842,8 @@ function decodeAction(bytes: Uint8Array, name: string, account: Address | undefi
     if (end !== body.length) {
       throw new CodecError(`${name} has trailing bytes`);
     }
-    return checkCalls(calls, `${name}.calls`, account);
+    requireCallCount(calls, `${name}.calls`);
+    return checkLegs(calls, `${name}.calls`, account, action !== "spend");
   };
   switch (action) {
     case "spend":
@@ -851,6 +889,34 @@ export function decodePqPolicyUserOpCallData(callData: BytesLike, options?: PqPo
 // The operation digest and the signature.
 // ---------------------------------------------------------------------------------------------------------------
 
+/** The packed gas fields of a user operation, which the digest binds. */
+export interface PqPolicyGasParams {
+  /** `verificationGasLimit (high 128 bits) || callGasLimit (low 128 bits)`, 32 bytes. */
+  readonly accountGasLimits: BytesLike;
+  /** `preVerificationGas`: a `uint256`. */
+  readonly preVerificationGas: UintLike;
+  /** `maxPriorityFeePerGas (high 128 bits) || maxFeePerGas (low 128 bits)`, 32 bytes. */
+  readonly gasFees: BytesLike;
+}
+
+const GAS_FIELDS: readonly string[] = ["accountGasLimits", "preVerificationGas", "gasFees"];
+
+function gasHashOfRecord(record: Snapshot, name: string): Hex32 {
+  return gasHashOf(
+    requireWord(record["accountGasLimits"], `${name}.accountGasLimits`),
+    toUint(record["preVerificationGas"], 256, `${name}.preVerificationGas`),
+    requireWord(record["gasFees"], `${name}.gasFees`),
+  );
+}
+
+/**
+ * `gasHash = keccak256(abi.encode(accountGasLimits, preVerificationGas, gasFees))`: the commitment of a policy
+ * operation to the gas fields of its user operation, exactly as they stand in the `PackedUserOperation`.
+ */
+export function hashPqPolicyGas(params: PqPolicyGasParams): Hex32 {
+  return gasHashOfRecord(readPlainObject(params, GAS_FIELDS, "params", "the gas fields"), "params");
+}
+
 /** The `PolicyOperation` struct, as given by a caller. */
 export interface PqPolicyOperationParams {
   readonly account: string;
@@ -863,6 +929,8 @@ export interface PqPolicyOperationParams {
   readonly nonce: UintLike;
   /** `keccak256(userOp.callData)`. */
   readonly callDataHash: BytesLike;
+  /** `hashPqPolicyGas(...)` of the user operation. */
+  readonly gasHash: BytesLike;
   /** A `uint48`. */
   readonly validUntil: UintLike;
 }
@@ -875,6 +943,7 @@ export interface PqPolicyOperation {
   readonly authorityGeneration: bigint;
   readonly nonce: bigint;
   readonly callDataHash: Hex32;
+  readonly gasHash: Hex32;
   readonly validUntil: bigint;
 }
 
@@ -885,6 +954,7 @@ const OPERATION_FIELDS: readonly string[] = [
   "authorityGeneration",
   "nonce",
   "callDataHash",
+  "gasHash",
   "validUntil",
 ];
 
@@ -897,10 +967,12 @@ function readOperation(value: unknown, name: string): PqPolicyOperation {
     authorityGeneration: toUint(record["authorityGeneration"], UINT64_BITS, `${name}.authorityGeneration`),
     nonce: toUint(record["nonce"], 256, `${name}.nonce`),
     callDataHash: requireWord(record["callDataHash"], `${name}.callDataHash`),
+    gasHash: requireWord(record["gasHash"], `${name}.gasHash`),
     validUntil: toUint(record["validUntil"], UINT48_BITS, `${name}.validUntil`),
   };
 }
 
+/** The eight static words of the struct, in its declared order. */
 function operationWords(operation: PqPolicyOperation): Uint8Array {
   return concatBytes(
     addressWord(operation.account),
@@ -909,6 +981,7 @@ function operationWords(operation: PqPolicyOperation): Uint8Array {
     uintWord(operation.authorityGeneration),
     uintWord(operation.nonce),
     bytes32Word(operation.callDataHash),
+    bytes32Word(operation.gasHash),
     uintWord(operation.validUntil),
   );
 }
@@ -921,7 +994,7 @@ function digestOf(structHash: Hex32): Hex32 {
   return hashBytes(concatBytes(new Uint8Array([0x19, 0x01]), bytes32Word(PQ_POLICY_DOMAIN_SEPARATOR), bytes32Word(structHash)));
 }
 
-/** `keccak256(abi.encode(POLICY_OPERATION_TYPEHASH, operation))`. */
+/** `keccak256(abi.encode(POLICY_OP_TYPEHASH, operation))`. */
 export function hashPqPolicyOperationStruct(operation: PqPolicyOperationParams): Hex32 {
   return structHashOf(readOperation(operation, "operation"));
 }
@@ -934,8 +1007,11 @@ export function hashPqPolicyOperation(operation: PqPolicyOperationParams): Hex32
   return digestOf(structHashOf(readOperation(operation, "operation")));
 }
 
-/** The inputs of `buildPqPolicyOperation`: the struct with the call data in place of its hash. */
-export interface BuildPqPolicyOperationParams {
+/**
+ * The inputs of `buildPqPolicyOperation`: the struct with the call data and the packed gas fields of the user
+ * operation in place of their hashes.
+ */
+export interface BuildPqPolicyOperationParams extends PqPolicyGasParams {
   readonly account: string;
   /** `block.chainid`: at least 1. */
   readonly chainId: UintLike;
@@ -955,19 +1031,23 @@ export interface PqPolicyOperationBuild {
   readonly operation: PqPolicyOperation;
   readonly action: PqPolicyActionCall;
   readonly structHash: Hex32;
-  /** What the operating key signs: equal to `operationDigest(nonce, callData, validUntil)` under the live state. */
+  /**
+   * What the operating key signs: equal to `operationDigest(nonce, callData, accountGasLimits, preVerificationGas,
+   * gasFees, validUntil)` under the live state.
+   */
   readonly digest: Hex32;
 }
 
 /**
  * The digest that the operating key signs for a policy operation, as `operationDigest` computes it under the live
- * epoch and generation. The call data must decode as a canonical policy action for the given account.
+ * epoch and generation. The call data must decode as a canonical policy action for the given account, and the gas
+ * fields must be those of the user operation: the module recomputes `gasHash` from the operation that it validates.
  * Self-targeted calls and a zero chain id, generation or `validUntil` are refused with `CommitmentError`.
  */
 export function buildPqPolicyOperation(params: BuildPqPolicyOperationParams): PqPolicyOperationBuild {
   const record = readPlainObject(
     params,
-    ["account", "chainId", "moduleEpoch", "authorityGeneration", "nonce", "callData", "validUntil"],
+    ["account", "chainId", "moduleEpoch", "authorityGeneration", "nonce", "callData", ...GAS_FIELDS, "validUntil"],
     "params",
     "a policy operation",
   );
@@ -980,6 +1060,7 @@ export function buildPqPolicyOperation(params: BuildPqPolicyOperationParams): Pq
       authorityGeneration: record["authorityGeneration"],
       nonce: record["nonce"],
       callDataHash: hashBytes(callData),
+      gasHash: gasHashOfRecord(record, "params"),
       validUntil: record["validUntil"],
     },
     "params",
@@ -1095,6 +1176,11 @@ export interface PqPolicyFeeEvaluation {
   readonly gas: bigint;
   /** `MAX_FEE_WEI / maxFeePerGas`, rounded down; absent when `maxFeePerGas` is zero, which the module never caps. */
   readonly gasBudget?: bigint;
+  /**
+   * `maxOpFee = gas * maxFeePerGas`: the most that the gas fields let the operation pay, in wei. Validation debits
+   * it from the rolling budget of `MAX_PERIOD_FEE_WEI`; a zero price debits nothing.
+   */
+  readonly maxOperationFeeWei: bigint;
   readonly allowed: boolean;
   readonly reason?: "FeeCapExceeded";
 }
@@ -1107,24 +1193,26 @@ function feeOf(
   maxFeeWei: bigint,
 ): PqPolicyFeeEvaluation {
   if (maxFeeWei === 0n) {
-    refuse("maxFeeWei must be greater than zero", "InvalidPolicy");
+    refuse("maxFeeWei must be greater than zero", "InvalidConfig");
   }
   const limits = verificationGasLimit + callGasLimit;
   const gas = limits + preVerificationGas;
+  const maxOperationFeeWei = gas * maxFeePerGas;
   if (maxFeePerGas === 0n) {
-    return { maxFeeWei, maxFeePerGas, gas, allowed: true };
+    return { maxFeeWei, maxFeePerGas, gas, maxOperationFeeWei, allowed: true };
   }
   const gasBudget = maxFeeWei / maxFeePerGas;
   const exceeded = limits > gasBudget || preVerificationGas > gasBudget - limits;
   return exceeded
-    ? { maxFeeWei, maxFeePerGas, gas, gasBudget, allowed: false, reason: "FeeCapExceeded" }
-    : { maxFeeWei, maxFeePerGas, gas, gasBudget, allowed: true };
+    ? { maxFeeWei, maxFeePerGas, gas, gasBudget, maxOperationFeeWei, allowed: false, reason: "FeeCapExceeded" }
+    : { maxFeeWei, maxFeePerGas, gas, gasBudget, maxOperationFeeWei, allowed: true };
 }
 
 /**
  * The fee cap of `_checkOperation`, exactly: with `price = maxFeePerGas` not zero and `budget = MAX_FEE_WEI / price`
  * rounded down, the operation passes when `verificationGasLimit + callGasLimit <= budget` and `preVerificationGas <=
- * budget - (verificationGasLimit + callGasLimit)`. A zero price is never capped.
+ * budget - (verificationGasLimit + callGasLimit)`. A zero price is never capped. An operation that passes can pay at
+ * most `maxOperationFeeWei <= MAX_FEE_WEI`.
  */
 export function evaluatePqPolicyFee(params: PqPolicyFeeParams): PqPolicyFeeEvaluation {
   const record = readPlainObject(
@@ -1160,6 +1248,131 @@ export function evaluatePqPolicyUserOpFee(params: EvaluatePqPolicyUserOpFeeParam
   return userOpFee(readUserOperation(record["userOp"], "params.userOp"), toUint(record["maxFeeWei"], 256, "params.maxFeeWei"));
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// The rolling fee budget: an exact replay of `_debitRing` over the fee ring.
+// ---------------------------------------------------------------------------------------------------------------
+
+/** One entry of the fee ring, as read from storage: the fee at `base + i` and its timestamp at `base + RING + i`. */
+export interface PqPolicyFeeEntryParams {
+  /** The fee in wei: a full word. Zero for an entry that was never written. */
+  readonly amount: UintLike | BytesLike;
+  /** The `block.timestamp` of the validation that wrote the entry: a full word. */
+  readonly timestamp: UintLike | BytesLike;
+}
+
+/** The canonical form of a fee ring entry. */
+export interface PqPolicyFeeEntry {
+  readonly amount: bigint;
+  readonly timestamp: bigint;
+}
+
+/** The rolling fee budget of the live epoch, as validation reads it. */
+export interface PqPolicyFeeRingParams {
+  /** `MAX_PERIOD_FEE_WEI` of the module. */
+  readonly maxPeriodFeeWei: UintLike;
+  /** `block.timestamp` of the validation: a `uint64`. */
+  readonly now: UintLike;
+  /** Exactly `RING` entries, in slot order. An empty ring when omitted. */
+  readonly ring?: readonly PqPolicyFeeEntryParams[];
+}
+
+/** The inputs of `simulatePqPolicyFeeDebit`. */
+export interface SimulatePqPolicyFeeDebitParams extends PqPolicyFeeRingParams {
+  /** The worst-case fee of the operation: `maxOperationFeeWei` of its fee evaluation. */
+  readonly fee: UintLike;
+}
+
+/** The outcome of `simulatePqPolicyFeeDebit`. */
+export type PqPolicyFeeDebit =
+  | {
+      readonly ok: true;
+      /** The slot that the debit wrote; absent when the fee is zero, which debits nothing. */
+      readonly slot?: number;
+      /** The sum of the live entries before the debit. */
+      readonly used: bigint;
+      /** `MAX_PERIOD_FEE_WEI - used - fee`: what the next operations of the window may still pay. */
+      readonly remaining: bigint;
+      /** The ring after the debit. */
+      readonly ring: readonly PqPolicyFeeEntry[];
+    }
+  | {
+      readonly ok: false;
+      readonly error: "FeeCapExceeded" | "WindowFull";
+      /** The sum of the live entries. */
+      readonly used: bigint;
+    };
+
+const FEE_RING_FIELDS: readonly string[] = ["maxPeriodFeeWei", "now", "ring"];
+
+interface FeeRing {
+  readonly maxPeriodFeeWei: bigint;
+  readonly now: bigint;
+  readonly ring: PqPolicyFeeEntry[];
+}
+
+function readFeeRing(record: Snapshot, name: string): FeeRing {
+  let ring: PqPolicyFeeEntry[];
+  if (record["ring"] === undefined) {
+    ring = Array.from({ length: PQ_POLICY_RING }, () => ({ amount: 0n, timestamp: 0n }));
+  } else {
+    const items = readPlainArray(record["ring"], `${name}.ring`, PQ_POLICY_RING);
+    if (items.length !== PQ_POLICY_RING) {
+      throw new CodecError(`${name}.ring must have exactly ${PQ_POLICY_RING} entries, got ${items.length}`);
+    }
+    ring = items.map((item, index) => {
+      const label = `${name}.ring[${index}]`;
+      const entry = readPlainObject(item, ["amount", "timestamp"], label, "a fee ring entry");
+      return {
+        amount: readWordValue(entry["amount"], `${label}.amount`),
+        timestamp: readWordValue(entry["timestamp"], `${label}.timestamp`),
+      };
+    });
+  }
+  return {
+    maxPeriodFeeWei: toUint(record["maxPeriodFeeWei"], 256, `${name}.maxPeriodFeeWei`),
+    now: toUint(record["now"], UINT64_BITS, `${name}.now`),
+    ring,
+  };
+}
+
+/** `_debitRing(base, MAX_PERIOD_FEE_WEI, fee, false, true)`, guarded by `maxOpFee != 0` as validation calls it. */
+function debitFeeRing(state: FeeRing, fee: bigint): PqPolicyFeeDebit {
+  let used = 0n;
+  let free = PQ_POLICY_RING;
+  state.ring.forEach((entry, index) => {
+    const live = entry.amount !== 0n && (entry.timestamp === PQ_POLICY_RESERVED_TIMESTAMP || entry.timestamp + WINDOW > state.now);
+    if (live) {
+      used += entry.amount;
+    } else {
+      free = index;
+    }
+  });
+  const ring = state.ring.map((entry) => ({ amount: entry.amount, timestamp: entry.timestamp }));
+  if (fee === 0n) {
+    return { ok: true, used, remaining: used > state.maxPeriodFeeWei ? 0n : state.maxPeriodFeeWei - used, ring };
+  }
+  if (used > state.maxPeriodFeeWei || fee > state.maxPeriodFeeWei - used) return { ok: false, error: "FeeCapExceeded", used };
+  if (free === PQ_POLICY_RING) return { ok: false, error: "WindowFull", used };
+  ring[free] = { amount: fee, timestamp: state.now };
+  return { ok: true, slot: free, used, remaining: state.maxPeriodFeeWei - used - fee, ring };
+}
+
+/**
+ * Replay the debit of the rolling fee budget that validation makes for an operation whose signature verifies.
+ *
+ * The ring has `RING` entries. An entry is live while it holds a fee and `timestamp + WINDOW > now`; the live fees
+ * are subtracted from `MAX_PERIOD_FEE_WEI`. A fee above the remainder is `FeeCapExceeded`. With no free entry, even
+ * within the budget, the operation is `WindowFull`: at most `RING` paid operations validate in any `WINDOW`. The new
+ * entry takes the highest free slot. A zero fee, the result of a zero `maxFeePerGas`, debits nothing.
+ *
+ * A ring whose live entries already exceed the budget is not a state that the module writes; it is answered with
+ * `FeeCapExceeded`. Malformed input is a `CodecError`.
+ */
+export function simulatePqPolicyFeeDebit(params: SimulatePqPolicyFeeDebitParams): PqPolicyFeeDebit {
+  const record = readPlainObject(params, [...FEE_RING_FIELDS, "fee"], "params", "simulatePqPolicyFeeDebit");
+  return debitFeeRing(readFeeRing(record, "params"), toUint(record["fee"], 256, "params.fee"));
+}
+
 /** The inputs of `checkPqPolicyOperation`. */
 export interface CheckPqPolicyOperationParams {
   readonly userOp: PackedUserOperation;
@@ -1169,28 +1382,58 @@ export interface CheckPqPolicyOperationParams {
   readonly maxFeeWei: UintLike;
   /** The freeze flag of the live epoch; false when omitted. */
   readonly frozen?: boolean;
+  /**
+   * `cancelLargeSpend` only, and required for it: whether a spend is queued under the id of the action, that is
+   * whether `largeSpend(id)` answers a `callsHash` that is not zero.
+   */
+  readonly queued?: boolean;
+  /** The rolling fee budget. When given, its debit is replayed after the fee cap. */
+  readonly period?: PqPolicyFeeRingParams;
 }
 
 /** The outcome of `checkPqPolicyOperation`. */
 export interface PqPolicyOperationCheck {
   readonly action: PqPolicyAction;
   readonly fee: PqPolicyFeeEvaluation;
+  /** The fee ring after the debit of this operation; present when `period` was given. */
+  readonly feeRing?: readonly PqPolicyFeeEntry[];
 }
 
 /**
  * The checks of `_checkOperation` and `_admit`, in their order: the sender is the account and the operation has no
- * `initCode`, no `paymasterAndData` and the `executeUserOp` selector (`InvalidOperation`); the action selector is
- * known (`UnsupportedAction`); a spend, proposal or execution is not frozen (`Frozen`, while a freeze or a
- * cancellation stays open); and the fee cap holds (`FeeCapExceeded`). Refusals are `CommitmentError`.
+ * `initCode`, no `paymasterAndData` and the `executeUserOp` selector (`InvalidOperation`); then, by action:
  *
- * Like validation, this reads only the action selector: the arguments are decoded at execution.
+ * - `emergencyFreeze` is refused while the policy is already frozen (`Frozen`);
+ * - `cancelLargeSpend` must be exactly its selector and one word (`InvalidOperation`) and name a queued spend
+ *   (`UnknownSpend`); it stays open while frozen;
+ * - `spend`, `proposeLargeSpend` and `executeLargeSpend` are refused while frozen (`Frozen`);
+ * - any other selector is `UnsupportedAction`.
+ *
+ * Then the fee cap holds (`FeeCapExceeded`) and, when `period` is given, the worst-case fee fits the rolling budget
+ * (`FeeCapExceeded`, `WindowFull`). Refusals are `CommitmentError`.
+ *
+ * Like validation, this reads only the action selector, and the id of a cancellation: the other arguments are decoded
+ * at execution. The module debits the rolling budget only once the signature has verified.
  */
 export function checkPqPolicyOperation(params: CheckPqPolicyOperationParams): PqPolicyOperationCheck {
-  const record = readPlainObject(params, ["userOp", "account", "maxFeeWei", "frozen"], "params", "checkPqPolicyOperation");
+  const record = readPlainObject(
+    params,
+    ["userOp", "account", "maxFeeWei", "frozen", "queued", "period"],
+    "params",
+    "checkPqPolicyOperation",
+  );
   const op = readUserOperation(record["userOp"], "params.userOp");
   const account = requireAddress(record["account"], "params.account");
   const maxFeeWei = toUint(record["maxFeeWei"], 256, "params.maxFeeWei");
   const frozen = readBoolean(record["frozen"], "params.frozen");
+  const queued = record["queued"];
+  if (queued !== undefined && typeof queued !== "boolean") {
+    throw new CodecError("params.queued must be a boolean");
+  }
+  const period =
+    record["period"] === undefined
+      ? undefined
+      : readFeeRing(readPlainObject(record["period"], FEE_RING_FIELDS, "params.period", "the rolling fee budget"), "params.period");
   const callData = requireBytes(op.callData, "params.userOp.callData");
   const head = new Uint8Array(8);
   head.set(callData.subarray(0, 8));
@@ -1206,14 +1449,41 @@ export function checkPqPolicyOperation(params: CheckPqPolicyOperationParams): Pq
   if (action === undefined) {
     refuse("params.userOp names no action of the policy", "UnsupportedAction");
   }
-  if (frozen && action !== "emergencyFreeze" && action !== "cancelLargeSpend") {
-    refuse(`params.userOp: ${action} is blocked while the policy is frozen`, "Frozen");
+  if (action === "cancelLargeSpend") {
+    if (callData.length !== 8 + WORD_LENGTH) {
+      refuse("params.userOp: cancelLargeSpend must carry exactly one word, the id", "InvalidOperation");
+    }
+    if (queued === undefined) {
+      throw new CodecError("params.queued is required for cancelLargeSpend");
+    }
+    if (!queued) {
+      refuse("params.userOp: no spend is queued under the id of cancelLargeSpend", "UnknownSpend");
+    }
+  } else if (frozen) {
+    refuse(
+      action === "emergencyFreeze"
+        ? "params.userOp: the policy is already frozen"
+        : `params.userOp: ${action} is blocked while the policy is frozen`,
+      "Frozen",
+    );
   }
   const fee = userOpFee(op, maxFeeWei);
   if (!fee.allowed) {
     refuse("params.userOp may pay more than MAX_FEE_WEI", "FeeCapExceeded");
   }
-  return { action, fee };
+  if (period === undefined) {
+    return { action, fee };
+  }
+  const debit = debitFeeRing(period, fee.maxOperationFeeWei);
+  if (!debit.ok) {
+    refuse(
+      debit.error === "WindowFull"
+        ? "params.userOp: the rolling fee ring has no free entry in this window"
+        : "params.userOp may take the fees of the window above MAX_PERIOD_FEE_WEI",
+      debit.error,
+    );
+  }
+  return { action, fee, feeRing: debit.ring };
 }
 
 /** The inputs of `pqPolicyValidationData`. */
@@ -1259,7 +1529,7 @@ export function pqPolicyValidationData(params: PqPolicyValidationParams): PqPoli
     if (validAfter === 0n) {
       refuse("params.eta is zero: no spend is queued under this id", "UnknownSpend");
     }
-    const end = queueEnd(validAfter, requirePeriod(record["expiry"], "params.expiry"));
+    const end = queueEnd(validAfter, requireExpiry(record["expiry"], "params.expiry"));
     if (end < validUntil) validUntil = end;
   } else if (record["eta"] !== undefined || record["expiry"] !== undefined) {
     throw new CodecError("params.eta and params.expiry apply to executeLargeSpend only");
@@ -1288,12 +1558,15 @@ export interface PqPolicyLargeSpendEtaParams {
   readonly expiry: UintLike;
 }
 
-/** `eta = now + DELAY` of a proposal; refused (`Overflow`) when `now > 2^48 - 1 - DELAY - EXPIRY`. */
+/**
+ * `eta = now + DELAY` of a proposal, with `DELAY` of `PQ_POLICY_MIN_DELAY..PQ_POLICY_MAX_DELAY` seconds; refused
+ * (`Overflow`) when `now > 2^48 - 1 - DELAY - EXPIRY`.
+ */
 export function pqPolicyLargeSpendEta(params: PqPolicyLargeSpendEtaParams): bigint {
   const record = readPlainObject(params, ["now", "delay", "expiry"], "params", "a proposal time");
   const now = toUint(record["now"], 256, "params.now");
-  const delay = requirePeriod(record["delay"], "params.delay");
-  const expiry = requirePeriod(record["expiry"], "params.expiry");
+  const delay = requireDelay(record["delay"], "params.delay");
+  const expiry = requireExpiry(record["expiry"], "params.expiry");
   const eta = now + delay;
   queueEnd(eta, expiry);
   return eta;
@@ -1306,7 +1579,7 @@ export type PqLargeSpendStatus = "none" | "pending" | "executable" | "expired";
 export function pqLargeSpendStatus(params: { readonly eta: UintLike; readonly expiry: UintLike; readonly now: UintLike }): PqLargeSpendStatus {
   const record = readPlainObject(params, ["eta", "expiry", "now"], "params", "a queued spend");
   const eta = toUint(record["eta"], UINT48_BITS, "params.eta");
-  const expiry = requirePeriod(record["expiry"], "params.expiry");
+  const expiry = requireExpiry(record["expiry"], "params.expiry");
   const now = toUint(record["now"], 256, "params.now");
   if (eta === 0n) return "none";
   const end = queueEnd(eta, expiry);
@@ -1318,25 +1591,36 @@ export function pqLargeSpendStatus(params: { readonly eta: UintLike; readonly ex
 // Views.
 // ---------------------------------------------------------------------------------------------------------------
 
-/** `operationDigest(nonce, callData, validUntil)`. */
-export function encodePqPolicyOperationDigestCalldata(params: {
+/** The arguments of the `operationDigest` view. */
+export interface PqPolicyOperationDigestQueryParams extends PqPolicyGasParams {
   readonly nonce: UintLike;
+  /** `userOp.callData`: `executeUserOp.selector || action`. */
   readonly callData: BytesLike;
+  /** A `uint48`. */
   readonly validUntil: UintLike;
-}): Hex {
-  const record = readPlainObject(params, ["nonce", "callData", "validUntil"], "params", "operationDigest");
+}
+
+/**
+ * `operationDigest(nonce, callData, accountGasLimits, preVerificationGas, gasFees, validUntil)`: the view that
+ * answers the digest to sign under the live epoch and generation.
+ */
+export function encodePqPolicyOperationDigestCalldata(params: PqPolicyOperationDigestQueryParams): Hex {
+  const record = readPlainObject(params, ["nonce", "callData", ...GAS_FIELDS, "validUntil"], "params", "operationDigest");
   return bytesToHex(
     concatBytes(
       selectorBytes(PQ_POLICY_SELECTORS.operationDigest),
       uintWord(toUint(record["nonce"], 256, "params.nonce")),
-      uintWord(3 * WORD_LENGTH),
+      uintWord(6 * WORD_LENGTH),
+      bytes32Word(requireWord(record["accountGasLimits"], "params.accountGasLimits")),
+      uintWord(toUint(record["preVerificationGas"], 256, "params.preVerificationGas")),
+      bytes32Word(requireWord(record["gasFees"], "params.gasFees")),
       uintWord(toUint(record["validUntil"], UINT48_BITS, "params.validUntil")),
       bytesTail(requireBytes(record["callData"], "params.callData")),
     ),
   );
 }
 
-/** `hashPolicyOperation(o)`: the selector and the seven static words of the struct. */
+/** `hashPolicyOperation(o)`: the selector and the eight static words of the struct. */
 export function encodePqPolicyHashOperationCalldata(operation: PqPolicyOperationParams): Hex {
   return bytesToHex(concatBytes(selectorBytes(PQ_POLICY_SELECTORS.hashPolicyOperation), operationWords(readOperation(operation, "operation"))));
 }
@@ -1426,6 +1710,23 @@ export function pqPolicyGenerationSlot(moduleEpoch: UintLike): Hex32 {
 /** `keccak256(abi.encode(FROZEN_TAG, moduleEpoch))`: the freeze flag of an epoch. */
 export function pqPolicyFrozenSlot(moduleEpoch: UintLike): Hex32 {
   return slotOf(bytes32Word(PQ_POLICY_FROZEN_TAG), epochWord(moduleEpoch, "moduleEpoch"));
+}
+
+/** The slots of the rolling fee budget of an epoch. */
+export interface PqPolicyFeeRingSlots {
+  /** `base + 0 .. base + RING - 1`, with `base = keccak256(abi.encode(FEE_RING_TAG, moduleEpoch))`: the fees, one full word each. */
+  readonly amounts: readonly Hex32[];
+  /** `base + RING .. base + 2 * RING - 1`: the timestamp of each fee. */
+  readonly timestamps: readonly Hex32[];
+}
+
+/** The slots of the rolling fee budget: a fee and its timestamp take one word each, so a fee keeps the full `uint256` range. */
+export function pqPolicyFeeRingSlots(moduleEpoch: UintLike): PqPolicyFeeRingSlots {
+  const base = slotOf(bytes32Word(PQ_POLICY_FEE_RING_TAG), epochWord(moduleEpoch, "moduleEpoch"));
+  return {
+    amounts: Array.from({ length: PQ_POLICY_RING }, (_, index) => offsetSlot(base, BigInt(index))),
+    timestamps: Array.from({ length: PQ_POLICY_RING }, (_, index) => offsetSlot(base, RING + BigInt(index))),
+  };
 }
 
 /** The queue slots of a large spend. */
@@ -1653,23 +1954,31 @@ function windowOf(state: RunState, asset: Address, counterparty: Address): Windo
 
 type DebitError = "WindowCapExceeded" | "WindowFull";
 
-/** `_debit`: the slot written, or the error. The highest free slot is written. */
+/**
+ * `_debitRing` over an asset ring: the slot written, or the error. The live entries are subtracted from the cap, the
+ * amount must fit the remainder, and the highest free slot is written. A ring whose live entries already exceed the
+ * cap is not a state that the module writes; it is answered with `WindowCapExceeded`.
+ */
 function debit(window: WindowState, cap: bigint, leg: PqPolicyLeg, now: bigint): number | DebitError {
-  if (leg.amount > cap) return "WindowCapExceeded";
-  let total = leg.amount;
+  let used = 0n;
   let free = PQ_POLICY_RING;
   window.ring.forEach((entry, index) => {
     if (isLive(entry, now)) {
-      total += entry & PQ_POLICY_MAX_CAP;
+      used += entry & PQ_POLICY_MAX_CAP;
     } else {
       free = index;
     }
   });
-  if (total > cap) return "WindowCapExceeded";
+  if (used > cap || leg.amount > cap - used) return "WindowCapExceeded";
   if (free === PQ_POLICY_RING) return "WindowFull";
   const stamp = leg.approval ? PQ_POLICY_RESERVED_TIMESTAMP : now;
   window.ring[free] = (stamp << 192n) | leg.amount;
   return free;
+}
+
+/** `_checkAllowed`: the asset has its aggregate row and the counterparty has its own row. */
+function isAllowed(rules: readonly PqPolicyRule[], leg: PqPolicyLeg): boolean {
+  return findRule(rules, leg.asset, ZERO_ADDRESS) !== undefined && findRule(rules, leg.asset, leg.counterparty) !== undefined;
 }
 
 /** `_charge`: debit the aggregate row, then the counterparty row; a capped approval records its reservation. */
@@ -1725,13 +2034,16 @@ export interface PqPolicyQueueParams {
 /** The inputs of `simulatePqPolicyCalls`. */
 export interface SimulatePqPolicyCallsParams {
   readonly rules: readonly PqPolicyRuleParams[];
-  /** `spend` runs capped; `executeLargeSpend` runs uncapped after the queue checks. */
-  readonly action: "spend" | "executeLargeSpend";
+  /**
+   * `spend` runs capped; `proposeLargeSpend` checks the calls that it queues and runs none of them;
+   * `executeLargeSpend` runs uncapped after the queue checks.
+   */
+  readonly action: "spend" | "proposeLargeSpend" | "executeLargeSpend";
   readonly calls: readonly PqPolicyCallParams[];
   readonly state: PqPolicyStateParams;
   /** The account that runs the module; a call that targets it is `UnsupportedCall`. */
   readonly account?: string;
-  /** Required for `executeLargeSpend`, refused for `spend`. */
+  /** Required for `executeLargeSpend`, refused for the other actions. */
   readonly queue?: PqPolicyQueueParams;
 }
 
@@ -1753,30 +2065,39 @@ export type PqPolicySimulation =
     };
 
 /**
- * Replay the execution of `spend(calls)` or `executeLargeSpend(id, calls)` off chain, in the module's exact order.
+ * Replay the execution of `spend(calls)`, `proposeLargeSpend(calls)` or `executeLargeSpend(id, calls)` off chain, in
+ * the module's exact order.
  *
- * Both actions are blocked while frozen. A spend must have 1 to `MAX_CALLS` calls. A large spend must match the
- * queued `callsHash` (`UnknownSpend`) and run within `[eta, eta + EXPIRY]` (`NotExecutable`). Then each call, in
- * order, is classified (`UnsupportedCall`), and:
+ * The three actions are blocked while frozen. A spend and a proposal must have 1 to `MAX_CALLS` calls
+ * (`InvalidCalls`). A large spend must match the queued `callsHash` (`UnknownSpend`) and run within
+ * `[eta, eta + EXPIRY]` (`NotExecutable`). Then each call, in order, is classified (`UnsupportedCall`).
  *
- * - `approve(spender, 0)` revokes: a reservation of the pair is converted in place, in both rings, to an entry
- *   stamped `now`, which counts for a full `WINDOW` from the revocation, and the reservation word is cleared;
+ * A leg of a proposal or of a queued execution is a transfer only: any approval, a revocation included, is
+ * `UnsupportedCall`, and the asset must have its aggregate row and the counterparty its own row (`NotAllowed`). The
+ * queue lifts the caps, never the allowlist. A proposal runs no call and changes no window.
+ *
+ * A leg of a spend is capped:
+ *
+ * - `approve(spender, 0)` revokes, for an allowlisted spender only (`NotAllowed`): a reservation of the pair is
+ *   converted in place, in both rings, to an entry stamped `now`, which counts for a full `WINDOW` from the
+ *   revocation, and the reservation word is cleared;
  * - any other approval is refused while the pair holds a reservation or a live allowance (`ApprovalOutstanding`);
- * - a capped leg debits the aggregate row of its asset, then its counterparty row (`NotAllowed`,
- *   `WindowCapExceeded`, `WindowFull`). Each ring sums its live entries: reserved ones always, timestamped ones while
+ * - the leg debits the aggregate row of its asset, then its counterparty row (`NotAllowed`, `WindowCapExceeded`,
+ *   `WindowFull`). Each ring sums its live entries: reserved ones always, timestamped ones while
  *   `timestamp + WINDOW > now`. The new entry takes the highest free slot, stamped `RESERVED_TIMESTAMP` for an
  *   approval, which also records `1 + aggregateSlot * RING + counterpartySlot` as the pair's reservation.
  *
  * An executed approval sets the modelled allowance. The replay assumes every call succeeds and that every token
  * target has code; the module reverts `CallFailed(i)` when a call fails or a token call does not return exactly
- * `true`. Malformed input is a `CodecError` and an invalid rule table a `CommitmentError`.
+ * one word equal to 1, which excludes a token that returns nothing. Malformed input is a `CodecError` and an invalid
+ * rule table a `CommitmentError`.
  */
 export function simulatePqPolicyCalls(params: SimulatePqPolicyCallsParams): PqPolicySimulation {
   const record = readPlainObject(params, ["rules", "action", "calls", "state", "account", "queue"], "params", "simulatePqPolicyCalls");
   const rules = readRules(record["rules"], "params.rules");
   const action = record["action"];
-  if (action !== "spend" && action !== "executeLargeSpend") {
-    throw new CodecError('params.action must be "spend" or "executeLargeSpend"');
+  if (action !== "spend" && action !== "proposeLargeSpend" && action !== "executeLargeSpend") {
+    throw new CodecError('params.action must be "spend", "proposeLargeSpend" or "executeLargeSpend"');
   }
   const account = record["account"] === undefined ? undefined : requireAddress(record["account"], "params.account");
   const calls = readPlainArray(record["calls"], "params.calls", READ_BOUND).map((item, index) => readCall(item, `params.calls[${index}]`));
@@ -1790,7 +2111,7 @@ export function simulatePqPolicyCalls(params: SimulatePqPolicyCallsParams): PqPo
     queue = {
       callsHash: requireWord(entry["callsHash"], "params.queue.callsHash"),
       eta: toUint(entry["eta"], UINT48_BITS, "params.queue.eta"),
-      expiry: requirePeriod(entry["expiry"], "params.queue.expiry"),
+      expiry: requireExpiry(entry["expiry"], "params.queue.expiry"),
     };
   } else if (record["queue"] !== undefined) {
     throw new CodecError("params.queue applies to executeLargeSpend only");
@@ -1810,7 +2131,12 @@ export function simulatePqPolicyCalls(params: SimulatePqPolicyCallsParams): PqPo
   for (let index = 0; index < calls.length; index++) {
     const leg = legOf(calls[index] as PqPolicyCall, account);
     if (typeof leg === "string") return { ok: false, error: "UnsupportedCall", index };
-    if (leg.approval && leg.amount === 0n) {
+    if (!capped) {
+      // `_checkLargeLeg`: a queued leg is a transfer to an allowlisted counterparty.
+      if (leg.approval) return { ok: false, error: "UnsupportedCall", index };
+      if (!isAllowed(rules, leg)) return { ok: false, error: "NotAllowed", index };
+    } else if (leg.approval && leg.amount === 0n) {
+      if (!isAllowed(rules, leg)) return { ok: false, error: "NotAllowed", index };
       revoke(state, leg);
     } else {
       if (leg.approval) {
@@ -1819,10 +2145,8 @@ export function simulatePqPolicyCalls(params: SimulatePqPolicyCallsParams): PqPo
         const allowance = state.allowances.get(key)?.amount ?? 0n;
         if (reservation !== 0n || allowance !== 0n) return { ok: false, error: "ApprovalOutstanding", index };
       }
-      if (capped) {
-        const error = charge(state, rules, leg);
-        if (error !== undefined) return { ok: false, error, index };
-      }
+      const error = charge(state, rules, leg);
+      if (error !== undefined) return { ok: false, error, index };
     }
     if (leg.approval) {
       state.allowances.set(pairKey(leg.asset, leg.counterparty), { asset: leg.asset, spender: leg.counterparty, amount: leg.amount });
