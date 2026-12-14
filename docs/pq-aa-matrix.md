@@ -42,8 +42,8 @@ for both the native P-256 precompile at `0x100` and the software fallback
 The deployed `V` runtime is 2,058 B. Ethereum Sepolia exposed the native
 P-256 precompile under EIP-7951.
 
-The last three columns report `eth_estimateGas` in gas units. The Arbitrum
-Sepolia estimate for `V` includes the L1 data gas component.
+The last three columns report `eth_estimateGas` in gas units. All three
+Arbitrum Sepolia estimates include the L1 data gas component.
 
 | Sepolia network | Chain ID | Block | `gasPrice` (gwei) | SLH (`V`) | Native P-256 (`0x100`) | Fallback (`F`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
