@@ -38,7 +38,8 @@ cover the deployed `v0.4.0` account and entry contracts only.
 
 On each network, `eth_call` returned `true` (`1`) for `V.verifyPure` and `1`
 for both the native P-256 precompile at `0x100` and the software fallback
-`F`. The SLH probe used a positive ACVP case with 8,096 B of calldata.
+`F`. The SLH probe used positive vector `pos/k0/d0/det` from
+`test/vectors/slh-diff/positive.json` with 8,196 B of ABI-encoded calldata.
 The deployed `V` runtime is 2,058 B. Ethereum Sepolia exposed the native
 P-256 precompile under EIP-7951.
 
