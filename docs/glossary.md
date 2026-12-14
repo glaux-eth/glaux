@@ -6,7 +6,7 @@ Short definitions of the public terms used across the glaux documentation, one t
 
 ### Account
 
-A glaux smart account: a minimal proxy clone of the shared implementation, controlled by three or four keys ([Specification §1.1](spec/spec-part-01.md#11-intent), [Specification §5.1](spec/spec-part-02.md#51-components-and-addresses)).
+A glaux smart account: a minimal proxy clone of the shared implementation. A [hybrid account](#hybrid-account) is controlled by three or four classical keys plus an optional post-quantum reserve. A native account ([n = 0](#n--0)) is controlled by two to four post-quantum reserve keys only ([Specification §1.1](spec/spec-part-01.md#11-intent), [Specification §5.1](spec/spec-part-02.md#51-components-and-addresses)).
 
 ### Account implementation
 
@@ -18,9 +18,13 @@ The single immutable contract that every account delegates to. It holds no funds
 
 The ordered list of calls in one spend. All calls succeed or the whole spend reverts ([Specification §5.6](spec/spec-part-02.md#56-compact-calldata-format), [Specification §7.1](spec/spec-part-03.md#71-native-spending)).
 
+### BirthSegment
+
+The complete creation data of an account: the creation opening plus one creation proof per classical slot and per nonzero fingerprint. It carries no chain identifier, so the same segment creates the account on any later network without new signatures. Clients store it outside the signing devices ([Specification §5.8](spec/spec-part-02.md#58-atomic-creation-with-full-proofs), [Specification §7.9](spec/spec-part-03.md#79-recovery)).
+
 ### Built-in post-quantum spend
 
-The spend with two SLH-DSA signatures that is always available after MIGRA ([Specification §6.5](spec/spec-part-02.md#65-spending-after-migra), [Specification §7.8](spec/spec-part-03.md#78-migra-spending-and-module-replacement)).
+The spend with two SLH-DSA signatures that is always available in `MODE_PQ`: after MIGRA on a hybrid account, or from birth on a native `n = 0` account ([Specification §6.5](spec/spec-part-02.md#65-spending-after-migra), [Specification §7.8](spec/spec-part-03.md#78-migra-spending-and-module-replacement)).
 
 ## C
 
@@ -58,11 +62,11 @@ The set of key slots, the post-quantum reserve and a salt that together define a
 
 ### Configuration change
 
-A signed operation that replaces, adds or removes a classical key, or adds reserve fingerprints while fewer than two exist ([Specification §5.6](spec/spec-part-02.md#56-compact-calldata-format), [Specification §6.2](spec/spec-part-02.md#62-reserve-vector-and-epoch), [Specification §7.4](spec/spec-part-03.md#74-key-replacement-and-deferred-delivery)).
+A signed operation by two current classical keys that replaces, adds or removes a classical key, adds reserve fingerprints while fewer than two exist, or installs a module ([`OP_SET_MODULE`](#op_set_module)) ([Specification §5.6](spec/spec-part-02.md#56-compact-calldata-format), [Specification §6.2](spec/spec-part-02.md#62-reserve-vector-and-epoch), [Specification §7.4](spec/spec-part-03.md#74-key-replacement-and-deferred-delivery)).
 
 ### Configuration commitment
 
-A hash of the configuration. It determines the account address and is checked by every classical operation; post-quantum operations after MIGRA check the post-quantum root instead ([Specification §5.3](spec/spec-part-02.md#53-configuration-commitment), [Specification §5.4](spec/spec-part-02.md#54-state-word), [Specification §6.2](spec/spec-part-02.md#62-reserve-vector-and-epoch)).
+A hash of the configuration. It determines the account address and is checked by every classical operation; post-quantum operations in `MODE_PQ` check the post-quantum root instead. A native `n = 0` commitment binds the reserve and the initial module triple, and its state word stores no classical commitment (`commitmentHigh == 0`) ([Specification §5.3](spec/spec-part-02.md#53-configuration-commitment), [Specification §5.4](spec/spec-part-02.md#54-state-word), [Specification §6.2](spec/spec-part-02.md#62-reserve-vector-and-epoch)).
 
 ### Creation (of an account)
 
@@ -84,7 +88,7 @@ A widely used contract that deploys code at addresses that depend only on the co
 
 ### Discover event
 
-The event `Discover(bytes32 indexed slotHash)`, emitted for each active slot at creation and for each incoming key of `REPLACE` and `ADD`, so a holder can locate candidate accounts from one classical key. Any contract can emit a spoofed `Discover`, and any installed module (after MIGRA, or before it once `OP_SET_MODULE` has installed one) can emit one from the account address. Clients therefore trust an emitter only if, at one fixed block `B`, its code is the canonical 52-byte clone runtime, its state word has `ANCHORED` set and `MODE_PQ` clear, and the slot hash holds a seat in the active configuration reconstructed from the account's own events; keys that were later replaced or removed are rejected ([Specification §7.9](spec/spec-part-03.md#79-recovery), [Client guidance](client-guidance.md#12-verify-discover-candidates-before-trusting-them)).
+The event `Discover(bytes32 indexed slotHash)`, emitted for each active slot at hybrid creation and for each incoming key of `REPLACE` and `ADD`, so a holder can locate candidate accounts from one classical key. A native `n = 0` account never emits it. Any contract can emit a spoofed `Discover`, and any installed module (after MIGRA, or before it once `OP_SET_MODULE` has installed one) can emit one from the account address. Clients therefore trust an emitter only if, at one fixed block `B`, its code is the canonical 52-byte clone runtime, its state word has `ANCHORED` set and `MODE_PQ` clear, and the slot hash holds a seat in the active configuration rebuilt from the account's signed birth and update calldata (its events serve only as locators); keys that were later replaced or removed are rejected ([Specification §7.9](spec/spec-part-03.md#79-recovery), [Client guidance](client-guidance.md#12-verify-discover-candidates-before-trusting-them)).
 
 ## E
 
@@ -134,6 +138,10 @@ The time after which a signed spend, user operation or message is no longer vali
 
 ## F
 
+### FalconSessionValidator
+
+An opt-in ERC-7579 validator in `src/modules/` for account-scoped Falcon-512 sessions with a sealed destination, expiry and native spend limits. It is installed inside [`Glaux7579Adapter`](#glaux7579adapter), not in the account's module slot. It is unaudited, off by default and locked with `canonical: false` ([ERC-7579 interoperability](erc7579-interop.md)).
+
 ### Fingerprint
 
 The keccak256 hash of an SLH-DSA public key, committed into the account ([Specification §5.3](spec/spec-part-02.md#53-configuration-commitment), [Specification §6.1](spec/spec-part-02.md#61-reserve-at-creation)).
@@ -146,13 +154,25 @@ An optional classical key registered at creation (`n = 4`) or added later to a t
 
 ### Glaux7579Adapter
 
-An optional external singleton that connects glaux to ERC-7579 validator, executor, and hook interfaces. Its instance namespace binds the account mode, module epoch, and initialization policy hash. See the [adapter specification](spec/spec-part-02.md#sender-aware-adapter-and-bootstrap).
+An optional singleton (`1.1.0`, in `src/modules/`) that connects glaux to ERC-7579 validator, executor, and hook interfaces. The account installs it in its module slot and reaches it by `DELEGATECALL`. Its instance namespace binds the account mode, module epoch, and initialization policy hash. See the [adapter specification](spec/spec-part-02.md#sender-aware-adapter-and-bootstrap).
+
+### GlauxPqDailyModule
+
+An opt-in module in `src/modules/` for capped everyday post-quantum spending in `MODE_PQ`. The account installs it in its module slot and reaches it by `DELEGATECALL`. It verifies a daily authorization through a pinned verifier or [`StarkBatchAggregator`](#starkbatchaggregator) and enforces signed and installed limits. It is unaudited, off by default and locked with `canonical: false` ([Stateless post-quantum daily authorization](pq-daily-aggregation.md)).
+
+### GlauxPqPolicyModule
+
+An opt-in anti-theft policy module in `src/modules/` for a personal account in `MODE_PQ`, installed in the module slot and reached by `DELEGATECALL`. A pinned verifier authenticates each operation of its operating key, and rolling fee and spending rings cap what it allows. It is unaudited, off by default and locked with `canonical: false` ([Implemented policies](pq-daily-aggregation.md#implemented-policies)).
 
 ## H
 
 ### Hash opening
 
 The data a transaction supplies to show that it matches the stored configuration commitment ([Specification §5.3](spec/spec-part-02.md#53-configuration-commitment), [Specification §5.6](spec/spec-part-02.md#56-compact-calldata-format)).
+
+### Hybrid account
+
+An account born with three or four classical keys (`n = 3` or `n = 4`) and zero to four post-quantum fingerprints. It spends with classical keys until [MIGRA](#migra) switches a network copy to `MODE_PQ`. Contrast with [n = 0](#n--0) ([Specification §5.3](spec/spec-part-02.md#53-configuration-commitment), [Specification §6.4](spec/spec-part-02.md#64-migra)).
 
 ## I
 
@@ -162,13 +182,13 @@ Two distinct classical keys (`C+D`) kept outside the everyday phone and cloud sy
 
 ### INIT_POLICY_SLOT
 
-The core-guarded storage slot for the module initialization policy hash. The adapter checks this commitment when bootstrapping its configuration. See the [module frame guard](spec/spec-part-02.md#module-frame-return-guard).
+The core-guarded storage slot for the module initialization policy hash. It is written by native birth, `OP_SET_MODULE`, MIGRA, and `pqSetModule`. The adapter checks this commitment when bootstrapping its configuration. See the [module frame guard](spec/spec-part-02.md#module-frame-return-guard).
 
 ## K
 
 ### Key slot
 
-One of the three or four positions that hold a key of the account ([Specification §5.3](spec/spec-part-02.md#53-configuration-commitment)).
+One of the three or four positions that hold a classical key of a hybrid account; a native `n = 0` account has none ([Specification §5.3](spec/spec-part-02.md#53-configuration-commitment)).
 
 ### Key type
 
@@ -188,7 +208,7 @@ Delivering signed changes to a network only when the account acts there, in orde
 
 ### MIGRA
 
-The post-quantum migration: a message signed by two post-quantum keys that switches the account on a network to post-quantum keys only ([Specification §6.4](spec/spec-part-02.md#64-migra), [Specification §7.8](spec/spec-part-03.md#78-migra-spending-and-module-replacement)).
+The post-quantum migration: a message signed by two post-quantum keys that switches a hybrid account on a network to post-quantum keys only. A native `n = 0` account starts in `MODE_PQ` and never runs it ([Specification §6.4](spec/spec-part-02.md#64-migra), [Specification §7.8](spec/spec-part-03.md#78-migra-spending-and-module-replacement)).
 
 ### Minimum call gas
 
@@ -198,15 +218,23 @@ The signed minimum amount of gas each call in a batch must receive ([Specificati
 
 The lattice-based signature standard of FIPS 204; not accepted in the reserve today ([Specification §6.1](spec/spec-part-02.md#61-reserve-at-creation)).
 
+### MODE_PQ
+
+The state-word flag (bit 56) that switches a copy to post-quantum authority. MIGRA sets it on a hybrid account and native `n = 0` birth sets it at creation. It never clears, and classical keys authorize nothing while it is set ([Specification §5.4](spec/spec-part-02.md#54-state-word)).
+
 ### Module (post-quantum)
 
-Optional code, installed at or after MIGRA by two post-quantum keys, that can add a cheaper everyday post-quantum scheme; never an EIP-7702 delegation designator ([Specification §6.4](spec/spec-part-02.md#64-migra), [Specification §6.5](spec/spec-part-02.md#65-spending-after-migra), [Specification §7.8](spec/spec-part-03.md#78-migra-spending-and-module-replacement)).
+Optional code that the account reaches by `DELEGATECALL` from its module slot, for example to add a cheaper everyday post-quantum scheme. It is never an EIP-7702 delegation designator. Four routes install it: native `n = 0` birth, two classical keys through [`OP_SET_MODULE`](#op_set_module) while `MODE_PQ` is clear, MIGRA, and `pqSetModule` by two post-quantum keys. The opt-in modules in `src/modules/` are [`Glaux7579Adapter`](#glaux7579adapter), [`GlauxPqDailyModule`](#glauxpqdailymodule) and [`GlauxPqPolicyModule`](#glauxpqpolicymodule) ([Specification §6.4](spec/spec-part-02.md#64-migra), [Specification §6.5](spec/spec-part-02.md#65-spending-after-migra), [Specification §7.8](spec/spec-part-03.md#78-migra-spending-and-module-replacement)).
+
+### MODULE_SLOT
+
+The core-guarded storage slot that packs the installed module address with its 32-bit module epoch, next to its code-hash slot and `INIT_POLICY_SLOT`. ERC-7579 validators such as [`FalconSessionValidator`](#falconsessionvalidator) and external aggregators such as [`StarkBatchAggregator`](#starkbatchaggregator) do not occupy it ([Specification §5.4](spec/spec-part-02.md#54-state-word)).
 
 ## N
 
 ### n = 0
 
-Native post-quantum birth with no classical slots, two to four SLH-DSA fingerprints, and an optional initial module. The account starts in `MODE_PQ`. See [atomic creation](spec/spec-part-02.md#58-atomic-creation-with-full-proofs).
+Native post-quantum birth with no classical slots, two to four SLH-DSA fingerprints, and an optional initial module triple committed into the address. Creation sets `ANCHORED | MODE_PQ` with `ROTATED` clear and `commitmentHigh == 0`, emits `Configured` followed by `Migrated` and no `Discover`, and never needs MIGRA. The core stores `initPolicyHash` in `INIT_POLICY_SLOT`. `publishConfig` reverts because the account has no classical commitment. See [atomic creation](spec/spec-part-02.md#58-atomic-creation-with-full-proofs).
 
 ### Native path
 
@@ -215,6 +243,12 @@ Sending an operation as an ordinary transaction, without ERC-4337 ([Specificatio
 ### Nonce
 
 The counter of spends on each network ([Specification §5.4](spec/spec-part-02.md#54-state-word), [Specification §7.1](spec/spec-part-03.md#71-native-spending)).
+
+## O
+
+### OP_SET_MODULE
+
+Configuration operation `5`: two current classical keys install, replace or clear the module of a hybrid account while `LOCK`, `MODE_PQ` and `UPGRADED` are clear. It is accepted only through standalone `config`; `updateAndSpend` rejects it with `BadEncoding`. It increments `updateNonce` and the module epoch and emits `ModuleChanged` followed by `KeyChanged`, with no `Discover` ([Specification §5.6](spec/spec-part-02.md#56-compact-calldata-format), [Specification §7.4](spec/spec-part-03.md#74-key-replacement-and-deferred-delivery)).
 
 ## P
 
@@ -240,7 +274,7 @@ Two distinct fingerprints whose keys sign together ([Specification §6.2](spec/s
 
 ### Post-quantum ready from day one
 
-Fingerprints are part of the account from creation and the holder can move the account to post-quantum keys with MIGRA; until MIGRA reaches a network, spending there uses classical signatures and whoever breaks them first can spend ([Specification §1.1](spec/spec-part-01.md#11-intent), [Specification §6.1](spec/spec-part-02.md#61-reserve-at-creation), [Specification §6.4](spec/spec-part-02.md#64-migra), [Specification §10.4](spec/spec-part-04.md#104-limits-and-qualification-gates)).
+Describes a hybrid account: fingerprints are part of the account from creation and the holder can move the account to post-quantum keys with MIGRA; until MIGRA reaches a network, spending there uses classical signatures and whoever breaks them first can spend ([Specification §1.1](spec/spec-part-01.md#11-intent), [Specification §6.1](spec/spec-part-02.md#61-reserve-at-creation), [Specification §6.4](spec/spec-part-02.md#64-migra), [Specification §10.4](spec/spec-part-04.md#104-limits-and-qualification-gates)).
 
 ### Post-quantum reserve
 
@@ -287,6 +321,10 @@ A deterministic contract that verifies P-256 where the precompile is missing or 
 ### Spend
 
 An operation signed by two keys that executes a batch of calls ([Specification §7.1](spec/spec-part-03.md#71-native-spending), [Specification §7.8](spec/spec-part-03.md#78-migra-spending-and-module-replacement)).
+
+### StarkBatchAggregator
+
+An opt-in, permissionless ERC-7766 signature aggregator for ERC-4337 EntryPoint v0.7 in `src/modules/`. It records STARK batch headers and lets each user operation prove membership in a verified batch. It is an external contract, not an occupant of the account's module slot. No transparent STARK verifier is qualified, and the local tests use a mock verifier ([STARK aggregator specification](pq-stark-aggregator-spec.md)).
 
 ### State word
 

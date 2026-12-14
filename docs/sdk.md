@@ -57,13 +57,13 @@ The two outcomes have distinct static types. A call without options returns `Can
 
 The [v0.6.0 deployment manifest](../deploy/glaux-k1-testnet-candidate.json) is pre-canonical. Its raw JSON omits `chains`, which `loadDeploymentManifest` normalizes to `chains: {}`. Load it explicitly with `loadDeploymentManifest(raw, { allowNonCanonical: true })`. Its pins are `CHECKS_HASH = 0xb08ebf8c79fb1ce79dd4013face5b96bc148674ab6a6b3a09df7d916bb5ec351`, `COLD_HASH = 0x52d43c7c23cb019b86bef9188ba50fcb8cdc098f630e9a5214e6647b273a4cba`, `P256_SOFT_HASH = 0x861fcab33b8882c3e9d109fdeaf29d2c8b62a06079561b1c0b106c1ce04575f4`, `SLH_VERIFIER_HASH = 0xe12f569992d5fe0c2c122e12f661ee1af45c14df882f3c4f37258f42b4207039`.
 
-`TESTNET_CANDIDATE_MANIFESTS["0.6.0"]` is the same `NonCanonicalDeploymentManifest` as `TESTNET_CANDIDATE_K1_MANIFEST`. It contains the frozen v0.6.0 pins with `canonical: false` and `chains: {}`. Use `TESTNET_CANDIDATE_MANIFESTS["0.5.0"]` for the historical v0.5.0 candidate DAG and `TESTNET_CANDIDATE_MANIFESTS["0.4.0"]` for the historical v0.4.0 DAG and the 2026-12-10 deployments on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia. The historical implementations support classical birth. Native `n = 0` PQ birth requires a compatible implementation family such as the frozen v0.6.0 baseline. [Historical receipts and checks](evidence.md#public-testnet-candidate-deployment-canonical-false)
+`TESTNET_CANDIDATE_MANIFESTS["0.6.0"]` is the same `NonCanonicalDeploymentManifest` as `TESTNET_CANDIDATE_K1_MANIFEST`. It contains the frozen v0.6.0 pins with `canonical: false` and, after normalization of the raw file, `chains: {}`. Use `TESTNET_CANDIDATE_MANIFESTS["0.5.0"]` for the historical v0.5.0 candidate DAG and `TESTNET_CANDIDATE_MANIFESTS["0.4.0"]` for the historical v0.4.0 DAG and the 2026-12-10 deployments on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia. The historical implementations support classical birth. Native `n = 0` PQ birth requires a compatible implementation family such as the frozen v0.6.0 baseline. [Historical receipts and checks](evidence.md#public-testnet-candidate-deployment-canonical-false)
 
 `deploymentInitHash(manifest)` derives the clone creation hash for the supplied manifest. For v0.6.0, `I` is `0x91cc8B13A3860F6b35DDb2E6860825E833b0dC06` and `initHash(I)` is `0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6`.
 
 ## Account identity and commitments
 
-An account is an EIP-1167 clone of `GlauxAccount` created with CREATE2 by `NICK`. Its salt is the configuration commitment `c`, so its address depends only on the configuration and the deployment, never on the network ([Specification §5.3](spec/spec-part-02.md#53-configuration-commitment)):
+An account is an EIP-1167 clone of `GlauxAccount` created with CREATE2 by `NICK`. Its salt is the configuration commitment `c`, so its address depends only on the configuration and the deployment, never on the network ([Specification §5.3](spec/spec-part-02.md#53-configuration-commitment)). For a hybrid birth (`n = 3` or `n = 4`), use the classical hash opening.
 
 ```ts
 const c = hashOpeningCommitment({ n, slotHashes, pqEpoch, keyIds, salt });
@@ -77,16 +77,33 @@ const account = create2Address(c, deploymentInitHash(manifest)); // deployer def
 
 The `BirthSegment` of an account is its opening plus one proof of possession per curve key (`birthDigest`, or the readable `GlauxBirth` struct for kind 4) and one SLH-DSA proof per non-empty reserve position (`birthpqDigest`). Do not show the address for receiving until every proof exists ([Specification §5.8](spec/spec-part-02.md#58-atomic-creation-with-full-proofs)).
 
+**Native PQ birth (`n = 0`).** A native account has no curve keys. `computePqBirthCommitment(config)` takes a `PqBirthConfig` (`keyIds`, `initialModule`, `initialModuleCodeHash`, `initPolicyHash`) and returns `keccak256(0x10 ‖ uint8(0) ‖ initialModule ‖ initialModuleCodeHash ‖ initPolicyHash ‖ X)`, with `X` taken over the epoch-one root and zero salt. It rejects duplicate nonzero fingerprints, fewer than two populated positions, or an invalid module triple with `CommitmentError`. `predictPqBirthAddress(config, initCodeHash)` derives the CREATE2 address under `NICK`. `encodePqBirthSegment` and the `PqBirthOpening` / `PqBirthSegment` types encode the matching creation data, with one `birthpqDigest` proof per fingerprint. A zero module triple keeps the address independent of network-specific module code.
+
+## Address claim verification
+
+`verifyAddressClaim(input, options)` checks offline that an address claim, a recovery descriptor, or raw `BirthSegment` bytes (hex or binary) derive the claimed address. It works for hybrid and native births. It recomputes the slot hashes, key IDs, `pqRoot`, `X`, and commitment, then derives the CREATE2 address using the clone init hash. Supply an independent `accountImpl`, `initHash`, or canonical manifest to pin the deployment. A noncanonical manifest alone leaves that check open, even with `allowNonCanonical: true`. It also verifies the birth proofs (`proofs: "all"` by default; `"pq"` skips classical proofs and `"none"` skips all proofs). The result is an `AddressCertificate` whose `status` is `VERIFIED` only when every proof was checked, the deployment was pinned independently, every revealed key matches an independent expectation, and any committed module triple matches independent module expectations. Missing expectations or skipped checks yield `PARTIAL_VERIFIED`, with gaps listed in `unverified`. A mismatched expectation throws `AddressVerificationError`. The certificate covers birth only. It lists network contract code, manifest authenticity, key custody, and post-birth history under `limitations`.
+
+The `glaux-sdk` binary exposes the same check:
+
+```sh
+glaux-sdk verify-address --claim claim.json --init-hash 0x… --expect-pq-pk 0x… --expect-pq-pk 0x…
+glaux-sdk verify-address --claim - --manifest manifest.json --allow-non-canonical --json
+```
+
+Repeat `--expect-curve-key KIND:HEX` and `--expect-pq-pk HEX32` for every revealed key, and pass `--expect-module ADDR:HEX32` and `--expect-init-policy HEX32` for a committed module. `--address` compares the computed address with an independent expectation. Exit `0` covers both certificate statuses and `--json` prints the full certificate. The second example returns `PARTIAL_VERIFIED` for a valid candidate claim without independent key expectations. Exit `1` reports a verification finding (for example `ACCOUNT_MISMATCH` or `BIRTH_PROOF_INVALID[i]`), and exit `2` reports invalid input or usage. See [Errors](#errors) for `AddressVerificationError`.
+
 ## Signing digests and typed data
 
 `digests.ts` reproduces every digest the contracts verify ([Specification §5.7](spec/spec-part-02.md#57-signature-domains)):
 
-- **Ballots and votes.** `spendBallot`, `configBallot`, `useropBallot`, `messageBallot`, `reserveConfigBallot`, then `voteDigest` / `voterSigningHash` for one seat. Kinds 1 to 3 sign these 32-byte digests.
+- **Ballots and votes.** `spendBallot`, `configBallot`, `useropBallot`, `messageBallot`, `reserveConfigBallot`, `moduleConfigBallot`, then `voteDigest` / `voterSigningHash` for one seat. Kinds 1 to 3 sign these 32-byte digests.
 - **Readable typed data (kind 4).** `buildEip712TypedData`, `eip712TypedDigest`, `EIP712_TYPES` and `domainSeparator` build the eight readable structs (`GlauxSpendVote`, `GlauxConfigVote`, `GlauxModuleConfigVote`, `GlauxUserOpVote`, `GlauxMessageVote`, `GlauxReserveConfigVote`, `GlauxBirth`, `GlauxConfig`). The domain carries no `chainId`. The network is a field of the struct where it applies.
 - **Proofs and post-quantum families.** `birthDigest`, `birthpqDigest`, `configDigest`, `pqcertDigest`, `pqcertkeyDigest`, `pqreservekeyDigest`, `migraDigest`, `pqspendDigest`, `pqmoduleDigest`, `upgradeDigest`, plus the matching `*StructHash` functions.
 - **WebAuthn.** `webAuthnChallengeBase64Url` and `buildWebAuthnClientDataJson` produce the challenge and `clientDataJSON` an authenticator must sign.
 
 ## Binary codec
+
+Deliver `OP_SET_MODULE = 5` with `encodeConfigCalldata` and index `0`. The `updateAndSpend` encoder and decoder throw `CodecError` for this operation. The base core reverts with `BadEncoding` if it receives such a block.
 
 The account uses a compact, closed calldata format ([Specification §5.6](spec/spec-part-02.md#56-compact-calldata-format)). For every entry point the SDK exports an `encode*Calldata` / `decode*Calldata` pair: `Initialize`, `Spend`, `UpdateAndSpend`, `Config`, `PublishConfig`, `Execute4337`, `Migra`, `PqCert`, `PqSpend`, `PqSetModule`, `Upgrade`, and `GlauxEntry`. It also exports pairs for the embedded structures (`Hdr`, `CurveKey`, `CurveSig`, `CurveOpening`, `HashOpening`, `PqOpening`, `PqSig`, `PqPair`, `PqProofs`, `Calls`, `UpdateBlock`, `BirthSegment`, `UserOpSignature`, `Erc1271Signature`). `ByteReader` / `ByteWriter` and the `read*` / `write*` functions compose them. `encodePqCertificate` / `decodePqCertificate` handle a post-quantum certificate on its own, in the form whose opening is a `PqOpening`, as a Recovery Descriptor stores it.
 
@@ -266,9 +283,11 @@ A `PqChangeRecord` holds `after_update_nonce`, `pq_epoch`, `key_ids`, and an opt
 | --- | --- |
 | `reconstructChainState(options)` | Rebuild the history of `options.account` from its logs (`ReconstructChainOptions`), and check that it validates as a descriptor and ends in the state the clone holds at the pinned block. Returns a `ChainAccountView`. Each reserve change takes its certificate from the calldata of the transaction that emitted its `PqChanged`; a transaction whose certificates and `PqChanged` events disagree is refused with `CommitmentError`, and a `PqChanged` with no certificate in its calldata raises `GlauxError` (that certificate has to come from a descriptor). |
 | `reconstructWithDescriptor(options)` | `reconstructChainState`, then merge with the caller's `options.descriptor`. A snapshot of the same network ahead of the chain (`update_nonce`, `pq_epoch`, `mode_pq`, or, without `toBlock`, a later block) is refused with `CommitmentError` as a provider rollback. Another hash for the pinned block is refused with `EquivocationError`. |
-| `discoverAccountsByTopic0(options)` | Every verified clone whose `Configured` event opens its own address (`DiscoveryResult`) |
-| `discoverAccountsBySlotHash(options)` | Every verified clone that emitted `Discover` for one of `options.slotHashes` (`SlotHashDiscoveryResult`) |
+| `discoverAccountsByTopic0(options)` | Verified classical copies with `MODE_PQ` clear whose `Configured` event opens their address (`DiscoveryResult`) |
+| `discoverAccountsBySlotHash(options)` | Verified classical copies that emitted `Discover` for a requested slot hash and still hold it at the pinned block (`SlotHashDiscoveryResult`) |
 | `discoverAccount(options)` | The `ChainAccountView` of `options.account`, or else of the single verified clone that matches the most `options.slotHashes`. A tie is refused. |
+
+Both log scans verify the clone and signed history at the pinned block. Treat logs as locators, including when `moduleEpoch > 0`, since delegated code can emit logs at the account address. For native or migrated accounts, use known-address reconstruction.
 
 The discovery functions take `DiscoverOptions`, and every options object refuses unknown keys. A candidate whose event or code does not authenticate is only counted in `metrics.rejectedCount`, while a provider failure is rethrown. Malformed input raises `CodecError`, a history the account rules reject raises `CommitmentError`, and two records for one position raise `EquivocationError`. The following raise the base `GlauxError`: an inconsistent or incomplete provider answer (a pending transaction that emitted logs, a missing transaction or receipt, a log outside the request), an anchored account whose birth is outside the scanned blocks, `reconstructWithDescriptor` on a chain that shows no birth, and a `discoverAccount` search that finds no account or a tie.
 
@@ -320,7 +339,9 @@ The result includes `displayLines`, `risks`, the ordered `digests`, and `callsHa
 
 ## Post-quantum daily modules
 
-These helpers build the off-chain commitments for the opt-in `src/modules/` daily modules of `v0.8.0`. They sign nothing, send nothing, and read no chain state. The modules themselves are unaudited and qualified for the local test bench only. [Daily aggregation](pq-daily-aggregation.md), [STARK aggregator](pq-stark-aggregator-spec.md)
+These helpers build the off-chain commitments for the opt-in `src/modules/` daily modules of `v0.8.0`. They sign nothing, send nothing, and read no chain state. The modules themselves are unaudited and qualified for the local test bench only.
+
+The five opt-in contracts have different roles. `GlauxPqDailyModule`, `GlauxPqPolicyModule`, and `Glaux7579Adapter` occupy the account's `MODULE_SLOT` (one at a time) and run by `DELEGATECALL`. `FalconSessionValidator` is an ERC-7579 validator installed inside the adapter. `StarkBatchAggregator` is an external ERC-7766 aggregator. From `policy.ts`, `compute7579BootstrapPolicyHash` computes the adapter's bootstrap `initPolicyHash` for a module triple, and `compute7579Namespace` derives its active namespace from the account mode, module epoch, and policy hash. `computeCompactPolicyHash` and `encodeCompactEnrollment` encode the policy of the external `CompactModule v2`. `checkModuleCode` returns the code hash to sign for any module route. [Daily aggregation](pq-daily-aggregation.md), [STARK aggregator](pq-stark-aggregator-spec.md)
 
 ### Daily authorization
 

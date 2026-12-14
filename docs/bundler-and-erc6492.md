@@ -1,6 +1,6 @@
 # ERC-4337 bundler qualification and ERC-6492 verification
 
-> **Status.** glaux is an unaudited reference implementation. Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`), with the opt-in `src/modules/` suite expanded and locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet.
+> **Status.** glaux is an unaudited reference implementation. Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`; the raw manifest omits `chains`, which `@glaux-eth/sdk` normalizes to `chains: {}`), with the opt-in `src/modules/` suite expanded and locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet.
 
 This page describes three pieces of evidence for the ERC-4337 and ERC-6492 paths of the account, and the limits of each:
 
@@ -47,16 +47,17 @@ python -m scripts.bundler.probe_bundler --rpc-url https://bundler.example --ops-
 
 - **No keys required for built-in profiles.** In the default profile run (without `--ops-json`), senders, factory data, and signatures are fixed public placeholders of the right shape, so neither a dry run nor a default live probe needs a private key. With `--ops-json`, the probe reads pre-signed public `PackedUserOperation` JSON payloads and still never touches private keys.
 - **No secrets in the report.** The report never contains the RPC URL, which may embed an API key. Requests carry the generic `User-Agent: erc4337-bundler-probe`.
-- **Structured JSON.** The live report holds `entrypoint`, `entrypoint_supported`, `supported_entrypoints`, `entrypoint_error`, and one `results` entry per profile and phase with an `outcome` object: `category`, `aa_code`, `error_code`, `verification_gas_limit`, and `message` (truncated to 300 characters).
+- **Structured JSON.** The live report holds `entrypoint`, `entrypoint_supported`, `supported_entrypoints`, `entrypoint_error`, and one `results` entry per profile and phase with an `outcome` object: `category`, `aa_code`, `error_code`, `verification_gas_limit`, `message` (truncated to 300 characters), and `rejection_rule`.
 - **One category per answer**, assigned with a fixed precedence:
-  1. `precompile_0x100_rejected`: the error names `0x100`, RIP-7212, EIP-7951, or `P256VERIFY`, or it is an ERC-7562 opcode-validation error (code `-32502`, or text naming ERC-7562) that names the precompile or P-256/secp256r1 (without blaming a different precompile).
-  2. `verification_gas_exceeded` (EntryPoint gas codes): `AA26`, `AA40`, or `AA41`.
-  3. `signature_error`: `AA24` or `AA34` (account or paymaster returned normally with a signature error rather than running out of gas, regardless of gas wording appended by the bundler).
-  4. `verification_gas_exceeded` (text match): a message about the account verification gas limit, or `out of gas` / `OOG` (excluding the EntryPoint hints `failed or OOG` and `reverted (or OOG)`, and ignoring `out of gas` / `OOG` when error code `-32521` reports an execution-phase revert).
-  5. `aa_validation_error`: any other `AAxx` code.
-  6. `rpc_or_transport_error`: everything else, including an unreachable endpoint or a malformed response.
+  1. `userop_size_exceeded`: an explicit UserOperation size rejection (`MAX_USEROP_SIZE`, `LIM-010`, or a message that the user operation is too large). This category always sets `rejection_rule` to `MAX_USEROP_SIZE`.
+  2. `precompile_0x100_rejected`: the error names RIP-7212, EIP-7951, `P256VERIFY`, or the full 20-byte P-256 precompile address. A short `0x100` needs call-target, precompile, opcode, or ERC-7562 context. An ERC-7562 violation (code `-32502` or text naming ERC-7562) can also identify P-256/secp256r1 or mention a precompile without naming another low address.
+  3. `verification_gas_exceeded` (EntryPoint gas codes): `AA26`, `AA40`, or `AA41`.
+  4. `signature_error`: `AA24` or `AA34` (account or paymaster returned normally with a signature error rather than running out of gas, regardless of gas wording appended by the bundler).
+  5. `verification_gas_exceeded` (text match): a message about the account verification gas limit, or `out of gas` / `OOG` (excluding the EntryPoint hints `failed or OOG` and `reverted (or OOG)`, and ignoring `out of gas` / `OOG` when error code `-32521` reports an execution-phase revert).
+  6. `aa_validation_error`: any other `AAxx` code.
+  7. `rpc_or_transport_error`: everything else, including an unreachable endpoint or a malformed response.
 
-  A successful estimate is `accepted` and records the returned `verificationGasLimit`.
+  A successful estimate is `accepted` and records the returned `verificationGasLimit`. Outside the size category, `rejection_rule` is `LIM-060` when the error text names `LIM-060` or `MAX_VERIFICATION_GAS`, and `null` otherwise. A rejected result reports its `rejection_reason` from `rejection_rule` first, then the precompile category, then the `AAxx` code or category.
 
 For the built-in unsigned placeholder profiles, a category describes how the bundler treats that shape (`EntryPoint` reachability and error classification), not a verdict on a signed Glaux operation; passing real signed operations via `--ops-json` exercises full `validateUserOp` (including P-256 `0x100` checks). The probe's unit tests in [`scripts/bundler/tests/test_probe_bundler.py`](../scripts/bundler/tests/test_probe_bundler.py) run offline through a fake transport and fail if any test reaches the network.
 
