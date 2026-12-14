@@ -445,7 +445,18 @@ def test_reader_load_file_same_strict_contract(tmp_path: Path) -> None:
 
 
 SEPARATELY_OWNED = frozenset(
-    {"solidity_out", "acvp", "slh-diff", "slh-gas", "birthpq", "migra", "migra-grid", "pqb", "stark"}
+    {
+        "solidity_out",
+        "acvp",
+        "slh-diff",
+        "slh-gas",
+        "birthpq",
+        "migra",
+        "migra-grid",
+        "pqb",
+        "stark",
+        "eip7851",
+    }
 )
 
 

@@ -18,6 +18,46 @@
       "canonical": false
     },
     {
+      "name": "Glaux7851AccountFactsLens",
+      "runtime_keccak": "0xa37d9383d1d10d233b3d1220f87124360df3fa47f58fac62954b07c4a617192d",
+      "initcode_keccak": "0xa3fcc740ccecd56f3477973c3c302a5d41561b40bcba0308d5bfc605da83ce70",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
+      "name": "Glaux7851Migration",
+      "runtime_keccak": "0x0126f720c6e0e73d3d77d5a29919db7eb10458b4f8b72ded181c834c944b0b6c",
+      "initcode_keccak": "0x3eb81a35837db281c9c80d2595e5fff32aa922d59c9ed400d0493698d6a33a0b",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
+      "name": "Glaux7851Shell",
+      "runtime_keccak": "0x43be0b2449beee248ad3cfb6ffcc039e10a439611a5dc2c37d70f162e5181b25",
+      "initcode_keccak": "0xbc0a53fdc776d2d38f5c91e2d79703373c9a783cc89201f8f4b20e19cd46f0a2",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
+      "name": "Glaux7851ShellCode",
+      "runtime_keccak": "0xf46cba79260200f872f3b80f5b2327e928b2782a3e69626bfb87dbaf9d5e2e6b",
+      "initcode_keccak": "0x3eafe870b21d76453f17c762f203e16f4cabc437301a6e8d33a47431c805a272",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
+      "name": "Glaux8151VouchModule",
+      "runtime_keccak": "0x287316f08777593c584beb8e3c9a1fb4a11859dd0e86a88bd498ef15b7a4f8d8",
+      "initcode_keccak": "0x6ef49e1a34aa816435e3c83822fcfbf920d44a8755ecb9c00519f13b4169097b",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
       "name": "GlauxAccount",
       "runtime_keccak": "0x29cd13d6f3338dc42293daa7a3ffb17645dd3153014715beaba5a267a196478e",
       "initcode_keccak": "0x84e8539310037a8a19bc5f78b4cd5a2d854501783b5c863f4c97a95475b7d614",

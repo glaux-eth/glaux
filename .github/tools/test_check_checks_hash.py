@@ -344,6 +344,10 @@ class Tree:
             f'import {{CHECKS_HASH}} from "./GlauxCold.sol";\n\nbytes32 constant COLD_HASH = {cold};\n',
         )
         self.put(
+            "src/modules/Glaux7851Migration.sol",
+            'import {CHECKS_HASH} from "../GlauxCold.sol";\n',
+        )
+        self.put(
             "test/size/GlauxChecksHash.t.sol",
             'import {Test} from "forge-std/Test.sol";\n'
             'import {CHECKS_HASH} from "../../src/GlauxCold.sol";\n'
@@ -1222,6 +1226,7 @@ class PinTests(GateTestCase):
             ("test/size/GlauxChecksHash.t.sol", "SLH_VERIFIER_HASH}", "SLH_VERIFIER_HASH as SLH_PIN}"),
             ("test/size/GlauxColdHash.t.sol", "P256_SOFT_HASH}", "P256_SOFT_HASH, SLH_VERIFIER_HASH}"),
             ("src/GlauxAccount.sol", '"./GlauxCold.sol"', '"./lib/GlauxCold.sol"'),
+            ("src/modules/Glaux7851Migration.sol", '"../GlauxCold.sol"', '"./GlauxCold.sol"'),
         ]
         for path, old, new in cases:
             with self.subTest(path=path, old=old):

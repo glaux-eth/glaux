@@ -105,6 +105,7 @@ PINS = {
 # Source: {pin: import path}. Each pin is imported exactly once, by name and without alias.
 IMPORTS = {
     "src/GlauxAccount.sol": {"CHECKS_HASH": "./GlauxCold.sol"},
+    "src/modules/Glaux7851Migration.sol": {"CHECKS_HASH": "../GlauxCold.sol"},
     "test/size/GlauxChecksHash.t.sol": {
         "CHECKS_HASH": "../../src/GlauxCold.sol",
         "P256_SOFT_HASH": "../../src/lib/GlauxConstants.sol",
