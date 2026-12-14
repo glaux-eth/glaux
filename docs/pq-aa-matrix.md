@@ -1,24 +1,122 @@
 # PQ-AA compatibility matrix
 
-> **Status.** Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only (core contracts frozen at `v0.6.0` `d7dfcb46`, opt-in `src/modules/` expanded).
-> Do not use the candidate to hold real funds. The public Sepolia deployments
-> in the deployment record are `v0.4.0`. [Deployment evidence](evidence.md)
+> **Status.** Release `v0.8.0` (2026-12-13) is an unaudited, unbroadcast candidate
+> for the local test bench only. The core contracts remain frozen at `v0.6.0`
+> (`d7dfcb46`). The release expands the opt-in modules.
+> The raw candidate manifest sets `canonical: false` and omits `chains`.
+> The SDK normalizes it to `chains: {}`.
+> The [public Sepolia deployments](evidence.md#public-testnet-candidate-deployment-canonical-false)
+> run `v0.4.0`. No network is qualified. Do not use the candidate to hold real funds.
 
-The study tracks simulation, admission, and inclusion across Ethereum, Base,
-and Arbitrum, starting on their Sepolia networks. Commercial bundler and
-on-chain study runs on Sepolia and mainnet are `pending-live-run`.
-[Study scope](https://github.com/glaux-eth/glaux/issues/47)
+On 2026-12-14, all three verifiers returned success on Ethereum, Base and
+Arbitrum Sepolia. For all three signed birth profiles, both commercial bundlers
+estimated `verificationGasLimit` **below 500,000 on Base and Arbitrum Sepolia**
+and **above 500,000 on Ethereum Sepolia**.
+
+The read-only probes broadcast no transactions or UserOperations.
+Funded testnet submission (`eth_sendUserOperation`), mempool
+admission, on-chain inclusion and all mainnet runs remain `pending-live-run`.
+
+[Study scope (#47)](https://github.com/glaux-eth/glaux/issues/47) ·
+[Issue #4](https://github.com/glaux-eth/glaux/issues/4) ·
+[Issue #44](https://github.com/glaux-eth/glaux/issues/44)
+
+## Live Sepolia measurements (2026-12-14)
+
+All three networks used the same `v0.4.0` addresses. The runtime bytecode of
+`F` and `V` remains byte-identical through `v0.8.0`. The birth simulations
+cover the deployed `v0.4.0` account and entry contracts only.
+
+| Role | Contract | Deployed address |
+| --- | --- | --- |
+| `F` | `P256Verifier` | `0xA8Aa7d6525aB427D1A4a51cE2a4b2ad7D97d6EF3` |
+| `V` | `GlauxSlhVerifier` | `0x8E54Ce06A80620061bf0c54251F5F888b800CAf9` |
+| `I` | `GlauxAccount` | `0x196FEA1AB1653a28e51f38Ce4cC0d2EAbC3b9689` |
+| `Entry` | `GlauxEntry` | `0x54FF4E4c6AB4556A9dC7525948299c2E2BaD40f6` |
+
+### Verifier calls
+
+On each network, `eth_call` returned `true` (`1`) for `V.verifyPure` and `1`
+for both the native P-256 precompile at `0x100` and the software fallback
+`F`. The SLH probe used a positive ACVP case with 8,096 B of calldata.
+The deployed `V` runtime is 2,058 B. Ethereum Sepolia exposed the native
+P-256 precompile under EIP-7951.
+
+The last three columns report `eth_estimateGas` in gas units. The Arbitrum
+Sepolia estimate for `V` includes the L1 data gas component.
+
+| Sepolia network | Chain ID | Block | `gasPrice` (gwei) | SLH (`V`) | Native P-256 (`0x100`) | Fallback (`F`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ethereum | `11155111` | 12,335,192 | 0.001053 | 958,798 | 25,581 | 364,049 |
+| Base | `84532` | 71,602,220 | 0.006000 | 964,845 | 30,811 | 370,096 |
+| Arbitrum | `421614` | 337,605,061 | 0.020030 | 1,278,082 | 42,381 | 381,735 |
+
+### Commercial ERC-4337 bundler simulations
+
+Pimlico Alto (`public.pimlico.io/v2/<chainId>/rpc`) and Candide Voltaire
+(`api.candide.dev/public/v3/<net>`) both advertised EntryPoint `v0.6`, `v0.7`,
+`v0.8` and `v0.9` (`0x433709009B8330FDa32311DF1C2AFA402eD8D009`) on all three
+networks. The `eth_estimateUserOperationGas` probes used EntryPoint `v0.7`
+at `0x0000000071727De22E5E9d8BAf0edAc6f37da032`.
+
+Each signed counterfactual `2-of-3` birth UserOperation (`m = 0`) carried
+three possession proofs and two UserOp signatures. A read-only state override
+set the simulated balance to `1 ETH`. Each simulation included `CREATE2`
+clone creation through `GlauxEntry`. Raw P-256 used the live `0x100` precompile. Each WebAuthn
+P-256 birth made five calls to `0x100`.
+
+The table reports gas units. `callGas` denotes `callGasLimit` and `pvg`
+denotes `preVerificationGas`. A dash means the measurement was unreported.
+**PASS** applies only to the returned `verificationGasLimit` under
+[`LIM-060`](#scenarios-and-public-mempool-limits) (strictly below 500,000).
+
+| Sepolia network | Birth profile | Bundler | `verificationGasLimit` | `callGas` | `pvg` | `LIM-060` |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| Base | secp256k1 | Candide | 338,845 | 77,707 | 65,857 | PASS |
+| Base | secp256k1 | Pimlico | 407,655 | 82,407 | 68,064 | PASS |
+| Base | P-256 raw | Candide | 369,464 | 77,707 | 79,729 | PASS |
+| Base | P-256 raw | Pimlico | 447,206 | 82,407 | 74,235 | PASS |
+| Base | WebAuthn P-256 | Candide | 413,629 | 77,707 | 101,599 | PASS |
+| Base | WebAuthn P-256 | Pimlico | 496,644 | 82,407 | 84,175 | PASS |
+| Arbitrum | secp256k1 | Candide | 338,845 | 77,707 | 108,065 | PASS |
+| Arbitrum | secp256k1 | Pimlico | 407,655 | 82,407 | 115,391 | PASS |
+| Arbitrum | P-256 raw | Candide | 369,464 | 77,707 | 127,682 | PASS |
+| Arbitrum | P-256 raw | Pimlico | 447,206 | 82,407 | 127,387 | PASS |
+| Arbitrum | WebAuthn P-256 | Candide | 413,629 | 77,707 | 153,301 | PASS |
+| Arbitrum | WebAuthn P-256 | Pimlico | 496,644 | 82,407 | 142,386 | PASS |
+| Ethereum | secp256k1 | Candide | 580,748 | 78,772 | 159,104 | Exceeds |
+| Ethereum | secp256k1 | Pimlico | 704,285 | 82,407 | 169,167 | Exceeds |
+| Ethereum | P-256 raw | Candide | 611,367 | — | 164,708 | Exceeds |
+| Ethereum | P-256 raw | Pimlico | 743,836 | — | 175,336 | Exceeds |
+| Ethereum | WebAuthn P-256 | Candide | 655,532 | — | 192,299 | Exceeds |
+| Ethereum | WebAuthn P-256 | Pimlico | 793,274 | — | 206,506 | Exceeds |
+
+Ethereum Sepolia's state-creation repricing pushed even the secp256k1
+control above the limit. On that network, `qualify_network` measured cold
+account access at 3,000 gas, 15.4% above 2,600 gas.
+
+### Oversized PQ payloads
+
+Separate estimates used a placeholder sender and two packed UserOp sizes
+above the 8,192 B limit. The 8,320 B payload carried a single
+`SLH-DSA-SHA2-128s` signature. The 16,256 B payload carried a `2-of-4` pair.
+On all three networks, both bundlers passed both sizes through the JSON-RPC
+parser to EVM simulation, which returned `AA23`. This establishes only that
+the payloads reached simulation. Funded `eth_sendUserOperation` admission
+and on-chain inclusion remain `pending-live-run`.
 
 ## Scenarios and public-mempool limits
 
+The columns cover Sepolia only. Pending cells denote `pending-live-run`.
+
 | Scenario | Ethereum | Base | Arbitrum | Structural assessment and transport |
 | --- | --- | --- | --- | --- |
-| Single `GlauxSlhVerifier` verification | Pending | Pending | Pending | Measure a native verifier call. When used in ERC-4337 validation, reference SLH verification exceeds the gas cap. Check the packed size of the complete UserOp. |
+| Single `GlauxSlhVerifier` verification | `true` | `true` | `true` | [Read-only verifier calls](#verifier-calls) succeeded. Reference SLH verification exceeds the ERC-4337 validation gas cap. The size limit applies to the complete packed UserOp. |
 | Hybrid birth with dormant PQ reserve | Pending | Pending | Pending | Use `GlauxEntry` in a native EOA transaction. Birth verifies possession of the PQ keys even though ordinary classical spending leaves the reserve dormant. |
 | `MIGRA` with `2-of-m` SLH-DSA | Pending | Pending | Pending | Deliver the transition to the account in a native EOA transaction. Two proof entries alone occupy 15,778 B, before adding the opening, operation fields, or ABI framing. |
 | Native `n = 0` PQ-only birth | Pending | Pending | Pending | Use the native `GlauxEntry` path and native birth format. The full birth proofs cross the public-mempool limits. |
 | Built-in `pqSpend` vs compact daily PQ session | Pending | Pending | Pending | Use a native EOA transaction for built-in `pqSpend` with the full proof pair. Test compact sessions separately. Compact signatures can fit the size limit while their verification gas exceeds the gas cap. |
-| Commercial ERC-4337 bundler admission | Pending | Pending | Pending | Capture the estimate and actual submission responses for each provider, profile, and phase. Include a secp256k1 control and record the reason for each PQ rejection. |
+| Commercial ERC-4337 bundler admission | Pending | Pending | Pending | [Signed birth estimates](#commercial-erc-4337-bundler-simulations) and [oversized payload probes](#oversized-pq-payloads) cover simulation only. Admission requires a separate submission response for each provider and profile. |
 
 - `LIM-010` sets `MAX_USEROP_SIZE = 8,192 B`. The probe counts
   `abi.encode(PackedUserOperation)` for EntryPoint v0.7, including factory and
