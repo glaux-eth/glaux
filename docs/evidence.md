@@ -35,20 +35,44 @@ Every acceptance item below states a core protocol or ownership claim, the test 
 ## Experimental Poseidon2 verifier
 
 The [on-chain verifier](../src/modules/Poseidon2DeepFriBatchVerifier.sol) adds
-one noncanonical entry to [`codehash.lock`](../codehash.lock), bringing the
-total to 29. All 28 earlier entries are unchanged. The
+one noncanonical entry to [`codehash.lock`](../codehash.lock), the 29th. All
+28 earlier entries are unchanged. The
 [vector tests](../test/modules/Poseidon2DeepFriBatchVerifier.t.sol) check two
 headers against one target. The [EntryPoint integration](../test/modules/Poseidon2DeepFriIntegration.t.sol)
 covers rejected registration and two successful operations per batch.
 See [local size and gas measurements](poseidon2-deep-fri.md#local-measurements).
-The [mutation catalog](../scripts/tools/run_mutation_campaign.py) now contains
-47 cases across 12 module sources. The four new cases remove the OOD, grinding,
-DEEP fold and Merkle root checks individually. Branch coverage has not been
-re-recorded for the current tree. The last recorded run is the `v0.9.0` figure
-under [current CI scope](#current-ci-scope-and-exclusions).
+The verifier added four cases to the [mutation catalog](../scripts/tools/run_mutation_campaign.py),
+which remove the OOD, grinding, DEEP fold and Merkle root checks individually.
+Branch coverage of the whole tree has not been re-recorded. The last recorded
+run is the `v0.9.0` figure under [current CI scope](#current-ci-scope-and-exclusions).
 
 This non-zero-knowledge preimage proof can expose the witness. It does not
 verify SLH-DSA signatures. Never use it alone for authorization.
+
+A separate transparent STARK prover and Solidity verifier now run end to end in
+[`glaux-eth/pq-stark-prover`](https://github.com/glaux-eth/pq-stark-prover).
+Its sizes, gas figures and soundness budget are summarized in the
+[post-quantum design](post-quantum.md#transparent-stark-prover-and-verifier).
+
+## Same-address EOA migration (draft EIP-7851 and EIP-8151)
+
+The [EOA migration contracts](eip7851-migration.md) add five noncanonical
+entries to [`codehash.lock`](../codehash.lock), for 34 in total:
+`Glaux7851AccountFactsLens`, `Glaux7851Migration`, `Glaux7851Shell`,
+`Glaux7851ShellCode` and `Glaux8151VouchModule`. The suites in
+`test/modules/eip7851/` run against a local model of both drafts
+(`Eip7851VmHarness.sol`). No network has activated either draft.
+
+| Check | Recorded local result |
+|---|---|
+| One-transaction migration, two-key reserve (`test_prefixGas`) | `4,112,212` gas, `24.51%` of `16,777,216` |
+| Prague and Osaka bytecode of the five new entries | Identical |
+| Branch coverage of the three new sources | 100% |
+| Targeted mutants (`eip7851-*`, `eip8151-*`) | 16/16 killed |
+| Strict Osaka sizes ([`GlauxSize`](../test/size/GlauxSize.t.sol)) | Shell `127 B`, anchor clone `52 B` |
+
+The [mutation catalog](../scripts/tools/run_mutation_campaign.py) now contains
+63 cases across 15 module sources.
 
 ## v0.9.0 module and client evidence
 
@@ -72,7 +96,7 @@ The five opt-in contracts play three different roles. `Glaux7579Adapter`, `Glaux
 |---|---|---|
 | `Glaux7579Adapter` `1.1.0` (`setAggregator`, `isAggregatorAuthorized`) | `test/modules/Glaux7579AdapterAggregator.t.sol` and `test/modules/Glaux7579Adapter.t.sol` | The STARK route uses a mock validator. Third-party validator and live bundler admission remain open |
 | `FalconSessionValidator` | Exercised through the adapter suites `test/modules/Glaux7579Adapter.t.sol` and `test/modules/Glaux7579AdapterAggregator.t.sol`, and sized in `test/size/GlauxSize.t.sol` | Falcon-512 verifier qualification, audit and network qualification remain open |
-| `StarkBatchAggregator` | `test/modules/StarkBatchAggregatorProd.t.sol`, `scripts/tools/test_pq_stark_batch_codec.py` and `sdk/test/cross-language.test.ts` | No transparent STARK verifier, proof program or soundness parameter set is qualified ([qualification before activation](pq-stark-aggregator-spec.md#7-qualification-before-activation)) |
+| `StarkBatchAggregator` | `test/modules/StarkBatchAggregatorProd.t.sol`, `scripts/tools/test_pq_stark_batch_codec.py` and `sdk/test/cross-language.test.ts` | No transparent STARK verifier, proof program or soundness parameter set is qualified ([qualification before activation](pq-stark-aggregator-spec.md#7-qualification-before-activation)). A separate prover and verifier run end to end in [`glaux-eth/pq-stark-prover`](https://github.com/glaux-eth/pq-stark-prover) ([summary](post-quantum.md#transparent-stark-prover-and-verifier)) |
 | `GlauxPqDailyModule` | `test/modules/GlauxPqDailyModule.t.sol` and `sdk/test/pq-daily.test.ts` | The mock aggregator uses a one-byte signature. Real SLH-DSA daily signers, ERC-7562 validation and production budgets remain open |
 | `GlauxPqPolicyModule` | `test/modules/GlauxPqPolicyModule.t.sol` and `sdk/test/pq-policy.test.ts` | Audit and network qualification remain open |
 | Offline L1→L2 keystore proofs | `scripts/tools/verify_l1_l2_proof.py` with `scripts/tools/test_verify_l1_l2_proof.py` | Offline checks only in `v0.8.0`. The `v0.9.0` anchor and mirror still require independent finality verification ([L1→L2 keystore proofs](l1-l2-keystore-proofs.md)) |
