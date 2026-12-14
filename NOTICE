@@ -46,4 +46,4 @@ Python and compiler tooling
 See the vendored files for their copyright and licence notices and
 docs/licences.md for the dependency inventory.
 
-Gemini, OpenCode, Claude, and Codex assisted with implementation and review.
+Claude, Codex, and Gemini assisted with implementation and review.

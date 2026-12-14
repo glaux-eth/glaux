@@ -1,7 +1,5 @@
 # TypeScript SDK
 
-> **Status.** glaux is an unaudited reference implementation. Release `v0.9.0` (2026-12-14) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`). The raw candidate manifest omits `chains`. The SDK normalizes it to `chains: {}`. The expanded opt-in `src/modules/` suite is locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet.
-
 This page is the technical reference for `@glaux-eth/sdk`, the TypeScript client library in [sdk/](../sdk/README.md). It covers the public interface exported from `sdk/src/index.ts`, the embedded testnet candidate manifest, the runnable multi-network example, and the CI job that guards the package. For the operational rules every wallet must follow, read [client guidance](client-guidance.md) first. This page describes the tools, and that page defines how to use them safely.
 
 ## Package
@@ -340,7 +338,7 @@ The result includes `displayLines`, `risks`, the ordered `digests`, and `callsHa
 
 ## Post-quantum daily modules
 
-These helpers build the off-chain commitments for the opt-in `src/modules/` daily modules of `v0.9.0`. They sign nothing, send nothing, and read no chain state. The modules themselves are unaudited and qualified for the local test bench only.
+These helpers build the off-chain commitments for the opt-in `src/modules/` daily modules of `v0.9.0`. They sign nothing, send nothing, and read no chain state. The modules themselves need their own audit and qualification.
 
 `GlauxPqDailyModule`, `GlauxPqPolicyModule`, `GlauxClassicalPolicyModule` and `Glaux7579Adapter` occupy the account's `MODULE_SLOT` (one at a time) and run by `DELEGATECALL`. `FalconSessionValidator` is an ERC-7579 validator installed inside the adapter. `StarkBatchAggregator` is an external ERC-7766 aggregator. From `policy.ts`, `compute7579BootstrapPolicyHash` computes the adapter's bootstrap `initPolicyHash` for a module triple, and `compute7579Namespace` derives its active namespace from the account mode, module epoch, and policy hash. `computeCompactPolicyHash` and `encodeCompactEnrollment` encode the policy of the external `CompactModule v2`. `checkModuleCode` returns the code hash to sign for any module route. [Daily aggregation](pq-daily-aggregation.md), [STARK aggregator](pq-stark-aggregator-spec.md)
 
@@ -389,7 +387,7 @@ Exit `0` prints the build, including `gasHash` and `maxOperationFeeWei`. Exit `1
 
 ## Opt-in contracts and client checks
 
-The `0.9.0` package exports these helpers from `@glaux-eth/sdk`. The associated contracts are unaudited, off by default and outside the frozen core manifest.
+The `0.9.0` package exports these helpers from `@glaux-eth/sdk`. The associated contracts are off by default and outside the frozen core manifest.
 
 | Contract | Client workflow |
 |---|---|

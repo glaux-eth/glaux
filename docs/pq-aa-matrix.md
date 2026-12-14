@@ -1,12 +1,7 @@
 # PQ-AA compatibility matrix
 
-> **Status.** Release `v0.9.0` (2026-12-14) is an unaudited, unbroadcast candidate
-> for the local test bench only. The core contracts remain frozen at `v0.6.0`
-> (`d7dfcb46`). The release expands the opt-in modules.
-> The raw candidate manifest sets `canonical: false` and omits `chains`.
-> The SDK normalizes it to `chains: {}`.
-> The [public Sepolia deployments](evidence.md#public-testnet-candidate-deployment-canonical-false)
-> run `v0.4.0`. No network is qualified. Do not use the candidate to hold real funds.
+The probes below ran against the [public Sepolia deployments](evidence.md#public-testnet-candidate-deployment-canonical-false)
+of `v0.4.0`. No network is qualified.
 
 On 2026-12-14, all three verifiers returned success on Ethereum, Base and
 Arbitrum Sepolia. For all three signed birth profiles, both commercial bundlers

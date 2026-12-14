@@ -14,6 +14,44 @@ CHANGELOG_FOOTER = (
     "[Unreleased]: https://example.com/glaux/compare/v0.1.1...HEAD\n"
     "[0.1.1]: https://example.com/glaux/releases/tag/v0.1.1\n"
 )
+# Technical guides in the fixture. None of them carries a release banner.
+FIXTURE_GUIDES = (
+    "docs/overview.md",
+    "docs/concepts.md",
+    "docs/primitives.md",
+    "docs/keys-and-signatures.md",
+    "docs/multichain.md",
+    "docs/post-quantum.md",
+    "docs/threat-model.md",
+    "docs/client-guidance.md",
+    "docs/whitepaper.md",
+    "docs/milestones.md",
+    "docs/faq.md",
+    "docs/recovery-walkthrough.md",
+    "docs/evidence.md",
+    "docs/spec/README.md",
+)
+SECURITY_LINK = "[SECURITY.md](SECURITY.md)"
+EVIDENCE_LINK = "[docs/evidence.md](docs/evidence.md)"
+README_STATUS = (
+    "glaux `v0.1.1` is a reference implementation for testing. An independent external security audit and "
+    "network qualification are pending; do not use this candidate to hold real funds. See "
+    f"{SECURITY_LINK} for disclosure and {EVIDENCE_LINK} for deployment and verification records."
+)
+SECURITY_TEXT = (
+    "# Security Policy\n\n"
+    "Report issues to [glaux-eth@protonmail.com](mailto:glaux-eth@protonmail.com).\n\n"
+    "## Supported versions\n\n"
+    "| Version | Supported |\n|---|---|\n| `v0.1.1` | Yes |\n\n"
+    "## Audit status and mainnet policy\n\n"
+    "No external audit has been performed yet. Do not use glaux to hold real funds until the audit and "
+    "network qualification are complete.\n"
+)
+COMPARISON_TEXT = (
+    "# Comparison\n\n"
+    "glaux is evaluated here as a reference candidate. Audit status is tracked in "
+    "[README.md#status](../README.md#status).\n"
+)
 
 
 def _append_release_notes(path: Path, notes: str) -> None:
@@ -42,13 +80,18 @@ def _write_clean_fixture(root: Path) -> None:
         "",
         "## Status",
         "",
-        "Release `v0.1.1` runs in the local test bench only (`COLD_HASH`/`CHECKS_HASH`); do not use real funds.",
-        "CI excludes 540 Prague and 615 Osaka methods.",
+        README_STATUS,
+        "",
+        "## Build",
+        "",
+        "Constructors pin `COLD_HASH` and `CHECKS_HASH`. CI excludes 540 Prague and 615 Osaka methods.",
         "",
         "Everyday pair A+B and independent exit pair C+D share equal authority.",
         "Two keys usable from one unlocked device form a single compromise domain.",
         "Changes deliver immediately or deferred via `updateAndSpend`.",
         "Given the account address or `BirthSegment`, recovery rebuilds state.",
+        "",
+        "## Documentation",
         "",
         "- [BUILDING.md](BUILDING.md)",
         "- [CONTRIBUTING.md](CONTRIBUTING.md)",
@@ -66,22 +109,18 @@ def _write_clean_fixture(root: Path) -> None:
         gate.ATTRIBUTION,
     ]
     (root / "README.md").write_text("\n".join(readme_lines) + "\n", encoding="utf-8")
+    (root / "SECURITY.md").write_text(SECURITY_TEXT, encoding="utf-8")
+    (root / "docs/comparison.md").write_text(COMPARISON_TEXT, encoding="utf-8")
 
-    status_header = (
-        "# Doc\n\n"
-        "Release `v0.1.1` runs in the local test bench only (`COLD_HASH`/`CHECKS_HASH`); do not use real funds.\n"
-    )
-    for rel in gate.STATUS_DOCS:
-        if rel == "README.md":
-            continue
-        (root / rel).write_text(status_header, encoding="utf-8")
+    for rel in FIXTURE_GUIDES:
+        (root / rel).write_text("# Doc\n\nThe guide opens with its technical subject.\n", encoding="utf-8")
 
     for rel in ("README.md", "docs/overview.md", "docs/client-guidance.md", "docs/recovery-walkthrough.md"):
         with (root / rel).open("a", encoding="utf-8") as page:
             page.write("Without the account address or BirthSegment, discovery requires a full-chain topic0 scan.\n")
-    (root / "docs/licences.md").write_text(status_header + "\nMIT.\n", encoding="utf-8")
+    (root / "docs/licences.md").write_text("# Licences\n\nMIT.\n", encoding="utf-8")
     (root / "docs/glossary.md").write_text(
-        "# Glossary\n\n## R\n\n### Reference implementation\n\nLocal test bench only at `v0.1.1`.\n",
+        "# Glossary\n\n## R\n\n### Reference implementation\n\nCode published to show and test the design.\n",
         encoding="utf-8",
     )
     spec_lines = ["# Part 01", "", "### 1.2 Requirements", ""]
@@ -89,6 +128,10 @@ def _write_clean_fixture(root: Path) -> None:
         "2. 3 or 4 seats at creation, each with a birth proof. Use `ADD` later with two signatures and incoming proof."
     )
     (root / "docs/spec/spec-part-01.md").write_text("\n".join(spec_lines) + "\n", encoding="utf-8")
+
+
+def _codes(root: Path) -> list[tuple[str, str]]:
+    return [(f.code, f.path) for f in gate.check_repo(root)]
 
 
 class DocsConsistencyGateTests(unittest.TestCase):
@@ -139,27 +182,200 @@ class DocsConsistencyGateTests(unittest.TestCase):
             path.write_text("".join(line for line in lines if not line.startswith("[Unreleased]:")), encoding="utf-8")
             self.assertEqual([f.code for f in gate.check_repo(root)], ["CHANGELOG_LINKS"])
 
-    def test_rejects_stale_version_in_status_block(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _write_clean_fixture(root)
-            (root / "docs/faq.md").write_text(
-                "# FAQ\n\nRelease `v0.1.0` runs in the local test bench only; do not use real funds.\n",
-                encoding="utf-8",
-            )
-            codes = {f.code for f in gate.check_repo(root)}
-            self.assertIn("STATUS_VERSION_DRIFT", codes)
+    # --- Release status: README.md#status, SECURITY.md and the comparison link ---
 
-    def test_rejects_missing_test_bench_disclosure_when_non_canonical(self) -> None:
+    def test_banner_free_technical_guides_pass(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _write_clean_fixture(root)
-            (root / "docs/overview.md").write_text(
-                "# Overview\n\nRelease `v0.1.1` is ready.\n",
+            for rel in ("docs/new-benchmark.md", "docs/spec/spec-part-02.md"):
+                (root / rel).write_text(
+                    "# Benchmark\n\nThe verifier proves a hash preimage and can disclose its witness.\n"
+                    "Gas excludes transaction intrinsic cost.\n",
+                    encoding="utf-8",
+                )
+            self.assertEqual(gate.check_repo(root), [])
+
+    def test_rejects_release_banner_in_any_guide(self) -> None:
+        for rel in ("docs/faq.md", "docs/spec/spec-part-02.md", "docs/new-benchmark.md"):
+            for banner in (
+                "> **Status.** Release `v0.1.1` is an unbroadcast candidate. Do not use real funds.",
+                "> **Status:** glaux is a reference implementation.",
+                "  > **Status** — Release `v0.1.1` runs in the local test bench only.",
+            ):
+                with self.subTest(rel=rel, banner=banner):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        root = Path(tmp)
+                        _write_clean_fixture(root)
+                        page = root / rel
+                        page.write_text("# Guide\n\n" + banner + "\n\nTechnical subject.\n", encoding="utf-8")
+                        findings = gate.check_repo(root)
+                        self.assertEqual([(f.code, f.path, f.line) for f in findings], [("STATUS_BANNER", rel, 3)])
+
+    def test_status_banner_rule_ignores_code_fences_and_point_of_use_status_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_clean_fixture(root)
+            page = root / "docs/primitives.md"
+            page.write_text(
+                "# Primitives\n\n**Status.** Implemented since `v0.1.0`.\n\n"
+                "```markdown\n> **Status.** example banner inside a fence\n```\n",
                 encoding="utf-8",
             )
-            codes = {f.code for f in gate.check_repo(root)}
-            self.assertIn("STATUS_BENCH_DISCLOSURE", codes)
+            sdk = root / "sdk/README.md"
+            sdk.parent.mkdir()
+            sdk.write_text("> **Status.** The SDK README is outside docs/.\n", encoding="utf-8")
+            self.assertEqual(gate.check_repo(root), [])
+
+    def test_rejects_stale_release_in_readme_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_clean_fixture(root)
+            readme = root / "README.md"
+            clean = readme.read_text(encoding="utf-8")
+            for stale in (
+                clean.replace("glaux `v0.1.1` is", "glaux `v0.1.0` is"),
+                clean.replace("glaux `v0.1.1` is", "glaux `v0.1.1-rc.1` is"),
+                clean.replace("glaux `v0.1.1` is", "glaux (since `v0.1.0`, now `v0.1.1`) is"),
+                clean.replace("glaux `v0.1.1` is", "glaux is"),
+            ):
+                with self.subTest(stale=stale.splitlines()[4]):
+                    readme.write_text(stale, encoding="utf-8")
+                    findings = gate.check_repo(root)
+                    self.assertEqual(
+                        [(f.code, f.path, f.line) for f in findings], [("STATUS_VERSION_DRIFT", "README.md", 3)]
+                    )
+                    self.assertIn("v0.1.1", findings[0].message)
+
+    def test_readme_status_follows_latest_changelog_release(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_clean_fixture(root)
+            (root / "CHANGELOG.md").write_text(
+                "# Changelog\n\n## [Unreleased]\n\n## [0.1.2] - 2026-12-06\n\nRelease notes.\n\n"
+                + CHANGELOG_FOOTER.replace("0.1.1", "0.1.2"),
+                encoding="utf-8",
+            )
+            self.assertEqual(_codes(root), [("STATUS_VERSION_DRIFT", "README.md")])
+            readme = root / "README.md"
+            readme.write_text(readme.read_text(encoding="utf-8").replace("v0.1.1", "v0.1.2"), encoding="utf-8")
+            self.assertEqual(gate.check_repo(root), [])
+            faq = root / "docs/faq.md"
+            stale_section = "\n- **What `v0.1.1` contains:** the core contracts.\n"
+            faq.write_text(faq.read_text() + stale_section, encoding="utf-8")
+            findings = gate.check_repo(root)
+            self.assertEqual([(f.code, f.path) for f in findings], [("STATUS_VERSION_DRIFT", "docs/faq.md")])
+            self.assertIn("v0.1.1", findings[0].message)
+
+    def test_readme_status_must_link_security_and_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_clean_fixture(root)
+            readme = root / "README.md"
+            clean = readme.read_text(encoding="utf-8")
+            for link, target in ((SECURITY_LINK, "SECURITY.md"), (EVIDENCE_LINK, "docs/evidence.md")):
+                with self.subTest(target=target):
+                    # The same link elsewhere in README.md does not satisfy the Status section.
+                    readme.write_text(clean.replace(link, target, 1), encoding="utf-8")
+                    findings = gate.check_repo(root)
+                    self.assertEqual([(f.code, f.path) for f in findings], [("README_STATUS_LINK", "README.md")])
+                    self.assertIn(target, findings[0].message)
+            anchored = clean.replace("(SECURITY.md)", "(./SECURITY.md#reporting)", 1)
+            readme.write_text(anchored, encoding="utf-8")
+            (root / "SECURITY.md").write_text(SECURITY_TEXT + "\n## Reporting\n", encoding="utf-8")
+            self.assertEqual(gate.check_repo(root), [])
+
+    def test_readme_requires_status_section(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_clean_fixture(root)
+            readme = root / "README.md"
+            clean = readme.read_text(encoding="utf-8")
+            for broken in (
+                clean.replace("## Status\n", "## Release status\n"),
+                clean.replace("## Status\n", "### Status\n"),
+                clean.replace("## Status\n", "```text\n## Status\n```\n"),
+            ):
+                with self.subTest(heading=broken.splitlines()[2]):
+                    readme.write_text(broken, encoding="utf-8")
+                    codes = [f.code for f in gate.check_repo(root) if f.path == "README.md"]
+                    self.assertIn("README_STATUS", codes)
+
+    def test_readme_status_requires_calm_audit_and_funds_note_when_non_canonical(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_clean_fixture(root)
+            readme = root / "README.md"
+            clean = readme.read_text(encoding="utf-8")
+            for broken in (
+                clean.replace("do not use this candidate to hold real funds", "use test funds"),
+                clean.replace("security audit and network", "security review and network"),
+                clean.replace("do not use", "use"),
+            ):
+                with self.subTest(status=broken.splitlines()[4]):
+                    readme.write_text(broken, encoding="utf-8")
+                    self.assertEqual(_codes(root), [("README_STATUS_DISCLOSURE", "README.md")])
+            # A note moved into a later section does not count.
+            moved = clean.replace(README_STATUS, f"glaux `v0.1.1`. See {SECURITY_LINK} and {EVIDENCE_LINK}.")
+            later_note = "\n## Notes\n\nThe audit is pending. Do not hold real funds.\n"
+            readme.write_text(moved + later_note, encoding="utf-8")
+            self.assertEqual(_codes(root), [("README_STATUS_DISCLOSURE", "README.md")])
+            # Once every lock entry is canonical, the warning is no longer required.
+            (root / "codehash.lock").write_text(
+                json.dumps({"contracts": [{"name": "GlauxAccount", "canonical": True}]}), encoding="utf-8"
+            )
+            self.assertEqual(gate.check_repo(root), [])
+
+    def test_security_policy_keeps_contact_and_one_audit_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_clean_fixture(root)
+            policy = root / "SECURITY.md"
+            cases = (
+                SECURITY_TEXT.replace("glaux-eth@protonmail.com", "security@example.com"),
+                SECURITY_TEXT.replace("## Audit status and mainnet policy", "## Policy"),
+                SECURITY_TEXT.replace("Do not use glaux to hold real funds", "Use glaux with real funds"),
+                SECURITY_TEXT.replace("| `v0.1.1` | Yes |", "| `v0.1.1` | Unaudited; do not use real funds | Yes |"),
+                "Do not use the candidate to hold real funds.\n\n" + SECURITY_TEXT,
+            )
+            for text in cases:
+                with self.subTest(text=text[:60]):
+                    policy.write_text(text, encoding="utf-8")
+                    self.assertEqual(_codes(root), [("SECURITY_POLICY", "SECURITY.md")])
+            policy.unlink()
+            self.assertIn(("MISSING_DOC", "SECURITY.md"), _codes(root))
+
+    def test_comparison_must_link_back_to_readme_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_clean_fixture(root)
+            comparison = root / "docs/comparison.md"
+            comparison.write_text(COMPARISON_TEXT.replace("../README.md#status", "../README.md"), encoding="utf-8")
+            self.assertEqual(_codes(root), [("COMPARISON_STATUS_LINK", "docs/comparison.md")])
+            comparison.write_text(
+                COMPARISON_TEXT.replace("[README.md#status](../README.md#status)", "`../README.md#status`"),
+                encoding="utf-8",
+            )
+            self.assertEqual(_codes(root), [("COMPARISON_STATUS_LINK", "docs/comparison.md")])
+            comparison.write_text(COMPARISON_TEXT.replace("#status", "#state"), encoding="utf-8")
+            self.assertEqual(
+                sorted(_codes(root)),
+                [("BROKEN_ANCHOR", "docs/comparison.md"), ("COMPARISON_STATUS_LINK", "docs/comparison.md")],
+            )
+            comparison.unlink()
+            self.assertIn(("MISSING_DOC", "docs/comparison.md"), _codes(root))
+
+    def test_readme_status_anchor_must_resolve(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_clean_fixture(root)
+            readme = root / "README.md"
+            readme.write_text(readme.read_text(encoding="utf-8").replace("## Status\n", "## Status today\n"))
+            codes = _codes(root)
+            self.assertIn(("README_STATUS", "README.md"), codes)
+            self.assertIn(("BROKEN_ANCHOR", "docs/comparison.md"), codes)
+
+    # --- Link, path, leak and regression checks ---
 
     def test_rejects_broken_relative_link_and_broken_anchor(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -378,48 +594,6 @@ class DocsConsistencyGateTests(unittest.TestCase):
                 any(f.path == "docs/glossary.md" and f.code == "MISSING_DOC" for f in gate.check_repo(root))
             )
 
-    def test_status_warning_requires_a_prohibition(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _write_clean_fixture(root)
-            policy = root / "SECURITY.md"
-            policy.write_text(policy.read_text().replace("do not use real funds", "use real funds"))
-            self.assertTrue(any(f.code == "STATUS_BENCH_DISCLOSURE" for f in gate.check_repo(root)))
-
-    def test_security_banner_is_independent_of_supported_version_table(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _write_clean_fixture(root)
-            policy = root / "SECURITY.md"
-            policy.write_text(
-                "Release `v0.1.0` (same contracts) is ready.\n\n"
-                "| `v0.1.1` | local test bench only, do not use real funds | Yes |\n"
-            )
-            self.assertEqual(
-                {f.code for f in gate.check_repo(root) if f.path == "SECURITY.md"},
-                {"STATUS_VERSION_DRIFT", "STATUS_BENCH_DISCLOSURE"},
-            )
-
-    def test_sdk_and_spec_banners_follow_changelog_without_rewriting_history(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _write_clean_fixture(root)
-            (root / "sdk").mkdir()
-            sdk = root / "sdk/README.md"
-            part = root / "docs/spec/spec-part-02.md"
-            sdk.write_text("> **Release `v0.8.0` (2026-12-13) is unaudited.**\n")
-            part.write_text("> **Status.** Release `v0.8.0` is an unbroadcast candidate.\n")
-            self.assertEqual(
-                [(f.code, f.path) for f in gate.check_repo(root)],
-                [("STATUS_VERSION_DRIFT", "docs/spec/spec-part-02.md"), ("STATUS_VERSION_DRIFT", "sdk/README.md")],
-            )
-            for path in gate._markdown_files(root):
-                text = path.read_text().replace("0.1.1", "0.9.0").replace("0.8.0", "0.9.0")
-                path.write_text(text.replace("2026-12-03", "2026-12-14").replace("2026-12-13", "2026-12-14"))
-            with part.open("a") as page:
-                page.write("Frozen core `v0.6.0` (`d7dfcb46`). Sepolia broadcasts deployed `v0.4.0` on 2026-12-10.\n")
-            self.assertEqual(gate.check_repo(root), [])
-
     def test_competitor_names_rejected_on_entry_pages_and_allowed_in_comparison(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -464,12 +638,7 @@ class DocsConsistencyGateTests(unittest.TestCase):
             ):
                 with self.subTest(phrase=phrase):
                     page = root / "docs/whitepaper.md"
-                    base = (
-                        "# Whitepaper\n\n"
-                        "Release `v0.1.1` runs in the local test bench only (`COLD_HASH`/`CHECKS_HASH`); "
-                        "do not use real funds.\n"
-                    )
-                    page.write_text(base + "\n" + phrase + "\n", encoding="utf-8")
+                    page.write_text("# Whitepaper\n\n" + phrase + "\n", encoding="utf-8")
                     codes = {f.code for f in gate.check_repo(root) if f.path == "docs/whitepaper.md"}
                     self.assertIn("AUTHOR_VOICE", codes)
 
@@ -501,77 +670,6 @@ class DocsConsistencyGateTests(unittest.TestCase):
                 [(f.code, f.path) for f in gate.check_repo(root)],
                 [("AUTHOR_VOICE", rel) for rel in paths for _ in range(2)],
             )
-
-    def test_rejects_stale_prior_release_phrase_dynamically(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _write_clean_fixture(root)
-            (root / "CHANGELOG.md").write_text(
-                "# Changelog\n\n## [0.1.2] - 2026-12-06\n\nRelease notes.\n\n"
-                + CHANGELOG_FOOTER.replace("0.1.1", "0.1.2"),
-                encoding="utf-8",
-            )
-            for rel in gate.STATUS_DOCS:
-                p = root / rel
-                p.write_text(p.read_text(encoding="utf-8").replace("v0.1.1", "v0.1.2"), encoding="utf-8")
-            glossary = root / "docs/glossary.md"
-            glossary.write_text(glossary.read_text(encoding="utf-8").replace("v0.1.1", "v0.1.2"), encoding="utf-8")
-            self.assertEqual(gate.check_repo(root), [])
-
-            faq = root / "docs/faq.md"
-            faq.write_text(
-                faq.read_text(encoding="utf-8") + "\nRelease `v0.1.1` runs in the local test bench only.\n",
-                encoding="utf-8",
-            )
-            findings = [f for f in gate.check_repo(root) if f.path == "docs/faq.md"]
-            self.assertTrue(any(f.code == "STATUS_VERSION_DRIFT" and "v0.1.1" in f.message for f in findings))
-
-            comparison = root / "docs/comparison.md"
-            comparison.write_text(
-                comparison.read_text(encoding="utf-8")
-                + "\n| **glaux** | Unaudited reference implementation (`v0.1.1`, local test bench only) |\n",
-                encoding="utf-8",
-            )
-            findings = [f for f in gate.check_repo(root) if f.path == "docs/comparison.md"]
-            self.assertTrue(any(f.code == "STATUS_VERSION_DRIFT" and "v0.1.1" in f.message for f in findings))
-
-            for rel, line in (
-                (
-                    "docs/overview.md",
-                    "Release `v0.1.1` (identical `src/` bytecode to `v0.1.0`) runs in the local test bench only.",
-                ),
-                (
-                    "docs/client-guidance.md",
-                    "Release `v0.1.1` (identical `src/` bytecode to `v0.1.0`) is unaudited and "
-                    "runs in the local test bench only.",
-                ),
-            ):
-                with self.subTest(rel=rel):
-                    page = root / rel
-                    page.write_text(page.read_text(encoding="utf-8") + "\n" + line + "\n", encoding="utf-8")
-                    findings = [f for f in gate.check_repo(root) if f.path == rel]
-                    self.assertTrue(
-                        any(f.code == "STATUS_VERSION_DRIFT" and "v0.1.1" in f.message for f in findings),
-                        f"expected STATUS_VERSION_DRIFT for {rel}",
-                    )
-
-    def test_auto_discovers_new_docs_status_banner_and_stale_phrase(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _write_clean_fixture(root)
-            extra = root / "docs/new-benchmark.md"
-            extra.write_text(
-                "# New benchmark\n\nRelease `v0.1.0` runs in the local test bench only; do not use real funds.\n",
-                encoding="utf-8",
-            )
-            findings = [f for f in gate.check_repo(root) if f.path == "docs/new-benchmark.md"]
-            self.assertTrue(any(f.code == "STATUS_VERSION_DRIFT" for f in findings))
-
-            extra.write_text(
-                "# New benchmark\n\nRelease `v0.1.1` runs in the local test bench only; do not use real funds.\n",
-                encoding="utf-8",
-            )
-            self.assertEqual(gate.check_repo(root), [])
 
     def test_rejects_broken_backticked_repo_code_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -761,7 +859,7 @@ class DocsConsistencyGateTests(unittest.TestCase):
             self.assertEqual(gate.check_repo(root), [])
 
     def test_rejects_stale_claim_phrasing_and_inflection_variants(self) -> None:
-        banner = "# Doc\n\nRelease `v0.1.1` runs in the local test bench only; do not use real funds.\n"
+        guide = "# Doc\n\nThe guide opens with its technical subject.\n"
         cases = (
             # Exact wording that the narrower patterns let through.
             (
@@ -787,7 +885,7 @@ class DocsConsistencyGateTests(unittest.TestCase):
                     root = Path(tmp)
                     _write_clean_fixture(root)
                     page = root / rel
-                    base = page.read_text(encoding="utf-8") if page.is_file() else banner
+                    base = page.read_text(encoding="utf-8") if page.is_file() else guide
                     page.write_text(base, encoding="utf-8")
                     self.assertEqual(gate.check_repo(root), [])
                     page.write_text(base + "\n" + claim + "\n", encoding="utf-8")
@@ -898,7 +996,8 @@ class DocsConsistencyGateTests(unittest.TestCase):
                 + "`GlauxAccount` is `+510 B` vs `v0.3.0`; this is not the `v0.3.0` tag build.\n"
                 + "There is one trade-off in v0.3.0 documented in history.\n"
                 + "```markdown\n## Status at v0.3.0\n```\n"
-                + "The earlier DAG predates the v0.3.0 tag build and was off before `v0.1.0`.\n",
+                + "The earlier DAG predates the v0.3.0 tag build and was off before `v0.1.0`.\n"
+                + "Frozen core `v0.6.0` (`d7dfcb46`). Sepolia broadcasts deployed `v0.4.0` on 2026-12-10.\n",
                 encoding="utf-8",
             )
             self.assertEqual(gate.check_repo(root), [])
@@ -983,9 +1082,7 @@ class DocsConsistencyGateTests(unittest.TestCase):
             root = Path(tmp)
             _write_clean_fixture(root)
             (root / "docs/primitives.md").write_text(
-                "# Primitives\n\n"
-                "Release `v0.1.1` runs in the local test bench only; do not use real funds.\n\n"
-                "| ERC-6492 designed, end-to-end test pending |\n",
+                "# Primitives\n\n| ERC-6492 designed, end-to-end test pending |\n",
                 encoding="utf-8",
             )
             (root / "sdk").mkdir()
