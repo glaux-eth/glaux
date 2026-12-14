@@ -110,6 +110,7 @@ CLASSICAL_POLICY = "src/modules/GlauxClassicalPolicyModule.sol"
 KEYSTORE_ANCHOR = "src/modules/GlauxKeystoreAnchor.sol"
 L2_KEYSTORE = "src/modules/GlauxL2KeystoreAdapter.sol"
 STARK_VALIDATOR = "src/modules/GlauxStarkDailyValidator.sol"
+DEEP_FRI = "src/modules/Poseidon2DeepFriBatchVerifier.sol"
 FRI_VERIFIER = "src/modules/TransparentFriBatchVerifier.sol"
 PQ_FACTS = "src/modules/GlauxPqAccountFactsLens.sol"
 
@@ -121,6 +122,7 @@ ADAPTER_AGGREGATOR_TESTS = "test/modules/Glaux7579AdapterAggregator.t.sol"
 CLASSICAL_POLICY_TESTS = "test/modules/GlauxClassicalPolicyModule.t.sol"
 KEYSTORE_TESTS = "test/modules/GlauxKeystoreL1L2.t.sol"
 STARK_VALIDATOR_TESTS = "test/modules/GlauxStarkDailyValidator.t.sol"
+DEEP_FRI_TESTS = "test/modules/Poseidon2DeepFriBatchVerifier.t.sol"
 FRI_VERIFIER_TESTS = "test/modules/TransparentFriBatchVerifier.t.sol"
 PQ_FACTS_TESTS = "test/modules/GlauxPqAccountFactsLens.t.sol"
 
@@ -580,6 +582,47 @@ CATALOG: tuple[Mutant, ...] = (
         test_path=FRI_VERIFIER_TESTS,
         test_contracts=("TransparentFriBatchVerifierTest",),
         test_names=("test_leafPathAndFold",),
+    ),
+    # -------------------------------------------------------------------- Poseidon2DeepFriBatchVerifier
+    Mutant(
+        mutant_id="deep-fri-ood",
+        path=DEEP_FRI,
+        original=_i(8, "if (!_checkOod(t)) return false;"),
+        replacement="",
+        guard="the out-of-domain quotient satisfies the Poseidon2 constraints",
+        test_path=DEEP_FRI_TESTS,
+        test_contracts=("Poseidon2DeepFriBatchVerifierTest",),
+        test_names=("test_independentRejections",),
+    ),
+    Mutant(
+        mutant_id="deep-fri-grinding",
+        path=DEEP_FRI,
+        original=_i(8, "if (work >> (256 - uint256(GRINDING_BITS)) != 0) return false;"),
+        replacement="",
+        guard="the nonce meets the configured grinding cost",
+        test_path=DEEP_FRI_TESTS,
+        test_contracts=("Poseidon2DeepFriBatchVerifierTest",),
+        test_names=("test_independentRejections",),
+    ),
+    Mutant(
+        mutant_id="deep-fri-round-zero",
+        path=DEEP_FRI,
+        original=_i(8, "if (!_deep(t, o)) return false;"),
+        replacement="",
+        guard="the first FRI layer matches the cross-multiplied DEEP fold",
+        test_path=DEEP_FRI_TESTS,
+        test_contracts=("Poseidon2DeepFriBatchVerifierTest",),
+        test_names=("test_independentRejections",),
+    ),
+    Mutant(
+        mutant_id="deep-fri-merkle",
+        path=DEEP_FRI,
+        original=_i(12, "if (o.nodes[0] != t.roots[layer]) return false;"),
+        replacement="",
+        guard="each multiproof authenticates against its committed root",
+        test_path=DEEP_FRI_TESTS,
+        test_contracts=("Poseidon2DeepFriBatchVerifierTest",),
+        test_names=("test_independentRejections",),
     ),
     # -------------------------------------------------------------------------- GlauxPqAccountFactsLens
     Mutant(

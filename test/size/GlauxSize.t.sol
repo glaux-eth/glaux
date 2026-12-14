@@ -265,6 +265,13 @@ contract GlauxSizeTest is Test {
         _deployModule("TransparentFriBatchVerifier.sol:TransparentFriBatchVerifier", abi.encode(uint8(16), uint8(8)));
     }
 
+    function test_EIP170_EIP3860_poseidon2DeepFriBatchVerifier() public {
+        _deployModule(
+            "Poseidon2DeepFriBatchVerifier.sol:Poseidon2DeepFriBatchVerifier",
+            abi.encode(bytes32(0), uint8(16), uint8(8))
+        );
+    }
+
     function test_EIP170_EIP3860_pqAccountFactsLens() public {
         _deployModule("GlauxPqAccountFactsLens.sol:GlauxPqAccountFactsLens", abi.encode(address(this)));
     }

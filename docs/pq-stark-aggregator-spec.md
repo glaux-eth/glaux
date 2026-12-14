@@ -20,6 +20,15 @@ SLH-DSA signature verification remains outside this proof. The
 [benchmark](../scripts/stark/benchmark_fri_params.py) models verification gas from
 measurements at 16 and 32 queries.
 
+The experimental [`Poseidon2DeepFriBatchVerifier`](../src/modules/Poseidon2DeepFriBatchVerifier.sol)
+checks a Poseidon2 preimage over Goldilocks with DEEP-ALI and five FRI folds.
+Its [protocol and local measurements](poseidon2-deep-fri.md) cover the work on
+[#7](https://github.com/glaux-eth/glaux/issues/7) and
+[#8](https://github.com/glaux-eth/glaux/issues/8). The transcript binds the
+header to the verifier address and a fixed target. The proof reveals trace
+openings that can expose the preimage. It checks no SLH-DSA signatures.
+**Never use it alone for authorization.**
+
 ### Contract constants
 
 | Constant | Value | Meaning |
@@ -270,6 +279,14 @@ The `v0.9.0` [end-to-end suite](../test/modules/GlauxStarkDailyValidator.t.sol)
 runs `GlauxStarkDailyValidator` through the adapter and `StarkBatchAggregator`
 on the core account. It uses a mock proof verifier, so it exercises signer
 enrollment, threshold and batch membership, never proof soundness.
+
+The [DEEP-FRI integration test](../test/modules/Poseidon2DeepFriIntegration.t.sol)
+pins the deployed preimage verifier's runtime code hash, its `PROGRAM_ID` and
+the adapter's 60-byte prefix. A rejected proof leaves the batch empty. A valid
+proof registers a two-operation header, then EntryPoint v0.7 executes both
+operations through `handleAggregatedOps`. The three parameter sets use the same
+header and separate proofs. This exercises the wiring only. The signature
+constraints required by Section 7 remain open.
 
 The standalone `GlauxPqDailyModule` accepts exactly `0x01` for aggregated
 validation and takes its `uint40` expiry from the daily payload. Its

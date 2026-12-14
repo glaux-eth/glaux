@@ -1,13 +1,14 @@
-> **Status.** glaux is an unaudited reference implementation. Release `v0.9.0` (2026-12-14) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`). The raw candidate manifest omits `chains`. The SDK normalizes it to `chains: {}`. The expanded opt-in `src/modules/` suite is locked with `canonical: false`. Do not use the candidate to hold real funds.
-
 # Poseidon2-8 Goldilocks DEEP-ALI and deduplicated Merkle FRI
+
+> **Status.** glaux is an unaudited reference implementation. Release `v0.9.0` (2026-12-14) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`). The raw candidate manifest omits `chains`. The SDK normalizes it to `chains: {}`. The expanded opt-in `src/modules/` suite is locked with `canonical: false`. Do not use the candidate to hold real funds.
 
 **Experimental, non-zero-knowledge preimage STARK.** Published trace openings can
 reveal the witness. Sixteen distinct trace pairs suffice to interpolate all
 eight columns and recover w at X = 1. Anyone who recovers it can prove another header. This proof
 does not verify SLH-DSA signatures. Never use it alone for authorization.
-This document fixes the off-chain protocol for an experimental verifier. No
-security level or deployment is claimed.
+The [Solidity verifier](../src/modules/Poseidon2DeepFriBatchVerifier.sol),
+[Python reference](../scripts/stark/deep_fri_verify.py) and SDK use the same
+protocol. No security level or deployment is claimed.
 
 ## Statement and encodings
 
@@ -173,3 +174,41 @@ and missing siblings. The envelope maximizes occupied nodes at each depth
 and bounds proof-only calldata at 16 and 40 gas per byte, excluding ABI,
 execution and transaction overhead. The 384- and 512-bit projections widen
 all roots and sibling hashes for sizing only. The protocol uses 256-bit hashes.
+
+## Local measurements
+
+Foundry 1.7.1 and solc 0.8.28 produced the same bytecode on Prague and Osaka
+with the legacy pipeline, 10,000 optimizer runs and metadata hash disabled.
+The runtime occupies **11,225 B** of the 24,576 B EIP-170 limit. Creation
+code is 11,665 B. The three ABI constructor words bring the [tested initcode](../test/size/GlauxSize.t.sol)
+to **11,761 B** of the 49,152 B EIP-3860 limit. The lock records the compiler
+artifact. An aggregator pins the actual runtime hash after deployment with
+the chosen target, query count and grinding cost.
+
+| Queries | Grinding bits | Call | Proof bytes | Prague gas | Osaka gas |
+| ---: | ---: | --- | ---: | ---: | ---: |
+| 16 | 0 | `verifyProof` | 11,496 | 1,136,302 | 1,136,302 |
+| 16 | 8 | `verifyProof` | 9,960 | 1,019,526 | 1,019,526 |
+| 32 | 4 | `verifyProof` | 17,512 | 1,734,423 | 1,734,423 |
+| 16 | 0 | `submitBatch` | 10,792 | 1,104,072 | 1,104,072 |
+| 16 | 8 | `submitBatch` | 10,120 | 1,062,071 | 1,062,071 |
+| 32 | 4 | `submitBatch` | 17,160 | 1,770,558 | 1,770,558 |
+
+Gas is the successful call frame from an isolated trace. It excludes transaction
+intrinsic gas, calldata charges and later EntryPoint execution. The largest
+registration frame is well below the EIP-7825 cap of 16,777,216 gas.
+The [direct calls](../test/modules/Poseidon2DeepFriBatchVerifier.t.sol)
+use golden vectors 0, 1 and 2. Vector 3 verifies a second header on the same
+16-query, zero-grinding deployment in 1,066,046 gas. The [registration tests](../test/modules/Poseidon2DeepFriIntegration.t.sol)
+prove a different header built from two actual operations. Different query
+collisions and shared siblings change the work per proof, so subtracting the
+two rows for a parameter set does not measure aggregator overhead.
+
+Rebuild the [integration and mutation fixtures](../test/vectors/stark/stark-deep-fri-integration.json)
+with `python -m scripts.stark.solidity_deep_fri_vectors`. After building both
+profiles, inspect the successful frames with the following commands.
+
+```sh
+forge test --offline --isolate --match-path 'test/modules/Poseidon2DeepFri*.t.sol' -vvvv
+FOUNDRY_CONFIG=foundry.osaka.toml forge test --offline --isolate --out out-osaka --cache-path cache/osaka --match-path 'test/modules/Poseidon2DeepFri*.t.sol' -vvvv
+```

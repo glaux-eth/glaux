@@ -32,13 +32,29 @@ Every acceptance item below states a core protocol or ownership claim, the test 
 | External assurance and pre-mainnet gates | Resolve excluded mutation coverage (`132` `PqbProps` / `3,262` cases), correlated-key quorum assurance, red-team review, independent external security audit, and the post-audit canonical ceremony (canonical salts, literals, and addresses). | Open pre-mainnet work. The `132` `PqbProps` (`3,262` signature mutation cases) address-collision blocker is resolved locally against the testnet-candidate pins: all `136` `PqbProps` tests pass locally once the untracked PQB corpus is generated, while CI still excludes `PqbPropsTest` ([CI scope](#current-ci-scope-and-exclusions)). Correlated-key quorum assurance, red-team review, the external security audit, and the post-audit canonical ceremony remain open ([Issue #6](https://github.com/glaux-eth/glaux/issues/6)) |
 | Unassisted user recovery drill | Observe independent users completing setup, backup export, and recovery drills without developer help; measure completion, errors, and abandonment. | Open |
 
+## Experimental Poseidon2 verifier
+
+The [on-chain verifier](../src/modules/Poseidon2DeepFriBatchVerifier.sol) adds
+one noncanonical entry to [`codehash.lock`](../codehash.lock), bringing the
+total to 29. All 28 earlier entries are unchanged. The
+[vector tests](../test/modules/Poseidon2DeepFriBatchVerifier.t.sol) check two
+headers against one target. The [EntryPoint integration](../test/modules/Poseidon2DeepFriIntegration.t.sol)
+covers rejected registration and two successful operations per batch.
+See [local size and gas measurements](poseidon2-deep-fri.md#local-measurements).
+The [mutation catalog](../scripts/tools/run_mutation_campaign.py) now contains
+47 cases across 12 module sources. The four new cases remove the OOD, grinding,
+DEEP fold and Merkle root checks individually.
+
+This non-zero-knowledge preimage proof can expose the witness. It does not
+verify SLH-DSA signatures. Never use it alone for authorization.
+
 ## v0.9.0 module and client evidence
 
-The [28 locked contracts](../codehash.lock) include the [new opt-in contracts](overview.md#opt-in-contracts-in-v090). CI compares Prague and Osaka creation and runtime bytecode and runs the [strict Osaka size suite](../test/size/GlauxSize.t.sol). All pins remain `canonical: false`.
+At `v0.9.0`, the 28 locked contracts included the [new opt-in contracts](overview.md#opt-in-contracts-in-v090). CI compares Prague and Osaka creation and runtime bytecode and runs the [strict Osaka size suite](../test/size/GlauxSize.t.sol). All pins remain `canonical: false`.
 
 | Check | Scope |
 |---|---|
-| [Mutation campaign](../scripts/tools/run_mutation_campaign.py) | 43 targeted mutations across all 11 Solidity files in `src/modules/` |
+| [Mutation campaign](../scripts/tools/run_mutation_campaign.py) | 43 targeted mutations across the 11 module sources at `v0.9.0` |
 | [Correlated keys and delayed delivery](../test/assurance/CorrelatedKeyAndDelayedDelivery.t.sol) | Local tests of shared compromise domains and lagging account copies |
 | [Sepolia PQ/AA matrix](pq-aa-matrix.md) | 18 birth estimates on `v0.4.0`. All 12 Base and Arbitrum estimates met the gas limit. All six Ethereum estimates exceeded it. Funded submission remains open. |
 
