@@ -32,6 +32,10 @@ In addition, `account-abstraction` itself (`GPL-3.0`, `GPL-3.0-only`, and `LGPL-
 
 The documented offline workflow uses Python 3.12 tooling and external Solidity compilers. None of these packages is deployed on chain.
 
+### Adapted MIT SDK guards
+
+`sdk/src/preflightGuards.ts` and `sdk/src/sponsoredSweep.ts` adapt preflight address-poisoning checks, safe-destination checks, EIP-7702 delegate pinning, post-sweep state verification, and sponsored ERC-4337 sweep planning patterns from MIT-licensed repositories by Sirius (`@siriusthemaster`: `erc8441-ts`, `ephemeral-client`, `7702-receive`, and `stealth-receive`). The adapted files retain MIT licensing and carry explicit attribution headers and [NOTICE](../NOTICE) entries.
+
 ### Declared Python dependencies
 
 | Package | Licence |
