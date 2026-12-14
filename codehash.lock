@@ -83,16 +83,16 @@
     },
     {
       "name": "GlauxPqDailyModule",
-      "runtime_keccak": "0x1b1f515f4496660029681b4b067a3eda0b1a84a61bf2cc44dba8ea5f069044de",
-      "initcode_keccak": "0xd5fca18c7a881fda7659f23cdb5445855a0e7db83af2a112aaaa1b9438275c70",
+      "runtime_keccak": "0x561070fb52c4c8b1ffb2668069193c1182980bf3f107aa269e19c50ba0e4b41b",
+      "initcode_keccak": "0x921bd554cc2bfcb390ea29d772a067204fb7a38964a49a9daf4eff1ec8c71964",
       "solc": "0.8.28+commit.7893614a",
       "via_ir": false,
       "canonical": false
     },
     {
       "name": "GlauxPqPolicyModule",
-      "runtime_keccak": "0x347f9c377edd4b399b1fcfcd6fdae7833f13b8296304fe1f89f84c99a923262e",
-      "initcode_keccak": "0x13f56a0eae062dd6fad7d0036e2428c99f4a65d9152612921119d51096216972",
+      "runtime_keccak": "0x697e1e5214cb389057f6440ee09b530b74cc73d0bfc3087fd1c25ff4d0ea2ba0",
+      "initcode_keccak": "0x30d508878d303b9dc64a984474f06732a5fad924c31b8c735a23212106e2564b",
       "solc": "0.8.28+commit.7893614a",
       "via_ir": false,
       "canonical": false
@@ -147,8 +147,8 @@
     },
     {
       "name": "StarkBatchAggregator",
-      "runtime_keccak": "0x32865a194c45427e7f710080f4f28322e01352c56b34e34ff138641fe9560479",
-      "initcode_keccak": "0xe7d1bdb49c4728a40d99895a5ecdd84e26ad1be640458de83de36a6c916e315d",
+      "runtime_keccak": "0x0fce0b3c9f01f0cd83f9d6011104101f9d55ede8809296f33e0908f9ab1a3c7a",
+      "initcode_keccak": "0x52433efb009bae11f6fe276069399b9c6b1a2d0b48bd50a5faea586e2bed5027",
       "solc": "0.8.28+commit.7893614a",
       "via_ir": false,
       "canonical": false

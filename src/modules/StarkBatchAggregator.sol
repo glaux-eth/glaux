@@ -25,7 +25,7 @@ interface IStarkBatchVerifier {
     function verifyProof(bytes32 publicInputsHash, bytes calldata proof) external view returns (bool);
 }
 
-/// @notice Permissionless ERC-7766 aggregator over sequentially registered STARK batch headers
+/// @notice Permissionless ERC-7766 aggregator over independently registered STARK batch headers
 /// (docs/pq-stark-aggregator-spec.md).
 /// @dev `submitBatch` verifies one proof per batch and records its Merkle root. Each user operation then proves
 /// membership of its leaf. The per-operation hooks read only this contract's storage, read no timestamp and make no
@@ -88,20 +88,20 @@ contract StarkBatchAggregator is IAggregator {
     IStarkBatchVerifier public immutable VERIFIER;
     bytes32 public immutable VERIFIER_HASH;
     bytes32 public immutable PROGRAM_ID;
-    /// @notice Length of the opaque account envelope that precedes the canonical per-operation signature in
-    /// `userOp.signature`: 0 when the account hands the signature to its daily module unchanged, 60 for
-    /// Glaux7579Adapter (validator[20] || namespace[32] || generation[8]). The leaf binds `userOpHash`, which
-    /// excludes the signature, so the account alone interprets and checks its envelope.
+    /// @notice Bytes before the canonical per-operation signature. Use 0 for a bare signature or 60 for
+    /// Glaux7579Adapter (validator[20] || namespace[32] || generation[8]). GlauxPqDailyModule uses a separate
+    /// one-byte 0x01 protocol and cannot pair directly with StarkBatchAggregator.
+    /// @custom:security The aggregator does not authenticate ownership of s.keyIds for userOp.sender.
+    /// The account validator MUST check s.keyIds and s.schemeId against the account's enrolled PQ signer set.
     uint256 public immutable SIG_PREFIX_LENGTH;
 
-    uint64 public lastBatchSeq;
-    bytes32 public lastHeaderHash;
     mapping(bytes32 headerHash => BatchRecord) public batches;
 
     event BatchSubmitted(bytes32 indexed headerHash, BatchHeader header);
 
     error InvalidConfiguration();
-    /// @dev 1 version, 2 chainId, 3 entryPoint, 4 aggregator, 5 programId, 6 batchSeq, 7 prevHeaderHash,
+    error BatchAlreadySubmitted(bytes32 headerHash);
+    /// @dev 1 version, 2 chainId, 3 entryPoint, 4 aggregator, 5 programId, 6 batchSeq,
     /// 8 opCount, 9 merkleBatchRoot, 10 validUntil.
     error InvalidHeader(uint8 field);
     error VerifierUnavailable();
@@ -140,10 +140,12 @@ contract StarkBatchAggregator is IAggregator {
         SIG_PREFIX_LENGTH = sigPrefixLength;
     }
 
-    /// @notice Registers the next header in the sequence after its proof verifies. Every check precedes any write.
-    /// @dev Sequence monotonicity makes re-registration of a recorded header impossible.
+    /// @notice Registers each distinct header once. The proof commits to the sequence and predecessor
+    /// chosen by the prover, independently of other submissions.
     function submitBatch(BatchHeader calldata header, bytes calldata proof) external returns (bytes32 headerHash) {
         _checkHeader(header);
+        headerHash = hashHeader(header);
+        if (batches[headerHash].opCount != 0) revert BatchAlreadySubmitted(headerHash);
         if (!GlauxState.admissible(address(VERIFIER), VERIFIER_HASH)) revert VerifierUnavailable();
         bytes memory query = abi.encodeCall(IStarkBatchVerifier.verifyProof, (publicInputsHash(header), proof));
         // Copy at most one word, even on a revert. Only an exact ABI true registers the batch.
@@ -155,10 +157,7 @@ contract StarkBatchAggregator is IAggregator {
         }
         if (!accepted) revert InvalidBatchProof();
 
-        headerHash = hashHeader(header);
         batches[headerHash] = BatchRecord(header.merkleBatchRoot, header.opCount, header.validUntil);
-        lastBatchSeq = header.batchSeq;
-        lastHeaderHash = headerHash;
         emit BatchSubmitted(headerHash, header);
     }
 
@@ -221,8 +220,7 @@ contract StarkBatchAggregator is IAggregator {
         if (h.entryPoint != ENTRY_POINT) revert InvalidHeader(3);
         if (h.aggregator != address(this)) revert InvalidHeader(4);
         if (h.programId != PROGRAM_ID) revert InvalidHeader(5);
-        if (h.batchSeq != uint256(lastBatchSeq) + 1) revert InvalidHeader(6);
-        if (h.prevHeaderHash != lastHeaderHash) revert InvalidHeader(7);
+        if (h.batchSeq == 0) revert InvalidHeader(6);
         if (h.opCount == 0 || h.opCount > MAX_BATCH_SIZE) revert InvalidHeader(8);
         if (h.merkleBatchRoot == bytes32(0)) revert InvalidHeader(9);
         if (h.validUntil <= block.timestamp || h.validUntil > block.timestamp + MAX_BATCH_TTL) {
@@ -245,7 +243,7 @@ contract StarkBatchAggregator is IAggregator {
         if (s.validUntil != rec.validUntil) revert ValidUntilMismatch();
         if (s.leafIndex >= rec.opCount) revert LeafIndexOutOfRange();
         if (s.schemeId != SCHEME_ID) revert UnsupportedScheme(s.schemeId);
-        if (s.keyIds.length == 2 && s.keyIds[0] >= s.keyIds[1]) revert InvalidKeySet();
+        if (s.keyIds[0] == bytes32(0) || (s.keyIds.length == 2 && s.keyIds[0] >= s.keyIds[1])) revert InvalidKeySet();
         if (s.path.length != _ceilLog2(rec.opCount)) revert InvalidPathLength();
 
         bytes32 node = _leafNode(_opLeaf(userOpHash(userOp), userOp.sender, userOp.nonce, s.schemeId, s.keyIds));

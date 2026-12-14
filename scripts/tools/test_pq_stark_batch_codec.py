@@ -111,13 +111,12 @@ def make_batch(
     ops=None,
     batch_seq=1,
     prev=ZERO,
-    last_seq=0,
-    last_hash=ZERO,
     valid_until=VALID_UNTIL,
     block_timestamp=BLOCK_TS,
     entry_point=ENTRY_POINT,
     aggregator=AGGREGATOR,
     program_id=PROGRAM_ID,
+    sig_prefix_length=0,
 ):
     ops = make_ops(count, signers) if ops is None else ops
     header, signatures = codec.build_batch(
@@ -129,27 +128,24 @@ def make_batch(
         batch_seq=batch_seq,
         valid_until=valid_until,
         prev_header_hash=prev,
+        sig_prefix_length=sig_prefix_length,
     )
-    bundle = codec.make_bundle(
-        header,
-        ops,
-        signatures,
-        block_timestamp=block_timestamp,
-        last_seq=last_seq,
-        last_header_hash=last_hash,
-    )
+    bundle = codec.make_bundle(header, ops, signatures, block_timestamp=block_timestamp)
     return header, ops, signatures, bundle
 
 
-def sig_of(bundle, index):
-    return codec.decode_per_op_signature(bytes.fromhex(bundle["ops"][index]["signature"][2:]))
+def sig_of(bundle, index, sig_prefix_length=0):
+    raw = bytes.fromhex(bundle["ops"][index]["signature"][2:])
+    return codec.decode_per_op_signature(raw, sig_prefix_length)
 
 
 def mutated(bundle, index, **changes):
     """Copy `bundle` with the decoded signature of operation `index` changed and re-encoded."""
     clone = copy.deepcopy(bundle)
     changed = dataclasses.replace(sig_of(bundle, index), **changes)
-    clone["ops"][index]["signature"] = "0x" + codec.encode_per_op_signature(changed).hex()
+    # Encode malformed test cases independently so rejection occurs inside bundle verification.
+    raw = encode(list(codec.PER_OP_ABI_TYPES), dataclasses.astuple(changed))
+    clone["ops"][index]["signature"] = "0x" + raw.hex()
     return clone
 
 
@@ -417,6 +413,23 @@ class TestHeader(unittest.TestCase):
         parsed = codec.BatchHeader.from_json(json.loads(json.dumps(raw)))
         self.assertEqual(codec.header_hash(parsed), codec.header_hash(header))
 
+    def test_public_inputs_hash_is_the_program_and_the_hashed_public_values(self):
+        header = golden_header()
+        manual = keccak(PROGRAM_ID + keccak(codec.encode_public_values(header)))
+        self.assertEqual(codec.public_inputs_hash(PROGRAM_ID, header), manual)
+        public_values = encode([codec.HEADER_ABI_TYPE], [header.abi_tuple()])
+        self.assertEqual(manual, keccak(encode(["bytes32", "bytes32"], [PROGRAM_ID, keccak(public_values)])))
+        # The aggregator's program is bound, whatever the header's own programId, and so is every header field.
+        other_program = b"\xbc" * 32
+        self.assertNotEqual(codec.public_inputs_hash(other_program, header), manual)
+        for changes in ({"batch_seq": 2}, {"prev_header_hash": b"\x01" * 32}, {"da_commitment": b"\x03" * 32}):
+            with self.subTest(changes=list(changes)):
+                changed = dataclasses.replace(header, **changes)
+                self.assertNotEqual(codec.public_inputs_hash(PROGRAM_ID, changed), manual)
+        for bad in (ZERO, bytes(31), "bb" * 32, None):
+            with self.subTest(bad=bad), self.assertRaises(codec.CodecError):
+                codec.public_inputs_hash(bad, header)
+
     def test_header_json_rejects_unknown_and_missing_fields(self):
         raw = golden_header().to_json()
         with self.assertRaisesRegex(codec.CodecError, "unexpected"):
@@ -654,6 +667,18 @@ class TestPerOpSignature(unittest.TestCase):
                 self.assertEqual(tuple(values[4]), sig.key_ids)
                 self.assertEqual(tuple(values[5]), sig.path)
 
+    def test_signature_codec_rejects_invalid_key_sets(self):
+        base = sample_signature()
+        a, b = base.key_ids
+        for ids in ((ZERO,), (ZERO, b), (a, a), (b, a)):
+            sig = dataclasses.replace(base, key_ids=ids)
+            raw = encode(list(codec.PER_OP_ABI_TYPES), dataclasses.astuple(sig))
+            with self.subTest(ids=ids):
+                with self.assertRaisesRegex(codec.CodecError, "keyIds"):
+                    codec.encode_per_op_signature(sig)
+                with self.assertRaisesRegex(codec.CodecError, "keyIds"):
+                    codec.decode_per_op_signature(raw)
+
     def test_encoder_matches_manual_layout(self):
         sig = sample_signature(1, 2)
         manual = (
@@ -814,6 +839,108 @@ class TestPerOpSignature(unittest.TestCase):
             self.assertEqual(codec.encode_per_op_signature(sig), mutated_raw, position)
 
 
+class TestAccountEnvelope(unittest.TestCase):
+    """`SIG_PREFIX_LENGTH`: the account envelope that `_decode` of the aggregator skips unread."""
+
+    ENVELOPE = bytes(range(1, 61))
+
+    def test_constants(self):
+        self.assertEqual(codec.SIG_PREFIX_LENGTH_7579, 20 + 32 + 8)
+        self.assertEqual(codec.MAX_SIG_PREFIX_LENGTH, 2**16 - 1)
+        self.assertEqual(len(self.ENVELOPE), codec.SIG_PREFIX_LENGTH_7579)
+
+    def test_zero_prefix_is_the_bare_signature(self):
+        sig = sample_signature(2, 3)
+        bare = codec.encode_per_op_signature(sig)
+        self.assertEqual(codec.encode_per_op_signature(sig, 0), bare)
+        self.assertEqual(codec.encode_per_op_signature(sig, 0, envelope=b""), bare)
+        self.assertEqual(codec.decode_per_op_signature(bare, 0), sig)
+
+    def test_envelope_is_prepended_and_skipped(self):
+        for keys in (1, 2):
+            for depth in (0, 1, 16):
+                sig = sample_signature(keys, depth)
+                bare = codec.encode_per_op_signature(sig)
+                wrapped = codec.encode_per_op_signature(sig, 60, envelope=self.ENVELOPE)
+                with self.subTest(keys=keys, depth=depth):
+                    self.assertEqual(wrapped, self.ENVELOPE + bare)
+                    self.assertEqual(len(wrapped), 60 + codec.per_op_signature_size(keys, depth))
+                    self.assertEqual(codec.decode_per_op_signature(wrapped, 60), sig)
+                    self.assertEqual(codec.decode_per_op_signature(wrapped, sig_prefix_length=60), sig)
+
+    def test_envelope_defaults_to_a_zero_filled_placeholder(self):
+        sig = sample_signature(1, 2)
+        wrapped = codec.encode_per_op_signature(sig, 60)
+        self.assertEqual(wrapped, bytes(60) + codec.encode_per_op_signature(sig))
+        self.assertEqual(codec.decode_per_op_signature(wrapped, 60), sig)
+
+    def test_envelope_content_is_never_interpreted(self):
+        sig = sample_signature(2, 2)
+        bare = codec.encode_per_op_signature(sig)
+        for envelope in (bytes(60), b"\xff" * 60, bare[:60], self.ENVELOPE):
+            with self.subTest(envelope=envelope[:4]):
+                self.assertEqual(codec.decode_per_op_signature(envelope + bare, 60), sig)
+
+    def test_other_prefix_lengths(self):
+        sig = sample_signature(1, 0)
+        bare = codec.encode_per_op_signature(sig)
+        for length in (1, 31, 32, 61, codec.MAX_SIG_PREFIX_LENGTH):
+            with self.subTest(length=length):
+                wrapped = codec.encode_per_op_signature(sig, length)
+                self.assertEqual(len(wrapped), length + len(bare))
+                self.assertEqual(codec.decode_per_op_signature(wrapped, length), sig)
+
+    def test_wrong_prefix_length_is_rejected(self):
+        sig = sample_signature(2, 2)
+        wrapped = codec.encode_per_op_signature(sig, 60, envelope=self.ENVELOPE)
+        # Without the prefix length the envelope is read as the signature head.
+        for length in (0, 28, 59, 61, 92):
+            with self.subTest(length=length), self.assertRaises(codec.CodecError):
+                codec.decode_per_op_signature(wrapped, length)
+        # A bare signature is not accepted behind a prefix it does not carry.
+        with self.assertRaises(codec.CodecError):
+            codec.decode_per_op_signature(codec.encode_per_op_signature(sig), 60)
+
+    def test_short_input_counts_the_envelope(self):
+        wrapped = codec.encode_per_op_signature(sample_signature(1, 0), 60, envelope=self.ENVELOPE)
+        self.assertEqual(len(wrapped), 60 + 288)
+        for length in (0, 59, 60, 60 + 191, 60 + 255):
+            with self.subTest(length=length), self.assertRaisesRegex(codec.CodecError, "shorter"):
+                codec.decode_per_op_signature(wrapped[:length], 60)
+
+    def test_strict_framing_still_applies_behind_the_envelope(self):
+        sig = sample_signature(2, 2)
+        wrapped = codec.encode_per_op_signature(sig, 60, envelope=self.ENVELOPE)
+        with self.assertRaisesRegex(codec.CodecError, "exactly"):
+            codec.decode_per_op_signature(wrapped + b"\x00", 60)
+        dirty = bytearray(wrapped)
+        dirty[60 + 32] = 0x01
+        with self.assertRaisesRegex(codec.CodecError, "dirty"):
+            codec.decode_per_op_signature(bytes(dirty), 60)
+        shifted = wrapped[:60] + with_word(wrapped[60:], 4, 224)
+        with self.assertRaisesRegex(codec.CodecError, "offset"):
+            codec.decode_per_op_signature(shifted, 60)
+        other_scheme = wrapped[:60] + with_word(wrapped[60:], 2, 2)
+        with self.assertRaisesRegex(codec.CodecError, "schemeId"):
+            codec.decode_per_op_signature(other_scheme, 60)
+
+    def test_invalid_prefix_arguments(self):
+        sig = sample_signature(1, 1)
+        raw = codec.encode_per_op_signature(sig)
+        for bad in (-1, 2**16, True, 60.0, "60", None):
+            with self.subTest(bad=bad, api="encode"), self.assertRaisesRegex(codec.CodecError, "sig_prefix_length"):
+                codec.encode_per_op_signature(sig, bad)
+            with self.subTest(bad=bad, api="decode"), self.assertRaisesRegex(codec.CodecError, "sig_prefix_length"):
+                codec.decode_per_op_signature(raw, bad)
+        for envelope in (bytes(59), bytes(61), b""):
+            with self.subTest(length=len(envelope)), self.assertRaisesRegex(codec.CodecError, "envelope"):
+                codec.encode_per_op_signature(sig, 60, envelope=envelope)
+        with self.assertRaisesRegex(codec.CodecError, "envelope"):
+            codec.encode_per_op_signature(sig, 2, envelope="0x")
+        with self.assertRaisesRegex(codec.CodecError, "envelope"):
+            codec.encode_per_op_signature(sig, 0, envelope=b"\x00")
+
+
 class TestPerOpChecks(unittest.TestCase):
     def test_accepts_canonical_signature(self):
         codec.check_per_op_signature(sample_signature(2, 3), 8)
@@ -914,43 +1041,86 @@ class TestBundleVerification(unittest.TestCase):
         bundle["ops"][0]["nonce"] = hex(bundle["ops"][0]["nonce"])
         self.assertTrue(codec.verify_batch_bundle(bundle)["ok"])
 
-    def test_sequence_chain_across_two_batches(self):
-        first, _, _, _ = make_batch(2)
-        first_hash = codec.header_hash(first)
-        _, _, _, second = make_batch(2, batch_seq=2, prev=first_hash, last_seq=1, last_hash=first_hash)
-        self.assertEqual(codec.verify_batch_bundle(second)["batchSeq"], 2)
-
-    def test_rejects_non_monotonic_batch_sequence(self):
+    def test_batch_seq_and_prev_header_hash_are_independent(self):
+        """The aggregator keeps no sequence state: any batchSeq >= 1 goes with any prevHeaderHash."""
         first, _, _, _ = make_batch(2)
         first_hash = codec.header_hash(first)
         cases = {
-            "skips ahead from genesis": dict(batch_seq=2),
-            "starts at zero": dict(batch_seq=0),
-            "replays the last sequence": dict(batch_seq=1, prev=first_hash, last_seq=1, last_hash=first_hash),
-            "goes backwards": dict(batch_seq=1, prev=first_hash, last_seq=2, last_hash=first_hash),
-            "skips ahead after one batch": dict(batch_seq=3, prev=first_hash, last_seq=1, last_hash=first_hash),
+            "first batch, zero prev": dict(batch_seq=1, prev=ZERO),
+            "first batch, nonzero prev": dict(batch_seq=1, prev=first_hash),
+            "second batch, linked prev": dict(batch_seq=2, prev=first_hash),
+            "second batch, zero prev": dict(batch_seq=2, prev=ZERO),
+            "second batch, unrelated prev": dict(batch_seq=2, prev=keccak(b"x")),
+            "skipped sequence": dict(batch_seq=7, prev=first_hash),
+            "largest sequence": dict(batch_seq=2**64 - 1, prev=ZERO),
         }
+        hashes = set()
         for name, kwargs in cases.items():
-            with self.subTest(name), self.assertRaisesRegex(codec.CodecError, "batchSeq"):
-                codec.verify_batch_bundle(make_batch(2, **kwargs)[3])
+            header, _, _, bundle = make_batch(2, **kwargs)
+            with self.subTest(name):
+                result = codec.verify_batch_bundle(bundle)
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["batchSeq"], kwargs["batch_seq"])
+                self.assertEqual(header.prev_header_hash, kwargs["prev"])
+                self.assertEqual(result["headerHash"], "0x" + hx(codec.header_hash(header)))
+            hashes.add(codec.header_hash(header))
+        # Both fields are bound into the header hash, so two submitters never collide on one record.
+        self.assertEqual(len(hashes), len(cases))
 
-    def test_rejects_wrong_previous_header_hash(self):
-        first, _, _, _ = make_batch(2)
-        first_hash = codec.header_hash(first)
-        cases = {
-            "nonzero prev for the first batch": dict(prev=first_hash),
-            "zero prev after a batch": dict(batch_seq=2, last_seq=1, last_hash=first_hash),
-            "unrelated prev after a batch": dict(batch_seq=2, prev=keccak(b"x"), last_seq=1, last_hash=first_hash),
-        }
-        for name, kwargs in cases.items():
-            with self.subTest(name), self.assertRaisesRegex(codec.CodecError, "prevHeaderHash"):
-                codec.verify_batch_bundle(make_batch(2, **kwargs)[3])
+    def test_rejects_batch_seq_zero(self):
+        with self.assertRaisesRegex(codec.CodecError, "batchSeq must be at least 1"):
+            make_batch(2, batch_seq=0)
+        with self.assertRaisesRegex(codec.CodecError, "batchSeq must be at least 1"):
+            make_batch(2, batch_seq=0, prev=keccak(b"x"))
+        # A bundle whose header already carries batchSeq 0 is refused, whatever its prevHeaderHash.
+        for prev in (ZERO, keccak(b"x")):
+            _, _, _, bundle = make_batch(2, prev=prev)
+            bundle["header"]["batchSeq"] = 0
+            del bundle["headerHash"]
+            with self.subTest(prev=prev[:2]), self.assertRaisesRegex(codec.CodecError, "batchSeq must be at least 1"):
+                codec.verify_batch_bundle(bundle)
+        for bad in (-1, 2**64, True, "1"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(codec.CodecError, "batchSeq"):
+                make_batch(2, batch_seq=bad)
 
-    def test_rejects_inconsistent_previous_state(self):
+    def test_rejects_the_removed_previous_field(self):
+        """There is no earlier batch to compare with: the field is an unknown key."""
         _, _, _, bundle = make_batch(2)
-        bundle["previous"] = {"batchSeq": 0, "headerHash": "0x" + "11" * 32}
-        with self.assertRaisesRegex(codec.CodecError, "previous"):
+        self.assertNotIn("previous", bundle)
+        bundle["previous"] = {"batchSeq": 0, "headerHash": "0x" + "00" * 32}
+        with self.assertRaisesRegex(codec.CodecError, "unexpected fields: previous"):
             codec.verify_batch_bundle(bundle)
+
+    def test_bundle_behind_an_account_envelope(self):
+        for count in (1, 2, 5):
+            header, _, bare, _ = make_batch(count)
+            _, _, wrapped, bundle = make_batch(count, sig_prefix_length=60)
+            with self.subTest(count=count):
+                self.assertEqual(wrapped, [bytes(60) + signature for signature in bare])
+                result = codec.verify_batch_bundle(bundle, sig_prefix_length=60)
+                self.assertTrue(result["ok"])
+                # The envelope is not part of any commitment.
+                self.assertEqual(result["headerHash"], "0x" + hx(codec.header_hash(header)))
+                self.assertEqual(sig_of(bundle, count - 1, 60).leaf_index, count - 1)
+                # The prefix length must be the one the signatures carry.
+                for length in (0, 59, 61):
+                    with self.assertRaises(codec.CodecError):
+                        codec.verify_batch_bundle(bundle, length)
+
+    def test_envelope_bytes_are_opaque_to_bundle_verification(self):
+        _, _, bare, bundle = make_batch(3)
+        for index, signature in enumerate(bare):
+            envelope = keccak(b"envelope%d" % index) + keccak(b"more%d" % index)[:28]
+            bundle["ops"][index]["signature"] = "0x" + (envelope + signature).hex()
+        self.assertTrue(codec.verify_batch_bundle(bundle, 60)["ok"])
+        with self.assertRaises(codec.CodecError):
+            codec.verify_batch_bundle(bundle)
+
+    def test_rejects_invalid_prefix_length_argument(self):
+        _, _, _, bundle = make_batch(2)
+        for bad in (-1, 2**16, True, "60", None):
+            with self.subTest(bad=bad), self.assertRaisesRegex(codec.CodecError, "sig_prefix_length"):
+                codec.verify_batch_bundle(bundle, bad)
 
     def test_rejects_domain_mismatch(self):
         edits = {
@@ -1009,7 +1179,21 @@ class TestBundleVerification(unittest.TestCase):
 
     def test_rejects_the_same_operation_twice(self):
         ops = make_ops(2)
-        _, _, _, bundle = make_batch(ops=[ops[0], ops[0]])
+        with self.assertRaisesRegex(codec.CodecError, "repeats"):
+            make_batch(ops=[ops[0], ops[0]])
+
+        # Build a duplicate pair independently to exercise the verifier as well.
+        op = ops[0]
+        header, _, _, _ = make_batch(ops=[op])
+        sibling = header.merkle_batch_root
+        header = dataclasses.replace(header, op_count=2, merkle_batch_root=codec.inner_node(sibling, sibling))
+        signatures = [
+            codec.encode_per_op_signature(
+                codec.PerOpSignature(codec.header_hash(header), i, op.scheme_id, VALID_UNTIL, op.key_ids, (sibling,))
+            )
+            for i in range(2)
+        ]
+        bundle = codec.make_bundle(header, [op, op], signatures, block_timestamp=BLOCK_TS)
         with self.assertRaisesRegex(codec.CodecError, "repeats"):
             codec.verify_batch_bundle(bundle)
 
@@ -1205,6 +1389,42 @@ class TestCli(unittest.TestCase):
             code, out, _ = run_cli(["--verify", path, "--json"])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out), codec.verify_batch_bundle(bundle))
+
+    def test_verify_with_sig_prefix_length(self):
+        _, _, _, bundle = make_batch(3, sig_prefix_length=60)
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write(directory, "bundle.json", json.dumps(bundle))
+            code, out, err = run_cli(["--verify", path, "--sig-prefix-length", "60"])
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn("bundle verified: 3 operations", out)
+            code, out, _ = run_cli(["--verify", path, "--sig-prefix-length=60", "--json"])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out), codec.verify_batch_bundle(bundle, 60))
+            # Without the flag the envelope is read as the signature head.
+            code, out, err = run_cli(["--verify", path])
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("pq_stark_batch_codec:", err)
+            # The flag changes nothing for the self-test.
+            self.assertEqual(run_cli(["--self-test", "--sig-prefix-length", "60"])[0], 0)
+
+    def test_sig_prefix_length_usage_errors_exit_two(self):
+        _, _, _, bundle = make_batch(2)
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write(directory, "bundle.json", json.dumps(bundle))
+            for value in ("-1", "65536"):
+                with self.subTest(value=value):
+                    code, out, err = run_cli(["--verify", path, f"--sig-prefix-length={value}"])
+                    self.assertEqual((code, out), (2, ""))
+                    self.assertIn("--sig-prefix-length", err)
+                    code, out, err = run_cli(["--verify", path, f"--sig-prefix-length={value}", "--json"])
+                    self.assertEqual((code, err), (2, ""))
+                    self.assertFalse(json.loads(out)["ok"])
+            code, out, err = run_cli(["--json", "--verify", path, "--sig-prefix-length", "sixty"])
+            self.assertEqual((code, err), (2, ""))
+            self.assertFalse(json.loads(out)["ok"])
+            with self.assertRaises(SystemExit) as raised:
+                run_cli(["--verify", path, "--sig-prefix-length", "sixty"])
+            self.assertEqual(raised.exception.code, 2)
 
     def test_verify_rejected_bundle_exits_one(self):
         _, _, _, bundle = make_batch(3)

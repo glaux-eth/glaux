@@ -17,9 +17,18 @@
  *     userOp.signature = envelope (SIG_PREFIX_LENGTH bytes) ||
  *                        abi.encode(headerHash, leafIndex, schemeId, validUntil, keyIds, path)
  *
- * `submitBatch` checks the header, then calls `IStarkBatchVerifier.verifyProof(publicInputsHash, proof)` and accepts
- * only an exact ABI `true`. The envelope is opaque to the aggregator: it is 0 bytes for an account that hands the
- * signature to its daily module unchanged and 60 bytes for `Glaux7579Adapter`.
+ * `submitBatch` checks the header, refuses a header hash that is already registered (`BatchAlreadySubmitted`), then
+ * calls `IStarkBatchVerifier.verifyProof(publicInputsHash, proof)` and accepts only an exact ABI `true`. The
+ * aggregator keeps no global sequence: `batchSeq` must be at least 1 and `prevHeaderHash` is any 32-byte value that
+ * the prover commits, so one submitter cannot block another.
+ *
+ * The envelope is opaque to the aggregator: `SIG_PREFIX_LENGTH` is 0 for a bare signature and 60 for
+ * `Glaux7579Adapter` (`validator[20] || namespace[32] || generation[8]`). `GlauxPqDailyModule` uses its own separate
+ * protocol, a single `0x01` byte in `userOp.signature`, and cannot pair directly with `StarkBatchAggregator`.
+ *
+ * SECURITY: `StarkBatchAggregator` does not verify that `keyIds` belong to `userOp.sender`. It proves only that the
+ * listed keys signed the operation. The account validator MUST check `keyIds` and `schemeId` against the PQ signer
+ * set enrolled for the account; a signature that this module accepts is not an authorization on its own.
  *
  * Decoders accept only the canonical ABI encoding, with the same rejection order as the aggregator. Errors of shape
  * or width are `CodecError`; well-formed values that the aggregator would refuse are `CommitmentError`.
@@ -106,6 +115,7 @@ export const STARK_BATCH_SUBMITTED_TOPIC: Hex32 = hashText(`BatchSubmitted(bytes
 /** The custom errors of `StarkBatchAggregator`. */
 export const STARK_ERROR_SIGNATURES = Object.freeze({
   InvalidConfiguration: "InvalidConfiguration()",
+  BatchAlreadySubmitted: "BatchAlreadySubmitted(bytes32)",
   InvalidHeader: "InvalidHeader(uint8)",
   VerifierUnavailable: "VerifierUnavailable()",
   InvalidBatchProof: "InvalidBatchProof()",
@@ -139,10 +149,6 @@ export const STARK_VALIDATE_SIGNATURES_SELECTOR: Hex = selectorOf(`validateSigna
 export const STARK_AGGREGATE_SIGNATURES_SELECTOR: Hex = selectorOf(`aggregateSignatures(${PACKED_USER_OPERATION_ABI}[])`);
 /** `batches(bytes32)`: the stored `(merkleBatchRoot, opCount, validUntil)` of a header hash. */
 export const STARK_BATCHES_SELECTOR: Hex = selectorOf("batches(bytes32)");
-/** `lastBatchSeq()`. */
-export const STARK_LAST_BATCH_SEQ_SELECTOR: Hex = selectorOf("lastBatchSeq()");
-/** `lastHeaderHash()`. */
-export const STARK_LAST_HEADER_HASH_SELECTOR: Hex = selectorOf("lastHeaderHash()");
 
 const UINT32_BITS = 32;
 const UINT48_BITS = 48;
@@ -164,7 +170,7 @@ export function hashStarkKeyId(publicKey: BytesLike): Hex32 {
 /** The longest array read before its length is judged: a bound on work, not a rule of the aggregator. */
 const READ_BOUND = 64;
 
-/** 1 or 2 key ids in strictly ascending order. */
+/** 1 or 2 key ids, the first one not zero, in strictly ascending order. */
 function readKeyIds(value: unknown, name: string): readonly Hex32[] {
   const items = readPlainArray(value, name, READ_BOUND);
   return checkKeyIds(
@@ -173,10 +179,16 @@ function readKeyIds(value: unknown, name: string): readonly Hex32[] {
   );
 }
 
-/** The key set rule of `_verifyPerOp`: 1 or 2 key ids, strictly ascending. */
+/**
+ * The key set rule of `_verifyPerOp`: 1 or 2 key ids, `keyIds[0] != 0`, strictly ascending. With the order, a zero
+ * first id is the only way for any id to be zero.
+ */
 function checkKeyIds(keyIds: readonly Hex32[], name: string): readonly Hex32[] {
   if (keyIds.length < 1 || keyIds.length > STARK_MAX_SIGNERS) {
     throw new CommitmentError(`${name} must have 1 to ${STARK_MAX_SIGNERS} key ids, got ${keyIds.length} (InvalidKeySet)`);
+  }
+  if (keyIds[0] === ZERO_WORD) {
+    throw new CommitmentError(`${name}[0] must not be zero (InvalidKeySet)`);
   }
   for (let index = 1; index < keyIds.length; index++) {
     if ((keyIds[index - 1] as Hex32) >= (keyIds[index] as Hex32)) {
@@ -186,7 +198,10 @@ function checkKeyIds(keyIds: readonly Hex32[], name: string): readonly Hex32[] {
   return keyIds;
 }
 
-/** `keySetHash = keccak256(abi.encode(bytes32[] keyIds))` of 1 or 2 key ids in strictly ascending order. */
+/**
+ * `keySetHash = keccak256(abi.encode(bytes32[] keyIds))` of 1 or 2 key ids in strictly ascending order. A zero first
+ * key id is refused, as the aggregator refuses it (`InvalidKeySet`).
+ */
 export function hashStarkKeySet(keyIds: readonly BytesLike[]): Hex32 {
   return keySetHashOf(readKeyIds(keyIds, "keyIds"));
 }
@@ -280,7 +295,7 @@ export interface BuildStarkOpLeafParams {
   readonly chainId: UintLike;
   /** The pinned EntryPoint v0.7; `ENTRYPOINT` when omitted. */
   readonly entryPoint?: string;
-  /** The signer key ids, 1 or 2, strictly ascending. */
+  /** The signer key ids, 1 or 2, the first one not zero, strictly ascending. */
   readonly keyIds: readonly BytesLike[];
   /** `STARK_SCHEME_SLH_DSA_SHA2_128S` when omitted. */
   readonly schemeId?: UintLike;
@@ -375,10 +390,12 @@ export interface StarkMerkleTree {
 /**
  * Build the binary Keccak-256 tree over operation leaves in batch order.
  *
- * Leaves are never sorted: the index of a leaf fixes its position. A node without a sibling at any level is hashed
- * with a zero word, as `_buildTree` of the aggregator suite does. A batch of one operation has depth zero and its
- * root is its leaf node. An empty batch, a batch above `STARK_MAX_BATCH_SIZE` and a batch that commits the same
- * operation twice are refused.
+ * Leaves are never sorted: the index of a leaf fixes its position. The leaf level is padded with zero words to
+ * `2 ** depth` entries, then every adjacent pair `(2 * pair, 2 * pair + 1)` of every level is hashed with
+ * `starkInnerNode`, as `_verifyPerOp` folds a path and as `scripts/tools/pq_stark_batch_codec.py` builds a tree. An
+ * empty subtree is therefore not a zero word above the leaf level: `inner(0, 0)` is hashed like any other pair. A
+ * batch of one operation has depth zero and its root is its leaf node. An empty batch, a batch above
+ * `STARK_MAX_BATCH_SIZE` and a batch that commits the same operation twice are refused.
  */
 export function buildStarkMerkleTree(opLeaves: readonly BytesLike[]): StarkMerkleTree {
   const items = readPlainArray(opLeaves, "opLeaves", STARK_MAX_BATCH_SIZE);
@@ -394,16 +411,20 @@ export function buildStarkMerkleTree(opLeaves: readonly BytesLike[]): StarkMerkl
   });
   const depth = depthOf(opCount);
   const paths: Hex32[][] = leafNodes.map(() => []);
-  let level: readonly Hex32[] = leafNodes;
+  // The full leaf level: 2 ** depth entries, the tail past the last operation being zero words.
+  const width = 2 ** depth;
+  const padded: Hex32[] = leafNodes.slice();
+  while (padded.length < width) {
+    padded.push(ZERO_WORD);
+  }
+  let level: readonly Hex32[] = padded;
   for (let height = 0; height < depth; height++) {
     for (let index = 0; index < opCount; index++) {
-      const sibling = (index >> height) ^ 1;
-      (paths[index] as Hex32[]).push(sibling < level.length ? (level[sibling] as Hex32) : ZERO_WORD);
+      (paths[index] as Hex32[]).push(level[(index >> height) ^ 1] as Hex32);
     }
     const next: Hex32[] = [];
     for (let pair = 0; 2 * pair < level.length; pair++) {
-      const right = 2 * pair + 1 < level.length ? (level[2 * pair + 1] as Hex32) : ZERO_WORD;
-      next.push(innerOf(level[2 * pair] as Hex32, right));
+      next.push(innerOf(level[2 * pair] as Hex32, level[2 * pair + 1] as Hex32));
     }
     level = next;
   }
@@ -470,9 +491,9 @@ export interface StarkBatchHeaderParams {
   readonly entryPoint: string;
   /** The verifying aggregator. */
   readonly aggregator: string;
-  /** A `uint64`: `lastSeq + 1`, at least 1. */
+  /** A `uint64`, at least 1. The aggregator keeps no sequence state: the prover commits the value. */
   readonly batchSeq: UintLike;
-  /** The header hash of `lastSeq`: zero exactly when `batchSeq` is 1. */
+  /** Any 32 bytes that the prover commits; the aggregator hashes it and never compares it. */
   readonly prevHeaderHash: BytesLike;
   /** 1 to `STARK_MAX_BATCH_SIZE`. */
   readonly opCount: UintLike;
@@ -543,9 +564,6 @@ function checkHeaderRules(header: StarkBatchHeader, name: string): StarkBatchHea
   if (header.entryPoint === ZERO_ADDRESS) fail("entryPoint must not be the zero address");
   if (header.aggregator === ZERO_ADDRESS) fail("aggregator must not be the zero address");
   if (header.batchSeq === 0n) fail("batchSeq must be at least 1");
-  if ((header.batchSeq === 1n) !== (header.prevHeaderHash === ZERO_WORD)) {
-    fail("prevHeaderHash must be zero exactly when batchSeq is 1");
-  }
   if (header.opCount < 1 || header.opCount > STARK_MAX_BATCH_SIZE) {
     fail(`opCount must be 1 to ${STARK_MAX_BATCH_SIZE}, got ${header.opCount}`);
   }
@@ -559,8 +577,8 @@ function checkHeaderRules(header: StarkBatchHeader, name: string): StarkBatchHea
  * The canonical form of a batch header, after every check that does not depend on chain state.
  *
  * Widths, hex and unknown fields are `CodecError`. A version other than 1, a zero chain id, address, root, program
- * or expiry, an `opCount` outside `1..65,536`, a zero `batchSeq`, and a `prevHeaderHash` that is not zero exactly
- * for the first batch are `CommitmentError`.
+ * or expiry, an `opCount` outside `1..65,536` and a zero `batchSeq` are `CommitmentError`. `prevHeaderHash` is any
+ * 32-byte value: the aggregator binds it into the header hash and the public inputs, and compares it with nothing.
  */
 export function validateStarkBatchHeader(header: StarkBatchHeaderParams): StarkBatchHeader {
   return checkHeaderRules(parseHeader(header, "header"), "header");
@@ -664,16 +682,15 @@ export interface StarkRegistrationContext {
   readonly aggregator: string;
   /** `PROGRAM_ID` of the aggregator. */
   readonly programId: BytesLike;
-  /** `lastBatchSeq()`. */
-  readonly lastBatchSeq: UintLike;
-  /** `lastHeaderHash()`. */
-  readonly lastHeaderHash: BytesLike;
   /** `block.timestamp` of the registration. */
   readonly now: UintLike;
 }
 
-/** The field number of `InvalidHeader(uint8 field)`: 1 version, 2 chainId, ..., 10 validUntil. */
-export type StarkHeaderField = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10;
+/**
+ * The field number of `InvalidHeader(uint8 field)`: 1 version, 2 chainId, 3 entryPoint, 4 aggregator, 5 programId,
+ * 6 batchSeq, 8 opCount, 9 merkleBatchRoot, 10 validUntil. Number 7 is not raised: `prevHeaderHash` is unconstrained.
+ */
+export type StarkHeaderField = 1 | 2 | 3 | 4 | 5 | 6 | 8 | 9 | 10;
 
 /** The name of each field number of `InvalidHeader`. */
 export const STARK_INVALID_HEADER_FIELDS: Readonly<Record<StarkHeaderField, string>> = Object.freeze({
@@ -683,20 +700,21 @@ export const STARK_INVALID_HEADER_FIELDS: Readonly<Record<StarkHeaderField, stri
   4: "aggregator",
   5: "programId",
   6: "batchSeq",
-  7: "prevHeaderHash",
   8: "opCount",
   9: "merkleBatchRoot",
   10: "validUntil",
 });
 
-const CONTEXT_FIELDS: readonly string[] = ["chainId", "entryPoint", "aggregator", "programId", "lastBatchSeq", "lastHeaderHash", "now"];
+const CONTEXT_FIELDS: readonly string[] = ["chainId", "entryPoint", "aggregator", "programId", "now"];
 
 /**
  * The `InvalidHeader(field)` that `submitBatch` would raise for `header` in `context`, in the order of `_checkHeader`,
- * or `undefined` when the header is registrable. The registration window is
+ * or `undefined` when the header passes it. The registration window is
  * `now < validUntil <= now + STARK_MAX_BATCH_TTL`.
  *
- * Only widths and shape are checked before the rules, so every field number can be reported.
+ * Only widths and shape are checked before the rules, so every field number can be reported. A header that passes
+ * can still be refused with `BatchAlreadySubmitted(headerHash)` when `batches(headerHash).opCount` is not zero: read
+ * `batches(hashStarkBatchHeader(header))` to know.
  */
 export function starkHeaderRejection(header: StarkBatchHeaderParams, context: StarkRegistrationContext): StarkHeaderField | undefined {
   const h = parseHeader(header, "header");
@@ -705,16 +723,13 @@ export function starkHeaderRejection(header: StarkBatchHeaderParams, context: St
   const entryPoint = requireAddress(record["entryPoint"], "context.entryPoint");
   const aggregator = requireAddress(record["aggregator"], "context.aggregator");
   const programId = requireWord(record["programId"], "context.programId");
-  const lastBatchSeq = toUint(record["lastBatchSeq"], UINT64_BITS, "context.lastBatchSeq");
-  const lastHeaderHash = requireWord(record["lastHeaderHash"], "context.lastHeaderHash");
   const now = toUint(record["now"], 256, "context.now");
   if (h.version !== STARK_HEADER_VERSION) return 1;
   if (h.chainId !== chainId) return 2;
   if (h.entryPoint !== entryPoint) return 3;
   if (h.aggregator !== aggregator) return 4;
   if (h.programId !== programId) return 5;
-  if (h.batchSeq !== lastBatchSeq + 1n) return 6;
-  if (h.prevHeaderHash !== lastHeaderHash) return 7;
+  if (h.batchSeq === 0n) return 6;
   if (h.opCount === 0 || h.opCount > STARK_MAX_BATCH_SIZE) return 8;
   if (h.merkleBatchRoot === ZERO_WORD) return 9;
   if (h.validUntil <= now || h.validUntil > now + BigInt(STARK_MAX_BATCH_TTL)) return 10;
@@ -735,7 +750,7 @@ export interface StarkPerOpSignatureParams {
   readonly schemeId: UintLike;
   /** The registered `validUntil` of the batch: a `uint48`, not zero. */
   readonly validUntil: UintLike;
-  /** 1 or 2 key ids, strictly ascending. */
+  /** 1 or 2 key ids, the first one not zero, strictly ascending. */
   readonly keyIds: readonly BytesLike[];
   /** At most `STARK_MAX_TREE_DEPTH` siblings. */
   readonly path: readonly BytesLike[];
@@ -775,7 +790,8 @@ function checkSignatureRules(signature: StarkPerOpSignature, name: string): Star
  * The canonical form of a per-operation signature.
  *
  * Refuses a zero header hash, a scheme other than 1, a zero expiry, a key set that is empty, larger than two,
- * unsorted or duplicated, a path longer than 16 and a leaf index that no tree of the path's depth can hold.
+ * unsorted, duplicated or led by a zero key id, a path longer than 16 and a leaf index that no tree of the path's
+ * depth can hold.
  */
 export function validateStarkPerOpSignature(signature: StarkPerOpSignatureParams): StarkPerOpSignature {
   const record = readPlainObject(signature, SIGNATURE_FIELDS, "signature", "a per-operation signature");
@@ -980,11 +996,14 @@ export type StarkPerOpVerification =
  *    key ids (`InvalidKeySet`) and at most 16 siblings (`InvalidPathLength`);
  * 2. under `validateSignatures`, the header hash (`HeaderHashMismatch`);
  * 3. a registered record, `opCount != 0` (`UnknownBatch`); the exact `validUntil` (`ValidUntilMismatch`); the leaf
- *    index (`LeafIndexOutOfRange`); the scheme (`UnsupportedScheme`); two key ids strictly ascending
- *    (`InvalidKeySet`); the path length `ceil(log2(opCount))` (`InvalidPathLength`); the Merkle root
- *    (`MerkleRootMismatch`).
+ *    index (`LeafIndexOutOfRange`); the scheme (`UnsupportedScheme`); a nonzero first key id and two key ids
+ *    strictly ascending (`InvalidKeySet`); the path length `ceil(log2(opCount))` (`InvalidPathLength`); the Merkle
+ *    root (`MerkleRootMismatch`).
  *
  * Malformed arguments of the caller (not of the signature) are `CodecError`.
+ *
+ * A success proves membership in a registered batch only. The aggregator does not check that the key ids belong to
+ * `userOp.sender`: the account validator must compare them, and the scheme, with the account's enrolled signer set.
  */
 export function verifyStarkPerOp(params: VerifyStarkPerOpParams): StarkPerOpVerification {
   const record = readPlainObject(
@@ -1012,7 +1031,9 @@ export function verifyStarkPerOp(params: VerifyStarkPerOpParams): StarkPerOpVeri
   if (s.validUntil !== stored.validUntil) return { ok: false, error: "ValidUntilMismatch" };
   if (s.leafIndex >= stored.opCount) return { ok: false, error: "LeafIndexOutOfRange" };
   if (s.schemeId !== STARK_SCHEME_SLH_DSA_SHA2_128S) return { ok: false, error: "UnsupportedScheme" };
-  if (keyCount === 2 && (s.keyIds[0] as Hex32) >= (s.keyIds[1] as Hex32)) return { ok: false, error: "InvalidKeySet" };
+  if (s.keyIds[0] === ZERO_WORD || (keyCount === 2 && (s.keyIds[0] as Hex32) >= (s.keyIds[1] as Hex32))) {
+    return { ok: false, error: "InvalidKeySet" };
+  }
   if (s.path.length !== depthOf(stored.opCount)) return { ok: false, error: "InvalidPathLength" };
 
   const userOpHash = computeUserOpHash(userOp, chainId, entryPoint);

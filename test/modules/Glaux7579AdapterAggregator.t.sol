@@ -50,9 +50,9 @@ abstract contract ValidatorDouble {
         return id == 1;
     }
 
-    function onInstall(bytes calldata) external payable {}
+    function onInstall(bytes calldata) external payable virtual {}
 
-    function onUninstall(bytes calldata) external payable {}
+    function onUninstall(bytes calldata) external payable virtual {}
 
     function isValidSignatureWithSender(address, bytes32, bytes calldata) external pure returns (bytes4) {
         return 0xffffffff;
@@ -60,7 +60,7 @@ abstract contract ValidatorDouble {
 }
 
 /// @notice MOCK ONLY: stands in for the daily post-quantum validator of docs/pq-stark-aggregator-spec.md §2. It reads
-/// the expiry from the canonical per-operation signature that the adapter hands over after stripping its 60-byte
+/// the scheme, signer set and expiry from the canonical per-operation signature that the adapter hands over after stripping its 60-byte
 /// envelope, and returns it with the pinned aggregator. Batch membership is the aggregator's to check.
 contract StarkDailyValidatorMock is ValidatorDouble {
     address public immutable AGGREGATOR;
@@ -69,11 +69,25 @@ contract StarkDailyValidatorMock is ValidatorDouble {
         AGGREGATOR = aggregator;
     }
 
+    mapping(address sender => bytes32) public enrolledSignerSetRoot;
+
+    function onInstall(bytes calldata data) external payable override {
+        enrolledSignerSetRoot[msg.sender] = abi.decode(data, (bytes32));
+    }
+
+    function onUninstall(bytes calldata) external payable override {
+        delete enrolledSignerSetRoot[msg.sender];
+    }
+
     function validateUserOp(PackedUserOperation calldata op, bytes32) external view returns (uint256) {
+        // The adapter already forwarded the slice after the 60-byte envelope.
         if (op.signature.length < 256) return 1;
-        uint256 validUntil = uint256(bytes32(op.signature[96:128]));
-        if (validUntil == 0 || validUntil > type(uint48).max) return 1;
-        return uint256(uint160(AGGREGATOR)) | (validUntil << 160);
+        (,, uint8 schemeId, uint48 validUntil, bytes32[] memory keyIds,) =
+            abi.decode(op.signature, (bytes32, uint32, uint8, uint48, bytes32[], bytes32[]));
+        if (schemeId != 1 || validUntil == 0 || keccak256(abi.encode(keyIds)) != enrolledSignerSetRoot[op.sender]) {
+            return 1;
+        }
+        return uint256(uint160(AGGREGATOR)) | (uint256(validUntil) << 160);
     }
 }
 
@@ -184,7 +198,8 @@ abstract contract AdapterAggregatorFixture is Test {
 
     function _inits(address validator) internal view returns (ModuleInit[] memory inits) {
         inits = new ModuleInit[](1);
-        inits[0] = ModuleInit(1, validator, validator.codehash, "");
+        bytes memory data = validator == address(daily) ? abi.encode(keccak256(abi.encode(_keySet()))) : bytes("");
+        inits[0] = ModuleInit(1, validator, validator.codehash, data);
     }
 
     function _policy(bytes32 salt, address validator) internal view returns (bytes32) {
@@ -206,7 +221,7 @@ abstract contract AdapterAggregatorFixture is Test {
     }
 
     function _installValidator(address validator) internal {
-        core.root(abi.encodeCall(IERC7579Account.installModule, (1, validator, bytes(""))));
+        core.root(abi.encodeCall(IERC7579Account.installModule, (1, validator, _inits(validator)[0].initData)));
     }
 
     function _aggregated(address aggregator) internal pure returns (uint256) {
@@ -265,8 +280,8 @@ abstract contract AdapterAggregatorFixture is Test {
             chainId: uint64(block.chainid),
             entryPoint: G.ENTRYPOINT,
             aggregator: address(agg),
-            batchSeq: agg.lastBatchSeq() + 1,
-            prevHeaderHash: agg.lastHeaderHash(),
+            batchSeq: 1,
+            prevHeaderHash: bytes32(0),
             opCount: opCount,
             merkleBatchRoot: root,
             validUntil: VALID_UNTIL,
@@ -277,7 +292,10 @@ abstract contract AdapterAggregatorFixture is Test {
 
     /// @dev Builds the batch tree over `ops`, registers its header and writes each envelope-prefixed signature.
     function _prove(PackedUserOperation[] memory ops) internal returns (bytes32 h) {
-        bytes32[] memory keys = _keySet();
+        return _proveWithKeys(ops, _keySet());
+    }
+
+    function _proveWithKeys(PackedUserOperation[] memory ops, bytes32[] memory keys) internal returns (bytes32 h) {
         bytes32[] memory leaves = new bytes32[](ops.length);
         for (uint256 i; i < ops.length; ++i) {
             leaves[i] = _leafNode(ops[i], keys);
@@ -394,6 +412,28 @@ contract AdapterAggregatorEntryPointTest is AdapterAggregatorFixture {
         assertEq(EP.getNonce(address(core), key) & type(uint64).max, 2);
         assertEq(EP.getNonce(address(other), key) & type(uint64).max, 1);
         assertGt(BENEFICIARY.balance, paid);
+    }
+
+    function test_validBatchWithUnenrolledKeysFailsAccountValidation() public {
+        _register(core, address(agg));
+        PackedUserOperation[] memory ops = new PackedUserOperation[](1);
+        ops[0] = _op(core, address(daily), 0, _payload(1), false);
+        bytes32[] memory keys = _keySet();
+        keys[0] = keccak256("other signer");
+        bytes32 h = _proveWithKeys(ops, keys);
+        agg.validateSignatures(ops, abi.encode(h));
+        bytes32 hash = EP.getUserOpHash(ops[0]);
+        vm.prank(G.ENTRYPOINT);
+        assertEq(_acct(core).validateUserOp(ops[0], hash, 0), 1);
+    }
+
+    function test_wrongSchemeFailsAccountValidation() public {
+        _register(core, address(agg));
+        PackedUserOperation memory op = _signedUnproven(core, address(daily), 0, _payload(1), false);
+        op.signature[ENVELOPE + 95] = 0x02;
+        bytes32 hash = EP.getUserOpHash(op);
+        vm.prank(G.ENTRYPOINT);
+        assertEq(_acct(core).validateUserOp(op, hash, 0), 1);
     }
 
     function test_unregisteredAggregatorFailsAccountValidation() public {

@@ -41,6 +41,22 @@ export class AddressVerificationError extends Error {
     this.name = "AddressVerificationError";
   }
 }
+
+/**
+ * True for an `AddressVerificationError` raised by any build of this package.
+ *
+ * The ESM and CommonJS builds each define their own `AddressVerificationError` class, so `instanceof` fails for an
+ * error that crosses from one build to the other (a CommonJS host catching an error thrown by an ESM dependency, or
+ * two installed copies of the package). This guard checks the stable shape instead: an `Error` named
+ * `AddressVerificationError` with a string `code` and an `exitCode` of 1 (a verification finding) or 2 (bad input).
+ */
+export function isAddressVerificationErrorLike(
+  value: unknown,
+): value is Error & { readonly code: string; readonly exitCode: 1 | 2 } {
+  if (!(value instanceof Error) || value.name !== "AddressVerificationError") return false;
+  const { code, exitCode } = value as Error & { readonly code?: unknown; readonly exitCode?: unknown };
+  return typeof code === "string" && (exitCode === 1 || exitCode === 2);
+}
 function finding(code: string): never { throw new AddressVerificationError(code, 1); }
 function bad(message: string): never { throw new AddressVerificationError("BAD_INPUT", 2, message); }
 

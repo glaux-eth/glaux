@@ -20,8 +20,6 @@ import {
   STARK_HEADER_TAG,
   STARK_HEADER_VERSION,
   STARK_INVALID_HEADER_FIELDS,
-  STARK_LAST_BATCH_SEQ_SELECTOR,
-  STARK_LAST_HEADER_HASH_SELECTOR,
   STARK_MAX_BATCH_SIZE,
   STARK_MAX_BATCH_TTL,
   STARK_MAX_SIGNERS,
@@ -244,10 +242,12 @@ test("the constants mirror the aggregator", () => {
   assert.equal(STARK_MAX_SIGNERS, 2);
   assert.equal(STARK_PUBLIC_VALUES_LENGTH, 352);
   assert.equal(STARK_SIGNATURE_HEAD_LENGTH, 192);
-  assert.deepEqual(Object.values(STARK_INVALID_HEADER_FIELDS), [
-    "version", "chainId", "entryPoint", "aggregator", "programId", "batchSeq", "prevHeaderHash", "opCount",
-    "merkleBatchRoot", "validUntil",
-  ]);
+  // InvalidHeader(7) is not raised: the aggregator keeps no sequence state and never compares prevHeaderHash.
+  assert.deepEqual({ ...STARK_INVALID_HEADER_FIELDS }, {
+    1: "version", 2: "chainId", 3: "entryPoint", 4: "aggregator", 5: "programId", 6: "batchSeq", 8: "opCount",
+    9: "merkleBatchRoot", 10: "validUntil",
+  });
+  assert.equal(7 in STARK_INVALID_HEADER_FIELDS, false);
 });
 
 test("the selectors are the keccak of their canonical signatures", () => {
@@ -264,8 +264,6 @@ test("the selectors are the keccak of their canonical signatures", () => {
   assert.equal(STARK_VALIDATE_SIGNATURES_SELECTOR, selector(`validateSignatures(${userOp}[],bytes)`));
   assert.equal(STARK_AGGREGATE_SIGNATURES_SELECTOR, selector(`aggregateSignatures(${userOp}[])`));
   assert.equal(STARK_BATCHES_SELECTOR, selector("batches(bytes32)"));
-  assert.equal(STARK_LAST_BATCH_SEQ_SELECTOR, selector("lastBatchSeq()"));
-  assert.equal(STARK_LAST_HEADER_HASH_SELECTOR, selector("lastHeaderHash()"));
   assert.equal(STARK_BATCH_SUBMITTED_TOPIC, bytesToHex(keccak_256(utf8ToBytes(`BatchSubmitted(bytes32,${header})`))));
   assert.equal(STARK_SIG_PREFIX_LENGTH_7579, 20 + 32 + 8);
   assert.equal(STARK_MAX_SIG_PREFIX_LENGTH, 2 ** 16 - 1);
@@ -274,6 +272,7 @@ test("the selectors are the keccak of their canonical signatures", () => {
 test("the error selectors are the aggregator's custom errors", () => {
   assert.deepEqual({ ...STARK_ERROR_SIGNATURES }, {
     InvalidConfiguration: "InvalidConfiguration()",
+    BatchAlreadySubmitted: "BatchAlreadySubmitted(bytes32)",
     InvalidHeader: "InvalidHeader(uint8)",
     VerifierUnavailable: "VerifierUnavailable()",
     InvalidBatchProof: "InvalidBatchProof()",
@@ -406,8 +405,7 @@ test("headers that the aggregator always refuses are CommitmentError", () => {
     ["zero entryPoint", { entryPoint: `0x${"00".repeat(20)}` }],
     ["zero aggregator", { aggregator: `0x${"00".repeat(20)}` }],
     ["batchSeq 0", { batchSeq: 0 }],
-    ["first batch with a previous header", { prevHeaderHash: REPEAT_AA }],
-    ["later batch without a previous header", { batchSeq: 2 }],
+    ["batchSeq 0 with a previous header", { batchSeq: 0, prevHeaderHash: REPEAT_AA }],
     ["empty batch", { opCount: 0 }],
     ["oversized batch", { opCount: 65_537 }],
     ["zero root", { merkleBatchRoot: ZERO32 }],
@@ -423,6 +421,30 @@ test("headers that the aggregator always refuses are CommitmentError", () => {
   assert.doesNotThrow(() => validateStarkBatchHeader({ ...golden, opCount: 65_536 }));
   assert.doesNotThrow(() => validateStarkBatchHeader({ ...golden, batchSeq: 2n ** 64n - 1n, prevHeaderHash: REPEAT_AA }));
   assert.doesNotThrow(() => validateStarkBatchHeader({ ...golden, validUntil: 2n ** 48n - 1n }));
+});
+
+test("prevHeaderHash is any 32-byte value, whatever batchSeq is", () => {
+  // The aggregator keeps no sequence state: it binds prevHeaderHash into the header hash and compares it with nothing.
+  const variants: StarkBatchHeaderParams[] = [
+    { ...golden, batchSeq: 1, prevHeaderHash: ZERO32 },
+    { ...golden, batchSeq: 1, prevHeaderHash: REPEAT_AA },
+    { ...golden, batchSeq: 2, prevHeaderHash: ZERO32 },
+    { ...golden, batchSeq: 2, prevHeaderHash: REPEAT_AA },
+    { ...golden, batchSeq: 2n ** 64n - 1n, prevHeaderHash: ZERO32 },
+  ];
+  const hashes = new Set<string>();
+  for (const header of variants) {
+    const canonical = validateStarkBatchHeader(header);
+    assert.equal(canonical.prevHeaderHash, header.prevHeaderHash);
+    assert.deepEqual(decodeStarkBatchHeader(encodeStarkBatchHeader(header)), canonical);
+    const words =
+      W(1) + W(1) + A(ENTRY_POINT_CHECKSUMMED) + A(AGG) + W(canonical.batchSeq) + D(canonical.prevHeaderHash) + W(1) +
+      D(LEAF_NODE_V) + W(VALID_UNTIL) + D(PROGRAM_ID) + D(ZERO32);
+    assert.equal(hashStarkBatchHeader(header), keccakHex(D(HEADER_TAG_V) + words));
+    assert.equal(hashStarkPublicInputs({ programId: PROGRAM_ID, header }), keccakHex(D(PROGRAM_ID) + D(keccakHex(words))));
+    hashes.add(hashStarkBatchHeader(header));
+  }
+  assert.equal(hashes.size, variants.length, "batchSeq and prevHeaderHash are both bound into the header hash");
 });
 
 test("the header decoder refuses wrong lengths and dirty high bits", () => {
@@ -525,8 +547,6 @@ const context: StarkRegistrationContext = {
   entryPoint: ENTRYPOINT,
   aggregator: AGG,
   programId: PROGRAM_ID,
-  lastBatchSeq: 0,
-  lastHeaderHash: ZERO32,
   now: NOW,
 };
 
@@ -540,7 +560,7 @@ test("starkHeaderRejection reports the field of InvalidHeader in the aggregator'
     [4, { aggregator: senderOf(0xaa) }],
     [5, { programId: xorLast(PROGRAM_ID) }],
     [6, { batchSeq: 0 }],
-    [7, { prevHeaderHash: `0x${W(1)}` }],
+    [6, { batchSeq: 0, prevHeaderHash: `0x${W(1)}` }],
     [8, { opCount: 0 }],
     [8, { opCount: 65_537 }],
     [9, { merkleBatchRoot: ZERO32 }],
@@ -560,22 +580,35 @@ test("starkHeaderRejection reports the field of InvalidHeader in the aggregator'
   assert.equal(starkHeaderRejection(base, { ...context, now: VALID_UNTIL }), 10);
 });
 
-test("starkHeaderRejection enforces the sequential chain of headers", () => {
+test("starkHeaderRejection couples a header to no global sequence", () => {
   const h1: StarkBatchHeaderParams = { ...golden, merkleBatchRoot: `0x${W(1)}` };
   const hash1 = hashStarkBatchHeader(h1);
-  const after = { ...context, lastBatchSeq: 1, lastHeaderHash: hash1 };
-  const next = (seq: number, prev: Hex): StarkBatchHeaderParams => ({ ...h1, batchSeq: seq, prevHeaderHash: prev, merkleBatchRoot: `0x${W(2)}` });
-  assert.equal(starkHeaderRejection(h1, after), 6, "replay");
-  assert.equal(starkHeaderRejection(next(3, hash1), after), 6, "skipped sequence");
-  assert.equal(starkHeaderRejection(next(2, ZERO32), after), 7, "unlinked");
-  assert.equal(starkHeaderRejection(next(2, xorLast(hash1)), after), 7, "wrong link");
-  assert.equal(starkHeaderRejection(next(2, hash1), after), undefined);
+  const next = (seq: number | bigint, prev: Hex): StarkBatchHeaderParams => ({
+    ...h1,
+    batchSeq: seq,
+    prevHeaderHash: prev,
+    merkleBatchRoot: `0x${W(2)}`,
+  });
+  // Any batchSeq of at least 1 passes with any prevHeaderHash: InvalidHeader(7) does not exist.
+  for (const header of [h1, next(1, hash1), next(2, hash1), next(2, ZERO32), next(3, xorLast(hash1)), next(2n ** 64n - 1n, ZERO32)]) {
+    assert.equal(starkHeaderRejection(header, context), undefined);
+  }
+  assert.equal(starkHeaderRejection(next(0, hash1), context), 6);
+  // Two submitters with the same batchSeq register distinct header hashes: neither blocks the other. A replay of one
+  // header is refused by BatchAlreadySubmitted(headerHash), which is read from batches(headerHash), not from here.
+  assert.notEqual(hashStarkBatchHeader(next(2, hash1)), hashStarkBatchHeader(next(2, ZERO32)));
   assert.notEqual(hashStarkBatchHeader(next(2, hash1)), hash1);
+  assert.equal(STARK_ERROR_SELECTORS.BatchAlreadySubmitted, selector("BatchAlreadySubmitted(bytes32)"));
 });
 
 test("starkHeaderRejection refuses a malformed context", () => {
   assert.throws(() => starkHeaderRejection(golden, { ...context, extra: 1 } as unknown as StarkRegistrationContext), CodecError);
-  assert.throws(() => starkHeaderRejection(golden, { ...context, lastBatchSeq: 2n ** 64n }), CodecError);
+  // The fields of the removed global sequence are unknown keys now.
+  assert.throws(() => starkHeaderRejection(golden, { ...context, lastBatchSeq: 0 } as unknown as StarkRegistrationContext), CodecError);
+  assert.throws(
+    () => starkHeaderRejection(golden, { ...context, lastHeaderHash: ZERO32 } as unknown as StarkRegistrationContext),
+    CodecError,
+  );
   assert.throws(() => starkHeaderRejection(golden, { ...context, programId: "0x01" as Hex }), CodecError);
 });
 
@@ -623,22 +656,65 @@ test("a three-leaf tree pads the unpaired leaf with a zero sibling and every pat
   assert.equal(verifyStarkMerkleProof({ opLeaf: l0, leafIndex: 0, path: tree.paths[0]!, opCount: 3, root: tree.root }), false);
 });
 
-test("a five-leaf tree hashes a missing node with a zero word at every level", () => {
+test("a five-leaf tree pads the leaf level to eight and hashes the empty pair like any other", () => {
   const leaves = [1, 2, 3, 4, 5].map(leafOf);
   const nodes = leaves.map(starkLeafNode);
   const a = starkInnerNode(nodes[0]!, nodes[1]!);
   const b = starkInnerNode(nodes[2]!, nodes[3]!);
   const c = starkInnerNode(nodes[4]!, ZERO32);
+  // Leaves 6 and 7 are both padding: their parent is inner(0, 0), a hash, not a zero word.
+  const d = starkInnerNode(ZERO32, ZERO32);
+  assert.notEqual(d, ZERO32);
+  assert.equal(d, keccakHex(`01${D(ZERO32)}${D(ZERO32)}`));
   const ab = starkInnerNode(a, b);
-  const c0 = starkInnerNode(c, ZERO32);
+  const cd = starkInnerNode(c, d);
   const tree = buildStarkMerkleTree(leaves);
   assert.equal(tree.depth, 3);
-  assert.equal(tree.root, starkInnerNode(ab, c0));
-  assert.deepEqual(tree.paths[4], [ZERO32, ZERO32, ab]);
-  assert.deepEqual(tree.paths[0], [nodes[1], b, c0]);
+  assert.equal(tree.root, starkInnerNode(ab, cd));
+  assert.notEqual(tree.root, starkInnerNode(ab, starkInnerNode(c, ZERO32)), "a zero word above the leaf level is another tree");
+  assert.deepEqual(tree.paths, [
+    [nodes[1], b, cd],
+    [nodes[0], b, cd],
+    [nodes[3], a, cd],
+    [nodes[2], a, cd],
+    [ZERO32, d, ab],
+  ]);
   leaves.forEach((opLeaf, leafIndex) => {
     assert.equal(verifyStarkMerkleProof({ opLeaf, leafIndex, path: tree.paths[leafIndex]!, opCount: 5, root: tree.root }), true);
   });
+});
+
+/** The padded tree, level by level, written without the builder: every pair of every level is hashed. */
+function referenceTree(leafNodes: readonly Hex[]): { root: Hex; depth: number; paths: Hex[][] } {
+  let depth = 0;
+  while (2 ** depth < leafNodes.length) depth++;
+  let level: Hex[] = [...leafNodes, ...Array.from({ length: 2 ** depth - leafNodes.length }, () => ZERO32)];
+  const paths: Hex[][] = leafNodes.map(() => []);
+  for (let height = 0; height < depth; height++) {
+    leafNodes.forEach((_, index) => paths[index]!.push(level[(index >> height) ^ 1]!));
+    level = Array.from({ length: level.length / 2 }, (_, pair) =>
+      keccakHex(`01${D(level[2 * pair]!)}${D(level[2 * pair + 1]!)}`),
+    );
+  }
+  return { root: level[0]!, depth, paths };
+}
+
+test("the tree builder agrees with the padded reference at every size around a power of two", () => {
+  for (const opCount of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 17, 31, 33, 50]) {
+    const leaves = Array.from({ length: opCount }, (_, index) => leafOf(1_000 * opCount + index));
+    const tree = buildStarkMerkleTree(leaves);
+    const reference = referenceTree(leaves.map(starkLeafNode));
+    assert.equal(tree.depth, reference.depth, `depth of ${opCount}`);
+    assert.equal(tree.root, reference.root, `root of ${opCount}`);
+    assert.deepEqual(tree.paths, reference.paths, `paths of ${opCount}`);
+    leaves.forEach((opLeaf, leafIndex) => {
+      assert.equal(
+        verifyStarkMerkleProof({ opLeaf, leafIndex, path: tree.paths[leafIndex]!, opCount, root: tree.root }),
+        true,
+        `leaf ${leafIndex} of ${opCount}`,
+      );
+    });
+  }
 });
 
 test("leaves are never sorted: order is part of the root", () => {
@@ -733,6 +809,8 @@ test("the encoder refuses every signature that the aggregator rejects", () => {
     ["three keys", { keyIds: [SIGNER_ID_0, SIGNER_ID_1, `0x${"ff".repeat(32)}`] }],
     ["unsorted keys", { keyIds: [SIGNER_ID_1, SIGNER_ID_0] }],
     ["duplicate keys", { keyIds: [SIGNER_ID_0, SIGNER_ID_0] }],
+    ["zero key", { keyIds: [ZERO32] }],
+    ["zero first key of two", { keyIds: [ZERO32, SIGNER_ID_0] }],
     ["path above 16", { path: Array.from({ length: 17 }, () => ZERO32) }],
     ["index outside depth 2", { leafIndex: 4 }],
     ["index with an empty path", { leafIndex: 1, path: [] }],
@@ -801,6 +879,14 @@ test("the decoder accepts only the canonical framing, with the aggregator's reas
   assert.throws(() => decodeStarkPerOpSignature(rawSig(HEADER_HASH_V, 0, 2, VALID_UNTIL, [SIGNER_ID_0], [REPEAT_AA])), CommitmentError);
   assert.throws(() => decodeStarkPerOpSignature(rawSig(HEADER_HASH_V, 0, 1, VALID_UNTIL, [SIGNER_ID_1, SIGNER_ID_0], [REPEAT_AA])), CommitmentError);
   assert.throws(() => decodeStarkPerOpSignature(rawSig(HEADER_HASH_V, 0, 1, VALID_UNTIL, [], [REPEAT_AA])), CommitmentError);
+  // A zero first key id is well framed and refused by the key set rule.
+  const zeroKey = (error: unknown): boolean => error instanceof CommitmentError && error.message.includes("InvalidKeySet");
+  assert.throws(() => decodeStarkPerOpSignature(rawSig(HEADER_HASH_V, 0, 1, VALID_UNTIL, [ZERO32], [REPEAT_AA])), zeroKey);
+  assert.throws(() => decodeStarkPerOpSignature(rawSig(HEADER_HASH_V, 0, 1, VALID_UNTIL, [ZERO32, SIGNER_ID_0], [REPEAT_AA])), zeroKey);
+  assert.throws(
+    () => decodeStarkPerOpSignature(`0x${"7e".repeat(60)}${D(rawSig(HEADER_HASH_V, 0, 1, VALID_UNTIL, [ZERO32], [REPEAT_AA]))}`, { sigPrefixLength: 60 }),
+    zeroKey,
+  );
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -860,6 +946,23 @@ test("the operation commitment refuses an unsupported scheme or signer count", (
   assert.throws(() => hashStarkKeyId("0x"), CodecError);
 });
 
+test("a zero first key id is refused wherever a key set is read", () => {
+  const zeroKey = (error: unknown): boolean => error instanceof CommitmentError && error.message.includes("InvalidKeySet");
+  const o = op(G_SENDER, 7n);
+  for (const keyIds of [[ZERO32], [ZERO32, SIGNER_ID_0], [new Uint8Array(32)], [new Uint8Array(32), hexToBytes(SIGNER_ID_1)]]) {
+    assert.throws(() => hashStarkKeySet(keyIds), zeroKey);
+    assert.throws(() => buildStarkOpLeaf({ userOp: o, chainId: 1, keyIds }), zeroKey);
+    const signature = { headerHash: HEADER_HASH_V, leafIndex: 0, schemeId: 1, validUntil: VALID_UNTIL, keyIds, path: [] };
+    assert.throws(() => validateStarkPerOpSignature(signature), zeroKey);
+    assert.throws(() => encodeStarkPerOpSignature(signature), zeroKey);
+    assert.throws(() => encodeStarkUserOpSignature(`0x${"7e".repeat(60)}`, signature), zeroKey);
+  }
+  // Zero in second place is already excluded by the strict order.
+  assert.throws(() => hashStarkKeySet([SIGNER_ID_0, ZERO32]), zeroKey);
+  // The smallest nonzero id is a valid first key.
+  assert.equal(hashStarkKeySet([`0x${W(1)}`]), keccakHex(W(0x20) + W(1) + W(1)));
+});
+
 for (const [n, depth] of [
   [1, 0],
   [2, 1],
@@ -907,6 +1010,11 @@ test("verifyStarkPerOp reports the aggregator's errors in its order", () => {
   expectError(run(rawSig(h, 0, 1, VALID_UNTIL, [SIGNER_ID_0, SIGNER_ID_1, `0x${"ff".repeat(32)}`], path)), "InvalidKeySet", "three keys");
   expectError(run(rawSig(h, 0, 1, VALID_UNTIL, [SIGNER_ID_1, SIGNER_ID_0], path)), "InvalidKeySet", "unsorted");
   expectError(run(rawSig(h, 0, 1, VALID_UNTIL, [SIGNER_ID_0, SIGNER_ID_0], path)), "InvalidKeySet", "duplicate");
+  expectError(run(rawSig(h, 0, 1, VALID_UNTIL, [ZERO32], path)), "InvalidKeySet", "zero key");
+  expectError(run(rawSig(h, 0, 1, VALID_UNTIL, [ZERO32, SIGNER_ID_0], path)), "InvalidKeySet", "zero first key of two");
+  // The zero key is judged after the scheme and before the path length.
+  expectError(run(rawSig(h, 0, 2, VALID_UNTIL, [ZERO32], path)), "UnsupportedScheme", "scheme before zero key");
+  expectError(run(rawSig(h, 0, 1, VALID_UNTIL, [ZERO32], [])), "InvalidKeySet", "zero key before path length");
   expectError(run(rawSig(h, 0, 1, VALID_UNTIL, ids, path.slice(0, 1))), "InvalidPathLength", "short path");
   expectError(run(rawSig(h, 0, 1, VALID_UNTIL, ids, [])), "InvalidPathLength", "empty path");
   expectError(run(rawSig(h, 0, 1, VALID_UNTIL, ids, [ZERO32, ZERO32, ZERO32])), "InvalidPathLength", "long path");
@@ -943,6 +1051,8 @@ test("_decode bounds the key set and the path before the header binding and the 
   assert.throws(() => decodeStarkPerOpSignature(`${badPath}00`), malformed(6));
   // Unsorted keys are judged after the record, so the header binding wins.
   assert.deepEqual(run(rawSig(h, 0, 1, VALID_UNTIL, [SIGNER_ID_1, SIGNER_ID_0], path)), { ok: false, error: "HeaderHashMismatch" });
+  // So is a zero first key id.
+  assert.deepEqual(run(rawSig(h, 0, 1, VALID_UNTIL, [ZERO32], path)), { ok: false, error: "HeaderHashMismatch" });
   // The record is unknown exactly when opCount is zero; a record that submitBatch cannot store is refused.
   assert.throws(
     () => verifyStarkPerOp({ userOp: signed, chainId: 1, record: { ...batch.record, validUntil: 0 } }),

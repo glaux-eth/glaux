@@ -10,7 +10,24 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 
+import { keccak_256 } from "@noble/hashes/sha3";
+
 import {
+  CommitmentError,
+  DAILY_AUTHORIZATION_TYPE,
+  DAILY_AUTHORIZATION_TYPEHASH,
+  PQ_POLICY_OPERATION_TYPE,
+  PQ_POLICY_OPERATION_TYPEHASH,
+  ZERO_WORD,
+  buildStarkMerkleTree,
+  bytesToHex,
+  decodeStarkPerOpSignature,
+  encodeStarkPerOpSignature,
+  encodeStarkUserOpSignature,
+  hashStarkBatchHeader,
+  hashStarkKeySet,
+  hashStarkPublicInputs,
+  utf8ToBytes,
   type Hex,
   type Hex32,
   decodeConfigCalldata,
@@ -291,5 +308,106 @@ describe("TypeScript <-> Python round-trip parity", () => {
     assert.equal(pyOut.userOpSig, userOpSigVec.calldata);
     assert.equal(pyOut.entryCalldata, entryVec.calldata);
     assert.equal(pyOut.rebuild, tsRebuiltHex);
+  });
+});
+
+describe("post-quantum module parity", () => {
+  for (const [file, name, type, hash, expected] of [
+    ["GlauxPqPolicyModule.sol", "POLICY_OP_TYPEHASH", PQ_POLICY_OPERATION_TYPE, PQ_POLICY_OPERATION_TYPEHASH,
+      "0x5934a361a732e614b0b9153637cdd889111ab5a0386275b9ac0292702c81613c"],
+    ["GlauxPqDailyModule.sol", "DAILY_AUTH_TYPEHASH", DAILY_AUTHORIZATION_TYPE, DAILY_AUTHORIZATION_TYPEHASH,
+      "0x7a5226b11eea41bd9f17245ab06a5756141ba9506ace60ae6ed20db2d0bc125f"],
+  ] as const) {
+    it(`${name} hashes the type declared in ${file}`, () => {
+      const source = readFileSync(path.join(REPO_ROOT, "src/modules", file), "utf8");
+      const declaration = new RegExp(String.raw`bytes32\s+public\s+constant\s+${name}\s*=\s*keccak256\(\s*((?:"[^"]*"\s*)+)\);`);
+      const fragments = declaration.exec(source)?.[1];
+      assert.ok(fragments);
+      const solidityType = Array.from(fragments.matchAll(/"([^"]*)"/g), match => match[1]).join("");
+      assert.equal(solidityType, type);
+      assert.equal(bytesToHex(keccak_256(utf8ToBytes(solidityType))), hash);
+      assert.equal(hash, expected);
+    });
+  }
+
+  it("matches every Python path, header, public input and bare or wrapped signature", () => {
+    const counts = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 50];
+    const word = (n: number): Hex32 => `0x${n.toString(16).padStart(64, "0")}`;
+    const leaves = Array.from({ length: Math.max(...counts) }, (_, i) => word(i + 1));
+    const prefix = bytesToHex(Uint8Array.from({ length: 60 }, (_, i) => i));
+    const script = `
+import json, sys
+from scripts.tools import pq_stark_batch_codec as c
+
+def hx(b):
+    return "0x" + b.hex()
+
+request = json.load(sys.stdin)
+leaves = [bytes.fromhex(x[2:]) for x in request["leaves"]]
+prefix = bytes(range(60))
+batches = []
+for n in request["counts"]:
+    root, paths = c.build_merkle_tree(leaves[:n])
+    header = c.BatchHeader(1, 8453, b"a"*20, b"b"*20, 7, b"p"*32, n, root, 1800000000, b"v"*32)
+    digest = c.header_hash(header)
+    signatures = []
+    for i, path in enumerate(paths):
+        ids = (leaves[0], leaves[1]) if i % 2 else (leaves[0],)
+        sig = c.PerOpSignature(digest, i, 1, header.valid_until, ids, tuple(path))
+        bare = c.encode_per_op_signature(sig)
+        wrapped = c.encode_per_op_signature(sig, 60, envelope=prefix)
+        assert c.decode_per_op_signature(bare) == c.decode_per_op_signature(wrapped, 60) == sig
+        signatures.append([hx(bare), hx(wrapped)])
+    batches.append(dict(root=hx(root), depth=c.ceil_log2(n), paths=[list(map(hx, p)) for p in paths],
+                        headerHash=hx(digest), publicInputsHash=hx(c.public_inputs_hash(header.program_id, header)),
+                        signatures=signatures))
+try:
+    c.encode_per_op_signature(c.PerOpSignature(digest, 0, 1, header.valid_until, (c.ZERO32,), tuple(paths[0])))
+except c.CodecError as error:
+    assert "nonzero" in str(error)
+else:
+    raise AssertionError("zero key accepted")
+try:
+    c.build_merkle_tree([leaves[0], leaves[0]])
+except c.CodecError as error:
+    assert "repeats" in str(error)
+else:
+    raise AssertionError("duplicate leaf accepted")
+print(json.dumps(batches))
+`;
+    const result = spawnSync(findPython(), ["-c", script], {
+      cwd: REPO_ROOT, input: JSON.stringify({ counts, leaves }), encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+    const batches = JSON.parse(result.stdout) as Array<{
+      root: Hex32; depth: number; paths: Hex32[][]; headerHash: Hex32; publicInputsHash: Hex32; signatures: [Hex, Hex][];
+    }>;
+    assert.equal(batches.length, counts.length);
+    assert.throws(() => hashStarkKeySet([ZERO_WORD]), CommitmentError);
+    assert.throws(() => buildStarkMerkleTree([word(1), word(1)]), CommitmentError);
+    counts.forEach((opCount, index) => {
+      const python = batches[index]!;
+      const { root, depth, paths } = buildStarkMerkleTree(leaves.slice(0, opCount));
+      assert.deepEqual({ root, depth, paths }, { root: python.root, depth: python.depth, paths: python.paths }, `N=${opCount}`);
+      const header = {
+        version: 1, chainId: 8453, entryPoint: `0x${"61".repeat(20)}`, aggregator: `0x${"62".repeat(20)}`,
+        batchSeq: 7, prevHeaderHash: `0x${"70".repeat(32)}`, opCount, merkleBatchRoot: root,
+        validUntil: 1_800_000_000n, programId: `0x${"76".repeat(32)}`, daCommitment: ZERO_WORD,
+      } as const;
+      const headerHash = hashStarkBatchHeader(header);
+      assert.equal(headerHash, python.headerHash);
+      assert.equal(hashStarkPublicInputs({ programId: header.programId, header }), python.publicInputsHash);
+      assert.equal(python.signatures.length, opCount);
+      paths.forEach((path, leafIndex) => {
+        const keyIds = leaves.slice(0, 1 + leafIndex % 2);
+        const sig = { headerHash, leafIndex, schemeId: 1, validUntil: header.validUntil, keyIds, path };
+        const [bare, wrapped] = python.signatures[leafIndex]!;
+        assert.equal(encodeStarkPerOpSignature(sig), bare);
+        assert.equal(encodeStarkUserOpSignature(prefix, sig), wrapped);
+        assert.deepEqual(decodeStarkPerOpSignature(bare), sig);
+        assert.deepEqual(decodeStarkPerOpSignature(wrapped, { sigPrefixLength: 60 }), sig);
+        assert.throws(() => encodeStarkPerOpSignature({ ...sig, keyIds: [ZERO_WORD] }), CommitmentError);
+      });
+    });
   });
 });

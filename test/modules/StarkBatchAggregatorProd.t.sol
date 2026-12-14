@@ -148,13 +148,13 @@ abstract contract StarkProdBase is Test {
         });
     }
 
-    /// @dev The next header in `a`'s sequence.
+    /// @dev A standalone header for this root.
     function _next(StarkBatchAggregatorProdHarness a, uint32 opCount, bytes32 root)
         internal
         view
         returns (StarkBatchAggregator.BatchHeader memory)
     {
-        return _rawHeader(address(a), a.lastBatchSeq() + 1, a.lastHeaderHash(), opCount, root);
+        return _rawHeader(address(a), 1, bytes32(0), opCount, root);
     }
 
     /// @dev Reference public-inputs hash, computed independently of the contract.
@@ -410,8 +410,6 @@ contract StarkProdVectorsTest is StarkProdBase {
         assertEq(root, V_LEAF_NODE_0);
         assertEq(opCount, 1);
         assertEq(validUntil, VALID_UNTIL);
-        assertEq(agg.lastBatchSeq(), 1);
-        assertEq(agg.lastHeaderHash(), V_HEADER_HASH);
     }
 
     function test_constantsImmutablesAndReferenceInterface() public view {
@@ -464,8 +462,6 @@ contract StarkProdConstructorTest is Test {
         assertEq(a.VERIFIER_HASH(), hash);
         assertEq(a.PROGRAM_ID(), PROGRAM);
         assertEq(a.SIG_PREFIX_LENGTH(), 60);
-        assertEq(a.lastBatchSeq(), 0);
-        assertEq(a.lastHeaderHash(), bytes32(0));
     }
 
     /// @dev Deployment limits apply to the release build. Coverage produces separate unoptimized bytecode.
@@ -479,26 +475,31 @@ contract StarkProdConstructorTest is Test {
 }
 
 contract StarkProdSubmissionTest is StarkProdBase {
-    function test_sequentialBatchGuard() public {
-        StarkBatchAggregator.BatchHeader memory h1 = _rawHeader(AGG, 1, bytes32(0), 1, bytes32(uint256(1)));
-        bytes32 hash1 = agg.submitBatch(h1, _proof(h1));
-
-        // Replaying the recorded header fails the sequence check, so a header is never registered twice.
-        _expectHeaderRevert(h1, 6);
-        _expectHeaderRevert(_rawHeader(AGG, 3, hash1, 1, bytes32(uint256(2))), 6);
-        _expectHeaderRevert(_rawHeader(AGG, 2, bytes32(0), 1, bytes32(uint256(2))), 7);
-        _expectHeaderRevert(_rawHeader(AGG, 2, bytes32(uint256(hash1) ^ 1), 1, bytes32(uint256(2))), 7);
-        assertEq(agg.lastBatchSeq(), 1);
-        assertEq(agg.lastHeaderHash(), hash1);
-
-        StarkBatchAggregator.BatchHeader memory h2 = _rawHeader(AGG, 2, hash1, 1, bytes32(uint256(2)));
-        bytes32 hash2 = agg.submitBatch(h2, _proof(h2));
-        assertEq(agg.lastBatchSeq(), 2);
-        assertEq(agg.lastHeaderHash(), hash2);
+    function test_independentBatchesCanShareSequenceNumber() public {
+        StarkBatchAggregator.BatchHeader memory h1 =
+            _rawHeader(AGG, 17, keccak256("first parent"), 1, bytes32(uint256(1)));
+        StarkBatchAggregator.BatchHeader memory h2 =
+            _rawHeader(AGG, 17, keccak256("other parent"), 1, bytes32(uint256(2)));
+        bytes memory proof1 = _proof(h1);
+        bytes memory proof2 = _proof(h2);
+        bytes32 hash2 = agg.submitBatch(h2, proof2);
+        bytes32 hash1 = agg.submitBatch(h1, proof1);
+        assertNotEq(hash1, hash2);
+        assertEq(abi.encode(h1).length, 352);
+        h1.prevHeaderHash = h2.prevHeaderHash;
+        assertNotEq(agg.hashHeader(h1), hash1);
+        assertNotEq(abi.encodePacked(agg.publicInputsHash(h1)), proof1);
         (, uint32 opCount1,) = agg.batches(hash1);
         (, uint32 opCount2,) = agg.batches(hash2);
         assertEq(opCount1, 1);
         assertEq(opCount2, 1);
+    }
+
+    function test_duplicateRejectedBeforeProofVerification() public {
+        StarkBatchAggregator.BatchHeader memory h = _next(agg, 1, bytes32(uint256(1)));
+        bytes32 hash = agg.submitBatch(h, _proof(h));
+        vm.expectRevert(abi.encodeWithSelector(StarkBatchAggregator.BatchAlreadySubmitted.selector, hash));
+        agg.submitBatch(h, "");
     }
 
     function test_headerFieldGuards() public {
@@ -523,7 +524,6 @@ contract StarkProdSubmissionTest is StarkProdBase {
         _expectHeaderRevert(h, 5);
 
         _expectHeaderRevert(_rawHeader(AGG, 0, bytes32(0), 1, bytes32(uint256(1))), 6);
-        _expectHeaderRevert(_rawHeader(AGG, 1, bytes32(uint256(1)), 1, bytes32(uint256(1))), 7);
         _expectHeaderRevert(_rawHeader(AGG, 1, bytes32(0), 0, bytes32(uint256(1))), 8);
         _expectHeaderRevert(_rawHeader(AGG, 1, bytes32(0), 65_537, bytes32(uint256(1))), 8);
         _expectHeaderRevert(_rawHeader(AGG, 1, bytes32(0), 1, bytes32(0)), 9);
@@ -536,13 +536,9 @@ contract StarkProdSubmissionTest is StarkProdBase {
         h.validUntil = uint48(NOW + 7 days + 1);
         _expectHeaderRevert(h, 10);
 
-        assertEq(agg.lastBatchSeq(), 0);
-        assertEq(agg.lastHeaderHash(), bytes32(0));
-
         // The window excludes the current timestamp and includes now + MAX_BATCH_TTL.
         h.validUntil = uint48(NOW + 7 days);
         agg.submitBatch(h, _proof(h));
-        assertEq(agg.lastBatchSeq(), 1);
     }
 
     /// @dev Forged proofs and every misbehaving verifier reply revert with zero storage writes.
@@ -581,8 +577,6 @@ contract StarkProdSubmissionTest is StarkProdBase {
             vm.clearMockedCalls();
         }
 
-        assertEq(agg.lastBatchSeq(), 0);
-        assertEq(agg.lastHeaderHash(), bytes32(0));
         (bytes32 root, uint32 opCount, uint48 validUntil) = agg.batches(hh);
         assertEq(root, bytes32(0));
         assertEq(opCount, 0);
@@ -609,7 +603,6 @@ contract StarkProdSubmissionTest is StarkProdBase {
 
         vm.etch(address(verifier), code);
         agg.submitBatch(h, _proof(h));
-        assertEq(agg.lastBatchSeq(), 1);
     }
 
     function _expectRejectedWithoutWrites(StarkBatchAggregator.BatchHeader memory h, bytes memory proof) private {
@@ -870,6 +863,10 @@ contract StarkProdVerificationTest is StarkProdBase {
 
         bytes memory badKeys = abi.encodeWithSelector(StarkBatchAggregator.InvalidKeySet.selector);
         _expectSigRevert(op, _sig(h, 0, new bytes32[](0), path), badKeys);
+        _expectSigRevert(op, _sig(h, 0, new bytes32[](1), path), badKeys);
+        bytes32[] memory zeroFirst = _keys(2);
+        zeroFirst[0] = bytes32(0);
+        _expectSigRevert(op, _sig(h, 0, zeroFirst, path), badKeys);
         bytes32[] memory three = new bytes32[](3);
         (three[0], three[1], three[2]) = (V_KEY_ID_0, V_KEY_ID_1, bytes32(type(uint256).max));
         _expectSigRevert(op, _sig(h, 0, three, path), badKeys);

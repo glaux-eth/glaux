@@ -6,15 +6,25 @@ This module reproduces, byte for byte, the commitments and encodings of
 batch-header commitments, the domain-separated binary Keccak-256 Merkle tree, and the canonical
 Solidity ABI framing of the per-operation signature and of the aggregated signature.
 
-The per-operation decoder is deliberately strict. It accepts exactly the bytes that
+The per-operation decoder is deliberately strict. Like ``_decode`` of ``StarkBatchAggregator``, it
+skips ``SIG_PREFIX_LENGTH`` bytes of account envelope and then accepts exactly the bytes that
 ``abi.encode(bytes32, uint32, uint8, uint48, bytes32[], bytes32[])`` produces: a 192-byte static head,
 the key array at offset 192, the path array directly after it, no trailing bytes and clean high bits
 in every narrow integer word. The only supported scheme is SLH-DSA-SHA2-128s (scheme ID 1).
+
+The envelope is 0 bytes for a bare signature and 60 bytes for ``Glaux7579Adapter``
+(``validator[20] || namespace[32] || generation[8]``). The aggregator never reads it.
+
+The aggregator keeps no global batch sequence. A header is admissible with any ``batchSeq >= 1`` and
+any 32-byte ``prevHeaderHash`` that the prover commits; a header hash that is already registered is
+refused on chain with ``BatchAlreadySubmitted``. The proof binds
+``publicInputsHash(header) = keccak256(abi.encode(PROGRAM_ID, keccak256(abi.encode(header))))``.
 
 Usage::
 
     python3 scripts/tools/pq_stark_batch_codec.py --self-test
     python3 scripts/tools/pq_stark_batch_codec.py --verify bundle.json --json
+    python3 scripts/tools/pq_stark_batch_codec.py --verify bundle.json --sig-prefix-length 60
 
 Exit codes: ``0`` success, ``1`` the bundle or the self-test is rejected, ``2`` unreadable input or
 invalid command line.
@@ -53,6 +63,10 @@ ABI_WORD = 32
 PER_OP_HEAD_BYTES = 192
 #: `abi.encode(BatchHeader)`: eleven static words.
 PUBLIC_VALUES_BYTES = 352
+#: `SIG_PREFIX_LENGTH` for `Glaux7579Adapter`: validator (20), namespace (32), generation (8).
+SIG_PREFIX_LENGTH_7579 = 60
+#: The largest `SIG_PREFIX_LENGTH`: the constructor takes a `uint16`.
+MAX_SIG_PREFIX_LENGTH = 65_535
 
 HEADER_ABI_TYPE = "(uint32,uint64,address,address,uint64,bytes32,uint32,bytes32,uint48,bytes32,bytes32)"
 PER_OP_ABI_TYPES = ("bytes32", "uint32", "uint8", "uint48", "bytes32[]", "bytes32[]")
@@ -160,6 +174,20 @@ def _check_scheme(scheme_id: object) -> int:
     return scheme_id
 
 
+def _prefix_length(value: object) -> int:
+    """`SIG_PREFIX_LENGTH`: the `uint16` count of account-envelope bytes that precede the signature."""
+    if not _is_int(value) or not 0 <= value <= MAX_SIG_PREFIX_LENGTH:
+        raise CodecError(f"sig_prefix_length must be an integer in [0, {MAX_SIG_PREFIX_LENGTH}]")
+    return value
+
+
+def _check_batch_seq(batch_seq: int) -> int:
+    """`_checkHeader` field 6: the aggregator refuses `batchSeq == 0` and constrains nothing else."""
+    if _uint(batch_seq, 64, "batchSeq") < 1:
+        raise CodecError("header.batchSeq must be at least 1")
+    return batch_seq
+
+
 # --------------------------------------------------------------------------------------------------
 # Commitments
 
@@ -211,7 +239,11 @@ def inner_node(left: bytes, right: bytes) -> bytes:
 
 @dataclass(frozen=True)
 class BatchHeader:
-    """The `BatchHeader` struct in declaration order. Addresses are 20 raw bytes or `0x` hex strings."""
+    """The `BatchHeader` struct in declaration order. Addresses are 20 raw bytes or `0x` hex strings.
+
+    `batch_seq` must be at least 1 for the aggregator to register the header. `prev_header_hash` is
+    any 32-byte value that the prover commits: the aggregator hashes it and compares it with nothing.
+    """
 
     version: int
     chain_id: int
@@ -274,11 +306,28 @@ def header_hash(header: BatchHeader) -> bytes:
 
 
 def encode_public_values(header: BatchHeader) -> bytes:
-    """`abi.encode(header)`: the exact 352-byte public values of the proof."""
+    """`abi.encode(header)`: eleven static words, the preimage that `publicInputsHash` hashes.
+
+    The verifier does not receive these bytes. `submitBatch` passes it the single word
+    `public_inputs_hash(PROGRAM_ID, header)`.
+    """
     raw = encode([HEADER_ABI_TYPE], [header.abi_tuple()])
     if len(raw) != PUBLIC_VALUES_BYTES:
         raise CodecError(f"public values must be {PUBLIC_VALUES_BYTES} bytes, got {len(raw)}")
     return raw
+
+
+def public_inputs_hash(program_id: bytes, header: BatchHeader) -> bytes:
+    """The aggregator's `publicInputsHash(header)`: the single public input of the batch proof.
+
+    `keccak256(abi.encode(PROGRAM_ID, keccak256(abi.encode(header))))`, where `program_id` is the
+    `PROGRAM_ID` pinned by the aggregator. `submitBatch` reaches the verifier only when it equals
+    `header.program_id`.
+    """
+    program = _bytes32(program_id, "programId")
+    if program == ZERO32:
+        raise CodecError("programId must be nonzero")
+    return keccak(encode(["bytes32", "bytes32"], [program, keccak(encode_public_values(header))]))
 
 
 @dataclass(frozen=True)
@@ -335,6 +384,7 @@ def ceil_log2(op_count: int) -> int:
 def build_merkle_tree(op_leaves: Sequence[bytes]) -> tuple[bytes, list[list[bytes]]]:
     """Return `(root, proofs)` where `proofs[i]` lists the siblings of leaf `i` from the bottom up.
 
+    Each operation leaf must be unique, as in the SDK.
     Leaf nodes are `leaf_node(opLeaf)`. Indices `opCount .. 2^depth - 1` hold `bytes32(0)` as padding
     and every inner node, including one whose children are both padding, is `inner_node(left, right)`.
     """
@@ -342,7 +392,10 @@ def build_merkle_tree(op_leaves: Sequence[bytes]) -> tuple[bytes, list[list[byte
         raise CodecError("opLeaves must be a sequence of 32-byte values")
     count = len(op_leaves)
     depth = ceil_log2(count)
-    level = [leaf_node(leaf) for leaf in op_leaves] + [ZERO32] * ((1 << depth) - count)
+    level = [leaf_node(leaf) for leaf in op_leaves]
+    if len(set(level)) != count:
+        raise CodecError("opLeaves repeats an earlier operation")
+    level.extend([ZERO32] * ((1 << depth) - count))
     proofs: list[list[bytes]] = [[] for _ in range(count)]
     for height in range(depth):
         for index in range(count):
@@ -408,18 +461,36 @@ def per_op_signature_size(key_count: int, depth: int) -> int:
     return PER_OP_HEAD_BYTES + ABI_WORD * (2 + key_count + depth)
 
 
-def encode_per_op_signature(sig: PerOpSignature) -> bytes:
-    """Encode the signature with `eth_abi` after validating the fields and scheme ID."""
+def encode_per_op_signature(
+    sig: PerOpSignature,
+    sig_prefix_length: int = 0,
+    *,
+    envelope: bytes | None = None,
+) -> bytes:
+    """Encode the signature with `eth_abi` after validating the fields and scheme ID.
+
+    `sig_prefix_length` is the aggregator's `SIG_PREFIX_LENGTH`: that many bytes of account envelope
+    precede the ABI body (0 for a bare signature, 60 for `Glaux7579Adapter`). `envelope`, when given,
+    must be exactly that long; otherwise the envelope is zero-filled, a placeholder that the account
+    integration overwrites. The aggregator's `_decode` skips the envelope without reading it.
+    """
+    prefix = _prefix_length(sig_prefix_length)
+    if envelope is None:
+        head = bytes(prefix)
+    else:
+        head = _raw_bytes(envelope, None, "envelope")
+        if len(head) != prefix:
+            raise CodecError(f"envelope must be {prefix} bytes, got {len(head)}")
     per_op_signature_size(len(sig.key_ids), len(sig.path))
     values = [
         _bytes32(sig.header_hash, "headerHash"),
         _uint(sig.leaf_index, 32, "leafIndex"),
         _check_scheme(sig.scheme_id),
         _uint(sig.valid_until, 48, "validUntil"),
-        sig.key_ids,
+        _key_id_list(sig.key_ids),
         sig.path,
     ]
-    return encode(list(PER_OP_ABI_TYPES), values)
+    return head + encode(list(PER_OP_ABI_TYPES), values)
 
 
 def _word_at(raw: bytes, offset: int) -> int:
@@ -430,16 +501,25 @@ def _words(raw: bytes, start: int, count: int) -> tuple[bytes, ...]:
     return tuple(raw[start + ABI_WORD * index : start + ABI_WORD * (index + 1)] for index in range(count))
 
 
-def decode_per_op_signature(raw: bytes) -> PerOpSignature:
-    """Strictly decode `userOp.signature`, mirroring the aggregator's `_decodeSignature`.
+def decode_per_op_signature(raw: bytes, sig_prefix_length: int = 0) -> PerOpSignature:
+    """Strictly decode `userOp.signature`, mirroring the aggregator's `_decode`.
 
-    Rejects: a head shorter than 192 bytes, a `keyIds` offset other than 192, a `path` offset other
-    than `224 + 32 * keyCount`, any length other than the exact canonical size, trailing bytes, and
-    dirty high bits in the `uint32`, `uint8` and `uint48` words. Requires scheme ID 1.
+    The first `sig_prefix_length` bytes (the aggregator's `SIG_PREFIX_LENGTH`: 0 for a bare signature,
+    60 for `Glaux7579Adapter`) are the account envelope and are skipped unread. The rest must be the
+    canonical ABI body.
+
+    Rejects: a body shorter than its 192-byte head, a `keyIds` offset other than 192, a `path` offset
+    other than `224 + 32 * keyCount`, any length other than the exact canonical size, trailing bytes,
+    and dirty high bits in the `uint32`, `uint8` and `uint48` words. Requires scheme ID 1, one or two
+    nonzero, strictly ascending key IDs and at most 16 path entries. The key-set check comes
+    from `_verifyPerOp` and needs no batch record.
     """
-    data = _raw_bytes(raw, None, "signature")
-    if len(data) < PER_OP_HEAD_BYTES + 2 * ABI_WORD:
-        raise CodecError(f"signature is {len(data)} bytes, shorter than the 256-byte minimum")
+    full = _raw_bytes(raw, None, "signature")
+    prefix = _prefix_length(sig_prefix_length)
+    minimum = prefix + PER_OP_HEAD_BYTES + 2 * ABI_WORD
+    if len(full) < minimum:
+        raise CodecError(f"signature is {len(full)} bytes, shorter than the {minimum}-byte minimum")
+    data = full[prefix:]
     leaf_index = _word_at(data, 32)
     scheme_id = _word_at(data, 64)
     valid_until = _word_at(data, 96)
@@ -468,7 +548,7 @@ def decode_per_op_signature(raw: bytes) -> PerOpSignature:
         leaf_index=leaf_index,
         scheme_id=_check_scheme(scheme_id),
         valid_until=valid_until,
-        key_ids=_words(data, keys_offset + ABI_WORD, key_count),
+        key_ids=_key_id_list(_words(data, keys_offset + ABI_WORD, key_count)),
         path=_words(data, path_offset + ABI_WORD, path_count),
     )
 
@@ -486,8 +566,11 @@ def decode_aggregated_signature(raw: bytes) -> bytes:
 def check_per_op_signature(sig: PerOpSignature, op_count: int) -> None:
     """Semantic checks of the aggregator's `_verifyPerOp` that need no stored batch root.
 
-    Requires `schemeId == 1`, one or two strictly ascending nonzero `keyIds`, `leafIndex < opCount`
-    and a path of exactly `ceil(log2(opCount))` entries.
+    Requires `schemeId == 1`, one or two strictly ascending `keyIds` with `keyIds[0] != 0`,
+    `leafIndex < opCount` and a path of exactly `ceil(log2(opCount))` entries.
+
+    These checks prove nothing about who owns the keys. The aggregator does not authenticate
+    `keyIds` for `userOp.sender`; the account validator must compare them with its enrolled signers.
     """
     _check_scheme(sig.scheme_id)
     key_set_hash(sig.key_ids)
@@ -524,8 +607,15 @@ def build_batch(
     valid_until: int,
     prev_header_hash: bytes = ZERO32,
     da_commitment: bytes = ZERO32,
+    sig_prefix_length: int = 0,
 ) -> tuple[BatchHeader, list[bytes]]:
-    """Build the header and the canonical per-operation signatures of a batch, in batch order."""
+    """Build the header and the canonical per-operation signatures of a batch, in batch order.
+
+    `batch_seq` must be at least 1; `prev_header_hash` is any 32-byte value. With a nonzero
+    `sig_prefix_length`, every signature starts with a zero-filled envelope of that length.
+    """
+    _check_batch_seq(batch_seq)
+    prefix = _prefix_length(sig_prefix_length)
     leaves = [op_leaf(op.user_op_hash, op.sender, op.nonce, op.scheme_id, op.key_ids) for op in ops]
     root, proofs = build_merkle_tree(leaves)
     header = BatchHeader(
@@ -545,7 +635,7 @@ def build_batch(
     signatures = []
     for index, op in enumerate(ops):
         sig = PerOpSignature(digest, index, op.scheme_id, valid_until, op.key_ids, tuple(proofs[index]))
-        signatures.append(encode_per_op_signature(sig))
+        signatures.append(encode_per_op_signature(sig, prefix))
     return header, signatures
 
 
@@ -555,10 +645,11 @@ def make_bundle(
     signatures: Sequence[bytes],
     *,
     block_timestamp: int,
-    last_seq: int = 0,
-    last_header_hash: bytes = ZERO32,
 ) -> dict[str, Any]:
-    """Assemble the JSON-serializable bundle accepted by `verify_batch_bundle`."""
+    """Assemble the JSON-serializable bundle accepted by `verify_batch_bundle`.
+
+    The bundle carries no earlier batch: the aggregator keeps no sequence state to compare with.
+    """
     if len(ops) != len(signatures):
         raise CodecError("every operation needs exactly one signature")
     return {
@@ -568,7 +659,6 @@ def make_bundle(
             "aggregator": _hex(_address(header.aggregator, "aggregator")),
             "programId": _hex(_bytes32(header.program_id, "programId")),
         },
-        "previous": {"batchSeq": last_seq, "headerHash": _hex(_bytes32(last_header_hash, "lastHeaderHash"))},
         "blockTimestamp": block_timestamp,
         "header": header.to_json(),
         "headerHash": _hex(header_hash(header)),
@@ -588,9 +678,8 @@ def make_bundle(
 # Bundle verification
 
 _BUNDLE_KEYS = ("domain", "blockTimestamp", "header", "ops")
-_BUNDLE_OPTIONAL_KEYS = ("previous", "headerHash")
+_BUNDLE_OPTIONAL_KEYS = ("headerHash",)
 _DOMAIN_KEYS = ("chainId", "entryPoint", "aggregator", "programId")
-_PREVIOUS_KEYS = ("batchSeq", "headerHash")
 _OP_KEYS = ("userOpHash", "sender", "nonce", "signature")
 
 
@@ -616,15 +705,23 @@ def _json_uint(value: object, bits: int, name: str) -> int:
     return _uint(value, bits, name)
 
 
-def verify_batch_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
+def verify_batch_bundle(bundle: Mapping[str, Any], sig_prefix_length: int = 0) -> dict[str, Any]:
     """Verify a whole batch against the aggregator rules and return a summary; raise `CodecError` otherwise.
 
     Bundle fields: ``domain`` (expected ``chainId``, ``entryPoint``, ``aggregator``, ``programId``),
     ``blockTimestamp``, ``header``, ``ops`` (``userOpHash``, ``sender``, ``nonce`` and the canonical
-    ``signature`` of each operation in batch order), optional ``previous`` (``batchSeq`` and
-    ``headerHash`` of the last registered batch; absent means no earlier batch) and optional
-    ``headerHash`` (a claimed header hash that must agree).
+    ``signature`` of each operation in batch order) and optional ``headerHash`` (a claimed header hash
+    that must agree).
+
+    ``sig_prefix_length`` is the aggregator's ``SIG_PREFIX_LENGTH``: every ``signature`` starts with
+    that many bytes of account envelope, skipped unread (0 for a bare signature, 60 for
+    ``Glaux7579Adapter``).
+
+    The header rules are those of ``_checkHeader``: ``batchSeq >= 1`` and any ``prevHeaderHash``. No
+    earlier batch is consulted, since the aggregator keeps no sequence state. Whether the header hash
+    is already registered (``BatchAlreadySubmitted``) is chain state and is not checked here.
     """
+    prefix = _prefix_length(sig_prefix_length)
     top = _object(bundle, "bundle", _BUNDLE_KEYS, _BUNDLE_OPTIONAL_KEYS)
     domain = _object(top["domain"], "domain", _DOMAIN_KEYS)
     expected_chain = _json_uint(domain["chainId"], 64, "domain.chainId")
@@ -639,12 +736,6 @@ def verify_batch_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
         if not any(value):
             raise CodecError(f"domain.{name} must be nonzero")
     block_timestamp = _json_uint(top["blockTimestamp"], 48, "blockTimestamp")
-    genesis = {"batchSeq": 0, "headerHash": _hex(ZERO32)}
-    previous = _object(top.get("previous", genesis), "previous", _PREVIOUS_KEYS)
-    last_seq = _json_uint(previous["batchSeq"], 64, "previous.batchSeq")
-    last_hash = _hex_bytes(previous["headerHash"], 32, "previous.headerHash")
-    if last_seq == 0 and last_hash != ZERO32:
-        raise CodecError("previous.headerHash must be zero when no batch is registered")
     header = BatchHeader.from_json(top["header"])
 
     # Domain binding.
@@ -659,11 +750,9 @@ def verify_batch_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
     if header.program_id != expected_program:
         raise CodecError("header.programId does not match the domain")
 
-    # Sequence chain.
-    if header.batch_seq != last_seq + 1:
-        raise CodecError(f"header.batchSeq must be {last_seq + 1}, got {header.batch_seq}")
-    if header.prev_header_hash != last_hash:
-        raise CodecError("header.prevHeaderHash does not match the last registered header hash")
+    # The sequence number is at least 1. prevHeaderHash is any 32-byte value: it is bound into the
+    # header hash and the public inputs and is compared with nothing.
+    _check_batch_seq(header.batch_seq)
 
     # Registration window: block.timestamp < validUntil <= block.timestamp + MAX_BATCH_TTL.
     if not block_timestamp < header.valid_until <= block_timestamp + MAX_BATCH_TTL:
@@ -688,7 +777,7 @@ def verify_batch_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
         op_hash = _hex_bytes(op["userOpHash"], 32, f"{where}.userOpHash")
         sender = _hex_bytes(op["sender"], 20, f"{where}.sender")
         nonce = _json_uint(op["nonce"], 256, f"{where}.nonce")
-        sig = decode_per_op_signature(_hex_bytes(op["signature"], None, f"{where}.signature"))
+        sig = decode_per_op_signature(_hex_bytes(op["signature"], None, f"{where}.signature"), prefix)
         if sig.header_hash != digest:
             raise CodecError(f"{where} references a different headerHash")
         if sig.valid_until != header.valid_until:
@@ -804,6 +893,10 @@ def self_test() -> list[str]:
         pass
     else:
         raise CodecError("trailing bytes were accepted")
+    envelope = bytes(range(SIG_PREFIX_LENGTH_7579))
+    wrapped = encode_per_op_signature(sig, SIG_PREFIX_LENGTH_7579, envelope=envelope)
+    if wrapped != envelope + raw or decode_per_op_signature(wrapped, SIG_PREFIX_LENGTH_7579) != sig:
+        raise CodecError("per-operation signature round trip behind an account envelope failed")
     passed.append("abi:per-operation signature")
 
     if decode_aggregated_signature(encode_aggregated_signature(values["headerHash"])) != values["headerHash"]:
@@ -865,6 +958,16 @@ def _parser(as_json: bool) -> argparse.ArgumentParser:
     group.add_argument("--self-test", action="store_true", help="recompute the specification golden vectors")
     group.add_argument("--verify", type=Path, metavar="BUNDLE", help="verify a JSON batch bundle")
     parser.add_argument("--json", action="store_true", help="print a JSON result")
+    parser.add_argument(
+        "--sig-prefix-length",
+        type=int,
+        default=0,
+        metavar="BYTES",
+        help=(
+            "with --verify: SIG_PREFIX_LENGTH of the aggregator, the account-envelope bytes skipped before "
+            f"every signature (0 by default, {SIG_PREFIX_LENGTH_7579} for Glaux7579Adapter)"
+        ),
+    )
     return parser
 
 
@@ -880,11 +983,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     as_json = "--json" in arguments
     try:
         args = _parser(as_json).parse_args(arguments)
+        if not 0 <= args.sig_prefix_length <= MAX_SIG_PREFIX_LENGTH:
+            raise BundleInputError(f"--sig-prefix-length must be in [0, {MAX_SIG_PREFIX_LENGTH}]")
         if args.self_test:
             passed = self_test()
             _emit({"ok": True, "checks": passed}, args.json, f"self-test passed: {len(passed)} checks")
         else:
-            result = verify_batch_bundle(load_bundle(args.verify))
+            result = verify_batch_bundle(load_bundle(args.verify), args.sig_prefix_length)
             summary = f"bundle verified: {result['opCount']} operations, headerHash {result['headerHash']}"
             _emit(result, args.json, summary)
     except BundleInputError as error:

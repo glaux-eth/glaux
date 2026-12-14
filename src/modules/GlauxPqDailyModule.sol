@@ -29,8 +29,7 @@ struct DailyRule {
     uint256 periodCap;
 }
 
-/// @notice The execution payload. Every input of the digest that the account cannot read is in it, so a prover can
-/// derive the digest from the call data alone.
+/// @notice Execution payload. The digest also binds the operation's packed gas fields.
 struct DailyPayload {
     uint64 nonce;
     uint40 validUntil;
@@ -39,19 +38,19 @@ struct DailyPayload {
     DailyAssetLimit[] limits;
 }
 
-/// @notice The signed struct, field for field the `DailyAuthorization` type of the wallet SDK.
+/// @notice The EIP-712 statement for a daily authorization.
 struct DailyAuthorization {
     address account;
     uint256 chainId;
-    bytes32 policyHash;
     uint32 moduleEpoch;
-    uint32 schemeId;
-    bytes32 signerSetRoot;
-    uint64 nonce;
-    uint40 validUntil;
+    uint64 signerGeneration;
+    uint256 nonce;
     bytes32 callsHash;
-    bytes32 assetLimitsHash;
+    bytes32 limitsHash;
+    bytes32 policyHash;
+    bytes32 gasHash;
     uint256 maxFeeWei;
+    uint48 validUntil;
 }
 
 /// @notice The deployment parameters of a daily module.
@@ -62,6 +61,7 @@ struct DailyConfig {
     uint256 threshold;
     uint256 period;
     uint256 maxFeeWei;
+    uint256 maxPeriodFeeWei;
 }
 
 /// @notice A direct verifier of a daily signature quorum.
@@ -92,10 +92,9 @@ contract PqDailyRulesCode {
     }
 }
 
-/// @notice Stateless post-quantum daily authorization for a capped spending account in PQ mode.
+/// @notice Post-quantum daily authorization for a capped spending account in PQ mode.
 /// @dev Runs by DELEGATECALL from the frozen account's module route. The account forwards `validateUserOp` from the
-/// EntryPoint and every non-compact selector. The signed commitment is the EIP-712 `DailyAuthorization` of the
-/// wallet SDK. It is verified directly by the pinned verifier or, in a batch, by the pinned aggregator. Successful
+/// EntryPoint and every non-compact selector. The EIP-712 statement is verified directly by the pinned verifier or, in a batch, by the pinned aggregator. Successful
 /// validation leaves a one-use transient ticket over (account, moduleEpoch, authorityGeneration, nonce, callsHash),
 /// which only the EntryPoint can consume. Every persistent word lives under a `glaux.pqDaily.*` namespace keyed by
 /// the module epoch. A module change by the reserve therefore drops the signer set, the generation and the budgets.
@@ -112,13 +111,15 @@ contract GlauxPqDailyModule {
         uint64 nonce;
         uint40 validUntil;
         bytes32 callsHash;
+        bytes32 gasHash;
+        uint256 maxOpFee;
         bytes32 digest;
         bytes32 root;
     }
 
-    bytes32 public constant DAILY_AUTHORIZATION_TYPEHASH = keccak256(
-        "DailyAuthorization(address account,uint256 chainId,bytes32 policyHash,uint32 moduleEpoch,uint32 schemeId,"
-        "bytes32 signerSetRoot,uint64 nonce,uint40 validUntil,bytes32 callsHash,bytes32 assetLimitsHash,uint256 maxFeeWei)"
+    bytes32 public constant DAILY_AUTH_TYPEHASH = keccak256(
+        "DailyAuthorization(address account,uint256 chainId,uint32 moduleEpoch,uint64 signerGeneration,uint256 nonce,"
+        "bytes32 callsHash,bytes32 limitsHash,bytes32 policyHash,bytes32 gasHash,uint256 maxFeeWei,uint48 validUntil)"
     );
     uint256 public constant MAX_SIGNERS = 4;
     uint256 public constant MAX_RULES = 16;
@@ -131,6 +132,8 @@ contract GlauxPqDailyModule {
 
     bytes32 private constant ROOT_TAG = keccak256("glaux.pqDaily.signerSetRoot");
     bytes32 private constant GENERATION_TAG = keccak256("glaux.pqDaily.authorityGeneration");
+    bytes32 private constant FEE_PERIOD_TAG = keccak256("glaux.pqDaily.feePeriod");
+    bytes32 private constant FEE_SPENT_TAG = keccak256("glaux.pqDaily.feeSpent");
     bytes32 private constant SPENT_TAG = keccak256("glaux.pqDaily.spent");
     bytes32 private constant APPROVAL_TAG = keccak256("glaux.pqDaily.approval");
     bytes32 private constant TICKET_TAG = keccak256("glaux.pqDaily.ticket");
@@ -143,6 +146,7 @@ contract GlauxPqDailyModule {
     uint256 public immutable THRESHOLD;
     uint256 public immutable PERIOD;
     uint256 public immutable MAX_FEE_WEI;
+    uint256 public immutable MAX_PERIOD_FEE_WEI;
     address public immutable RULES;
     address private immutable SELF;
     bytes32 private immutable VERIFIER_HASH;
@@ -152,7 +156,7 @@ contract GlauxPqDailyModule {
     event DailySignersSet(uint32 indexed moduleEpoch, uint256 authorityGeneration, bytes32 signerSetRoot);
 
     error Unauthorized();
-    error InvalidPolicy();
+    error InvalidConfig();
     error InvalidOperation();
     error NotConfigured();
     error FeeCapExceeded();
@@ -166,7 +170,7 @@ contract GlauxPqDailyModule {
     error CallFailed(uint256 index);
     error InvalidSignerSet();
 
-    /// @param config Verifier and optional aggregator (both pinned by code hash), scheme, quorum, period, fee cap.
+    /// @param config Verifier and optional aggregator (both pinned by code hash), scheme, quorum, period, fee caps.
     /// @param rules At most `MAX_RULES` rules, strictly ascending by (token, action, counterparty). All rows for
     /// the same token must specify the same period cap.
     constructor(DailyConfig memory config, DailyRule[] memory rules) {
@@ -175,18 +179,19 @@ contract GlauxPqDailyModule {
         if (
             !GlauxState.admissible(verifier, verifier.codehash)
                 || (aggregator != address(0) && !GlauxState.admissible(aggregator, aggregator.codehash))
-                || config.threshold == 0 || config.threshold > MAX_SIGNERS || config.period == 0
-                || config.maxFeeWei == 0 || rules.length == 0 || rules.length > MAX_RULES
-        ) revert InvalidPolicy();
+                || config.threshold == 0 || config.threshold > MAX_SIGNERS || config.period == 0 || rules.length == 0
+                || rules.length > MAX_RULES
+        ) revert InvalidConfig();
+        if (config.maxFeeWei == 0 || config.maxPeriodFeeWei < config.maxFeeWei) revert InvalidConfig();
         for (uint256 i; i < rules.length; ++i) {
-            if (!_ruleOk(rules[i])) revert InvalidPolicy();
+            if (!_ruleOk(rules[i])) revert InvalidConfig();
             if (i != 0) {
                 DailyRule memory prev = rules[i - 1];
                 if (
                     !_ruleBefore(prev, rules[i])
                         || (prev.token == rules[i].token && prev.periodCap != rules[i].periodCap)
                 ) {
-                    revert InvalidPolicy();
+                    revert InvalidConfig();
                 }
             }
         }
@@ -200,6 +205,7 @@ contract GlauxPqDailyModule {
         THRESHOLD = config.threshold;
         PERIOD = config.period;
         MAX_FEE_WEI = config.maxFeeWei;
+        MAX_PERIOD_FEE_WEI = config.maxPeriodFeeWei;
         RULES = address(new PqDailyRulesCode(table));
         DAILY_DOMAIN_SEPARATOR = keccak256(
             abi.encode(
@@ -225,6 +231,7 @@ contract GlauxPqDailyModule {
         Check memory c = _check(op);
         validationData = _verdict(op.signature, c.digest, c.root);
         if (validationData == 1) return 1;
+        if (c.maxOpFee != 0) _debitFee(c.epoch, c.maxOpFee);
         if (missingAccountFunds != 0) {
             // The EntryPoint checks the resulting deposit.
             (bool paid,) = payable(G.ENTRYPOINT).call{value: missingAccountFunds}("");
@@ -251,6 +258,7 @@ contract GlauxPqDailyModule {
         }
         for (uint256 i; i < n; ++i) {
             DailyCall memory item = p.calls[i];
+            if (item.data.length != 0 && item.target.code.length == 0) revert UnsupportedCall();
             if (bytes4(item.data) == APPROVE) {
                 Leg memory leg = _classify(item);
                 if (leg.amount != 0 && IDailyAllowance(leg.token).allowance(address(this), leg.counterparty) != 0) {
@@ -291,9 +299,15 @@ contract GlauxPqDailyModule {
 
     /// @notice The digest that the signers approve for `callData`, and the signer-set root it binds. A prover
     /// derives the statement of an aggregate from it.
-    function dailyAuthorization(bytes calldata callData) external view returns (bytes32 digest, bytes32 root) {
+    function dailyAuthorization(
+        bytes calldata callData,
+        bytes32 accountGasLimits,
+        uint256 preVerificationGas,
+        bytes32 gasFees
+    ) external view returns (bytes32 digest, bytes32 root) {
         Check memory c;
         c.epoch = _epoch();
+        c.gasHash = keccak256(abi.encode(accountGasLimits, preVerificationGas, gasFees));
         DailyPayload memory p = _payload(callData);
         c.root = _load(_slot(ROOT_TAG, c.epoch));
         _digestOf(c, p);
@@ -338,9 +352,21 @@ contract GlauxPqDailyModule {
             uint256 limits = uint256(op.accountGasLimits);
             uint256 gas = (limits >> 128) + uint128(limits);
             if (gas > budget || op.preVerificationGas > budget - gas) revert FeeCapExceeded();
+            c.maxOpFee = (gas + op.preVerificationGas) * price;
         }
+        c.gasHash = keccak256(abi.encode(op.accountGasLimits, op.preVerificationGas, op.gasFees));
         _checkLimits(p.calls, p.limits);
         _digestOf(c, p);
+    }
+
+    function _debitFee(uint32 epoch, uint256 amount) private {
+        bytes32 periodSlot = _slot(FEE_PERIOD_TAG, epoch);
+        bytes32 spentSlot = _slot(FEE_SPENT_TAG, epoch);
+        uint256 period = block.timestamp / PERIOD;
+        uint256 spent = uint256(_load(periodSlot)) == period ? uint256(_load(spentSlot)) : 0;
+        if (amount > MAX_PERIOD_FEE_WEI - spent) revert FeeCapExceeded();
+        _store(periodSlot, bytes32(period));
+        _store(spentSlot, bytes32(spent + amount));
     }
 
     /// @dev 1 for a failed signature or proof, 0 for a direct quorum, the pinned aggregator for an aggregate.
@@ -388,7 +414,7 @@ contract GlauxPqDailyModule {
     }
 
     /// @dev Native ether is a call with empty data. A token call is exactly `transfer` or `approve` with clean
-    /// arguments, no value, to a contract other than the account.
+    /// arguments and no value. Execution checks token code before the call.
     function _classify(DailyCall memory item) private view returns (Leg memory leg) {
         bytes memory data = item.data;
         if (data.length == 0) {
@@ -406,8 +432,8 @@ contract GlauxPqDailyModule {
             amount := mload(add(data, 68))
         }
         if (
-            item.target == address(this) || item.target.code.length == 0 || item.value != 0 || data.length != 68
-                || (sel != TRANSFER && sel != APPROVE) || who >> 160 != 0
+            item.target == address(this) || item.value != 0 || data.length != 68 || (sel != TRANSFER && sel != APPROVE)
+                || who >> 160 != 0
         ) revert UnsupportedCall();
         leg = Leg(item.target, sel, address(uint160(who)), amount);
     }
@@ -467,20 +493,21 @@ contract GlauxPqDailyModule {
         a.chainId = block.chainid;
         a.policyHash = _policyHash(c.epoch);
         a.moduleEpoch = c.epoch;
-        a.schemeId = SCHEME_ID;
-        a.signerSetRoot = c.root;
+        a.signerGeneration = uint64(uint256(_load(_slot(GENERATION_TAG, c.epoch))));
+        a.gasHash = c.gasHash;
         a.nonce = c.nonce;
         a.validUntil = c.validUntil;
         a.callsHash = c.callsHash;
-        a.assetLimitsHash = keccak256(abi.encode(p.limits));
+        a.limitsHash = keccak256(abi.encode(p.limits));
         a.maxFeeWei = p.maxFeeWei;
         c.digest = _hash(a);
     }
 
     function _hash(DailyAuthorization memory a) private view returns (bytes32) {
-        return keccak256(
-            abi.encodePacked("\x19\x01", DAILY_DOMAIN_SEPARATOR, keccak256(abi.encode(DAILY_AUTHORIZATION_TYPEHASH, a)))
-        );
+        return
+            keccak256(
+                abi.encodePacked("\x19\x01", DAILY_DOMAIN_SEPARATOR, keccak256(abi.encode(DAILY_AUTH_TYPEHASH, a)))
+            );
     }
 
     function _policyHash(uint32 epoch) private view returns (bytes32) {

@@ -36,7 +36,7 @@ Node.js 20 or later. The package is dual ESM + CommonJS with TypeScript declarat
 | Multichain catch-up | `planMultichainFanout` derives ordered initialization, configuration and certificate calldata for each reported copy. Supply `MultichainCopyStatus.commitmentHigh` to detect different classical histories even when counters and `currentRoot` match. Divergent copies receive a reason and an empty action list. |
 | Passkey independence | `auditPasskeyRpIds` groups slots sharing a relying-party hash from a hostname or WebAuthn authenticator data. `assertNoCorrelatedRpIds` enforces the result. |
 | Independent clear signing | `inspectAccountCalldata` displays operation details, amounts, spenders and risks. `verifyClearSigningIntent` compares the selector and digest against independent expectations using the signing context supplied by the caller. |
-| Post-quantum daily modules | `encodeDailyAuthorization` encodes the EIP-712 struct and `hashDailyAuthorization` computes the digest used by `GlauxPqDailyModule`. `buildDailyAuthorization` returns both. `hashDailyCalls`, `hashDailyAssetLimits` and `hashDailySignerSet` produce its commitments, and `evaluateFeeCap` applies the wallet fee ceiling. The CLI command is `glaux-sdk daily-auth`. The `pqPolicy` module builds `GlauxPqPolicyModule` inputs, and the `starkBatch` module reproduces `StarkBatchAggregator` commitments and signature framing. All three are unaudited and for the local test bench only. |
+| Post-quantum daily modules | `encodeDailyAuthorization` encodes the EIP-712 struct and `hashDailyAuthorization` computes the digest used by `GlauxPqDailyModule`. `buildDailyAuthorization` takes the packed gas fields and returns both, along with `gasHash` and execution calldata. `hashDailyCalls`, `hashDailyAssetLimits` and `hashDailySignerSet` produce its commitments, and `evaluateFeeCap` applies the wallet fee ceiling. The CLI command is `glaux-sdk daily-auth`. The `pqPolicy` module builds `GlauxPqPolicyModule` inputs, and the `starkBatch` module reproduces `StarkBatchAggregator` commitments and signature framing. All three are unaudited and for the local test bench only. |
 
 ## Personal vault
 
@@ -109,6 +109,8 @@ Create a private directory first. All signers must share one path on a local fil
 
 ## Quickstart
 
+This offline software-signing demonstration uses `WebAuthnP256Signer` with a local P-256 key. For browser passkeys use `BrowserWebAuthnSigner` with `navigator.credentials.get`.
+
 Derive the counterfactual address of a fresh 2-of-3 account offline. The candidate implementation is `0x91cc8b13a3860f6b35ddb2e6860825e833b0dc06` and its entry contract is `0x1338667649bbfb818ee6d9f938cf34c3f722b79f`. Both `CANDIDATE_INIT_HASH` and `deploymentInitHash(manifest)` give `0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6` for this candidate.
 
 ```ts
@@ -129,7 +131,7 @@ import {
 // Testing only: the candidate is not canonical, so loading it requires an explicit opt-in.
 const manifest = loadDeploymentManifest(TESTNET_CANDIDATE_K1_MANIFEST, { allowNonCanonical: true });
 
-// Three keys held on independent devices. Use real device-backed keys in a wallet, never hard-coded bytes.
+// Supply test keys here. Use independent device-backed keys in a wallet.
 const signers = [new P256RawSigner(p256Key), new Secp256k1RawSigner(secpKey), new WebAuthnP256Signer(passkeyKey)];
 
 const opening = {

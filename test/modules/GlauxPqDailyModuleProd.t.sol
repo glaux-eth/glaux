@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity =0.8.28;
 
+import {VmSafe} from "forge-std/Vm.sol";
 import {Test} from "forge-std/Test.sol";
 import {IAggregator} from "account-abstraction/interfaces/IAggregator.sol";
 import {IEntryPoint} from "account-abstraction/interfaces/IEntryPoint.sol";
@@ -123,7 +124,8 @@ contract DailyProdAggregator is IAggregator {
     function _batch(AAUserOp[] calldata ops) private view returns (bytes32) {
         bytes32[] memory statements = new bytes32[](ops.length);
         for (uint256 i; i < ops.length; ++i) {
-            (bytes32 digest, bytes32 root) = GlauxPqDailyModule(ops[i].sender).dailyAuthorization(ops[i].callData);
+            (bytes32 digest, bytes32 root) = GlauxPqDailyModule(ops[i].sender)
+                .dailyAuthorization(ops[i].callData, ops[i].accountGasLimits, ops[i].preVerificationGas, ops[i].gasFees);
             statements[i] = keccak256(abi.encode(ops[i].sender, digest, root));
         }
         return keccak256(abi.encode("glaux.test.pqDaily.batch", block.chainid, address(this), statements));
@@ -301,7 +303,7 @@ abstract contract DailyProdFixture is Test {
     }
 
     function _config() internal view returns (DailyConfig memory) {
-        return DailyConfig(address(verifier), aggregator, SCHEME, QUORUM, PERIOD, MAX_FEE);
+        return DailyConfig(address(verifier), aggregator, SCHEME, QUORUM, PERIOD, MAX_FEE, 2 * MAX_FEE);
     }
 
     /// @dev Strictly ascending by (token, action, counterparty): native first, then approve before transfer.
@@ -420,7 +422,8 @@ abstract contract DailyProdFixture is Test {
     }
 
     function _sign(PackedUserOperation memory op, bytes32[] memory keys) internal view {
-        (bytes32 digest,) = GlauxPqDailyModule(address(core)).dailyAuthorization(op.callData);
+        (bytes32 digest,) = GlauxPqDailyModule(address(core))
+            .dailyAuthorization(op.callData, op.accountGasLimits, op.preVerificationGas, op.gasFees);
         op.signature = abi.encodePacked(bytes1(0x00), abi.encode(keys, verifier.proofFor(SCHEME, digest, keys, QUORUM)));
     }
 
@@ -446,14 +449,13 @@ abstract contract DailyProdFixture is Test {
 // ================================================================================================== flows
 
 contract GlauxPqDailyModuleProdTest is DailyProdFixture {
-    /// @dev The domain, the type hash and a fixed digest equal the golden values of the wallet SDK.
-    function test_walletSdkParity() public {
+    /// @dev Fixed EIP-712 vector computed independently with ABI encoding and Keccak-256.
+    function test_dailyAuthorizationVector() public {
         assertEq(
             module.DAILY_DOMAIN_SEPARATOR(), bytes32(0x785d50a4a4dc46ff68446ab3c742f0a9b4009bfe66f4bfb2f5b20bb5546227ca)
         );
         assertEq(
-            module.DAILY_AUTHORIZATION_TYPEHASH(),
-            bytes32(0x781748e0c92aa4514c11ce981e485281db3a322d495f5dd98734013bd98d05ab)
+            module.DAILY_AUTH_TYPEHASH(), bytes32(0x7a5226b11eea41bd9f17245ab06a5756141ba9506ace60ae6ed20db2d0bc125f)
         );
         // 0x11...11: every byte 0x11, and its multiples 0x22...22, 0x33...33, 0x44...44.
         uint256 ones = type(uint256).max / 15;
@@ -462,16 +464,16 @@ contract GlauxPqDailyModuleProdTest is DailyProdFixture {
         a.chainId = 8453;
         a.policyHash = bytes32(ones);
         a.moduleEpoch = 3;
-        a.schemeId = 1;
-        a.signerSetRoot = bytes32(ones * 2);
+        a.signerGeneration = 1;
+        a.gasHash = bytes32(ones * 2);
         a.nonce = 7;
         a.validUntil = 1_800_000_000;
         a.callsHash = bytes32(ones * 3);
-        a.assetLimitsHash = bytes32(ones * 4);
+        a.limitsHash = bytes32(ones * 4);
         a.maxFeeWei = 1_500_000_000_000_000;
         assertEq(
             module.hashDailyAuthorization(a),
-            bytes32(0x8eb6d9fd2f06e408b2f9e8701d668647145ed347be7767442272ac998eae5052)
+            bytes32(0xe1d0c07c55e90e2c2231b5fc7491e324f8d181e2f3ef186de299843ff701d8c3)
         );
 
         // hashDailySignerSet([SIGNER_A, SIGNER_B]) of the wallet SDK.
@@ -493,21 +495,23 @@ contract GlauxPqDailyModuleProdTest is DailyProdFixture {
         limits[1] = DailyAssetLimit(asset, TRANSFER, PAYEE, 100);
         DailyPayload memory p = _payload(7, _two(_native(PAYEE, 9), payment), limits);
         GlauxPqDailyModule account = GlauxPqDailyModule(address(core));
-        (bytes32 digest, bytes32 root) = account.dailyAuthorization(_op(p).callData);
+        PackedUserOperation memory op = _op(p);
+        (bytes32 digest, bytes32 root) =
+            account.dailyAuthorization(op.callData, op.accountGasLimits, op.preVerificationGas, op.gasFees);
         DailyAuthorization memory a;
         a.account = address(core);
         a.chainId = block.chainid;
         a.policyHash = account.policyHash();
         a.moduleEpoch = EPOCH;
-        a.schemeId = SCHEME;
-        a.signerSetRoot = keccak256(abi.encode(_keys2()));
+        a.signerGeneration = 1;
+        a.gasHash = keccak256(abi.encode(op.accountGasLimits, op.preVerificationGas, op.gasFees));
         a.nonce = 7;
         a.validUntil = _validUntil();
         // Independent ABI vectors for the two dynamic calls and the two static limits.
         a.callsHash = 0xbf143604e4fd123d6404310e3183e128880d01ecd7516d63b3871e0cec01d435;
-        a.assetLimitsHash = 0x76199db60ea8a877a487617c303d805ad0e9300ca38cd8667aba53d7684bfb55;
+        a.limitsHash = 0x76199db60ea8a877a487617c303d805ad0e9300ca38cd8667aba53d7684bfb55;
         a.maxFeeWei = MAX_FEE;
-        assertEq(root, a.signerSetRoot);
+        assertEq(root, keccak256(abi.encode(_keys2())));
         assertEq(digest, module.hashDailyAuthorization(a));
     }
 
@@ -561,7 +565,8 @@ contract GlauxPqDailyModuleProdTest is DailyProdFixture {
     function test_directSignatureFailuresReturnOne() public {
         PackedUserOperation memory op = _op(_payload(1, _one(_transfer(PAYEE, 5)), _limits()));
         bytes32[] memory keys = _keys2();
-        (bytes32 digest,) = GlauxPqDailyModule(address(core)).dailyAuthorization(op.callData);
+        (bytes32 digest,) = GlauxPqDailyModule(address(core))
+            .dailyAuthorization(op.callData, op.accountGasLimits, op.preVerificationGas, op.gasFees);
         bytes memory proof = verifier.proofFor(SCHEME, digest, keys, QUORUM);
         uint256 accepted = uint256(_validUntil()) << 160;
 
@@ -745,6 +750,54 @@ contract GlauxPqDailyModuleFrameTest is DailyProdFixture {
 
 // ================================================================================================== policy
 
+contract DailyFeeAndTargetTest is DailyProdFixture {
+    function test_gasTamperingInvalidatesDailySignature() public {
+        PackedUserOperation memory op = _transferOp(1, 1);
+        op.accountGasLimits ^= bytes32(uint256(1));
+        assertEq(ep.validate(op, 0), 1);
+        op.accountGasLimits ^= bytes32(uint256(1));
+        ++op.preVerificationGas;
+        assertEq(ep.validate(op, 0), 1);
+        --op.preVerificationGas;
+        op.gasFees ^= bytes32(uint256(1) << 128);
+        assertEq(ep.validate(op, 0), 1);
+    }
+
+    function test_feeBudgetResetsAtNextPeriod() public {
+        assertEq(module.MAX_PERIOD_FEE_WEI(), 2 * MAX_FEE);
+        PackedUserOperation memory op;
+        for (uint64 i = 1; i <= 2; ++i) {
+            op = _transferOp(i, 1);
+            op.preVerificationGas = MAX_FEE / PRICE - VERIFICATION_GAS - CALL_GAS;
+            _sign(op, _keys2());
+            assertEq(ep.validate(op, 0), uint256(_validUntil()) << 160);
+        }
+        op = _transferOp(3, 1);
+        uint256 before = G.ENTRYPOINT.balance;
+        vm.expectRevert(GlauxPqDailyModule.FeeCapExceeded.selector);
+        ep.validate(op, 1);
+        assertEq(G.ENTRYPOINT.balance, before);
+        vm.warp((START / PERIOD + 1) * PERIOD);
+        assertNotEq(ep.validate(_transferOp(3, 1), 0), 1);
+    }
+
+    function test_tokenCodeCheckedOnlyAtExecution() public {
+        PackedUserOperation memory op = _transferOp(1, 5);
+        vm.etch(address(token), "");
+        vm.startStateDiffRecording();
+        uint256 result = ep.validate(op, 0);
+        VmSafe.AccountAccess[] memory accesses = vm.stopAndReturnStateDiff();
+        assertEq(result, uint256(_validUntil()) << 160);
+        for (uint256 i; i < accesses.length; ++i) {
+            assertFalse(
+                accesses[i].kind == VmSafe.AccountAccessKind.Extcodesize && accesses[i].account == address(token)
+            );
+        }
+        vm.expectRevert(GlauxPqDailyModule.UnsupportedCall.selector);
+        ep.run(op, 0);
+    }
+}
+
 contract GlauxPqDailyModuleProdPolicyTest is DailyProdFixture {
     function test_operationShapeRejected() public {
         bytes memory invalid = _err(GlauxPqDailyModule.InvalidOperation.selector);
@@ -809,6 +862,7 @@ contract GlauxPqDailyModuleProdPolicyTest is DailyProdFixture {
         op.gasFees = bytes32((uint256(PRICE) << 128) | PRICE);
         op.accountGasLimits = bytes32(((VERIFICATION_GAS + 1) << 128) | CALL_GAS);
         op.preVerificationGas = PRE_VERIFICATION_GAS - 1;
+        _sign(op, _keys2());
         assertEq(ep.validate(op, 0), accepted, "same total");
         op.preVerificationGas = type(uint256).max;
         _expectValidateRevert(op, capped);
@@ -816,6 +870,7 @@ contract GlauxPqDailyModuleProdPolicyTest is DailyProdFixture {
         op.accountGasLimits = bytes32(type(uint256).max);
         _expectValidateRevert(op, capped);
         op.gasFees = bytes32(0);
+        _sign(op, _keys2());
         assertEq(ep.validate(op, 0), accepted, "zero price");
 
         p.maxFeeWei = MAX_FEE + 1;
@@ -875,7 +930,7 @@ contract GlauxPqDailyModuleProdPolicyTest is DailyProdFixture {
         c.target = address(core);
         _expectValidateRevert(_op(_payload(1, _one(c), limits)), unsupported);
         c.target = STRANGER;
-        _expectValidateRevert(_op(_payload(1, _one(c), limits)), unsupported);
+        _expectValidateRevert(_op(_payload(1, _one(c), limits)), _err(GlauxPqDailyModule.NotAllowed.selector));
     }
 
     function test_periodBudgetsAreSharedPerTokenAndReset() public {
@@ -983,6 +1038,9 @@ contract GlauxPqDailyModuleConfigTest is DailyProdFixture {
         c = _config();
         c.maxFeeWei = 0;
         _expectInvalid(c, _rules(), "zero fee cap");
+        c = _config();
+        c.maxPeriodFeeWei = MAX_FEE - 1;
+        _expectInvalid(c, _rules(), "period fee cap below operation cap");
         _expectInvalid(_config(), new DailyRule[](0), "no rules");
         DailyRule[] memory many = new DailyRule[](17);
         for (uint256 i; i < 17; ++i) {
@@ -1040,7 +1098,7 @@ contract GlauxPqDailyModuleConfigTest is DailyProdFixture {
     function _expectInvalid(DailyConfig memory c, DailyRule[] memory r, string memory tag) internal {
         (address deployed, bytes memory err) = _create(_init(c, r));
         assertEq(deployed, address(0), tag);
-        assertEq(err, _err(GlauxPqDailyModule.InvalidPolicy.selector), tag);
+        assertEq(err, _err(GlauxPqDailyModule.InvalidConfig.selector), tag);
     }
 }
 
@@ -1093,7 +1151,7 @@ abstract contract PolicyProdFixture is Test {
     }
 
     function _config() internal view returns (PolicyConfig memory) {
-        return PolicyConfig(verifier, 1 ether, DELAY, EXPIRY);
+        return PolicyConfig(verifier, 1 ether, 2 ether, DELAY, EXPIRY);
     }
 
     function _rules() internal view returns (PolicyRule[] memory r) {
@@ -1114,7 +1172,8 @@ abstract contract PolicyProdFixture is Test {
         op.sender = address(core);
         op.nonce = nonce;
         op.callData = abi.encodePacked(GlauxPqPolicyModule.executeUserOp.selector, action);
-        bytes32 digest = policy.operationDigest(nonce, op.callData, UNTIL);
+        bytes32 digest =
+            policy.operationDigest(nonce, op.callData, op.accountGasLimits, op.preVerificationGas, op.gasFees, UNTIL);
         op.signature = abi.encodePacked(UNTIL, abi.encode(digest, AUTHORITY));
     }
 
@@ -1277,7 +1336,8 @@ contract GlauxPqPolicyQueueTest is PolicyProdFixture {
         _noReads(verifier);
         _noReads(implementation.RULES());
         uint48 until = uint48(eta + 1);
-        bytes32 digest = policy.operationDigest(2, op.callData, until);
+        bytes32 digest =
+            policy.operationDigest(2, op.callData, op.accountGasLimits, op.preVerificationGas, op.gasFees, until);
         op.signature = abi.encodePacked(until, abi.encode(digest, AUTHORITY));
         assertEq(ep.validate(op, 0), (eta << 208) | (uint256(until) << 160));
         _expectFailure(2, action, GlauxPqPolicyModule.NotExecutable.selector);
@@ -1343,11 +1403,26 @@ contract GlauxPqPolicyQueueTest is PolicyProdFixture {
 contract GlauxPqPolicyValidationTest is PolicyProdFixture {
     function test_policyDigestFeeAndPrefund() public {
         PackedUserOperation memory op = _op(7, _pay(PAYEE, 10));
-        PolicyOperation memory o = PolicyOperation(address(core), block.chainid, 1, 1, 7, keccak256(op.callData), UNTIL);
-        assertEq(policy.hashPolicyOperation(o), policy.operationDigest(7, op.callData, UNTIL));
+        PolicyOperation memory o = PolicyOperation(
+            address(core),
+            block.chainid,
+            1,
+            1,
+            7,
+            keccak256(op.callData),
+            keccak256(abi.encode(op.accountGasLimits, op.preVerificationGas, op.gasFees)),
+            UNTIL
+        );
+        assertEq(
+            policy.hashPolicyOperation(o),
+            policy.operationDigest(7, op.callData, op.accountGasLimits, op.preVerificationGas, op.gasFees, UNTIL)
+        );
         op.accountGasLimits = bytes32((uint256(300_000) << 128) | 200_000);
         op.preVerificationGas = 500_000;
         op.gasFees = bytes32(uint256(1 ether / 1_000_000));
+        bytes32 digest =
+            policy.operationDigest(7, op.callData, op.accountGasLimits, op.preVerificationGas, op.gasFees, UNTIL);
+        op.signature = abi.encodePacked(UNTIL, abi.encode(digest, AUTHORITY));
         uint256 before = G.ENTRYPOINT.balance;
         assertEq(ep.validate(op, 1), uint256(UNTIL) << 160);
         assertEq(G.ENTRYPOINT.balance, before + 1);
@@ -1425,7 +1500,7 @@ contract GlauxPqPolicyValidationTest is PolicyProdFixture {
             }
         }
         assertEq(deployed, address(0));
-        assertEq(reason, GlauxPqPolicyModule.InvalidPolicy.selector);
+        assertEq(reason, GlauxPqPolicyModule.InvalidConfig.selector);
     }
 }
 
@@ -1456,8 +1531,9 @@ contract GlauxPqDailyModuleAccountTest is UpgradedKit {
         dailyAggregator = DailyProdAggregator(vm.deployCode(string.concat(DAILY_FILE, "DailyProdAggregator")));
         DailyRule[] memory rules = new DailyRule[](1);
         rules[0] = DailyRule(address(dailyToken), bytes4(0xa9059cbb), DAILY_PAYEE, 100, 1_000);
-        DailyConfig memory config =
-            DailyConfig(address(dailyVerifier), address(dailyAggregator), DAILY_SCHEME, DAILY_QUORUM, 1 days, 1 ether);
+        DailyConfig memory config = DailyConfig(
+            address(dailyVerifier), address(dailyAggregator), DAILY_SCHEME, DAILY_QUORUM, 1 days, 1 ether, 2 ether
+        );
         dailyModule =
             GlauxPqDailyModule(vm.deployCode("GlauxPqDailyModule.sol:GlauxPqDailyModule", abi.encode(config, rules)));
     }
@@ -1472,7 +1548,7 @@ contract GlauxPqDailyModuleAccountTest is UpgradedKit {
 
         bytes32 frame = _coreFrame(account);
         AAUserOp memory op = _dailyOperation(account, 10);
-        op.signature = _directWitness(account, op.callData);
+        op.signature = _directWitness(op);
         _handle(op);
         assertEq(dailyToken.balanceOf(DAILY_PAYEE), 10);
         assertEq(IEntryPoint(ENTRYPOINT).getNonce(account, 0), 1);
@@ -1551,8 +1627,9 @@ contract GlauxPqDailyModuleAccountTest is UpgradedKit {
         op.accountGasLimits = bytes32((uint256(1_000_000) << 128) | 1_000_000);
     }
 
-    function _directWitness(address account, bytes memory callData) private view returns (bytes memory) {
-        (bytes32 digest,) = GlauxPqDailyModule(account).dailyAuthorization(callData);
+    function _directWitness(AAUserOp memory op) private view returns (bytes memory) {
+        (bytes32 digest,) = GlauxPqDailyModule(op.sender)
+            .dailyAuthorization(op.callData, op.accountGasLimits, op.preVerificationGas, op.gasFees);
         bytes32[] memory keys = _dailyKeys();
         return abi.encodePacked(
             bytes1(0x00), abi.encode(keys, dailyVerifier.proofFor(DAILY_SCHEME, digest, keys, DAILY_QUORUM))
