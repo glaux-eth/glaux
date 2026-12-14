@@ -20,6 +20,7 @@ import {
   WORD_LENGTH,
   bytesToHex,
   bytesToUint,
+  concatBytes,
   hexToBytes,
   toUint,
   uintToBytes,
@@ -279,6 +280,37 @@ export function wordArrayTail(words: readonly Hex32[]): Uint8Array {
   out.set(uintWord(words.length), 0);
   words.forEach((item, index) => out.set(bytes32Word(item), WORD_LENGTH * (1 + index)));
   return out;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The gas fields of a user operation.
+// ---------------------------------------------------------------------------------------------------------------
+
+const UINT128_MASK = (1n << 128n) - 1n;
+
+/**
+ * `keccak256(abi.encode(bytes32 accountGasLimits, uint256 preVerificationGas, bytes32 gasFees))`: three static words.
+ *
+ * The daily and the policy module bind this hash into the digest that the signers approve, so a bundler cannot raise
+ * a gas limit or a fee of a signed operation.
+ */
+export function gasHashOf(accountGasLimits: Hex32, preVerificationGas: bigint, gasFees: Hex32): Hex32 {
+  return bytesToHex(
+    keccak_256(concatBytes(bytes32Word(accountGasLimits), uintWord(preVerificationGas), bytes32Word(gasFees))),
+  );
+}
+
+/**
+ * The most that the packed gas fields let an operation pay, in wei, as both modules compute it:
+ * `(verificationGasLimit + callGasLimit + preVerificationGas) * maxFeePerGas`.
+ *
+ * `accountGasLimits` is `verificationGasLimit (high 128 bits) || callGasLimit (low 128 bits)` and `maxFeePerGas` is
+ * the low 128 bits of `gasFees`. The result is exact: it is not reduced modulo `2 ** 256`.
+ */
+export function maxOperationFeeOf(accountGasLimits: Hex32, preVerificationGas: bigint, gasFees: Hex32): bigint {
+  const limits = bytesToUint(bytes32Word(accountGasLimits));
+  const price = bytesToUint(bytes32Word(gasFees)) & UINT128_MASK;
+  return ((limits >> 128n) + (limits & UINT128_MASK) + preVerificationGas) * price;
 }
 
 // ---------------------------------------------------------------------------------------------------------------

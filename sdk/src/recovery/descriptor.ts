@@ -679,7 +679,7 @@ function readUpdate(value: unknown, name: string): UpdateRecord {
   const source = readRecord(value, name, UPDATE_KEYS);
   const op = readText(member(source, "op"), `${name}.op`);
   if (!OP_NAME_LIST.includes(op)) {
-    throw new CodecError(`${name}.op must be REPLACE, ADD, REMOVE or INIT_RESERVE`);
+    throw new CodecError(`${name}.op must be REPLACE, ADD, REMOVE, INIT_RESERVE or SET_MODULE`);
   }
   const published = readList(member(source, "published_on"), `${name}.published_on`);
   const anchors: TxAnchor[] = [];

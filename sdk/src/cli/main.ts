@@ -10,6 +10,9 @@ import { buildDailyAuthorization, type BuildDailyAuthorizationParams } from "../
 import { AddressVerificationError, hexValue, verifyAddressClaim, type BirthProofMode } from "../verifyAddress.js";
 
 const help = `Usage: glaux-sdk verify-address --claim FILE|- [options]
+       glaux-sdk daily-auth [--allow-exceeded-fee] [--json] <daily-auth.json|->
+
+verify-address
 Read an address claim, recovery descriptor, hex segment, or binary segment.
 
   --manifest FILE [--allow-non-canonical]
@@ -22,7 +25,16 @@ Read an address claim, recovery descriptor, hex segment, or binary segment.
 Full verification requires an independently obtained canonical manifest, implementation, or init hash.
 Supply independent --expect-curve-key or --expect-pq-pk values for every revealed key.
 For a committed module, also supply --expect-module ADDR:HEX32 and --expect-init-policy HEX32.
-The certificate covers birth only. Both partial modes report PARTIAL_VERIFIED.`;
+The certificate covers birth only. Both partial modes report PARTIAL_VERIFIED.
+
+daily-auth
+Build a PQ daily authorization from a JSON description and print its commitments, digest and calldata.
+
+  <daily-auth.json|->    JSON input file, or - for standard input (--input FILE|- is the same)
+  --allow-exceeded-fee   build even when the estimated fee is above the fee cap
+  --json                 print one JSON line
+
+Run glaux-sdk daily-auth --help for the input fields and the exit codes.`;
 
 const started = performance.now();
 const elapsed = () => Math.round((performance.now() - started) * 1000) / 1000;
@@ -110,14 +122,18 @@ function main() {
   console.log(`verify_address: ${certificate.status} birth n=${certificate.n} m=${certificate.m} address ${certificate.address} proofs ${certificate.proofs_checked}/${certificate.n + certificate.m}, ${elapsed()} ms`);
 }
 
-const dailyHelp = `Usage: glaux-sdk daily-auth --input FILE|- [--json] [--allow-exceeded-fee]
-Build a PQ daily authorization from a JSON description and print its commitments and digest.
+const dailyHelp = `Usage: glaux-sdk daily-auth [--allow-exceeded-fee] [--json] <daily-auth.json|->
+Build a PQ daily authorization from a JSON description and print its commitments, digest and calldata.
 
-  --input FILE|-         JSON input (account, chainId, policyHash, moduleEpoch, schemeId,
-                         signerKeyIds or signerSetRoot, nonce, validUntil, calls, assetLimits, feeCap)
+  <daily-auth.json|->    JSON input file, or - for standard input. Fields: account, chainId, policyHash,
+                         moduleEpoch, signerGeneration, signerKeyIds or signerSetRoot, nonce, validUntil,
+                         calls, assetLimits, accountGasLimits, preVerificationGas, gasFees, feeCap
+  --input FILE|-         the same input, named; give it once, as an option or as the argument
   --json                 print one JSON line
   --allow-exceeded-fee   build even when the estimated fee is above the fee cap
 
+accountGasLimits and gasFees are the packed 32-byte words of the user operation: the digest binds them,
+and the gas they allow must not cost more than the fee cap, whatever --allow-exceeded-fee says.
 Use decimal or 0x strings for large unsigned integers. Numbers must retain their
 decimal value when parsed. Exit codes: 0 allowed,
 1 fee cap exceeded without --allow-exceeded-fee, 2 invalid input or usage.`;
@@ -180,7 +196,8 @@ function convertList(value: unknown, fields: readonly string[], name: string): u
   return value.map((item, i) => convertFields(item, fields, `${name}[${i}]`, uintInput));
 }
 function dailyInput(raw: unknown): BuildDailyAuthorizationParams {
-  const top = convertFields(raw, ["chainId", "moduleEpoch", "schemeId", "nonce", "validUntil"], "input", uintInput);
+  const uintFields = ["chainId", "moduleEpoch", "signerGeneration", "nonce", "validUntil", "preVerificationGas"];
+  const top = convertFields(raw, uintFields, "input", uintInput);
   if (!isPlain(top)) throw new Error("input must be a JSON object");
   const out: Record<string, unknown> = { ...top };
   if (Object.hasOwn(out, "allowExceededFee") && typeof out["allowExceededFee"] !== "boolean") {
@@ -207,7 +224,7 @@ function dailyAuth(argv: string[]): number {
     return code;
   };
   try {
-    const parsed = parseArgs({ args: argv, allowPositionals: false, tokens: true, options: {
+    const parsed = parseArgs({ args: argv, allowPositionals: true, tokens: true, options: {
       input: { type: "string" }, json: { type: "boolean" }, "allow-exceeded-fee": { type: "boolean" }, help: { type: "boolean", short: "h" },
     } });
     const seen = new Set<string>();
@@ -217,8 +234,11 @@ function dailyAuth(argv: string[]): number {
       seen.add(token.name);
     }
     if (parsed.values.help) { console.log(dailyHelp); return 0; }
-    if (parsed.values.input === undefined) throw new Error("--input FILE|- is required");
-    const text = readFileSync(parsed.values.input === "-" ? 0 : parsed.values.input, "utf8");
+    // The input is named once: as the argument or as --input, never both.
+    const inputs = [parsed.values.input, ...parsed.positionals].filter((path) => path !== undefined);
+    if (inputs.length !== 1) throw new Error("supply exactly one input: <daily-auth.json|-> or --input FILE|-");
+    const input = inputs[0] as string;
+    const text = readFileSync(input === "-" ? 0 : input, "utf8");
     // Build with the fee check open so that every other field is validated first; the verdict is applied below.
     const built = buildDailyAuthorization({ ...dailyInput(parseDailyJson(text)), allowExceededFee: true });
     const exceeded = !built.fee.allowed && parsed.values["allow-exceeded-fee"] !== true;
@@ -226,8 +246,9 @@ function dailyAuth(argv: string[]): number {
     const result = printable({ status: built.fee.allowed ? "ALLOWED" : "ALLOWED_EXCEEDED_FEE", ...built });
     if (wantsJson) { console.log(jsonLine(result)); return 0; }
     const r = result as Record<string, unknown> & { fee: Record<string, unknown> };
-    for (const f of ["signerSetRoot", "callsHash", "assetLimitsHash", "encoding", "digest"]) console.log(`${f} ${String(r[f])}`);
+    for (const f of ["signerSetRoot", "callsHash", "limitsHash", "gasHash", "encoding", "digest", "callData"]) console.log(`${f} ${String(r[f])}`);
     console.log(`fee estimated ${String(r.fee["estimatedFeeWei"])} wei, cap ${String(r.fee["maxFeeWei"])} wei, ~${String(r.fee["estimatedFeeUsd"])} USD`);
+    console.log(`fee bound by the gas fields ${String(r["maxOperationFeeWei"])} wei`);
     console.log(`daily_auth: ${String(r["status"])}`);
     return 0;
   } catch (error) {

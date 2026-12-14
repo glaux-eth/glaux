@@ -278,4 +278,29 @@ describe("built ESM and CJS artifacts", () => {
     assert.equal((esmMod.TESTNET_CANDIDATE_K1_MANIFEST as { canonical: boolean }).canonical, false);
     assert.equal((cjsMod.TESTNET_CANDIDATE_K1_MANIFEST as { canonical: boolean }).canonical, false);
   });
+
+  it("recognizes an AddressVerificationError of the other build by shape, where instanceof cannot", async () => {
+    const esmPath = path.join(SDK_ROOT, "dist", "esm", "index.js");
+    const cjsPath = path.join(SDK_ROOT, "dist", "cjs", "index.js");
+    assert.ok(existsSync(esmPath), "dist/esm/index.js exists (run npm run build first)");
+    assert.ok(existsSync(cjsPath), "dist/cjs/index.js exists (run npm run build first)");
+
+    type ErrorClass = new (code: string, exitCode: 1 | 2, message?: string) => Error;
+    type Built = { AddressVerificationError: ErrorClass; isAddressVerificationErrorLike: (value: unknown) => boolean };
+    const esmMod = (await import(pathToFileURL(esmPath).href)) as Built;
+    const cjsMod = requireCjs(cjsPath) as Built;
+    assert.equal(typeof esmMod.isAddressVerificationErrorLike, "function");
+    assert.equal(typeof cjsMod.isAddressVerificationErrorLike, "function");
+    assert.notEqual(esmMod.AddressVerificationError, cjsMod.AddressVerificationError);
+
+    const fromEsm = new esmMod.AddressVerificationError("ADDRESS_MISMATCH", 1);
+    const fromCjs = new cjsMod.AddressVerificationError("BAD_INPUT", 2, "claim is not an object");
+    assert.equal(fromEsm instanceof cjsMod.AddressVerificationError, false);
+    assert.equal(fromCjs instanceof esmMod.AddressVerificationError, false);
+    for (const built of [esmMod, cjsMod]) {
+      assert.equal(built.isAddressVerificationErrorLike(fromEsm), true);
+      assert.equal(built.isAddressVerificationErrorLike(fromCjs), true);
+      assert.equal(built.isAddressVerificationErrorLike(new Error("ADDRESS_MISMATCH")), false);
+    }
+  });
 });
