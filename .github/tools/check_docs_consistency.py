@@ -65,6 +65,7 @@ STATUS_VERSION = r"\d+\.\d+\.\d+(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?(?:\+[A-Z
 STATUS_PHRASE_VERSION_RE = re.compile(
     rf"(?:Release\s+`?v({STATUS_VERSION})`?(?:\s*\([^)]*\))?"
     r"\s+(?:is\s+unaudited\s+and\s+)?runs\s+in\s+the\s+local\s+test\s+bench\s+only"
+    rf"|^>\s+\*\*(?:Status\.\*\*\s+)?Release\s+`?v({STATUS_VERSION})`?"
     rf"|at\s+release\s+`?v({STATUS_VERSION})`?"
     rf"|glaux\s+`?v({STATUS_VERSION})`?\s+is\s+an\s+\*\*unaudited"
     rf"|`?v({STATUS_VERSION})`?,\s+local\s+test\s+bench\s+only)",
@@ -89,9 +90,18 @@ UNRELEASED_VERSION_TEMPLATE = (
     r"|\bv{version}(?![\w+-]|\.\d)[\s*_`:|(\[–—-]*(?:(?:tree|build|release|candidate)\s+[*_`]*)?"
     r"(?:(?:is|remains)\s+[*_`]*)?(?:(?:still|currently|as yet)\s+[*_`]*)?(?:an\s+[*_`]*)?\bunreleased\b)"
 )
-AUTHOR_VOICE_RE = re.compile(r"\b(?:we|our|ours|ourselves)\b", re.IGNORECASE)
-URL_RE = re.compile(r"https?://\S+")
+AUTHOR_VOICE_RE = re.compile(r"\b(?:we|our|ours|ourselves|us)\b", re.IGNORECASE)
+URL_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
+# Keep ordinary adjectives and nouns such as "ready" and "sequence" usable in prose. A URL whose host
+# carries one of those names as a full label still matches, so a link destination cannot name the product alone.
+COMPETITOR_RE = re.compile(
+    r"\b(?:Safe|Ready|Fuse|Sequence|Turnkey|"
+    r"(?i:https?://(?:[\w-]+\.)*(?:safe|ready|fuse|sequence|turnkey)\.[a-z]{2,}|"
+    r"Coinbase|ZeroDev|Biconomy|Nexus|Argent|Squads|MetaMask|Zengo|Privy|Fireblocks|Candide|"
+    r"Ambire|Clave|thirdweb|Etherspot|Alchemy|OpenZeppelin|Porto|Daimo|Rhinestone|Abstract\s+Global\s+Wallet))\b"
+)
 MARKDOWN_LINK_TEXT_RE = re.compile(r"\[([^\]]*)\]\(([^)]*)\)")
+REFERENCE_LINK_RE = re.compile(r"\[([^\]]+)\]\[([^\]]+)\]")
 CODE_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_./-])((?:src|scripts|test|docs|sdk|deploy|\.github)/"
     r"[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)(?![A-Za-z0-9_./-])"
@@ -232,8 +242,8 @@ SDK_STALE_CLAIMS: tuple[tuple[str, re.Pattern[str]], ...] = (
 README_REQUIRED_TOKENS: tuple[str, ...] = (
     "COLD_HASH",
     "CHECKS_HASH",
-    "543",
-    "618",
+    "540",
+    "615",
     "BUILDING.md",
     "CONTRIBUTING.md",
     "SECURITY.md",
@@ -782,16 +792,37 @@ def _check_factual_regressions(repo_root: Path) -> list[Finding]:
     return findings
 
 
+def _check_competitor_names(repo_root: Path) -> list[Finding]:
+    """Keep named comparisons off the two entry pages, including code and link destinations."""
+    findings: list[Finding] = []
+    for rel in ("README.md", "docs/overview.md"):
+        page = repo_root / rel
+        if not page.is_file():
+            continue
+        text = MARKDOWN_EMPHASIS_RE.sub("", page.read_text(encoding="utf-8"))
+        for match in COMPETITOR_RE.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            message = f"move the named comparison with {match[0]!r} to docs/comparison.md"
+            findings.append(Finding("COMPETITOR_NAME", rel, line, message))
+    return findings
+
+
 def _check_author_voice(repo_root: Path, md_files: list[Path]) -> list[Finding]:
     """Enforce impersonal third-person voice across public markdown prose."""
     findings: list[Finding] = []
     for path in md_files:
         rel = path.relative_to(repo_root).as_posix()
-        lines = path.read_text(encoding="utf-8").splitlines()
-        for line_no, raw_line in _strip_fences(lines):
+        lines = _strip_fences(path.read_text(encoding="utf-8").splitlines())
+        references = {m[1].casefold() for _, line in lines if (m := REFERENCE_DEFINITION_RE.fullmatch(line))}
+        for line_no, raw_line in lines:
+            if REFERENCE_DEFINITION_RE.fullmatch(raw_line):
+                continue
             clean = _strip_inline_code(raw_line)
             clean = MARKDOWN_LINK_TEXT_RE.sub(r"\1", clean)
+            if references:
+                clean = REFERENCE_LINK_RE.sub(lambda m: m[1] if m[2].casefold() in references else m[0], clean)
             clean = URL_RE.sub(" ", clean)
+            clean = MARKDOWN_EMPHASIS_RE.sub("", clean)
             for match in AUTHOR_VOICE_RE.finditer(clean):
                 findings.append(
                     Finding(
@@ -990,6 +1021,7 @@ def check_repo(repo_root: Path) -> list[Finding]:
     findings.extend(_check_code_paths(root, md_files))
     findings.extend(_check_ci_doc_sync(root))
     findings.extend(_check_leaks(root, md_files))
+    findings.extend(_check_competitor_names(root))
     findings.extend(_check_author_voice(root, md_files))
     findings.extend(_check_factual_regressions(root))
     findings.extend(_check_stale_claims(root, md_files, latest_version))

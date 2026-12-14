@@ -6,6 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-14
+
+**Unaudited, unbroadcast candidate for the local test bench only.** Do not use real funds. The core contracts and [deployment manifest](deploy/glaux-k1-testnet-candidate.json) remain frozen at `v0.6.0` (`d7dfcb46`). All 28 contracts in [`codehash.lock`](codehash.lock) have `canonical: false` and identical Prague and Osaka bytecode. The strict Osaka [`GlauxSize`](test/size/GlauxSize.t.sol) checks passed 31/31, and the [coverage gate](docs/evidence.md#current-ci-scope-and-exclusions) recorded 854/854 LCOV branches (100%) across 22 executable `src/` files (4,022 coverage tests passed). The 2026-12-10 broadcasts on Ethereum, Base and Arbitrum Sepolia deployed `v0.4.0`.
+
+### Opt-in contracts
+
+All [modules](src/modules/) are unaudited and off by default.
+
+- `GlauxPqDailyModule` and `GlauxPqPolicyModule` accept SafeERC20-style empty returns from tokens such as USDT and bind ERC-4337 paymaster sponsorship data to the signature. The policy module reserves a separate fee ring for freezes and cancellations.
+- `GlauxClassicalPolicyModule` adds a pre-`MIGRA` anti-theft policy for module operations. It supports rolling 24-hour caps, a 1-hour to 30-day transfer delay, `emergencyFreeze`, guardian cancellation, USDT-style empty returns and paymasters. `EMERGENCY_FEE_RING_TAG` isolates defensive fees. Core spends bypass the policy.
+- `GlauxKeystoreAnchor` records PQ-authorized checkpoints on L1. `GlauxL2KeystoreAdapter` mirrors them through account and storage Merkle Patricia proofs against a finalized L1 state root.
+- `GlauxStarkDailyValidator` binds an ERC-7579 account’s enrolled keys and threshold to `StarkBatchAggregator`.
+- `TransparentFriBatchVerifier` checks Goldilocks FRI proximity and boundary openings with configurable proof-of-work grinding. [`scripts/stark/`](scripts/stark/) provides a Python reference prover and a calibrated gas benchmark. The verifier alone cannot authenticate SLH-DSA signatures.
+- `GlauxPqAccountFactsLens`, `GlauxPqAccountFactsShim` and `GlauxPqAccountFactsAdapter` provide stateless introspection based on the proposed `IPostQuantumAccount` interface ([ethereum/ERCs PR #2327](https://github.com/ethereum/ERCs/pull/2327)).
+
+### SDK and assurance
+
+- [`@glaux-eth/sdk` `0.9.0`](docs/sdk.md#opt-in-contracts-and-client-checks) adds `classicalPolicy`, `l1L2Keystore`, `starkDailyValidator`, `pqAccountFacts`, `preflightGuards` and `sponsoredSweep` with no new runtime dependencies. The SDK suite covers 1,043 tests across 70 suites.
+- The [live PQ/AA matrix](docs/pq-aa-matrix.md) records successful `V`, `F` and `0x100` calls on all three Sepolia networks. Pimlico Alto and Candide Voltaire returned 18/18 counterfactual birth estimates. Twelve passed the 500,000-gas threshold on Base and Arbitrum. All six Ethereum Sepolia estimates exceeded it. The probes sent no operations.
+- [`CorrelatedKeyAndDelayedDelivery.t.sol`](test/assurance/CorrelatedKeyAndDelayedDelivery.t.sol) exercises correlated keys and delayed updates. [`SafeEoaAnnualMatrix.t.sol`](test/comparison/SafeEoaAnnualMatrix.t.sol) and [`annual_cost_matrix.py`](scripts/tools/annual_cost_matrix.py) compare annual costs. [`run_mutation_campaign.py`](scripts/tools/run_mutation_campaign.py) covers 43 mutants across all 11 `src/modules/*.sol` files.
+- The [specification](docs/spec/README.md) and 25 top-level guides document personal self-custody, [custody profiles](docs/client-guidance.md#custody-profiles) and [wallet comparisons](docs/comparison.md) updated on 2026-12-14. CI checks public prose for first-person plural pronouns and keeps named comparisons out of the README and overview.
+
 ## [0.8.0] - 2026-12-13
 
 The opt-in modules use external verifier interfaces `IStarkBatchVerifier`, `IDailyPqVerifier` and `IPqPolicyVerifier`. This repository includes no audited production STARK or Falcon verifier.
@@ -282,7 +304,8 @@ First pre-release of the glaux reference implementation. **Unaudited; runs in th
 - Specific device compatibility, runtime ERC-4337 bundler acceptance of P-256 validation, and end-to-end ERC-6492 checks are not yet verified.
 - Formal post-quantum proofs and quorum-independence proof obligations for correlated or third-party keys remain declared work in [docs/milestones.md](docs/milestones.md).
 
-[Unreleased]: https://github.com/glaux-eth/glaux/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/glaux-eth/glaux/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/glaux-eth/glaux/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/glaux-eth/glaux/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/glaux-eth/glaux/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/glaux-eth/glaux/compare/v0.5.0...v0.6.0

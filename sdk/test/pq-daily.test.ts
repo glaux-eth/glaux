@@ -1155,6 +1155,8 @@ test("the functions and the errors of the module are catalogued under their Soli
     "ApprovalOutstanding",
     "CallFailed",
     "InvalidSignerSet",
+    "Overflow",
+    "NoModule",
   ]);
   assert.equal(DAILY_ERROR_SIGNATURES.CallFailed, "CallFailed(uint256)");
   for (const [name, signature] of Object.entries(DAILY_SIGNATURES)) {
@@ -1165,7 +1167,7 @@ test("the functions and the errors of the module are catalogued under their Soli
     if (name !== "CallFailed") assert.equal(signature, `${name}()`);
   }
   assert.equal(new Set(Object.values(DAILY_SELECTORS)).size, Object.keys(DAILY_SIGNATURES).length);
-  assert.equal(new Set(Object.values(DAILY_ERROR_SELECTORS)).size, 14);
+  assert.equal(new Set(Object.values(DAILY_ERROR_SELECTORS)).size, 16);
   assert.ok(Object.isFrozen(DAILY_SIGNATURES) && Object.isFrozen(DAILY_SELECTORS));
   assert.ok(Object.isFrozen(DAILY_ERROR_SIGNATURES) && Object.isFrozen(DAILY_ERROR_SELECTORS));
 });

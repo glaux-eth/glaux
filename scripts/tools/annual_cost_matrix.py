@@ -29,7 +29,7 @@ DEFAULT_INPUTS = tuple(
     )
 )
 
-SYSTEMS = ("eoa", "safe-2of3-reference", "glaux-v0.8.0-classical", "glaux-v0.8.0-pq")
+SYSTEMS = ("eoa", "safe-2of3-reference", "glaux-v0.9.0-classical", "glaux-v0.9.0-pq")
 OPERATIONS = ("eth_transfer", "erc20_transfer", "key_rotation", "batch_spend_5", "pq_reserve_migration")
 ROW_PROVENANCE = ("local-measured", "protocol-constant")
 INT_FIELDS = (
@@ -246,7 +246,7 @@ def markdown(report):
         "## Transaction rows",
         "",
         f"Local execution fork is {report['transaction-rows'][0]['execution_fork']}. Gas refunds are excluded.",
-        "Glaux rows use the frozen v0.6.0 core in the v0.8.0 candidate tree.",
+        "Glaux rows use the frozen v0.6.0 core in the v0.9.0 candidate tree.",
         "",
         "| Scenario | Ops | Execution gas | Bytes | Zero | Nonzero | EIP-7623 total gas | Provenance |",
         "|---|---:|---:|---:|---:|---:|---:|---|",

@@ -166,6 +166,8 @@ export const DAILY_ERROR_SIGNATURES = Object.freeze({
   ApprovalOutstanding: "ApprovalOutstanding()",
   CallFailed: "CallFailed(uint256)",
   InvalidSignerSet: "InvalidSignerSet()",
+  Overflow: "Overflow()",
+  NoModule: "NoModule()",
 } as const);
 
 /** The selector of each custom error of `GlauxPqDailyModule`. */

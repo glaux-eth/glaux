@@ -1,9 +1,14 @@
 # L1→L2 state proofs for MIGRA and PQ reserve continuity
 
-> **Status.** glaux is an unaudited reference implementation. Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`). The raw candidate manifest omits `chains`. The SDK normalizes it to `chains: {}`. The expanded opt-in `src/modules/` suite is locked with `canonical: false`. Do not use the candidate to hold real funds.
+> **Status.** glaux is an unaudited reference implementation. Release `v0.9.0` (2026-12-14) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`). The raw candidate manifest omits `chains`. The SDK normalizes it to `chains: {}`. The expanded opt-in `src/modules/` suite is locked with `canonical: false`. Do not use the candidate to hold real funds.
 
-**Research proposal for `v0.8+` · Refs #58.** The baseline is `v0.6.0` (`d7dfcb46`).
-The anchor, settlement adapters, on-chain proof verifier and replacement core below are proposed contracts.
+**Implementation scope ([#58](https://github.com/glaux-eth/glaux/issues/58)).** The baseline is `v0.6.0` (`d7dfcb46`).
+The opt-in [L1 anchor](../src/modules/GlauxKeystoreAnchor.sol)
+records checkpoints authorized by two reserve keys. The [L2 mirror](../src/modules/GlauxL2KeystoreAdapter.sol)
+checks account and storage proofs against a finalized root from `IL1StateRootOracle`.
+Both contracts are unaudited and off by default. Network-specific finality verification,
+settlement integration and the replacement core below remain proposals.
+
 The `v0.8.0` [offline verifier](../scripts/tools/verify_l1_l2_proof.py) checks account identity,
 commitments, cursor reconciliation and state inclusion as described in sections 2 to 5.
 The caller must supply trusted deployment, account and cursor data and independently establish

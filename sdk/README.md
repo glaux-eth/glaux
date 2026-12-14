@@ -1,16 +1,17 @@
 # `@glaux-eth/sdk`
 
-> **Unaudited, non-production release (`0.8.0`). Do not use it to hold real funds.** The embedded `TESTNET_CANDIDATE_K1_MANIFEST` describes the unbroadcast Glaux `v0.6.0` frozen core contract candidate (core contracts unchanged in `v0.8.0`; the opt-in `src/modules/` suite is expanded). Loading it with `loadDeploymentManifest` requires `{ allowNonCanonical: true }`.
+> **Release `v0.9.0` (2026-12-14) is unaudited and for the local test bench only. Do not use it to hold real funds.** The embedded `TESTNET_CANDIDATE_K1_MANIFEST` describes the unbroadcast Glaux `v0.6.0` (`d7dfcb46`) frozen core contract candidate (`canonical: false`). Loading this manifest with `loadDeploymentManifest` requires `{ allowNonCanonical: true }`. The 2026-12-10 broadcasts on three Sepolia networks deployed `v0.4.0`.
 
-TypeScript client SDK for [glaux](https://github.com/glaux-eth/glaux), an EVM smart account with two account models: a hybrid 2-of-3 / 2-of-4 classical account with a dormant post-quantum reserve until MIGRA, and a native post-quantum account (`n = 0`) controlled only by two to four SLH-DSA reserve keys from birth. The SDK computes everything a wallet needs off chain: the account address, the signing digests, the compact calldata and the ERC-4337, ERC-1271, ERC-6492 and EIP-5792 wire formats. It holds no keys of its own and sends nothing unless you hand it a provider and a sender.
+TypeScript client SDK for [glaux](https://github.com/glaux-eth/glaux), an EVM smart account with two account models: a hybrid 2-of-3 / 2-of-4 classical account with a dormant post-quantum reserve until MIGRA, and a native post-quantum account (`n = 0`) controlled only by two to four SLH-DSA reserve keys from birth. The SDK computes everything a wallet needs off chain: the account address, the signing digests, the compact calldata and the ERC-4337, ERC-1271, ERC-6492 and EIP-5792 wire formats. It holds no keys of its own and sends nothing without a provider and a sender.
 
 The full technical reference is in [docs/sdk.md](https://github.com/glaux-eth/glaux/blob/main/docs/sdk.md).
 
 ## Installation
 
-Build the SDK from the matching repository checkout for the Glaux `v0.8.0` SDK interfaces (`GlauxVault`, EntryPoint `v0.8`/`v0.9` `userOpHash` helpers, EIP-7702 sweep source planning, `FileJournalStore`, and the post-quantum `pqDaily`, `pqPolicy`, and `starkBatch` builders) and frozen `v0.6.0` candidate contract pins. The MIT-licensed npm alpha was originally published for Glaux v0.4.0.
+Build the SDK from the matching repository checkout for the Glaux `v0.9.0` SDK interfaces (`GlauxVault`, EntryPoint `v0.8`/`v0.9` `userOpHash` helpers, EIP-7702 sweep source planning, `FileJournalStore`, and the post-quantum `pqDaily`, `pqPolicy`, and `starkBatch` builders) and frozen `v0.6.0` candidate contract pins. New exports cover `classicalPolicy`, `l1L2Keystore`, `starkDailyValidator`, `pqAccountFacts`, `preflightGuards` and `sponsoredSweep`. The MIT-licensed npm alpha was originally published for Glaux v0.4.0.
 
 ```bash
+npm --prefix sdk ci --ignore-scripts
 npm --prefix sdk run build
 ```
 

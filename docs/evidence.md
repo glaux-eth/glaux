@@ -2,13 +2,13 @@
 
 This page tracks what is specified, what has been exercised in the local test bench, and which real-world demonstrations and measurements are still required before claiming production readiness.
 
-> **Status:** glaux is an unaudited reference implementation. Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`). The raw candidate manifest omits `chains`. The SDK normalizes it to `chains: {}`. The expanded opt-in `src/modules/` suite is locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet. See the [deployment record](#public-testnet-candidate-deployment-canonical-false) for the live checks and open qualification work.
+> **Status:** glaux is an unaudited reference implementation. Release `v0.9.0` (2026-12-14) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`). The raw candidate manifest omits `chains`. The SDK normalizes it to `chains: {}`. The expanded opt-in `src/modules/` suite is locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet. See the [deployment record](#public-testnet-candidate-deployment-canonical-false) for the live checks and open qualification work.
 
 ## Evidence levels
 
 | Level | Meaning |
 |---|---|
-| **Specified** | Defined in the normative [Specification](spec/README.md) for the `v0.8.0` candidate with its frozen `v0.6.0` core. |
+| **Specified** | Defined in the normative [Specification](spec/README.md) for the `v0.9.0` candidate with its frozen `v0.6.0` core. |
 | **Exercised in local test bench** | Compiled and tested in Foundry/Python with constructor pins that bind the deterministic NICK CREATE2 addresses of a testnet-qualification candidate (`deploy/glaux-k1-testnet-candidate.json`; `codehash.lock` records `canonical: false`; this is not a canonical deployment), subject to documented CI exclusions. |
 | **Reproduced independently** | Demonstrated end to end from a clean environment by a separately implemented client or external comparison fixture with pinned commit and inputs. |
 | **Qualified on real devices/networks** | Measured and verified on real commercial signing hardware, public networks, and bundlers under the release qualification criteria ([Specification §4.4](spec/spec-part-01.md#44-network-and-release-qualification), [§9](spec/spec-part-03.md#9-device-compatibility)). |
@@ -32,6 +32,16 @@ Every acceptance item below states a core protocol or ownership claim, the test 
 | External assurance and pre-mainnet gates | Resolve excluded mutation coverage (`132` `PqbProps` / `3,262` cases), correlated-key quorum assurance, red-team review, independent external security audit, and the post-audit canonical ceremony (canonical salts, literals, and addresses). | Open pre-mainnet work. The `132` `PqbProps` (`3,262` signature mutation cases) address-collision blocker is resolved locally against the testnet-candidate pins: all `136` `PqbProps` tests pass locally once the untracked PQB corpus is generated, while CI still excludes `PqbPropsTest` ([CI scope](#current-ci-scope-and-exclusions)). Correlated-key quorum assurance, red-team review, the external security audit, and the post-audit canonical ceremony remain open ([Issue #6](https://github.com/glaux-eth/glaux/issues/6)) |
 | Unassisted user recovery drill | Observe independent users completing setup, backup export, and recovery drills without developer help; measure completion, errors, and abandonment. | Open |
 
+## v0.9.0 module and client evidence
+
+The [28 locked contracts](../codehash.lock) include the [new opt-in contracts](overview.md#opt-in-contracts-in-v090). CI compares Prague and Osaka creation and runtime bytecode and runs the [strict Osaka size suite](../test/size/GlauxSize.t.sol). All pins remain `canonical: false`.
+
+| Check | Scope |
+|---|---|
+| [Mutation campaign](../scripts/tools/run_mutation_campaign.py) | 43 targeted mutations across all 11 Solidity files in `src/modules/` |
+| [Correlated keys and delayed delivery](../test/assurance/CorrelatedKeyAndDelayedDelivery.t.sol) | Local tests of shared compromise domains and lagging account copies |
+| [Sepolia PQ/AA matrix](pq-aa-matrix.md) | 18 birth estimates on `v0.4.0`. All 12 Base and Arbitrum estimates met the gas limit. All six Ethereum estimates exceeded it. Funded submission remains open. |
+
 ## v0.8.0 opt-in module evidence
 
 Release `v0.8.0` leaves the six-node core DAG, its constructor pins, and the core entries of [`codehash.lock`](../codehash.lock) unchanged from the [v0.6.0 candidate](#v060-pre-canonical-candidate). The opt-in `src/modules/` suite is expanded and its new or changed entries are locked with `canonical: false`. Every module below is unaudited, outside the core manifest, and exercised only in the local test bench.
@@ -47,7 +57,7 @@ The five opt-in contracts play three different roles. `Glaux7579Adapter`, `Glaux
 | `StarkBatchAggregator` | `test/modules/StarkBatchAggregatorProd.t.sol`, `scripts/tools/test_pq_stark_batch_codec.py` and `sdk/test/cross-language.test.ts` | No transparent STARK verifier, proof program or soundness parameter set is qualified ([qualification before activation](pq-stark-aggregator-spec.md#7-qualification-before-activation)) |
 | `GlauxPqDailyModule` | `test/modules/GlauxPqDailyModule.t.sol` and `sdk/test/pq-daily.test.ts` | The mock aggregator uses a one-byte signature. Real SLH-DSA daily signers, ERC-7562 validation and production budgets remain open |
 | `GlauxPqPolicyModule` | `test/modules/GlauxPqPolicyModule.t.sol` and `sdk/test/pq-policy.test.ts` | Audit and network qualification remain open |
-| Offline L1→L2 keystore proofs | `scripts/tools/verify_l1_l2_proof.py` with `scripts/tools/test_verify_l1_l2_proof.py` | Offline checks only. The on-chain anchor, settlement adapters, and finality verifier remain proposals ([L1→L2 keystore proofs](l1-l2-keystore-proofs.md)) |
+| Offline L1→L2 keystore proofs | `scripts/tools/verify_l1_l2_proof.py` with `scripts/tools/test_verify_l1_l2_proof.py` | Offline checks only in `v0.8.0`. The `v0.9.0` anchor and mirror still require independent finality verification ([L1→L2 keystore proofs](l1-l2-keystore-proofs.md)) |
 
 ### v0.8.0 module sizes
 
@@ -63,7 +73,7 @@ The compiler size report below excludes constructor arguments from both initcode
 
 ## v0.6.0 pre-canonical candidate
 
-The v0.6.0 deployment manifest records the six-node NICK CREATE2 DAG with `canonical: false` and omits `chains`. The SDK supplies `chains: {}` when loading it. The salts are `keccak256("glaux/deploy/v1/" || role)`. The supporting `F` and `V` addresses carry forward from the historical DAG. The other four nodes have new addresses. `Glaux7579Adapter` and `FalconSessionValidator` are optional modules outside the six-node core DAG (see [current module sizes](#v080-module-sizes)), and `CompactModule v2` lives in its companion repository.
+The v0.6.0 deployment manifest records the six-node NICK CREATE2 DAG with `canonical: false` and omits `chains`. The SDK supplies `chains: {}` when loading it. The salts are `keccak256("glaux/deploy/v1/" || role)`. The supporting `F` and `V` addresses carry forward from the historical DAG. The other four nodes have new addresses. `Glaux7579Adapter` and `FalconSessionValidator` are optional modules outside the six-node core DAG (see the [v0.8.0 module sizes](#v080-module-sizes) and the `v0.9.0` 31-test strict Osaka size suite in [`test/size/GlauxSize.t.sol`](../test/size/GlauxSize.t.sol) covering all 13 opt-in module contracts), and `CompactModule v2` lives in its companion repository.
 
 | Role | Contract | Candidate address |
 |---|---|---|
@@ -199,10 +209,10 @@ Read-only ERC-6492 counterfactual `eth_call` probes against the earlier pre-`v0.
 
 The current [CI workflow](../.github/workflows/ci.yml) verifies reproducible `src/` bytecode (`codehash_lock.py`, identical across Prague and Osaka), runs the Python oracle and tool tests across four shards, checks documentation separately, and runs the offline Foundry test suite with explicit exclusions documented in [`test/pq/README.md`](../test/pq/README.md#expected-failures):
 
-- **Branch coverage and parity.** The v0.8.0 Prague coverage run recorded 3,846 passed, 0 failed and 0 skipped. LCOV recorded 634/634 branches (100%) across 16 executable `src/` files outside inline assembly. The committed parity manifest lists 64 parity files with 15,057 vectors for the Prague and Osaka runs and 12 machine files, for 76 files total. See [build and test instructions](../BUILDING.md#run-the-tests).
-- **Solidity exclusions for v0.8.0.** `543` test methods on Prague and `618` on Osaka, including `132` `PqbProps` negative mutation tests (`3,262` signature mutation cases), `13` `-vvv` trace tests (the `2` return-guard tests pass separately at `-vvv`), `CorpusReplayTest` and `2` `PqaWorldsTest` cases listed in [`test/tools/glaux_expected_reds.txt`](../test/tools/glaux_expected_reds.txt) (`65` closed keys), and the Solidity-to-oracle parity writer (`ParityRead` runs in full). The former `PqbProps` fixture-address collision on `0xa005`/`0xa006` is resolved now that `GlauxChecks` and `GlauxCold` sit at their deterministic NICK CREATE2 testnet-candidate addresses: locally, `PqbProps` runs `136/136` tests and all `3,262` signature mutation cases once the untracked PQB corpus is generated, while CI still excludes `PqbPropsTest` because the 7,585-file PQB corpus is untracked.
+- **Branch coverage and parity.** The v0.9.0 Prague coverage run recorded 4,022 passed, 0 failed and 0 skipped. LCOV recorded 854/854 branches (100%) across 22 executable `src/` files outside inline assembly. The committed parity manifest lists 64 parity files with 15,057 vectors for the Prague and Osaka runs and 12 machine files, for 76 files total. See [build and test instructions](../BUILDING.md#run-the-tests).
+- **Solidity exclusions for v0.9.0.** `540` test methods on Prague and `615` on Osaka, including `132` `PqbProps` negative mutation tests (`3,262` signature mutation cases; `136` total `PqbPropsTest` methods), `13` `-vvv` trace tests (the `2` return-guard tests pass separately at `-vvv`), `CorpusReplayTest` (`52` methods) and `2` `PqaWorldsTest` cases, and the Solidity-to-oracle parity writer (`ParityRead` runs in full across 64 parity files / 15,057 vectors). The former `PqbProps` fixture-address collision on `0xa005`/`0xa006` is resolved now that `GlauxChecks` and `GlauxCold` sit at their deterministic NICK CREATE2 testnet-candidate addresses: locally, `PqbProps` runs `136/136` tests and all `3,262` signature mutation cases once the untracked PQB corpus is generated, while CI still excludes `PqbPropsTest` because the 7,585-file PQB corpus is untracked.
 - **Live Anvil recovery and comparative tests:** CI runs `scripts/recovery/tests/test_e2e_anvil.py` (recovery prototype evidence) live in the Solidity job after the full build, with `GLAUX_OUT_DIR=out`. In that run a missing `anvil` binary or missing artifacts fail the test instead of skipping it ([build instructions](../BUILDING.md#run-the-live-anvil-recovery-test)). The same file skips in the Python job, which has neither `anvil` nor compiled artifacts. The live test cases in `scripts/e8/tests/` (comparative fixtures) skip in CI because they also need out-of-tree upstream clones. The offline `scripts/e8/tests/` unit tests run in CI, and the live comparative suite runs locally when `GLAUX_OUT_DIR` and `E8_UPSTREAM_DIR` are provided.
-- **Leak scan coverage:** CI runs `gitleaks` and `tree_scan.py` on test fixtures; `check_docs_consistency.py` checks root and `docs/` Markdown files for stale status banners, broken links/anchors, unlinked specification references, factual regressions, and forbidden internal tokens.
+- **Leak scan coverage:** CI runs `gitleaks` and `tree_scan.py` on test fixtures; `check_docs_consistency.py` checks root Markdown files, `docs/` and the SDK README for stale banners, broken links and anchors, unlinked specification references, factual regressions, internal references and first-person plural prose. Named wallet comparisons stay out of the root README and overview.
 
 ## Open empirical and architectural questions
 

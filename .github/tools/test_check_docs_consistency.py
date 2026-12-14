@@ -43,7 +43,7 @@ def _write_clean_fixture(root: Path) -> None:
         "## Status",
         "",
         "Release `v0.1.1` runs in the local test bench only (`COLD_HASH`/`CHECKS_HASH`); do not use real funds.",
-        "CI excludes 543 Prague and 618 Osaka methods.",
+        "CI excludes 540 Prague and 615 Osaka methods.",
         "",
         "Everyday pair A+B and independent exit pair C+D share equal authority.",
         "Two keys usable from one unlocked device form a single compromise domain.",
@@ -400,6 +400,57 @@ class DocsConsistencyGateTests(unittest.TestCase):
                 {"STATUS_VERSION_DRIFT", "STATUS_BENCH_DISCLOSURE"},
             )
 
+    def test_sdk_and_spec_banners_follow_changelog_without_rewriting_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_clean_fixture(root)
+            (root / "sdk").mkdir()
+            sdk = root / "sdk/README.md"
+            part = root / "docs/spec/spec-part-02.md"
+            sdk.write_text("> **Release `v0.8.0` (2026-12-13) is unaudited.**\n")
+            part.write_text("> **Status.** Release `v0.8.0` is an unbroadcast candidate.\n")
+            self.assertEqual(
+                [(f.code, f.path) for f in gate.check_repo(root)],
+                [("STATUS_VERSION_DRIFT", "docs/spec/spec-part-02.md"), ("STATUS_VERSION_DRIFT", "sdk/README.md")],
+            )
+            for path in gate._markdown_files(root):
+                text = path.read_text().replace("0.1.1", "0.9.0").replace("0.8.0", "0.9.0")
+                path.write_text(text.replace("2026-12-03", "2026-12-14").replace("2026-12-13", "2026-12-14"))
+            with part.open("a") as page:
+                page.write("Frozen core `v0.6.0` (`d7dfcb46`). Sepolia broadcasts deployed `v0.4.0` on 2026-12-10.\n")
+            self.assertEqual(gate.check_repo(root), [])
+
+    def test_competitor_names_rejected_on_entry_pages_and_allowed_in_comparison(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_clean_fixture(root)
+            names = (
+                "Safe", "Coinbase", "ZeroDev", "Biconomy", "Nexus", "Argent", "Ready", "Fuse", "Squads",
+                "Sequence", "MetaMask", "Zengo", "Privy", "Fireblocks", "Candide", "Ambire", "Clave",
+                "thirdweb", "Etherspot", "Alchemy", "OpenZeppelin", "Porto", "Daimo", "Turnkey",
+                "Rhinestone", "Abstract Global Wallet",
+            )
+            comparison = root / "docs/comparison.md"
+            comparison.write_text(comparison.read_text() + ", ".join(names))
+            for rel in ("README.md", "docs/overview.md"):
+                page = root / rel
+                clean = (
+                    page.read_text()
+                    + "\nSafeguards and `SafeERC20` are ready for a test sequence (https://example.com/safe).\n"
+                )
+                page.write_text(clean)
+                self.assertEqual(gate.check_repo(root), [])
+                page.write_text(
+                    clean + "\n".join(names) + "\n[**MetaMask**](https://example.com)\n"
+                    + "`COINBASE`\n[multisig](https://app.safe.global/welcome)\nAbstract Global\nWallet\n"
+                )
+                start = clean.count("\n") + 1
+                self.assertEqual(
+                    [(f.code, f.path, f.line) for f in gate.check_repo(root)],
+                    [("COMPETITOR_NAME", rel, start + i) for i in range(len(names) + 4)],
+                )
+                page.write_text(clean)
+
     def test_rejects_first_person_plural_author_voice_in_prose(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -408,7 +459,8 @@ class DocsConsistencyGateTests(unittest.TestCase):
                 "We designed glaux.",
                 "To our knowledge, no other account.",
                 "The choice is ours.",
-                "We do this ourselves.",
+                "A reminder to ourselves.",
+                "Contact [Us](https://example.com).",
             ):
                 with self.subTest(phrase=phrase):
                     page = root / "docs/whitepaper.md"
@@ -429,10 +481,26 @@ class DocsConsistencyGateTests(unittest.TestCase):
             page.write_text(
                 page.read_text(encoding="utf-8")
                 + "\nInline `we` and `our` are allowed, as is [guide](https://example.com/our-we-page) "
-                + "and https://example.com/ourselves.\n\n```text\nWe and our inside a code fence.\n```\n",
+                + "and https://example.com/ourselves. Inline `US` and [guide](https://example.com/en-us/).\n"
+                + "\n```text\nWe and our inside a code fence.\n```\n~~~\nContact us.\n~~~\n"
+                + "[guide][US]\n\n[us]: docs/us/our.md\n",
                 encoding="utf-8",
             )
             self.assertEqual(gate.check_repo(root), [])
+
+    def test_author_voice_in_root_spec_and_sdk_link_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_clean_fixture(root)
+            (root / "sdk").mkdir()
+            paths = ["BUILDING.md", "docs/spec/spec-part-01.md", "sdk/README.md"]
+            for rel in paths:
+                with (root / rel).open("a") as page:
+                    page.write("\n[Contact US](https://example.com/our) or _we_ can help.\n")
+            self.assertEqual(
+                [(f.code, f.path) for f in gate.check_repo(root)],
+                [("AUTHOR_VOICE", rel) for rel in paths for _ in range(2)],
+            )
 
     def test_rejects_stale_prior_release_phrase_dynamically(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

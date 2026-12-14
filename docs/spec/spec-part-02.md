@@ -1,6 +1,6 @@
 # glaux Specification — Part 2: Account Model and Post-Quantum Reserve
 
-> **Status.** Release `v0.8.0` is an unaudited, unbroadcast candidate for the local test bench only. Do not use it with real funds. The raw `deploy/glaux-k1-testnet-candidate.json` sets `canonical: false` and omits `chains`. The SDK normalizes the missing field to `chains: {}`.
+> **Status.** Release `v0.9.0` (2026-12-14) is an unaudited, unbroadcast candidate for the local test bench only. Do not use it with real funds. The raw `deploy/glaux-k1-testnet-candidate.json` sets `canonical: false` and omits `chains`. The SDK normalizes the missing field to `chains: {}`.
 
 > Normative cross-references to other parts of this specification point to [Part 1](spec-part-01.md), [Part 3](spec-part-03.md), and [Part 4](spec-part-04.md).
 
