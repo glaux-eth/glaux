@@ -34,11 +34,9 @@ LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _AI_NAMES = ("Ge" + "mini", "Open" + "Code", "Clau" + "de", "Co" + "dex")
-ATTRIBUTION = (
-    f"{_AI_NAMES[2]}, {_AI_NAMES[3]}, and {_AI_NAMES[0]} assisted with implementation and review."
-)
+ATTRIBUTION = "AI tools assisted with implementation and review."
 PROSE_LEAK_RE = re.compile(
-    rf"\b(?:review_pack|{'|'.join(_AI_NAMES)})\b|(?<![\w/])(?:/(?:Users|home)/|~/)[\w.-]+/",
+    rf"\b(?:review_pack|{'|'.join(_AI_NAMES)})\b|{re.escape(ATTRIBUTION)}|(?<![\w/])(?:/(?:Users|home)/|~/)[\w.-]+/",
     re.IGNORECASE,
 )
 CODE_SPAN_RE = re.compile(r"(?<!`)(`+)(?!`)(.*?)\1(?!`)")
