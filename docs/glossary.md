@@ -244,7 +244,7 @@ The state-word flag (bit 56) that switches a copy to post-quantum authority. MIG
 
 ### Module (post-quantum)
 
-Optional code that the account reaches by `DELEGATECALL` from its module slot, for example to add a cheaper everyday post-quantum scheme. It is never an EIP-7702 delegation designator. Four routes install it: native `n = 0` birth, two classical keys through [`OP_SET_MODULE`](#op_set_module) while `MODE_PQ` is clear, MIGRA, and `pqSetModule` by two post-quantum keys. The opt-in modules in `src/modules/` are [`Glaux7579Adapter`](#glaux7579adapter), [`GlauxPqDailyModule`](#glauxpqdailymodule) and [`GlauxPqPolicyModule`](#glauxpqpolicymodule) ([Specification §6.4](spec/spec-part-02.md#64-migra), [Specification §6.5](spec/spec-part-02.md#65-spending-after-migra), [Specification §7.8](spec/spec-part-03.md#78-migra-spending-and-module-replacement)).
+Optional code that the account reaches by `DELEGATECALL` from its module slot, for example to add a cheaper everyday post-quantum scheme. It is never an EIP-7702 delegation designator. Four routes install it: native `n = 0` birth, two classical keys through [`OP_SET_MODULE`](#op_set_module) while `MODE_PQ` is clear, MIGRA, and `pqSetModule` by two post-quantum keys. The opt-in modules in `src/modules/` are [`Glaux7579Adapter`](#glaux7579adapter), [`GlauxClassicalPolicyModule`](#glauxclassicalpolicymodule), [`GlauxPqDailyModule`](#glauxpqdailymodule) and [`GlauxPqPolicyModule`](#glauxpqpolicymodule) ([Specification §6.4](spec/spec-part-02.md#64-migra), [Specification §6.5](spec/spec-part-02.md#65-spending-after-migra), [Specification §7.8](spec/spec-part-03.md#78-migra-spending-and-module-replacement)).
 
 ### MODULE_SLOT
 
@@ -344,7 +344,7 @@ An operation signed by two keys that executes a batch of calls ([Specification �
 
 ### StarkBatchAggregator
 
-An opt-in, permissionless ERC-7766 signature aggregator for ERC-4337 EntryPoint v0.7 in `src/modules/`. It records STARK batch headers and lets each user operation prove membership in a verified batch. It is an external contract, not an occupant of the account's module slot. No transparent STARK verifier is qualified, and the local tests use a mock verifier ([STARK aggregator specification](pq-stark-aggregator-spec.md)).
+An opt-in, permissionless ERC-7766 signature aggregator for ERC-4337 EntryPoint v0.7 in `src/modules/`. It records STARK batch headers and lets each user operation prove membership in a verified batch. It is an external contract, not an occupant of the account's module slot. No transparent STARK verifier is qualified. The local tests cover both mock verifier suites and the experimental [`TransparentFriBatchVerifier`](#transparentfribatchverifier) integration fixture (`test/modules/TransparentFriBatchVerifier.t.sol`), which does not authenticate `SLH-DSA` signatures ([STARK aggregator specification](pq-stark-aggregator-spec.md)).
 
 ### State word
 

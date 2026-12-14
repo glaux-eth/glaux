@@ -1,4 +1,4 @@
-"""Annual personal-vault cost profiles for an EOA, a 2-of-3 multisig reference and Glaux v0.8.0.
+"""Annual personal-vault cost profiles for an EOA, a 2-of-3 multisig reference and Glaux v0.9.0.
 
 Input: the per-transaction rows written by test/comparison/SafeEoaAnnualMatrix.t.sol
 (test/gas/out/annual-matrix-*.json). Every number of the report carries one
