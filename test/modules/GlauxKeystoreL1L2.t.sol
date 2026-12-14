@@ -907,7 +907,7 @@ contract GlauxKeystoreAnchorProofTest is KeystoreFixture {
         new GlauxKeystoreAnchor(verifier, pinned, IMPLEMENTATION, bytes32(0));
 
         assertEq(address(anchor.SLH_VERIFIER()), address(verifier));
-        assertEq(anchor.SLH_VERIFIER_HASH(), pinned);
+        assertEq(anchor.SLH_VERIFIER_CODE_HASH(), pinned);
         assertEq(anchor.PROFILE_HASH(), PROFILE_HASH);
         assertEq(anchor.INIT_HASH(), initHash);
     }
@@ -1024,7 +1024,7 @@ contract GlauxKeystoreAnchorProofTest is KeystoreFixture {
         GlauxKeystoreAnchor pinned =
             new GlauxKeystoreAnchor(ISlhVerifier(real), real.codehash, IMPLEMENTATION, PROFILE_HASH);
         assertEq(address(pinned.SLH_VERIFIER()), real);
-        assertEq(pinned.SLH_VERIFIER_HASH(), real.codehash);
+        assertEq(pinned.SLH_VERIFIER_CODE_HASH(), real.codehash);
 
         uint16[4] memory seats = _seats(1, 2, 3, 0);
         KeystoreBirth memory b = _hybridBirth(seats);

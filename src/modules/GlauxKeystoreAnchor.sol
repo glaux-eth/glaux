@@ -188,7 +188,7 @@ contract GlauxKeystoreAnchor {
     mapping(address => AnchorRecord) public anchors;
 
     ISlhVerifier public immutable SLH_VERIFIER;
-    bytes32 public immutable SLH_VERIFIER_HASH;
+    bytes32 public immutable SLH_VERIFIER_CODE_HASH;
     /// @notice The opaque commitment to the deployment profile bound into every domain.
     bytes32 public immutable PROFILE_HASH;
     /// @notice The clone creation hash of the pinned account implementation.
@@ -241,7 +241,7 @@ contract GlauxKeystoreAnchor {
         if (!GlauxState.admissible(address(slhVerifier), slhVerifierHash)) revert InadmissibleVerifier();
         if (implementation == address(0) || profileHash == bytes32(0)) revert InvalidProfile();
         SLH_VERIFIER = slhVerifier;
-        SLH_VERIFIER_HASH = slhVerifierHash;
+        SLH_VERIFIER_CODE_HASH = slhVerifierHash;
         PROFILE_HASH = profileHash;
         INIT_HASH = GlauxCommit.initHash(implementation);
     }
@@ -383,7 +383,7 @@ contract GlauxKeystoreAnchor {
         ) {
             revert InvalidKey();
         }
-        if (!GlauxState.admissible(address(SLH_VERIFIER), SLH_VERIFIER_HASH)) revert InadmissibleVerifier();
+        if (!GlauxState.admissible(address(SLH_VERIFIER), SLH_VERIFIER_CODE_HASH)) revert InadmissibleVerifier();
         _requireSignature(votes[0], digest);
         _requireSignature(votes[1], digest);
     }

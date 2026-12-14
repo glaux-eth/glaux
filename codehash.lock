@@ -91,8 +91,8 @@
     },
     {
       "name": "GlauxKeystoreAnchor",
-      "runtime_keccak": "0xf7de408dd757b1502bf0ae67fd6e9ad3491f7d3faf8bba9296ee415f81b6412c",
-      "initcode_keccak": "0x952d004bc9661e4a2a48cc96a6d1ddd00b0aa2231cdd4670c53ba5864e8930a4",
+      "runtime_keccak": "0x2c1055fe9be86759d1072cdc550e74e909a284c92bccdb60516742fbac6cebc6",
+      "initcode_keccak": "0x2914f229c2e42a53118a46c510d9127eb8a6fa865744d40ebdbd05d9060ab6d1",
       "solc": "0.8.28+commit.7893614a",
       "via_ir": false,
       "canonical": false
