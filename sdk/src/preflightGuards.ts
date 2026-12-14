@@ -3,8 +3,11 @@
 /**
  * Preflight safety guards for transfers and EIP-7702 sweeps into a Glaux account.
  *
- * Adapted from and inspired by MIT-licensed preflight guards by Sirius (@siriusthemaster): erc8441-ts (poisoning.ts),
- * ephemeral-client (guards.ts), and 7702-receive (delegateGuard.ts).
+ * Adapted from MIT-licensed preflight guards by Sirius (@siriusthemaster).
+ * - erc8441-ts (poisoning.ts) — Copyright (c) 2026 SiriusTheMaster
+ * - ephemeral-client (guards.ts) — Copyright (c) 2026 ephemeral
+ * - 7702-receive (delegateGuard.ts) — Copyright (c) 2026 Sirius
+ * See the SDK's LICENSE for the MIT permission notice and disclaimer.
  *
  * Three guards, all pure and synchronous. The caller reads chain state (code, balances, the receipt) and passes it in,
  * so nothing here performs a request and every input is checked strictly before it is used.
@@ -16,7 +19,7 @@
  *    designator traps, and the L1-to-L2 alias of a known L1 contract (`applyL1ToL2Alias` / `undoL1ToL2Alias`).
  * 3. `verifyEip7702DelegatePin` pins the code hash of the delegate named by an EIP-7702 designator, and
  *    `checkPostSweepState` / `verifyPostSweepState` check the state after a sweep: receipt status, residual
- *    delegation, the recipient balance delta and the ERC-20 `Transfer` logs.
+ *    delegation, the recipient balance delta and ERC-20, ERC-721 and ERC-1155 transfer logs.
  *
  * Every structured input is read with `readPlainObject` and `readPlainArray`: an unknown key, an accessor, a foreign
  * prototype or a sparse array is refused, and a polluted `Object.prototype` cannot supply a field. An optional field
@@ -39,6 +42,7 @@ import {
 } from "./bytes.js";
 import { CodecError, CommitmentError } from "./errors.js";
 import {
+  AbiReader,
   hashText,
   readPlainArray,
   readPlainObject,
@@ -558,7 +562,7 @@ interface NativeExpectation {
   readonly before: bigint;
   readonly after: bigint;
   readonly minAmount: bigint;
-  readonly residual?: { readonly balance: bigint; readonly max: bigint };
+  readonly residual: { readonly balance: bigint; readonly max: bigint } | undefined;
 }
 
 function readMinAmount(value: unknown, name: string): bigint {
@@ -592,7 +596,7 @@ function readNative(value: unknown, name: string): NativeExpectation {
     throw new CodecError(`${name}.accountBalanceAfter and ${name}.maxAccountResidual must be given together`);
   }
   if (!hasBalance) {
-    return { before, after, minAmount };
+    return { before, after, minAmount, residual: undefined };
   }
   return {
     before,
@@ -622,21 +626,71 @@ function readTokenExpectations(value: unknown, name: string): Map<Address, bigin
   return out;
 }
 
-/** The from and to topics of an ERC-20, ERC-721 or ERC-1155 transfer event, or `undefined` for any other log. */
-function transferTopics(topics: readonly Hex32[]): { readonly from: Hex32; readonly to: Hex32; readonly erc20: boolean } | undefined {
-  const [signature, first, second, third] = topics;
-  if (signature === TRANSFER_TOPIC && first !== undefined && second !== undefined) {
-    // Three topics: ERC-20. Four: ERC-721, whose token id is indexed.
-    return { from: first, to: second, erc20: third === undefined };
+/** Two ABI offsets and two equally sized uint256 arrays. Derive all positions from the actual byte count. */
+function isCanonicalTransferBatch(data: Uint8Array): boolean {
+  const overhead = 4 * WORD_LENGTH; // Two offsets and two length words.
+  if (data.length < overhead || (data.length - overhead) % (2 * WORD_LENGTH) !== 0) {
+    return false;
   }
-  if ((signature === TRANSFER_SINGLE_TOPIC || signature === TRANSFER_BATCH_TOPIC) && second !== undefined && third !== undefined) {
-    return { from: second, to: third, erc20: false };
-  }
-  return undefined;
+  const count = (data.length - overhead) / (2 * WORD_LENGTH);
+  const idsOffset = 2 * WORD_LENGTH;
+  const valuesOffset = idsOffset + (1 + count) * WORD_LENGTH;
+  const reader = new AbiReader(data, "TransferBatch");
+  return reader.big(0) === BigInt(idsOffset) && reader.big(WORD_LENGTH) === BigInt(valuesOffset)
+    && reader.big(idsOffset) === BigInt(count) && reader.big(valuesOffset) === BigInt(count);
 }
 
 function topicAddress(topic: Hex32): Address | undefined {
   return topic.startsWith(ADDRESS_TOPIC_PADDING) ? `0x${topic.slice(ADDRESS_TOPIC_PADDING.length)}` : undefined;
+}
+
+interface Transfer {
+  readonly from: Address;
+  readonly to: Address;
+  readonly erc20: boolean;
+}
+
+/** Unrelated logs return undefined. A recognized but malformed transfer returns a refusal reason. */
+function parseTransfer({ topics, data }: ReadLog): Transfer | string | undefined {
+  const [signature, first, second, third] = topics;
+  let from: Address | undefined;
+  let to: Address | undefined;
+  const badAddress = "is a transfer event with a non-canonical address topic";
+  if (signature === TRANSFER_TOPIC) {
+    if (first === undefined || second === undefined) {
+      return "is a Transfer that requires three or four topics";
+    }
+    // ERC-721 indexes the token ID. ERC-20 puts the amount in data.
+    if (third === undefined && data.length !== WORD_LENGTH) {
+      return `is an ERC-20 Transfer whose data is ${data.length} bytes, not ${WORD_LENGTH}`;
+    }
+    if (third !== undefined && data.length !== 0) {
+      return "is an ERC-721 Transfer with non-empty data";
+    }
+    from = topicAddress(first);
+    to = topicAddress(second);
+  } else if (signature === TRANSFER_SINGLE_TOPIC || signature === TRANSFER_BATCH_TOPIC) {
+    if (first === undefined || second === undefined || third === undefined) {
+      return "is an ERC-1155 transfer that requires four topics";
+    }
+    if (topicAddress(first) === undefined) {
+      return badAddress;
+    }
+    if (signature === TRANSFER_SINGLE_TOPIC && data.length !== 2 * WORD_LENGTH) {
+      return "is an ERC-1155 TransferSingle with invalid data length";
+    }
+    if (signature === TRANSFER_BATCH_TOPIC && !isCanonicalTransferBatch(data)) {
+      return "is an ERC-1155 TransferBatch with non-canonical data";
+    }
+    from = topicAddress(second);
+    to = topicAddress(third);
+  } else {
+    return undefined;
+  }
+  if (from === undefined || to === undefined) {
+    return badAddress;
+  }
+  return { from, to, erc20: topics.length === 3 };
 }
 
 /**
@@ -652,12 +706,11 @@ function topicAddress(topic: Hex32): Address | undefined {
  * - the account keeps more than `native.maxAccountResidual`;
  * - a log was removed by a reorganization;
  * - an ERC-20, ERC-721 or ERC-1155 transfer event moves assets from the account to any address but the recipient,
- *   or carries a non-canonical address topic;
+ *   or a recognized transfer signature has malformed topics or data;
  * - the ERC-20 `Transfer` logs emitted by an expected token from the account to the recipient total less than its
  *   `minAmount`. Logs emitted by any other contract are not counted.
  *
- * Transfer events with unindexed addresses are not recognized. Logs are only as honest as the token contract that
- * emits them: pin the token addresses.
+ * Logs are only as honest as the token contract that emits them. Pin the token addresses.
  */
 export function checkPostSweepState(params: PostSweepStateParams): PostSweepVerdict {
   const record = readPlainObject(params, SWEEP_FIELDS, "params", "post-sweep state parameters");
@@ -728,28 +781,22 @@ export function checkPostSweepState(params: PostSweepStateParams): PostSweepVerd
       reasons.push(`${label} was removed by a chain reorganization`);
       return;
     }
-    const parties = transferTopics(log.topics);
-    if (parties === undefined) {
+    const transfer = parseTransfer(log);
+    if (transfer === undefined) {
       return;
     }
-    const from = topicAddress(parties.from);
-    const to = topicAddress(parties.to);
-    if (from === undefined || to === undefined) {
-      reasons.push(`${label} is a transfer event with a non-canonical address topic`);
+    if (typeof transfer === "string") {
+      reasons.push(`${label} ${transfer}`);
       return;
     }
-    if (from !== account) {
+    if (transfer.from !== account) {
       return;
     }
-    if (to !== recipient) {
-      reasons.push(`${label} moves assets from the account to ${to}, not to the recipient ${recipient}`);
+    if (transfer.to !== recipient) {
+      reasons.push(`${label} moves assets from the account to ${transfer.to}, not to the recipient ${recipient}`);
       return;
     }
-    if (!parties.erc20 || !tokens.has(log.address)) {
-      return;
-    }
-    if (log.data.length !== WORD_LENGTH) {
-      reasons.push(`${label} is an ERC-20 Transfer whose data is ${log.data.length} bytes, not ${WORD_LENGTH}`);
+    if (!transfer.erc20 || !tokens.has(log.address)) {
       return;
     }
     received.set(log.address, (received.get(log.address) ?? 0n) + bytesToUint(log.data));

@@ -71,6 +71,10 @@ function uintWord(value: bigint): Hex32 {
   return `0x${value.toString(16).padStart(64, "0")}`;
 }
 
+function words(...values: bigint[]): Hex {
+  return `0x${values.map(value => uintWord(value).slice(2)).join("")}`;
+}
+
 /** The EIP-55 form with one letter's case flipped, chosen so the text stays mixed case: a wrong checksum. */
 function badChecksum(address: Address): string {
   const digits = [...checksumAddress(address).slice(2)];
@@ -403,6 +407,8 @@ test("designator: truncated, oversized, foreign-prefix and zero-delegate codes a
   for (const [code, message] of cases) {
     assert.throws(() => parseEip7702Designator(code as Hex), (error: unknown) => {
       assert.ok(error instanceof CodecError, code);
+      assert.ok(error instanceof GlauxError);
+      assert.equal(error.code, "CODEC");
       assert.match(error.message, message, code);
       return true;
     });
@@ -570,12 +576,15 @@ test("post-sweep: transfers to a wrong destination are refused", () => {
     /moves assets from the account/,
   );
   // ERC-1155 single and batch.
-  for (const signature of [TRANSFER_SINGLE, TRANSFER_BATCH]) {
+  for (const [signature, data] of [
+    [TRANSFER_SINGLE, words(1n, 2n)],
+    [TRANSFER_BATCH, words(64n, 128n, 1n, 1n, 1n, 2n)],
+  ]) {
     assertRefused(
       withLogs({
         address: NFT,
         topics: [signature, addressTopic(ATTACKER), addressTopic(ACCOUNT), addressTopic(ATTACKER)],
-        data: `${uintWord(1n)}${uintWord(2n).slice(2)}`,
+        data,
       }),
       /moves assets from the account/,
     );
@@ -625,6 +634,56 @@ test("post-sweep: removed, non-canonical and malformed transfer logs are refused
     { ...baseSweep(), receipt: { status: 1, logs: [{ ...transferLog(TOKEN, ACCOUNT, VAULT, AMOUNT), data: uintWord(AMOUNT).slice(0, 64) }] } },
     /data is 31 bytes, not 32/,
   );
+});
+
+test("post-sweep: recognized transfer signatures require the exact indexed fields", () => {
+  const from = addressTopic(ACCOUNT);
+  const to = addressTopic(VAULT);
+  for (const topics of [[TRANSFER], [TRANSFER, from], [TRANSFER_SINGLE, from, to], [TRANSFER_BATCH, from, to]]) {
+    assertRefused(withLogs({ address: NFT, topics, data: "0x" }), /topics/);
+  }
+  for (const topics of [[], [ZERO_WORD, from]]) {
+    assert.equal(sweep(withLogs({ address: OTHER, topics, data: "0x01" })).safe, true);
+  }
+  assert.throws(() => sweep(withLogs({ address: NFT, topics: [TRANSFER, ACCOUNT, to], data: "0x" })), CodecError);
+});
+
+test("post-sweep: validate ERC-20 and ERC-721 data before filtering or counting", () => {
+  const topics = [TRANSFER, addressTopic(ACCOUNT), addressTopic(VAULT)];
+  for (const data of ["0x", words(1n, 2n)]) {
+    assertRefused(withLogs({ address: TOKEN2, topics, data }), /ERC-20.*data/);
+  }
+  const nft = { address: TOKEN, topics: [...topics, uintWord(9n)], data: "0x" };
+  assertRefused(withLogs({ ...nft, data: uintWord(1n) }), /ERC-721.*data/);
+  assertRefused({ ...baseSweep(), receipt: { status: 1, logs: [nft] } }, /no Transfer of/);
+});
+
+test("post-sweep: ERC-1155 checks the operator and both TransferSingle words", () => {
+  const parties = [addressTopic(ACCOUNT), addressTopic(VAULT)];
+  const single = { address: NFT, topics: [TRANSFER_SINGLE, addressTopic(OTHER), ...parties], data: words(7n, 2n) };
+  assert.equal(sweep(withLogs(single)).safe, true);
+  for (const data of [uintWord(7n), words(7n, 2n, 0n)]) {
+    assertRefused(withLogs({ ...single, data }), /TransferSingle.*data/);
+  }
+  assertRefused(withLogs({ ...single, topics: [TRANSFER_SINGLE, ALL_ONES.padEnd(66, "f"), ...parties] }), /non-canonical address topic/);
+});
+
+test("post-sweep: TransferBatch requires canonical offsets and equally sized arrays", () => {
+  const topics = [TRANSFER_BATCH, addressTopic(OTHER), addressTopic(ACCOUNT), addressTopic(VAULT)];
+  const batch = (data: Hex) => withLogs({ address: NFT, topics, data });
+  assert.equal(sweep(batch(words(64n, 96n, 0n, 0n))).safe, true);
+  assert.equal(sweep(batch(words(64n, 160n, 2n, 7n, 8n, 2n, 3n, 4n))).safe, true);
+  for (const data of [
+    words(1n, 2n),
+    words(32n, 128n, 1n, 7n, 1n, 3n),
+    words(64n, 64n, 1n, 7n, 1n, 3n),
+    words(64n, 128n, 1n << 255n, 7n, 1n, 3n),
+    words(64n, 128n, 1n, 7n, 0n, 3n),
+    words(64n, 128n, 1n, 7n, 1n),
+    words(64n, 128n, 1n, 7n, 1n, 3n, 0n),
+  ]) {
+    assertRefused(batch(data), /TransferBatch.*data/);
+  }
 });
 
 test("post-sweep: a residual delegation is refused unless it is the expected final delegate", () => {
@@ -731,6 +790,12 @@ test("strict: a polluted Object.prototype cannot supply a field", () => {
   assert.deepEqual(residual.tokensReceived, []);
   assert.ok(unpinned instanceof CodecError);
   assert.match(unpinned.message, /unpinned delegate/);
+});
+
+test("strict: absent native residual limits cannot be inherited", () => {
+  const native = { recipientBalanceBefore: 1n, recipientBalanceAfter: 2n, minAmount: 1n };
+  const verdict = withPollutedPrototype({ residual: { balance: 2n, max: 1n } }, () => sweep({ ...baseSweep(), native }));
+  assert.equal(verdict.safe, true);
 });
 
 test("strict: own __proto__ keys, accessors, class instances and foreign prototypes are refused", () => {
