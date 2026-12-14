@@ -6,7 +6,7 @@ This page lists the licences of the contract source, vendored Solidity dependenc
 
 All glaux contract source files in `src/` are licensed under the MIT licence ([Specification §1.2](spec/spec-part-01.md#12-requirements)). Every contract source file carries an MIT SPDX identifier. The repository [licence](../LICENSE) and [attribution notices](../NOTICE) carry the 2026 copyright notice.
 
-glaux contract sources import only other glaux contract sources. `scripts/tools/check_licences.py` checks that every Solidity import under `src/` resolves within `src/`. The ERC-4337 wire format is declared in glaux's MIT-licensed `src/interfaces/PackedUserOperation.sol`.
+glaux contract sources import only other glaux contract sources. `scripts/tools/check_licences.py` checks that every Solidity import under `src/` resolves within `src/`. The ERC-4337 wire format is declared in glaux's MIT-licensed `src/interfaces/PackedUserOperation.sol`. `src/modules/GlauxPqAccountFactsLens.sol` (and its TypeScript companion `sdk/src/pqAccountFacts.ts`) implements the `IPostQuantumAccount` introspection interface proposed in `ethereum/ERCs` PR #2327 (`CC0-1.0`) and credits the `stealth-receive` account-facts reader by Sirius (`@siriusthemaster`).
 
 By project policy, MIT, Apache, BSD, and ISC are the default allowed licences for dependencies ([Specification §1.2](spec/spec-part-01.md#12-requirements)). With the installed toolchain, the source-only build runs offline using only `src/`. The committed release checkout contains the vendored libraries listed below. CI fetches and verifies the pinned `account-abstraction` test dependency before running the full Solidity build and tests offline. See [BUILDING.md](../BUILDING.md).
 
@@ -31,6 +31,10 @@ In addition, `account-abstraction` itself (`GPL-3.0`, `GPL-3.0-only`, and `LGPL-
 ## Tooling and build dependencies
 
 The documented offline workflow uses Python 3.12 tooling and external Solidity compilers. None of these packages is deployed on chain.
+
+### Adapted MIT SDK guards
+
+`sdk/src/preflightGuards.ts` and `sdk/src/sponsoredSweep.ts` adapt preflight address-poisoning checks, safe-destination checks, EIP-7702 delegate pinning, post-sweep state verification, and sponsored ERC-4337 sweep planning patterns from MIT-licensed repositories (`erc8441-ts`, Copyright (c) 2026 SiriusTheMaster; `ephemeral-client`, Copyright (c) 2026 ephemeral; and `7702-receive`, Copyright (c) 2026 Sirius). The adapted files retain MIT licensing and carry explicit attribution headers and [NOTICE](../NOTICE) entries.
 
 ### Declared Python dependencies
 

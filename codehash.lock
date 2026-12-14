@@ -34,6 +34,14 @@
       "canonical": false
     },
     {
+      "name": "GlauxClassicalPolicyModule",
+      "runtime_keccak": "0x144c70d0654d9fa365e0a48b99d00c0e9312e45ce1633e49ad3730300a8156f4",
+      "initcode_keccak": "0xf9231f6f276bfce1b1a07369e1c17c02798cfea0a8783c0c005738cbd3b9c21f",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
       "name": "GlauxCodec",
       "runtime_keccak": "0xf46cba79260200f872f3b80f5b2327e928b2782a3e69626bfb87dbaf9d5e2e6b",
       "initcode_keccak": "0x3eafe870b21d76453f17c762f203e16f4cabc437301a6e8d33a47431c805a272",
@@ -82,6 +90,54 @@
       "canonical": false
     },
     {
+      "name": "GlauxKeystoreAnchor",
+      "runtime_keccak": "0xf7de408dd757b1502bf0ae67fd6e9ad3491f7d3faf8bba9296ee415f81b6412c",
+      "initcode_keccak": "0x952d004bc9661e4a2a48cc96a6d1ddd00b0aa2231cdd4670c53ba5864e8930a4",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
+      "name": "GlauxKeystoreHash",
+      "runtime_keccak": "0xf46cba79260200f872f3b80f5b2327e928b2782a3e69626bfb87dbaf9d5e2e6b",
+      "initcode_keccak": "0x3eafe870b21d76453f17c762f203e16f4cabc437301a6e8d33a47431c805a272",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
+      "name": "GlauxL2KeystoreAdapter",
+      "runtime_keccak": "0x7033452f60a87da07edc27926b03128d782c601389a72564fb1d2df77d116cc7",
+      "initcode_keccak": "0xf8f3f18caf680bb91464efef2f653ff9419d16725c33ad8da77c1af2522b60b4",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
+      "name": "GlauxPqAccountFactsAdapter",
+      "runtime_keccak": "0x101f0b2903cf3f88e4b8c2449c442b836e941b213896cdb7c05186df742405ad",
+      "initcode_keccak": "0x029b472c20d8c181e17f37cb1f0e30f149520d602ddb096bbbdc7c805fba6da4",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
+      "name": "GlauxPqAccountFactsLens",
+      "runtime_keccak": "0x730d2bc6121f409978bb642bbca744106f9b1b9758512bfb60ddaf3f9538edf5",
+      "initcode_keccak": "0x74b0304a78aef7b27bfb3a1bf642b0a8b884a72da8014c4e7a5029ee113884b6",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
+      "name": "GlauxPqAccountFactsShim",
+      "runtime_keccak": "0x10059122c4d44ba522f0d77445cf6bd9a7add6ab793b24d171c9f35594bbb99e",
+      "initcode_keccak": "0x4817cac5540446d08d564a245b9f6ad7de0b8afdc59074d68549e7944225542a",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
       "name": "GlauxPqDailyModule",
       "runtime_keccak": "0xfb1fcbd579c9324288b98030ae4621ec6590f7f887f83a09edf82b3092b7cf21",
       "initcode_keccak": "0x3e4f5f669f6d0919580aa81a37c66568164b3f2b45ea73c5d3b66fb390870875",
@@ -101,6 +157,14 @@
       "name": "GlauxSlhVerifier",
       "runtime_keccak": "0xe12f569992d5fe0c2c122e12f661ee1af45c14df882f3c4f37258f42b4207039",
       "initcode_keccak": "0x5dd33a37df505e72331e54c5802107c09b5c865840d23e89fcf3ec75cd8b228c",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
+      "name": "GlauxStarkDailyValidator",
+      "runtime_keccak": "0x4e02ba120c0b39fed96aa683e61b84a555979624c3c2070f5357d516e70d6578",
+      "initcode_keccak": "0x58621c2bba5da3205aa5928f52a81a95323eccb3755e24596f0311614ca822c7",
       "solc": "0.8.28+commit.7893614a",
       "via_ir": false,
       "canonical": false
@@ -149,6 +213,14 @@
       "name": "StarkBatchAggregator",
       "runtime_keccak": "0x0fce0b3c9f01f0cd83f9d6011104101f9d55ede8809296f33e0908f9ab1a3c7a",
       "initcode_keccak": "0x52433efb009bae11f6fe276069399b9c6b1a2d0b48bd50a5faea586e2bed5027",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
+      "name": "TransparentFriBatchVerifier",
+      "runtime_keccak": "0x82a43ba4e9a42eb7fad4e9c0f9dc584279063e22ecef9db975f0f243ae42e3b6",
+      "initcode_keccak": "0xa9fa4ef6589789c29081acfcff8f764971c16516a71b67d82555d197328f7897",
       "solc": "0.8.28+commit.7893614a",
       "via_ir": false,
       "canonical": false
