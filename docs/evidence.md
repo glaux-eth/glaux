@@ -2,13 +2,13 @@
 
 This page tracks what is specified, what has been exercised in the local test bench, and which real-world demonstrations and measurements are still required before claiming production readiness.
 
-> **Status:** glaux is an unaudited reference implementation. Release `v0.7.0` is an unbroadcast candidate for the local test bench only, keeping `src/` contracts, `codehash.lock`, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`). The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet. See the [deployment record](#public-testnet-candidate-deployment-canonical-false) for the live checks and open qualification work.
+> **Status:** glaux is an unaudited reference implementation. Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`), with the opt-in `src/modules/` suite expanded and locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet. See the [deployment record](#public-testnet-candidate-deployment-canonical-false) for the live checks and open qualification work.
 
 ## Evidence levels
 
 | Level | Meaning |
 |---|---|
-| **Specified** | Defined in the normative [Specification](spec/README.md) for the `v0.6.0` candidate. |
+| **Specified** | Defined in the normative [Specification](spec/README.md) for the `v0.8.0` candidate with its frozen `v0.6.0` core. |
 | **Exercised in local test bench** | Compiled and tested in Foundry/Python with constructor pins that bind the deterministic NICK CREATE2 addresses of a testnet-qualification candidate (`deploy/glaux-k1-testnet-candidate.json`; `codehash.lock` records `canonical: false`; this is not a canonical deployment), subject to documented CI exclusions. |
 | **Reproduced independently** | Demonstrated end to end from a clean environment by a separately implemented client or external comparison fixture with pinned commit and inputs. |
 | **Qualified on real devices/networks** | Measured and verified on real commercial signing hardware, public networks, and bundlers under the release qualification criteria ([Specification §4.4](spec/spec-part-01.md#44-network-and-release-qualification), [§9](spec/spec-part-03.md#9-device-compatibility)). |
@@ -32,9 +32,21 @@ Every acceptance item below states a core protocol or ownership claim, the test 
 | External assurance and pre-mainnet gates | Resolve excluded mutation coverage (`132` `PqbProps` / `3,262` cases), correlated-key quorum assurance, red-team review, independent external security audit, and the post-audit canonical ceremony (canonical salts, literals, and addresses). | Open pre-mainnet work. The `132` `PqbProps` (`3,262` signature mutation cases) address-collision blocker is resolved locally against the testnet-candidate pins: all `136` `PqbProps` tests pass locally once the untracked PQB corpus is generated, while CI still excludes `PqbPropsTest` ([CI scope](#current-ci-scope-and-exclusions)). Correlated-key quorum assurance, red-team review, the external security audit, and the post-audit canonical ceremony remain open ([Issue #6](https://github.com/glaux-eth/glaux/issues/6)) |
 | Unassisted user recovery drill | Observe independent users completing setup, backup export, and recovery drills without developer help; measure completion, errors, and abandonment. | Open |
 
+## v0.8.0 opt-in module evidence
+
+Release `v0.8.0` leaves the six-node core DAG, its constructor pins, and the core entries of [`codehash.lock`](../codehash.lock) unchanged from the [v0.6.0 candidate](#v060-pre-canonical-candidate). The opt-in `src/modules/` suite is expanded and its new or changed entries are locked with `canonical: false`. Every module below is unaudited, outside the core manifest, and exercised only in the local test bench.
+
+| Component | Local evidence | Recorded qualification status |
+|---|---|---|
+| `Glaux7579Adapter` `1.1.0` (`setAggregator`, `isAggregatorAuthorized`) | `test/modules/Glaux7579AdapterAggregator.t.sol` alongside the existing `test/modules/Glaux7579Adapter.t.sol` | Local only. The STARK route uses a mock validator. Third-party validator and live bundler admission remain open |
+| `StarkBatchAggregator` | `test/modules/StarkBatchAggregatorProd.t.sol`, the commitment, Merkle, and ERC-7766 parity suite `test/pq-daily/StarkBatchAggregator.t.sol`, and the Python codec `scripts/tools/pq_stark_batch_codec.py` with `scripts/tools/test_pq_stark_batch_codec.py` | Local only. No transparent STARK verifier, proof program, or soundness parameter set is qualified ([qualification before activation](pq-stark-aggregator-spec.md#7-qualification-before-activation)) |
+| `GlauxPqDailyModule` | `test/modules/GlauxPqDailyModuleProd.t.sol` and the EIP-712 PoC suite `test/pq-daily/GlauxPqDailyModule.t.sol`, with SDK digest parity in `sdk/test/pq-daily.test.ts` | Local only. The batch test uses a mock aggregator with a one-byte signature. Real SLH-DSA daily signers, ERC-7562 validation, and production budgets remain open |
+| `GlauxPqPolicyModule` | `test/modules/GlauxPqPolicyModuleProd.t.sol` and the separate prototype in `test/pq-daily/GlauxPqPolicyVault.t.sol`, with SDK builders tested in `sdk/test/pq-policy.test.ts` | Local only. Audit and network qualification remain open |
+| Offline L1→L2 keystore proofs | `scripts/tools/verify_l1_l2_proof.py` with `scripts/tools/test_verify_l1_l2_proof.py` | Offline checks only. The on-chain anchor, settlement adapters, and finality verifier remain proposals ([L1→L2 keystore proofs](l1-l2-keystore-proofs.md)) |
+
 ## v0.6.0 pre-canonical candidate
 
-The v0.6.0 deployment manifest records the six-node NICK CREATE2 DAG with `canonical: false` and no chain deployment entries (`chains: {}`). The salts are `keccak256("glaux/deploy/v1/" || role)`. The supporting `F` and `V` addresses carry forward from the historical DAG. The other four nodes have new addresses. `Glaux7579Adapter` and `FalconSessionValidator` are optional modules outside the six-node core DAG (their bytecode hashes are recorded in [`codehash.lock`](../codehash.lock)), and `CompactModule v2` lives in its companion repository.
+The v0.6.0 deployment manifest records the six-node NICK CREATE2 DAG with `canonical: false` and no chain deployment entries (`chains: {}`). The salts are `keccak256("glaux/deploy/v1/" || role)`. The supporting `F` and `V` addresses carry forward from the historical DAG. The other four nodes have new addresses. `Glaux7579Adapter` and `FalconSessionValidator` are optional modules outside the six-node core DAG (the current [`codehash.lock`](../codehash.lock) pins adapter `1.1.0`, which supersedes the adapter measured below), and `CompactModule v2` lives in its companion repository.
 
 | Role | Contract | Candidate address |
 |---|---|---|
@@ -61,7 +73,7 @@ The v0.6.0 runtime and unlinked initcode below are measured from pinned compiler
 | `GlauxEntry` | 6,250 B | 18,326 B | 6,595 B | 42,525 B |
 | `GlauxSlhVerifier` | 2,058 B | 22,518 B | 2,086 B | 47,066 B |
 | `P256Verifier` | 3,470 B | 21,106 B | 3,497 B | 45,655 B |
-| `Glaux7579Adapter` (optional) | 20,567 B | 4,009 B | 20,785 B | 28,335 B |
+| `Glaux7579Adapter` `1.0.0` (optional) | 20,567 B | 4,009 B | 20,785 B | 28,335 B |
 | `FalconSessionValidator` (optional) | 10,699 B | 13,877 B | 11,006 B | 38,082 B |
 
 ## v0.5.0 pre-canonical candidate

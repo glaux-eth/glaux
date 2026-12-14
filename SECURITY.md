@@ -1,15 +1,16 @@
 # Security Policy
 
-**glaux is an unaudited reference implementation.** Release `v0.7.0` is an unbroadcast candidate for the local test bench only, with core `src/` contracts, `codehash.lock`, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`). The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet.
+**glaux is an unaudited reference implementation.** Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, with the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`). The opt-in `src/modules/` suite is expanded for `v0.8.0` and locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet.
 
 ## Supported versions
 
 | Version | Status | Supported for security reports |
 |---|---|---|
+| `v0.8.0` | Unaudited, unbroadcast candidate (core frozen at `v0.6.0`) with opt-in `src/modules/` `Glaux7579Adapter` `1.1.0` (`IAggregator` support), `StarkBatchAggregator`, `GlauxPqDailyModule`, `GlauxPqPolicyModule`, and `@glaux-eth/sdk` `0.8.0` | Yes |
 | `v0.7.0` | Unaudited, unbroadcast candidate (`src/` frozen at `v0.6.0`) with `@glaux-eth/sdk` `0.7.0`, EntryPoint `v0.8`/`v0.9` helpers, `GlauxVault`, recovery proof verifier, and third-party ERC-7579 interop matrix | Yes |
 | `v0.6.0` | Unaudited, unbroadcast contract baseline (`d7dfcb46`) with native PQ birth, opt-in module configuration, and a sender-aware static ERC-1271 relay | Yes |
-| `v0.5.0` | Historical pre-canonical candidate with the PQ-only core upgrade channel | No (superseded by `v0.7.0`) |
-| `v0.4.0` | Historical candidate deployed on three Sepolia testnets on 2026-12-10 | No (superseded by `v0.7.0`) |
+| `v0.5.0` | Historical pre-canonical candidate with the PQ-only core upgrade channel | No (superseded by `v0.8.0`) |
+| `v0.4.0` | Historical candidate deployed on three Sepolia testnets on 2026-12-10 | No (superseded by `v0.8.0`) |
 | `v0.3.0` | Superseded pre-canonical reference build (`O(1)` update memory + linearity gate, dead `ROTATED`/`UPGRADED` branch removal + branch coverage gate, ERC-4337 recovery unwrapping & offline signature verification, local ERC-6492 E2E, bundler probe, testnet manifest/qualifier, pre-audit assurance suite) | No (superseded by `v0.4.0`) |
 | `v0.2.0` | Superseded pre-canonical reference build (`Discover` event, readable `kind = 4` typed data, `MODE_PQ` ERC-4337/ERC-1271 module forwarding, EIP-7702 module guard, `P256_SOFT_HASH` constructor pin) | No (superseded by `v0.4.0`) |
 | `v0.1.0`–`v0.1.2` | Superseded initial reference builds (local test bench only) | No (superseded by `v0.4.0`) |
@@ -39,10 +40,10 @@ Do not send private keys or sensitive credentials.
 
 ### In scope
 
-- The immutable core contracts (`GlauxAccount`, `GlauxCold`, `GlauxChecks`), the entry contract (`GlauxEntry`), the optional ERC-7579 repository modules (`Glaux7579Adapter`, `FalconSessionValidator`), and the deterministic deployment and initialization paths ([Specification §5.1](docs/spec/spec-part-02.md#51-components-and-addresses), [§5.8](docs/spec/spec-part-02.md#58-atomic-creation-with-full-proofs), [§5.10](docs/spec/spec-part-02.md#510-dispatch-and-standard-interfaces)).
+- The immutable core contracts (`GlauxAccount`, `GlauxCold`, `GlauxChecks`), the entry contract (`GlauxEntry`), the optional repository modules in `src/modules/` (`Glaux7579Adapter`, `FalconSessionValidator`, `StarkBatchAggregator`, `GlauxPqDailyModule`, `GlauxPqPolicyModule`), and the deterministic deployment and initialization paths ([Specification §5.1](docs/spec/spec-part-02.md#51-components-and-addresses), [§5.8](docs/spec/spec-part-02.md#58-atomic-creation-with-full-proofs), [§5.10](docs/spec/spec-part-02.md#510-dispatch-and-standard-interfaces)).
 - The signature verifiers (`GlauxSlhVerifier`, `P256Verifier`), compact encoding grammar, signing domains, configuration commitment, post-quantum reserve governance, and MIGRA migration paths ([Specification §5.2](docs/spec/spec-part-02.md#52-key-types)–[§5.7](docs/spec/spec-part-02.md#57-signature-domains), [§6.1](docs/spec/spec-part-02.md#61-reserve-at-creation)–[§6.7](docs/spec/spec-part-02.md#67-consequences-of-broken-curves), [§7.1](docs/spec/spec-part-03.md#71-native-spending)–[§7.10](docs/spec/spec-part-03.md#710-errors-and-events)).
 - The user-controlled upgrade channel ([Specification §8](docs/spec/spec-part-03.md#8-code-upgrades)), including `SEL_UPGRADE`, PQ-only authorization by two distinct current reserve keys, the `MODE_PQ | UPGRADED` frame invariants, and the static ERC-1271 relay.
-- The security-critical `@glaux-eth/sdk` components for independent intent verification, anti-equivocation journaling, post-quantum seed custody, recovery, vault orchestration, and EOA migration. [`sdk/src/intent/verifier.ts`](sdk/src/intent/verifier.ts), [`sdk/src/journal.ts`](sdk/src/journal.ts), [`sdk/src/node/fileJournal.ts`](sdk/src/node/fileJournal.ts), [`sdk/src/signers/pqCustody.ts`](sdk/src/signers/pqCustody.ts), [`sdk/src/recovery/`](sdk/src/recovery/), [`sdk/src/vault.ts`](sdk/src/vault.ts), [`sdk/src/migration.ts`](sdk/src/migration.ts)
+- The security-critical `@glaux-eth/sdk` components for independent intent verification, anti-equivocation journaling, post-quantum seed custody, recovery, vault orchestration, EOA migration, and post-quantum daily, policy, and STARK batch commitments. [`sdk/src/pqDaily.ts`](sdk/src/pqDaily.ts), [`sdk/src/pqPolicy.ts`](sdk/src/pqPolicy.ts), [`sdk/src/starkBatch.ts`](sdk/src/starkBatch.ts), [`sdk/src/intent/verifier.ts`](sdk/src/intent/verifier.ts), [`sdk/src/journal.ts`](sdk/src/journal.ts), [`sdk/src/node/fileJournal.ts`](sdk/src/node/fileJournal.ts), [`sdk/src/signers/pqCustody.ts`](sdk/src/signers/pqCustody.ts), [`sdk/src/recovery/`](sdk/src/recovery/), [`sdk/src/vault.ts`](sdk/src/vault.ts), [`sdk/src/migration.ts`](sdk/src/migration.ts)
 - Reproducible build integrity, code-hash lock checks, and reference verification code in this repository.
 
 ### Out of scope and declared limits

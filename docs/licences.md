@@ -1,10 +1,10 @@
 # Licences
 
-This page lists the licences of the contract source, vendored Solidity dependencies, test material, and build tooling. Release `v0.7.0` is an unbroadcast candidate for the local test bench only, with core `src/` contracts, `codehash.lock`, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`). The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use real funds. The TypeScript SDK is MIT-licensed and uses the MIT-licensed `@noble/hashes` and `@noble/curves` at runtime. [SDK](sdk.md)
+This page lists the licences of the contract source, vendored Solidity dependencies, test material, and build tooling. Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, with the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`), and the MIT-licensed opt-in `src/modules/` suite expanded and locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use real funds. The TypeScript SDK is MIT-licensed and uses the MIT-licensed `@noble/hashes` and `@noble/curves` at runtime. [SDK](sdk.md)
 
 ## Contract source
 
-All glaux contract source files in `src/` are licensed under the MIT licence ([Specification §1.2](spec/spec-part-01.md#12-requirements)). Every contract source file carries an MIT SPDX identifier and a 2026 copyright notice. The full licence text and attribution notices are in `LICENSE` and `NOTICE` at the repository root.
+All glaux contract source files in `src/` are licensed under the MIT licence ([Specification §1.2](spec/spec-part-01.md#12-requirements)). Every contract source file carries an MIT SPDX identifier. The repository [licence](../LICENSE) and [attribution notices](../NOTICE) carry the 2026 copyright notice.
 
 glaux contract sources import only other glaux contract sources. `scripts/tools/check_licences.py` checks that every Solidity import under `src/` resolves within `src/`. The ERC-4337 wire format is declared in glaux's MIT-licensed `src/interfaces/PackedUserOperation.sol`.
 

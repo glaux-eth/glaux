@@ -1,6 +1,6 @@
 # `@glaux-eth/sdk`
 
-> **Unaudited, non-production release (`0.7.0`). Do not use it to hold real funds.** The embedded `TESTNET_CANDIDATE_K1_MANIFEST` describes the unbroadcast Glaux `v0.6.0` frozen contract candidate (`src/` unchanged in `v0.7.0`). Loading it with `loadDeploymentManifest` requires `{ allowNonCanonical: true }`.
+> **Unaudited, non-production release (`0.8.0`). Do not use it to hold real funds.** The embedded `TESTNET_CANDIDATE_K1_MANIFEST` describes the unbroadcast Glaux `v0.6.0` frozen core contract candidate (core contracts unchanged in `v0.8.0`; the opt-in `src/modules/` suite is expanded). Loading it with `loadDeploymentManifest` requires `{ allowNonCanonical: true }`.
 
 TypeScript client SDK for [glaux](https://github.com/glaux-eth/glaux), a 2-of-3 / 2-of-4 EVM smart account with a dormant post-quantum reserve. The SDK computes everything a wallet needs off chain: the account address, the signing digests, the compact calldata and the ERC-4337, ERC-1271, ERC-6492 and EIP-5792 wire formats. It holds no keys of its own and sends nothing unless you hand it a provider and a sender.
 
@@ -8,7 +8,7 @@ The full technical reference is in [docs/sdk.md](https://github.com/glaux-eth/gl
 
 ## Installation
 
-Build the SDK from the matching repository checkout for the Glaux `v0.7.0` SDK interfaces (`GlauxVault`, EntryPoint `v0.8`/`v0.9` `userOpHash` helpers, EIP-7702 sweep source planning, and `FileJournalStore`) and frozen `v0.6.0` candidate contract pins. The MIT-licensed npm alpha was originally published for Glaux v0.4.0.
+Build the SDK from the matching repository checkout for the Glaux `v0.8.0` SDK interfaces (`GlauxVault`, EntryPoint `v0.8`/`v0.9` `userOpHash` helpers, EIP-7702 sweep source planning, `FileJournalStore`, and the post-quantum `pqDaily`, `pqPolicy`, and `starkBatch` builders) and frozen `v0.6.0` candidate contract pins. The MIT-licensed npm alpha was originally published for Glaux v0.4.0.
 
 ```bash
 npm --prefix sdk run build
@@ -36,6 +36,7 @@ Node.js 20 or later. The package is dual ESM + CommonJS with TypeScript declarat
 | Multichain catch-up | `planMultichainFanout` derives ordered initialization, configuration and certificate calldata for each reported copy. Supply `MultichainCopyStatus.commitmentHigh` to detect different classical histories even when counters and `currentRoot` match. Divergent copies receive a reason and an empty action list. |
 | Passkey independence | `auditPasskeyRpIds` groups slots sharing a relying-party hash from a hostname or WebAuthn authenticator data. `assertNoCorrelatedRpIds` enforces the result. |
 | Independent clear signing | `inspectAccountCalldata` displays operation details, amounts, spenders and risks. `verifyClearSigningIntent` compares the selector and digest against independent expectations using the signing context supplied by the caller. |
+| Post-quantum daily modules | `encodeDailyAuthorization` encodes the EIP-712 struct and `hashDailyAuthorization` computes the digest used by `GlauxPqDailyModule`. `buildDailyAuthorization` returns both. `hashDailyCalls`, `hashDailyAssetLimits` and `hashDailySignerSet` produce its commitments, and `evaluateFeeCap` applies the wallet fee ceiling. The CLI command is `glaux-sdk daily-auth`. The `pqPolicy` module builds `GlauxPqPolicyModule` inputs, and the `starkBatch` module reproduces `StarkBatchAggregator` commitments and signature framing. All three are unaudited and for the local test bench only. |
 
 ## Personal vault
 

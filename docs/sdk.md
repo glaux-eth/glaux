@@ -1,12 +1,12 @@
 # TypeScript SDK
 
-> **Status.** glaux is an unaudited reference implementation. Release `v0.7.0` is an unbroadcast candidate for the local test bench only, keeping `src/` contracts, `codehash.lock`, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`). The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet.
+> **Status.** glaux is an unaudited reference implementation. Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`), with the opt-in `src/modules/` suite expanded and locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet.
 
 This page is the technical reference for `@glaux-eth/sdk`, the TypeScript client library in [sdk/](../sdk/README.md). It covers the public interface exported from `sdk/src/index.ts`, the embedded testnet candidate manifest, the runnable multi-network example, and the CI job that guards the package. For the operational rules every wallet must follow, read [client guidance](client-guidance.md) first. This page describes the tools, and that page defines how to use them safely.
 
 ## Package
 
-The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.7.0` (an earlier alpha was published to npm under the `alpha` tag for `v0.4.0`). The examples and addresses on this page describe the `0.7.0` SDK interface over the frozen `v0.6.0` contract baseline. See the [specification](spec/README.md) for the candidate wire formats. See [Development](#development).
+The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.8.0` (an earlier alpha was published to npm under the `alpha` tag for `v0.4.0`). The examples and addresses on this page describe the `0.8.0` SDK interface over the frozen `v0.6.0` core contract baseline and the opt-in `src/modules/` suite of `v0.8.0`. See the [specification](spec/README.md) for the candidate wire formats. See [Development](#development).
 
 ```bash
 npm --prefix sdk run build
@@ -14,7 +14,7 @@ npm --prefix sdk run build
 
 | Property | Value |
 | --- | --- |
-| Name and version | `@glaux-eth/sdk` `0.7.0` (MIT) |
+| Name and version | `@glaux-eth/sdk` `0.8.0` (MIT) |
 | Runtime | Node.js 20 or later, or any modern bundler. ESM (`dist/esm`), CommonJS (`dist/cjs`), and declarations (`dist/types`). `sideEffects: false`. |
 | Runtime dependencies | `@noble/hashes` and `@noble/curves` only |
 | Compiler settings | `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `verbatimModuleSyntax`, target ES2022, `NodeNext` modules |
@@ -316,6 +316,36 @@ For tag `0x00` activation, pass both `currentEpoch` and `currentPqRoot` read fro
 
 The result includes `displayLines`, `risks`, the ordered `digests`, and `callsHash` for operations carrying calls. `missingContext` identifies inputs needed for digest reconstruction. A supplied `expectedDigest` requires a matching primary digest. For an update-and-spend or a migration carrying certificates, that primary digest covers the final spend or migration. Review each preceding authorization separately. A multi-certificate batch has one digest per certificate. As on chain, each certificate must open the PQ root left by the previous one (outside PQ mode, also the same slots and salt), and a migration's opening must open the root left by its certificates; otherwise `CommitmentError` is raised.
 
+## Post-quantum daily modules
+
+These helpers build the off-chain commitments for the opt-in `src/modules/` daily modules of `v0.8.0`. They sign nothing, send nothing, and read no chain state. The modules themselves are unaudited and qualified for the local test bench only. [Daily aggregation](pq-daily-aggregation.md), [STARK aggregator](pq-stark-aggregator-spec.md)
+
+### Daily authorization
+
+`sdk/src/pqDaily.ts` matches the `DailyAuthorization` digest of `GlauxPqDailyModule` ([daily authorization commitment](pq-daily-aggregation.md#2-daily-authorization-commitment)).
+
+| Export | Purpose |
+| --- | --- |
+| `DAILY_AUTHORIZATION_TYPE`, `DAILY_AUTHORIZATION_TYPEHASH` | The EIP-712 type string and its `keccak256` |
+| `DAILY_AUTHORIZATION_DOMAIN_NAME`, `DAILY_AUTHORIZATION_DOMAIN_VERSION`, `DAILY_AUTHORIZATION_DOMAIN_SEPARATOR` | The `EIP712Domain(string name,string version)` domain `GlauxDailyAuthorization` / `1`, with no chain or verifying contract |
+| `encodeDailyAuthorization`, `hashDailyAuthorization` | The twelve-word struct encoding and the digest `keccak256(0x19 0x01 ‖ DAILY_AUTHORIZATION_DOMAIN_SEPARATOR ‖ keccak256(encoding))` |
+| `hashDailyCalls`, `hashDailyAssetLimits`, `hashDailySignerSet` | `callsHash`, `assetLimitsHash`, and `signerSetRoot` |
+| `evaluateFeeCap`, `DEFAULT_MAX_FEE_USD` | Converts a dollar ceiling (default $3) into `maxFeeWei` and reports whether the estimate fits. Equality is allowed |
+| `buildDailyAuthorization` | Resolves the commitments, the fee test, the encoding, and the digest in one call. It throws `GlauxError` when the estimated fee exceeds the ceiling unless `allowExceededFee` is `true` |
+
+Each reader accepts only the exact fields of its type, refuses accessor properties and unknown keys with `CodecError`, and range-checks every integer against its Solidity width (`uint32` `moduleEpoch` and `schemeId`, `uint64` `nonce`, nonzero `uint40` `validUntil`). The `glaux-sdk daily-auth --input FILE|- [--json] [--allow-exceeded-fee]` command prints the commitments and digest for a JSON description.
+
+### Policy vault and STARK batches
+
+- **`sdk/src/pqPolicy.ts`** builds the commitments and calldata inputs consumed by `GlauxPqPolicyModule`. Tests are in `sdk/test/pq-policy.test.ts`.
+- **`sdk/src/starkBatch.ts`** reproduces the `StarkBatchAggregator` operation, key-set, signature-digest, and batch-header commitments, the domain-separated Merkle tree, and the per-operation signature framing. It agrees with `scripts/tools/pq_stark_batch_codec.py`. Tests are in `sdk/test/stark-batch.test.ts`.
+- **`sdk/src/strict.ts`** holds the shared strict readers used by both modules.
+
+Import named exports from `@glaux-eth/sdk`. The [package entry point](../sdk/src/index.ts) lists the public API.
+For policy operations, `buildPqPolicyOperation`, `evaluatePqPolicyUserOpFee` and `simulatePqPolicyCalls` cover signing inputs, fees and local simulation.
+For STARK batches, `buildStarkOpLeaf`, `buildStarkMerkleTree`, `hashStarkPublicInputs` and `encodeStarkUserOpSignature` cover commitments and the signature envelope.
+The STARK envelope and digest differ from the [daily module's aggregate format](pq-daily-aggregation.md#aggregate-path).
+
 ## Multi-testnet example
 
 [sdk/examples/multi-testnet-demo.ts](../sdk/examples/multi-testnet-demo.ts) runs from `sdk/` with `node --import tsx examples/multi-testnet-demo.ts`. By default it is fully offline and read-only:
@@ -345,7 +375,7 @@ The `sdk` job in `.github/workflows/ci.yml` uses Node.js 22, runs SDK commands f
 2. `npm ci --ignore-scripts`, then `npm run typecheck`, which runs `tsc` on the library and on the library plus tests.
 3. It type-checks both multi-testnet examples with the SDK compiler settings and Node.js types.
 4. `npm run build` produces the ESM, CommonJS, and declaration outputs.
-5. `npm test` runs `node --import tsx --test test/*.test.ts`. The SDK has 594 tests across 55 suites. It covers the codecs against `test/vectors/codec/`, constants and deployment parity against the Solidity sources and the candidate manifest, the built ESM and CommonJS exports, signers and SLH-DSA vectors, ERC-4337, ERC-1271, ERC-6492, the journal, EIP-5792, and recovery (descriptors, chain reconstruction, and discovery). `sdk/test/cross-language.test.ts` pipes TypeScript encodings through the Python oracle and recovery codecs. It finds the interpreter through `GLAUX_PYTHON`, which the job points at `.venv`. A missing Python dependency fails the test.
+5. `npm test` runs `node --import tsx --test test/*.test.ts`. The SDK has 733 tests across 55 suites. It covers the codecs against `test/vectors/codec/`, constants and deployment parity against the Solidity sources and the candidate manifest, the built ESM and CommonJS exports, signers and SLH-DSA vectors, ERC-4337, ERC-1271, ERC-6492, the journal, EIP-5792, `GlauxPqPolicyModule` and `StarkBatchAggregator` codecs/evaluators, and recovery (descriptors, chain reconstruction, and discovery). `sdk/test/cross-language.test.ts` pipes TypeScript encodings through the Python oracle and recovery codecs. It finds the interpreter through `GLAUX_PYTHON`, which the job points at `.venv`. A missing Python dependency fails the test.
 6. It runs both multi-testnet examples offline with simulated providers.
 7. It uses `npm pack --offline` to rebuild and pack the SDK, checks the tarball contents, and exercises the CLI and the ESM and CommonJS exports from an external consumer directory.
 

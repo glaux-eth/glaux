@@ -1,27 +1,32 @@
 # Stateless post-quantum daily authorization
 
-> **Status.** glaux is an unaudited reference implementation. Release `v0.7.0` is an unbroadcast candidate for the local test bench only, keeping `src/` contracts, `codehash.lock`, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`). Do not use the candidate to hold real funds.
+> **Status.** glaux is an unaudited reference implementation. Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`), with the opt-in `src/modules/` suite expanded and locked with `canonical: false`. Do not use the candidate to hold real funds.
 
-**Research proposal for `v0.8+`.** The daily module, policy and batch verifier
-below are proposed contracts. The proof of concept exercises the frozen account
-and EntryPoint v0.7 with mock cryptography. No network is qualified for this protocol.
+**Opt-in modules in `v0.8.0`.**
+[`GlauxPqDailyModule`](../src/modules/GlauxPqDailyModule.sol),
+[`GlauxPqPolicyModule`](../src/modules/GlauxPqPolicyModule.sol),
+[`StarkBatchAggregator`](../src/modules/StarkBatchAggregator.sol) and
+[`Glaux7579Adapter`](../src/modules/Glaux7579Adapter.sol) `1.1.0` live in `src/modules/`.
+They are OFF by default, unaudited and locked in `codehash.lock` with `canonical: false`.
+The core contracts are unchanged. No transparent STARK verifier is qualified, and no
+network is qualified for this protocol.
 
 ## 1. What aggregation changes
 
-Daily authorization limits the calls a spending account can make and the fees it
-can pay. The spending account accepts the same signed intent through two
-verification paths. A direct submission carries the original post-quantum
-signatures. A batch submission carries a validity proof covering those signatures
-and the operations in the batch. The reserve retains its separate
-`2-of-3` or `2-of-4` SLH-DSA authority. See [PQ recovery](post-quantum.md).
+`GlauxPqDailyModule` limits calls and fees on a spending account. A direct
+operation carries a quorum proof. An aggregated operation carries a one-byte
+marker and relies on a compatible aggregator for the group proof. Both paths
+use the same chain-specific intent and EntryPoint nonce. The reserve retains
+its separate two-key SLH-DSA authority. See [PQ recovery](post-quantum.md).
 
-| Question | Direct verification | Aggregated verification |
+| EntryPoint v0.7 call | `userOp.signature` | Who checks the proof? |
 |---|---|---|
-| What does the signer approve? | A chain-specific daily authorization | The same authorization |
-| Who submits? | Any holder or relayer with the authorization and signatures | Any prover and relayer with the required witnesses |
-| What does the chain verify? | Key openings, signatures, nonce and policy | One ordered batch proof, plus each account's current nonce and policy |
-| Which ERC-4337 method delivers it? | `handleOps` | `handleAggregatedOps` |
-| What costs remain? | Signature calldata, verification, execution and inclusion | Proof generation, proof and operation calldata, verification, execution and inclusion |
+| `handleOps` | `0x00` followed by `abi.encode(keyIds, proof)` | The module checks the enrolled root and calls the pinned direct verifier |
+| `handleAggregatedOps` | Exactly `0x01` | EntryPoint calls the aggregator for the group and checks the address returned by the module |
+
+The [STARK batch protocol](pq-stark-aggregator-spec.md#daily-module-integration)
+uses a different signed digest and requires a Merkle witness in each operation.
+Its aggregator cannot directly serve the one-byte daily route in `v0.8.0`.
 
 ### Frozen forwarding path
 
@@ -30,7 +35,7 @@ fixed EntryPoint. On an anchored, unlocked account it forwards a module
 operation through an admissible module record. This applies to non-native
 execution calldata on the classical path and to the applicable PQ and upgraded
 routes. For an unupgraded account in PQ mode, use a dedicated module execution
-selector because the native `execute4337` port is closed. The module handles
+selector because the native `execute4337WithCallGas` port is closed. The module handles
 any required prefund on the forwarded path.
 
 `_forwardIfAdmissible` checks the pinned module code hash, snapshots the core
@@ -41,66 +46,91 @@ zero for direct success, one for signature failure, or an aggregator address
 for an aggregate group. The next 48 bits carry `validUntil`, with zero denoting
 no expiry at the EntryPoint. The high 48 bits carry `validAfter`. The core needs
 no new selector or return-value handling. A separate module leaves the frozen
-source and [code hash lock](../codehash.lock) intact.
+core source and its [code hash lock](../codehash.lock) entries intact.
 [Frozen account](../src/GlauxAccount.sol) ·
 [EntryPoint v0.7](https://github.com/eth-infinitism/account-abstraction/blob/7af70c8993a6f42973f520ae0752386a5032abe7/contracts/core/EntryPoint.sol)
 
-The current [ERC-7579 adapter](../src/modules/Glaux7579Adapter.sol) rejects
-`if (uint160(result) > 1) revert Unauthorized();` at line 390, after forwarding
-validation to a validator. It issues its execution ticket only for a zero
-authorizer. A separately deployed `GlauxPqDailyModule` can use the frozen
-account's module route directly. A separately deployed `Glaux7579Adapter` v2
-can provide the same feature for opted-in validators by accepting only their
-configured aggregator, preserving the validity bits, and issuing an execution
-ticket for that branch as well as for direct success. Accepting more return
-values alone would leave aggregated execution without a ticket. In both
-designs the account's existing authorization path must admit the companion.
-The installed policy must pin the aggregator and verifier identities, and an
-aggregated operation must fail if those identities lose admissibility.
+The daily and policy contracts each occupy the core module slot on an
+anchored, unupgraded account in PQ mode. They are alternatives to each other
+and to the ERC-7579 adapter. Neither implements an ERC-7579 validator or hook.
+
+On the [ERC-7579 route](erc7579-interop.md#validation-and-execution-envelopes),
+`Glaux7579Adapter` `1.1.0` (`glaux.Glaux7579Adapter.1.1.0`) forwards the inner
+signature to an installed validator. A self-call to `setAggregator` pins an
+aggregator's runtime code hash in the namespace for the current mode, epoch
+and policy from `G.INIT_POLICY_SLOT`. A zero hash revokes authorization.
+`isAggregatorAuthorized` checks the live code against the pin. The adapter
+preserves the validator's validity window, issues a ticket for direct or
+authorized aggregated success and checks the aggregator again on consumption.
 
 ## 2. Daily authorization commitment
 
-The version 1 digest is `keccak256(abi.encode(DOMAIN, authorization))`.
-`DOMAIN = keccak256("glaux.pqDaily.authorization.v1")`. The authorization is
-the following static ABI tuple in field order. Integers and addresses use
-standard Solidity ABI encoding. A profile must use one canonical encoding for
-calls, asset limits, keys and policy, and reject alternate encodings.
+The daily authorization is EIP-712 typed structured data. `GlauxPqDailyModule`
+and [`sdk/src/pqDaily.ts`](../sdk/src/pqDaily.ts) compute the same digest:
+
+```text
+DAILY_AUTHORIZATION_TYPE =
+  "DailyAuthorization(address account,uint256 chainId,bytes32 policyHash,uint32 moduleEpoch,uint32 schemeId,bytes32 signerSetRoot,uint64 nonce,uint40 validUntil,bytes32 callsHash,bytes32 assetLimitsHash,uint256 maxFeeWei)"
+DAILY_AUTHORIZATION_TYPEHASH = keccak256(DAILY_AUTHORIZATION_TYPE)
+  = 0x781748e0c92aa4514c11ce981e485281db3a322d495f5dd98734013bd98d05ab
+
+DAILY_DOMAIN_SEPARATOR = keccak256(abi.encode(
+    keccak256("EIP712Domain(string name,string version)"),
+    keccak256("GlauxDailyAuthorization"),
+    keccak256("1")))
+  = 0x785d50a4a4dc46ff68446ab3c742f0a9b4009bfe66f4bfb2f5b20bb5546227ca
+
+digest = keccak256(0x19 || 0x01 || DAILY_DOMAIN_SEPARATOR
+                   || keccak256(abi.encode(DAILY_AUTHORIZATION_TYPEHASH, a)))
+```
+
+The domain carries no `chainId` and no `verifyingContract`. The struct binds
+`account` and `chainId` instead, so the commitment does not depend on the
+wallet that displays it. Every member is a static type, so
+`abi.encode(DAILY_AUTHORIZATION_TYPEHASH, a)` is the twelve-word EIP-712 struct
+encoding. The SDK exposes the separator as `DAILY_AUTHORIZATION_DOMAIN_SEPARATOR`
+and the digest as `hashDailyAuthorization`. A signature over this digest cannot
+be replayed as any other Glaux message.
 
 | Field | Type | Verification rule |
 |---|---|---|
 | `account` | `address` | The spending account in whose context calls run |
-| `chainId` | `uint256` | The chain where this intent may execute |
-| `policyHash` | `bytes32` | Hash of the active canonical policy, including the nonce lane, threshold, module and verifier identities, policy generation and fee model |
+| `chainId` | `uint256` | The chain where this intent may execute (`block.chainid`) |
+| `policyHash` | `bytes32` | Hash of the deployment policy and current authority generation |
 | `moduleEpoch` | `uint32` | The active module epoch in the frozen account's routing record |
-| `schemeId` | `bytes32` | The registered signature profile, including parameter set, key encoding and signing context |
+| `schemeId` | `uint32` | Deployment parameter passed to the direct verifier. Only the separate STARK aggregator fixes the scheme to `1` |
 | `signerSetRoot` | `bytes32` | The active commitment to the canonical, distinct signer set |
-| `nonce` | `uint256` | A single-use intent nonce. For v0.7 this is the full EntryPoint nonce, including its 192-bit key |
-| `validUntil` | `uint48` | The last valid timestamp in seconds. Zero is invalid for a daily authorization |
+| `nonce` | `uint64` | Must equal the full `op.nonce`, so the 192-bit EntryPoint nonce key is zero. EntryPoint enforces sequencing |
+| `validUntil` | `uint40` | The last valid timestamp in seconds. Zero is invalid for a daily authorization |
 | `callsHash` | `bytes32` | Hash of the exact ordered calls |
-| `assetLimits` | `bytes32` | Hash of the canonical limits approved for this intent |
-| `maxFeeWei` | `uint256` | Maximum total fee exposure of the account for this intent, in wei |
+| `assetLimitsHash` | `bytes32` | Hash of the canonical limits approved for this intent |
+| `maxFeeWei` | `uint256` | Signed ceiling for the gas calculation in section 4, in wei |
 
-`callsHash` is `keccak256(abi.encode(calls))`, where `calls` is an array of
-`(address target, uint256 value, bytes data)` tuples in execution order.
-`assetLimits` is `keccak256(abi.encode(limits))`, where `limits` is an array of
-`(address token, bytes4 action, address counterparty, uint256 maxAmount)`
-tuples sorted lexicographically by token, action and counterparty, with unique
-keys. A profile for native transfers can reserve the zero token and zero action
-to identify them. Amounts use the asset's base unit. The effective limits
-are the intersection of the signed limits and the installed policy. The
+`callsHash` is `keccak256(abi.encode(DailyCall[] calls))` with
+`DailyCall(address target, uint256 value, bytes data)` in execution
+order. The module accepts one to eight calls. `assetLimitsHash` is
+`keccak256(abi.encode(DailyAssetLimit[] limits))` with
+`DailyAssetLimit(address token, bytes4 action, address counterparty, uint256 maxAmount)`,
+strictly ascending and unique by `(token, action, counterparty)`. Native ether
+uses `token = address(0)` and `action = bytes4(0)` with the call target as
+counterparty. An ERC-20 limit uses the `transfer` selector (counterparty is the
+recipient) or the `approve` selector (counterparty is the spender). Amounts use
+the asset's base unit. `signerSetRoot` is `keccak256(abi.encode(bytes32[] keyIds))`
+over `THRESHOLD` to four strictly ascending, nonzero key IDs. The SDK computes these commitments with
+`hashDailyCalls`, `hashDailyAssetLimits` and `hashDailySignerSet`. The effective
+limits are the intersection of the signed limits and the installed policy. The
 account derives the commitments from the transport and current configuration
 and checks the exact calls against both sets of limits.
 
-The policy encoding must bind every condition needed to authorize the same
-intent on either path. A deployment must publish that encoding, the registry
-of scheme identifiers, the exact verifier input and the key opening rules.
-For a single-key profile, the commitment can be `keccak256(canonicalPublicKey)`
-with the encoding fixed by `schemeId`. For a multi-key profile, use a
-domain-separated tree of indexed leaves over canonical keys and a fixed tree
-shape. Verification checks membership and counts each distinct enrolled key
-at most once. Enrollment rejects duplicate keys, including duplicates at
-different indices. Policy or signer replacement must invalidate outstanding
-authorizations by advancing a generation or epoch without wrap.
+The reserve installs the signer set through a `setDailySigners` self-call.
+There is no separate guardian role. Installation advances the authority
+generation even if the signer set is unchanged, invalidating prior digests
+and tickets. The spending counters persist within the module epoch.
+The deployment policy commits to the module address, configuration, verifier
+and aggregator code hashes and the hash of the ABI-encoded rule table.
+`policyHash()` hashes that commitment together with the current generation.
+Replacing the module advances the epoch, which selects fresh signer and
+budget storage.
 
 The signed commitment is independent of the EntryPoint's `userOpHash`, proof
 encoding and transport gas fields. A relayer may choose a direct or aggregate
@@ -112,52 +142,37 @@ replay state. A consumed nonce cannot be reused by changing the witness format.
 
 ### Direct path
 
-The account verifies the signature quorum against the active signer set and
-the recomputed digest. The initial direct profile is Pure
-`SLH-DSA-SHA2-128s` over the 32-byte digest with a fixed, published context.
-A future `leanSPHINCS` profile must have its own identifier and verification
-rules. On success the module returns an authorizer of zero with the signed
-expiry. The holder must be able to retain the key openings and signatures
-and submit through a plain `handleOps` transaction without a prover, approval
-from an aggregator or access to a particular bundler. This path is mandatory
-for every admitted profile and must remain usable during a prover outage,
-subject to the signed fee ceiling, chain capacity and transaction inclusion.
-If an aggregate transaction consumes the nonce first, the authorization has
-already been used. See [FIPS 205](https://csrc.nist.gov/pubs/fips/205/final).
+The module checks that `keccak256(abi.encode(keyIds))` equals the stored
+root and that the verifier still matches its code pin. It calls
+`IDailyPqVerifier.verifyDailyAuthorization` with the scheme, digest, enrolled
+IDs, threshold and proof. The verifier must authenticate the quorum and
+return its selector in exactly one ABI word. A successful direct validation
+returns a zero authorizer with the signed expiry. The proposed SLH-DSA
+profile still needs a qualified verifier. The direct route does not require
+an aggregator.
 
 ### Aggregate path
 
-1. The bundler obtains the same signatures and openings used by the direct path.
-   The per-operation signature hook can check the original witness and return
-   the compact aggregate envelope for the final operation.
-2. The prover attests that every operation in the exact ordered group has a
-   valid quorum over its daily digest, with the key openings bound to the
-   supplied roots. The public statement binds the chain, EntryPoint,
-   aggregator, proof program, group length and ordered sequence of
-   `(userOpHash, dailyDigest)` pairs. The verifier derives the statement from
-   the submitted operations and the relevant account commitments. All
-   encodings and length bounds must agree between the verifier and the prover.
-3. EntryPoint v0.7 calls the group's `IAggregator.validateSignatures` before
-   account validation and reverts on proof failure. It checks each account's
-   returned aggregator against the group's address. The module checks the
-   live configuration, calls, nonce binding, validity and fee ceiling without
-   verifying the individual signatures again. It then checks that the pinned
-   aggregator address still has its pinned code hash and is not an EIP-7702
-   delegation. If that check fails, the module returns `1` (signature
-   failure) without paying prefund or issuing a ticket. Otherwise it returns
-   the pinned aggregator with the signed expiry. EntryPoint calls whatever
-   code sits at the returned address, so this check must precede the return.
-4. The module issues a transaction-scoped, one-use execution ticket in either
-   successful validation branch. The ticket key is derived from the tuple
-   `(account, moduleEpoch, authorityGeneration, nonce, callsHash)`, where
-   `callsHash` is the commitment defined in section 2. Only EntryPoint can
-   consume it. Execution recomputes the key from the current routing epoch,
-   the current authority generation and the decoded calls, so a changed call
-   list, nonce, account, module epoch or generation finds no ticket. Just
-   before the first call, execution checks that any mutable budget still
-   permits the action. EntryPoint validates the group before executing it,
-   so any shared budget must account for prior reservations and effects
-   within the same transaction.
+The single byte `0x01` selects aggregation. The module checks the live
+policy and confirms the pinned aggregator is admissible. It returns the
+aggregator address with the signed expiry, or `1` if the pin check fails.
+The direct verifier is not called. EntryPoint checks the group through
+`IAggregator.validateSignatures` before account validation.
+
+A compatible aggregator must authenticate each daily digest against its
+signer set. The [daily module tests](../test/modules/GlauxPqDailyModuleProd.t.sol)
+use `DailyProdAggregator`, a mock that hashes ordered tuples of sender,
+digest and signer root. It provides no cryptographic verification.
+
+### Execution ticket
+
+On both paths, validation checks the sender, canonical `executeDaily`
+calldata, nonce, nonzero expiry, fee ceiling and per-operation limits.
+Successful validation issues a one-use transient ticket bound to
+`(account, moduleEpoch, authorityGeneration, nonce, callsHash)`.
+Only EntryPoint can consume it. EntryPoint enforces the signed expiry.
+Execution recomputes the ticket with the live epoch and generation and
+debits all period budgets before the first call.
 
 For the three v0.7 hooks, see the pinned
 [aggregator interface](https://github.com/eth-infinitism/account-abstraction/blob/7af70c8993a6f42973f520ae0752386a5032abe7/contracts/interfaces/IAggregator.sol).
@@ -204,17 +219,59 @@ This trades persistent storage for witness data and verification work.
   does not revoke a token allowance. Account for an old allowance that the
   spender can consume before a replacement lands. Use zero-first changes,
   explicit revocation or a bounded one-use execution design where applicable.
-- **Fees.** For an unsponsored EntryPoint v0.7 operation, bound the fee by
-  `(verificationGasLimit + callGasLimit + preVerificationGas) * maxFeePerGas`.
-  Compute without overflow and reject costs above `maxFeeWei` before issuing
-  a ticket or supplying prefund. Count applicable paymaster, data and chain
-  surcharges if the account bears them. Reject payment routes whose maximum
-  debit cannot be bounded. Reserve fees even when later execution can revert.
-  The client targets a charge below $3 by converting that budget to a
-  conservative wei ceiling using a fresh price quote. It automatically
-  defers when the quote is unavailable or the estimated operation cannot fit
-  under the lower of the signed and current client ceilings. An expired
-  authorization needs a fresh signature. The on-chain ceiling is in wei.
+- **Fees.** Both modules reject nonempty `initCode` and `paymasterAndData`.
+  For a nonzero `maxFeePerGas`, the sum of verification gas, call gas and
+  `preVerificationGas` must fit in `floor(ceiling / maxFeePerGas)`. At a
+  zero price the gas-budget division is skipped. The policy module uses
+  `MAX_FEE_WEI` directly. The daily module uses the signed `maxFeeWei`,
+  which must itself be at most `MAX_FEE_WEI`. The [SDK](sdk.md#daily-authorization)
+  separately estimates the fee including caller-supplied L1 data costs and
+  defaults to a $3 ceiling. The caller supplies the price quote.
+
+### Implemented policies in `v0.8.0`
+
+**Daily spending.** The daily module sums amounts per limit key and enforces
+both the signed and installed maxima. All rules for a token share one
+`periodCap` for each fixed interval `block.timestamp / PERIOD`. Outstanding
+approval reservations carry into the next interval. Revoking an approval
+stops future carry but leaves the amount charged for the current interval.
+
+**Policy vault.** `GlauxPqPolicyModule` uses its own EIP-712
+`GlauxPqPolicyOperation` under the `GlauxPqPolicy` domain, version `1`.
+The operating key signs the account, chain ID, module epoch, authority
+generation, full `uint256` nonce, calldata hash and nonzero `uint48` expiry.
+The signature contains the six-byte expiry followed by the proof.
+EntryPoint calls `validateUserOp` and `executeUserOp`. Two spending paths
+are available.
+
+- Immediate `spend` charges rolling 24-hour, eight-entry rings for both
+  `(asset, counterparty)` and the asset aggregate `(asset, address(0))`.
+  A capped approval reserves a slot in each ring with `RESERVED_TIMESTAMP`.
+  Revocation starts a fresh 24-hour charge in both slots.
+- `proposeLargeSpend` records the calls hash under the proposal nonce and
+  sets `eta = block.timestamp + DELAY`. `executeLargeSpend` requires the
+  same calls and runs without the rolling caps. Validation returns
+  `validAfter = eta` and `validUntil = min(signedExpiry, eta + EXPIRY)`.
+  Execution also checks the inclusive queue window. Both `DELAY` and
+  `EXPIRY` are positive and individually bounded by 30 days.
+
+The operating key can submit `emergencyFreeze` and `cancelLargeSpend` through
+EntryPoint. The reserve can also invoke both by self-call. Only the reserve
+can call `unfreeze` or `setAuthority`. A freeze blocks immediate spending,
+proposals and queued execution. Cancellation and native reserve operations
+remain available. Rotating the authority invalidates queued spends and
+tickets while preserving the freeze and rolling windows. Changing the
+module epoch selects fresh `glaux.pqPolicy.*` storage.
+
+`PqDailyRulesCode` and `PolicyVaultRulesCode` store inert rule tables.
+The modules signal rule violations with custom errors. See the
+[daily tests](../test/modules/GlauxPqDailyModuleProd.t.sol) and
+[policy tests](../test/modules/GlauxPqPolicyModuleProd.t.sol). The latter
+use `_isPolicySlot` to check the namespace of recorded writes. The
+[policy vault prototype](../test/pq-daily/GlauxPqPolicyVault.t.sol)
+has its own implementation.
+
+### Reserve separation
 
 Hold reserves on a separate account controlled by the SLH-DSA quorum. The
 quorum funds a capped spending sub-account with limited assets and fee
@@ -272,6 +329,17 @@ depend on that service. This profile rejects both stateful alternatives.
 SLH-DSA and leanSPHINCS have no per-signature leaf counter to recover.
 
 ## 6. Local proof of concept
+
+The daily and policy tests linked in section 4,
+[`test/modules/StarkBatchAggregatorProd.t.sol`](../test/modules/StarkBatchAggregatorProd.t.sol)
+and [`test/modules/Glaux7579AdapterAggregator.t.sol`](../test/modules/Glaux7579AdapterAggregator.t.sol)
+exercise the `src/modules/` contracts. The EIP-712 PoC suite
+[`test/pq-daily/GlauxPqDailyModule.t.sol`](../test/pq-daily/GlauxPqDailyModule.t.sol)
+checks the section 2 typehash, domain separator, struct encoding and digest.
+The two fixtures below predate the daily and policy modules. The integration fixture
+still hashes its authorization as the earlier
+`keccak256(abi.encode(keccak256("glaux.pqDaily.authorization.v1"), authorization))`
+draft, which section 2 replaces. Its results cover the forwarding and ticket mechanics only.
 
 The [integration fixture](../test/pq-daily/GlauxPqAggregatorPoC.t.sol) uses real
 frozen Glaux clones in a fixture-installed post-MIGRA state and the real
