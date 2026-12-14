@@ -338,9 +338,9 @@ Import these named exports from `@glaux-eth/sdk`. All three modules read plain d
 | `validateDailyConfig`, `encodeDailyConfig` | Check and encode the deployment configuration including `0 < maxFeeWei <= maxPeriodFeeWei` |
 | `evaluateFeeCap`, `DEFAULT_MAX_FEE_USD` | Convert a dollar ceiling (default $3) into `maxFeeWei` and compare the estimated cost including L1 data fees |
 | `buildDailyAuthorization` | Return `params`, commitments, `encoding`, `digest`, `callData`, `maxOperationFeeWei` and `fee`. The worst-case gas cost must fit the signed ceiling even if `allowExceededFee` permits a higher estimate |
-| `encodeDailyAuthorizationQueryCalldata`, `decodeDailyAuthorizationQueryResult` | Encode the view call with `callData` and all three gas fields, then read `digest` and `root` |
+| `encodeDailyAuthorizationQueryCalldata`, `decodeDailyAuthorizationQueryResult` | Encode the view call with `callData`, all three gas fields, and optional `paymasterAndData`, then read `digest` and `root` |
 
-The daily payload restricts `nonce` to `uint64` and `validUntil` to a nonzero `uint40`. The signer root and deployment scheme are separate from the signed fields. Check the deployed limits and remaining fixed-period budget before submission.
+The daily payload restricts `nonce` to `uint64` and `validUntil` to a nonzero `uint40`. The signer root and deployment scheme are separate from the signed fields. Pass the final packed `paymasterAndData` to `buildDailyAuthorization` for sponsorship. The digest includes its hash and `maxOperationFeeWei` is zero. Self-funded operations use the hash of empty bytes and consume the fixed-period fee budget.
 
 #### Daily CLI
 
@@ -349,16 +349,16 @@ glaux-sdk daily-auth --help
 glaux-sdk daily-auth --input daily-auth.json --json
 ```
 
-Pass one file or `-` for stdin, either positionally or via `--input`. Include `account`, `chainId`, `policyHash`, `moduleEpoch`, `signerGeneration`, exactly one of `signerKeyIds` or `signerSetRoot`, `nonce`, `validUntil`, `calls`, `assetLimits`, `accountGasLimits`, `preVerificationGas`, `gasFees` and `feeCap`. The fee object takes `ethUsd`, `executionGas`, `gasPriceGwei`, `l1DataFeeWei` and optional `maxFeeUsd`. Use decimal or `0x` strings for large unsigned integers.
+Pass one file or `-` for stdin, either positionally or via `--input`. Include `account`, `chainId`, `policyHash`, `moduleEpoch`, `signerGeneration`, exactly one of `signerKeyIds` or `signerSetRoot`, `nonce`, `validUntil`, `calls`, `assetLimits`, `accountGasLimits`, `preVerificationGas`, `gasFees` and `feeCap`. Include `paymasterAndData` for sponsorship. The fee object takes `ethUsd`, `executionGas`, `gasPriceGwei`, `l1DataFeeWei` and optional `maxFeeUsd`. Use decimal or `0x` strings for large unsigned integers.
 
 Exit `0` prints the build, including `gasHash` and `maxOperationFeeWei`. Exit `1` means the estimate exceeds the ceiling. `--allow-exceeded-fee` overrides that estimate only. Invalid input, including a gas bound above the signed ceiling, exits `2`.
 
 ### Policy vault and STARK batches
 
-**Policy vault.** `sdk/src/pqPolicy.ts` uses `hashPqPolicyGas` for the three gas fields. `buildPqPolicyOperation` takes those fields and the full `executeUserOp` calldata and returns the decoded action, operation, struct hash and digest. `hashPqPolicyOperation` takes `callDataHash` and `gasHash` directly. `encodePqPolicyOperationDigestCalldata` queries the live digest with `nonce`, `callData`, the gas fields and `validUntil`.
+**Policy vault.** `sdk/src/pqPolicy.ts` uses `hashPqPolicyGas` for the three gas fields. `buildPqPolicyOperation` takes those fields, the full `executeUserOp` calldata and optional `paymasterAndData` and returns the decoded action, operation, struct hash and digest. `hashPqPolicyOperation` takes `callDataHash`, `gasHash` and `paymasterHash` directly. `encodePqPolicyOperationDigestCalldata` queries the live digest with `nonce`, `callData`, the gas fields, optional `paymasterAndData` and `validUntil`.
 
 - `buildPqPolicyDeployment` requires `0 < maxFeeWei <= maxPeriodFeeWei`, `delay` from `PQ_POLICY_MIN_DELAY` (3,600 seconds) to 30 days and positive `expiry` up to 30 days.
-- `evaluatePqPolicyUserOpFee` computes the maximum fee. Use `pqPolicyFeeRingSlots` and `simulatePqPolicyFeeDebit` to replay the eight-entry rolling 24-hour fee ring, or pass `period` to `checkPqPolicyOperation`. The latter requires `queued` for cancellations and rejects unknown IDs and repeat freezes.
+- `evaluatePqPolicyUserOpFee` computes the maximum fee for the account gas fields. Pass `period` to `checkPqPolicyOperation` to replay the eight-entry rolling 24-hour fee ring with sponsorship and emergency exemptions. The check requires `queued` for cancellations and rejects unknown IDs and repeat freezes.
 - `simulatePqPolicyCalls` checks installed rules for `spend`, `proposeLargeSpend` and `executeLargeSpend`. Queued calls must be allowlisted transfers. Even `approve(spender, 0)` requires an allowlisted pair on the immediate path. Supply `queue` with `callsHash`, `eta` and `expiry` for execution.
 
 **STARK batches.** In `sdk/src/starkBatch.ts`, `buildStarkOpLeaf` commits one or two strictly ascending nonzero key IDs. `buildStarkMerkleTree` rejects duplicate operation leaves and returns `root`, `depth` and `paths` after padding the leaf level to a power of two with zero words. `hashStarkBatchHeader(header)` and `hashStarkPublicInputs({ programId, header })` match the Python codec. `starkHeaderRejection` checks the domain and time window. Any `batchSeq >= 1` and any `prevHeaderHash` are permitted. Check `batches(headerHash)` separately for `BatchAlreadySubmitted`.

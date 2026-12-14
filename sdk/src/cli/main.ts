@@ -127,13 +127,14 @@ Build a PQ daily authorization from a JSON description and print its commitments
 
   <daily-auth.json|->    JSON input file, or - for standard input. Fields: account, chainId, policyHash,
                          moduleEpoch, signerGeneration, signerKeyIds or signerSetRoot, nonce, validUntil,
-                         calls, assetLimits, accountGasLimits, preVerificationGas, gasFees, feeCap
+                         calls, assetLimits, accountGasLimits, preVerificationGas, gasFees, feeCap,
+                         and optional paymasterAndData
   --input FILE|-         the same input, named; give it once, as an option or as the argument
   --json                 print one JSON line
   --allow-exceeded-fee   build even when the estimated fee is above the fee cap
 
-accountGasLimits and gasFees are the packed 32-byte words of the user operation: the digest binds them,
-and the gas they allow must not cost more than the fee cap, whatever --allow-exceeded-fee says.
+The digest binds the packed gas fields and the final paymasterAndData. The account gas fields must
+fit the fee cap even with sponsorship or --allow-exceeded-fee.
 Use decimal or 0x strings for large unsigned integers. Numbers must retain their
 decimal value when parsed. Exit codes: 0 allowed,
 1 fee cap exceeded without --allow-exceeded-fee, 2 invalid input or usage.`;

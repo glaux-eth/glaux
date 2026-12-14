@@ -314,9 +314,9 @@ describe("TypeScript <-> Python round-trip parity", () => {
 describe("post-quantum module parity", () => {
   for (const [file, name, type, hash, expected] of [
     ["GlauxPqPolicyModule.sol", "POLICY_OP_TYPEHASH", PQ_POLICY_OPERATION_TYPE, PQ_POLICY_OPERATION_TYPEHASH,
-      "0x5934a361a732e614b0b9153637cdd889111ab5a0386275b9ac0292702c81613c"],
+      "0x633c00d8a49ae1eb15fb8fb49c7d8505e9cbca77282a39357af6372df8cf82c0"],
     ["GlauxPqDailyModule.sol", "DAILY_AUTH_TYPEHASH", DAILY_AUTHORIZATION_TYPE, DAILY_AUTHORIZATION_TYPEHASH,
-      "0x7a5226b11eea41bd9f17245ab06a5756141ba9506ace60ae6ed20db2d0bc125f"],
+      "0x262b393fb4c21279eaac1fd87f3e0fe5b16cf47eb8c864a01b7ec7f12f17df67"],
   ] as const) {
     it(`${name} hashes the type declared in ${file}`, () => {
       const source = readFileSync(path.join(REPO_ROOT, "src/modules", file), "utf8");

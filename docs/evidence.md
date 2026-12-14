@@ -42,8 +42,8 @@ The production contract suites in `test/modules/` exercise the code under `src/m
 |---|---|---|
 | `Glaux7579Adapter` `1.1.0` (`setAggregator`, `isAggregatorAuthorized`) | `test/modules/Glaux7579AdapterAggregator.t.sol` and `test/modules/Glaux7579Adapter.t.sol` | The STARK route uses a mock validator. Third-party validator and live bundler admission remain open |
 | `StarkBatchAggregator` | `test/modules/StarkBatchAggregatorProd.t.sol`, `scripts/tools/test_pq_stark_batch_codec.py` and `sdk/test/cross-language.test.ts` | No transparent STARK verifier, proof program or soundness parameter set is qualified ([qualification before activation](pq-stark-aggregator-spec.md#7-qualification-before-activation)) |
-| `GlauxPqDailyModule` | `test/modules/GlauxPqDailyModuleProd.t.sol` and `sdk/test/pq-daily.test.ts` | The mock aggregator uses a one-byte signature. Real SLH-DSA daily signers, ERC-7562 validation and production budgets remain open |
-| `GlauxPqPolicyModule` | `test/modules/GlauxPqPolicyModuleProd.t.sol` and `sdk/test/pq-policy.test.ts` | Audit and network qualification remain open |
+| `GlauxPqDailyModule` | `test/modules/GlauxPqDailyModule.t.sol` and `sdk/test/pq-daily.test.ts` | The mock aggregator uses a one-byte signature. Real SLH-DSA daily signers, ERC-7562 validation and production budgets remain open |
+| `GlauxPqPolicyModule` | `test/modules/GlauxPqPolicyModule.t.sol` and `sdk/test/pq-policy.test.ts` | Audit and network qualification remain open |
 | Offline L1→L2 keystore proofs | `scripts/tools/verify_l1_l2_proof.py` with `scripts/tools/test_verify_l1_l2_proof.py` | Offline checks only. The on-chain anchor, settlement adapters, and finality verifier remain proposals ([L1→L2 keystore proofs](l1-l2-keystore-proofs.md)) |
 
 ### v0.8.0 module sizes

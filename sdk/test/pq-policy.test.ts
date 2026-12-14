@@ -236,11 +236,11 @@ test("the EIP-712 type and domain match the constructor", () => {
   assert.equal(
     PQ_POLICY_OPERATION_TYPE,
     "PolicyOperation(address account,uint256 chainId,uint32 moduleEpoch,uint64 authorityGeneration," +
-      "uint256 nonce,bytes32 callDataHash,bytes32 gasHash,uint48 validUntil)",
+      "uint256 nonce,bytes32 callDataHash,bytes32 gasHash,bytes32 paymasterHash,uint48 validUntil)",
   );
   assert.equal(PQ_POLICY_OPERATION_TYPEHASH, keccakText(PQ_POLICY_OPERATION_TYPE));
   // `POLICY_OP_TYPEHASH` of the deployed module.
-  assert.equal(PQ_POLICY_OPERATION_TYPEHASH, "0x5934a361a732e614b0b9153637cdd889111ab5a0386275b9ac0292702c81613c");
+  assert.equal(PQ_POLICY_OPERATION_TYPEHASH, "0x633c00d8a49ae1eb15fb8fb49c7d8505e9cbca77282a39357af6372df8cf82c0");
   assert.equal(PQ_POLICY_DOMAIN_NAME, "GlauxPqPolicy");
   assert.equal(PQ_POLICY_DOMAIN_VERSION, "1");
   assert.equal(
@@ -267,8 +267,8 @@ test("the actions, entry points, views, verifier, errors and events have their c
     emergencyFreeze: "emergencyFreeze()",
     unfreeze: "unfreeze()",
     cancelLargeSpend: "cancelLargeSpend(uint256)",
-    operationDigest: "operationDigest(uint256,bytes,bytes32,uint256,bytes32,uint48)",
-    hashPolicyOperation: "hashPolicyOperation((address,uint256,uint32,uint64,uint256,bytes32,bytes32,uint48))",
+    operationDigest: "operationDigest(uint256,bytes,bytes32,uint256,bytes32,bytes,uint48)",
+    hashPolicyOperation: "hashPolicyOperation((address,uint256,uint32,uint64,uint256,bytes32,bytes32,bytes32,uint48))",
     policyState: "policyState()",
     largeSpend: "largeSpend(uint256)",
     installedRules: "installedRules()",
@@ -630,6 +630,8 @@ const gas = {
 };
 const gasWords = D(gas.accountGasLimits) + W(gas.preVerificationGas) + D(gas.gasFees);
 const gasHash = keccakHex(gasWords);
+const emptyPaymasterHash = keccakHex("");
+const paymasterAndData: Hex = `0x${"11".repeat(20)}${"00".repeat(32)}ab`;
 const operation = {
   account: ACCOUNT,
   chainId: 8453,
@@ -638,10 +640,11 @@ const operation = {
   nonce: 7n,
   callDataHash: keccakHex(D(spendCallData)),
   gasHash,
+  paymasterHash: emptyPaymasterHash,
   validUntil: NOW,
 };
 const STRUCT_HASH = keccakHex(
-  D(keccakText(PQ_POLICY_OPERATION_TYPE)) + A(ACCOUNT) + W(8453) + W(3) + W(2) + W(7) + D(keccakHex(D(spendCallData))) + D(gasHash) + W(NOW),
+  D(keccakText(PQ_POLICY_OPERATION_TYPE)) + A(ACCOUNT) + W(8453) + W(3) + W(2) + W(7) + D(keccakHex(D(spendCallData))) + D(gasHash) + D(emptyPaymasterHash) + W(NOW),
 );
 const DIGEST = keccakHex(`1901${D(PQ_POLICY_DOMAIN_SEPARATOR)}${D(STRUCT_HASH)}`);
 
@@ -649,8 +652,9 @@ test("the operation digest is the EIP-712 hash of PolicyOperation under the Glau
   assert.equal(hashPqPolicyOperationStruct(operation), STRUCT_HASH);
   assert.equal(hashPqPolicyOperation(operation), DIGEST);
   assert.equal(hashPqPolicyGas(gas), gasHash);
-  const { callDataHash: _hashed, gasHash: _gasHash, ...fields } = operation;
-  const built = buildPqPolicyOperation({ ...fields, ...gas, callData: spendCallData });
+  const { callDataHash: _hashed, gasHash: _gasHash, paymasterHash: _paymasterHash, ...fields } = operation;
+  const params = { ...fields, ...gas, callData: spendCallData };
+  const built = buildPqPolicyOperation(params);
   assert.equal(built.structHash, STRUCT_HASH);
   assert.equal(built.digest, DIGEST);
   assert.deepEqual(built.operation, {
@@ -661,6 +665,7 @@ test("the operation digest is the EIP-712 hash of PolicyOperation under the Glau
     nonce: 7n,
     callDataHash: keccakHex(D(spendCallData)),
     gasHash,
+    paymasterHash: emptyPaymasterHash,
     validUntil: BigInt(NOW),
   });
   assert.equal(built.action.action, "spend");
@@ -672,6 +677,7 @@ test("the operation digest is the EIP-712 hash of PolicyOperation under the Glau
     nonce: 8n,
     callDataHash: ZERO32,
     gasHash: ZERO32,
+    paymasterHash: ZERO32,
     validUntil: NOW + 1,
   };
   const digests = new Set([DIGEST]);
@@ -679,6 +685,10 @@ test("the operation digest is the EIP-712 hash of PolicyOperation under the Glau
     digests.add(hashPqPolicyOperation({ ...operation, [field]: value } as typeof operation));
   }
   assert.equal(digests.size, 1 + Object.keys(mutations).length);
+  const sponsored = buildPqPolicyOperation({ ...params, paymasterAndData });
+  assert.equal(sponsored.operation.paymasterHash, keccakHex(D(paymasterAndData)));
+  assert.notEqual(sponsored.digest, DIGEST);
+  assert.notEqual(sponsored.digest, buildPqPolicyOperation({ ...params, paymasterAndData: `${paymasterAndData}01` }).digest);
   // Like the view, the struct hash checks widths only.
   assert.doesNotThrow(() => hashPqPolicyOperation({ ...operation, validUntil: 0, authorityGeneration: 0 }));
   assert.throws(() => hashPqPolicyOperation({ ...operation, validUntil: 2n ** 48n }), CodecError);
@@ -708,13 +718,21 @@ test("buildPqPolicyOperation refuses what can never validate", () => {
 });
 
 test("the view calldata of operationDigest and hashPolicyOperation", () => {
+  const params = { nonce: 7n, callData: spendCallData, ...gas, validUntil: NOW };
+  const callTail = bytesTailHex(spendCallData);
+  const prefix = `0x${D(selector("operationDigest(uint256,bytes,bytes32,uint256,bytes32,bytes,uint48)"))}${W(7)}${W(0xe0)}${gasWords}`;
+  const encoded = prefix + W(0xe0 + callTail.length / 2) + W(NOW) + callTail;
   assert.equal(
-    encodePqPolicyOperationDigestCalldata({ nonce: 7n, callData: spendCallData, ...gas, validUntil: NOW }),
-    `0x${D(selector("operationDigest(uint256,bytes,bytes32,uint256,bytes32,uint48)"))}${W(7)}${W(0xc0)}${gasWords}${W(NOW)}${bytesTailHex(spendCallData)}`,
+    encodePqPolicyOperationDigestCalldata(params),
+    encoded + W(0),
+  );
+  assert.equal(
+    encodePqPolicyOperationDigestCalldata({ ...params, paymasterAndData }),
+    encoded + bytesTailHex(paymasterAndData),
   );
   assert.equal(
     encodePqPolicyHashOperationCalldata(operation),
-    `0x${D(PQ_POLICY_SELECTORS.hashPolicyOperation)}${A(ACCOUNT)}${W(8453)}${W(3)}${W(2)}${W(7)}${D(keccakHex(D(spendCallData)))}${D(gasHash)}${W(NOW)}`,
+    `0x${D(PQ_POLICY_SELECTORS.hashPolicyOperation)}${A(ACCOUNT)}${W(8453)}${W(3)}${W(2)}${W(7)}${D(keccakHex(D(spendCallData)))}${D(gasHash)}${D(emptyPaymasterHash)}${W(NOW)}`,
   );
 });
 
@@ -830,7 +848,8 @@ test("checkPqPolicyOperation applies _checkOperation and _admit in order", () =>
   const invalid: Array<[string, PackedUserOperation]> = [
     ["another sender", { ...userOp, sender: OTHER }],
     ["initCode", { ...userOp, initCode: "0x00" }],
-    ["paymaster", { ...userOp, paymasterAndData: `0x${"11".repeat(52)}` }],
+    ["short paymaster data", { ...userOp, paymasterAndData: "0x01" }],
+    ["zero paymaster", { ...userOp, paymasterAndData: `0x${"00".repeat(52)}` }],
     ["no executeUserOp selector", { ...userOp, callData: encodePqPolicySpendCalldata([pay]) }],
     ["empty call data", { ...userOp, callData: "0x" }],
     ["first fails before the fee", { ...userOp, sender: OTHER, gasFees: packGasFees(0, GWEI * 2n) }],
@@ -890,6 +909,22 @@ test("validation accumulates the operation fee across the epoch fee ring", () =>
   assert.ok(feeRing);
   assert.equal(feeRing[7]!.amount, fee.maxFeeWei);
   assert.throws(() => checkPqPolicyOperation({ ...params, period: { ...period, ring: feeRing } }), refusal("FeeCapExceeded"));
+});
+
+test("sponsorship and emergency actions bypass a full fee ring and keep the fee ceiling", () => {
+  const ring = Array.from({ length: 8 }, () => ({ amount: 1n, timestamp: BigInt(NOW) }));
+  const period = { ring, now: NOW, maxPeriodFeeWei: BigInt(fee.maxFeeWei) + 8n };
+  const params = { account: ACCOUNT, maxFeeWei: fee.maxFeeWei, period };
+  assert.throws(() => checkPqPolicyOperation({ ...params, userOp }), refusal("WindowFull"));
+  for (const op of [
+    { ...userOp, paymasterAndData },
+    { ...userOp, callData: encodePqPolicyUserOpCallData(encodePqPolicyEmergencyFreezeCalldata()) },
+    { ...userOp, callData: encodePqPolicyUserOpCallData(encodePqPolicyCancelLargeSpendCalldata(1)) },
+  ]) {
+    assert.deepEqual(checkPqPolicyOperation({ ...params, userOp: op, queued: true }).feeRing, ring);
+    const expensive = { ...op, preVerificationGas: BigInt(op.preVerificationGas) + 1n };
+    assert.throws(() => checkPqPolicyOperation({ ...params, userOp: expensive, queued: true }), refusal("FeeCapExceeded"));
+  }
 });
 
 test("the validation data intersects the signed interval with the queue window of a large spend", () => {

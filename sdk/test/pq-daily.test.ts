@@ -58,8 +58,10 @@ import {
 } from "../src/index.js";
 
 const CHECKSUMMED = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+const EMPTY_PAYMASTER_HASH = "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470";
+const PAYMASTER = `0x${"11".repeat(20)}${"00".repeat(32)}ab` as const;
 
-/** The authorization of `test_dailyAuthorizationVector` in `test/modules/GlauxPqDailyModuleProd.t.sol`. */
+/** The authorization of `test_dailyAuthorizationVector` in `test/modules/GlauxPqDailyModule.t.sol`. */
 const base: DailyAuthorizationParams = {
   account: CHECKSUMMED.toLowerCase(),
   chainId: 8453n,
@@ -70,12 +72,13 @@ const base: DailyAuthorizationParams = {
   limitsHash: `0x${"44".repeat(32)}`,
   policyHash: `0x${"11".repeat(32)}`,
   gasHash: `0x${"22".repeat(32)}`,
+  paymasterHash: EMPTY_PAYMASTER_HASH,
   maxFeeWei: 1_500_000_000_000_000n,
   validUntil: 1_800_000_000,
 };
 
 /** The digest that `GlauxPqDailyModule.hashDailyAuthorization` answers for `base` in that suite. */
-const BASE_DIGEST = "0xe1d0c07c55e90e2c2231b5fc7491e324f8d181e2f3ef186de299843ff701d8c3";
+const BASE_DIGEST = "0x95b6155b1e121f56978a06091397c6012712a9bbec70f28ef72c57db671b0de8";
 
 /** `base` with one field replaced by any value, typed or not. */
 function withField(field: string, value: unknown): DailyAuthorizationParams {
@@ -207,11 +210,11 @@ test("the reference Keccak-256 matches the published digest of the empty string"
 test("the domain separator and the digest of a fixed authorization match an independent computation", () => {
   const typeText =
     "DailyAuthorization(address account,uint256 chainId,uint32 moduleEpoch,uint64 signerGeneration,uint256 nonce," +
-    "bytes32 callsHash,bytes32 limitsHash,bytes32 policyHash,bytes32 gasHash,uint256 maxFeeWei,uint48 validUntil)";
+    "bytes32 callsHash,bytes32 limitsHash,bytes32 policyHash,bytes32 gasHash,bytes32 paymasterHash,uint256 maxFeeWei,uint48 validUntil)";
   assert.equal(DAILY_AUTHORIZATION_TYPE, typeText);
   const typeHash = referenceKeccak256(ascii(typeText));
   // DAILY_AUTH_TYPEHASH of GlauxPqDailyModule.
-  assert.equal(DAILY_AUTHORIZATION_TYPEHASH, "0x7a5226b11eea41bd9f17245ab06a5756141ba9506ace60ae6ed20db2d0bc125f");
+  assert.equal(DAILY_AUTHORIZATION_TYPEHASH, "0x262b393fb4c21279eaac1fd87f3e0fe5b16cf47eb8c864a01b7ec7f12f17df67");
   assert.equal(DAILY_AUTHORIZATION_TYPEHASH, typeHash);
 
   const separator = referenceKeccak256(
@@ -224,7 +227,7 @@ test("the domain separator and the digest of a fixed authorization match an inde
   assert.equal(DAILY_AUTHORIZATION_DOMAIN_SEPARATOR, "0x785d50a4a4dc46ff68446ab3c742f0a9b4009bfe66f4bfb2f5b20bb5546227ca");
   assert.equal(DAILY_AUTHORIZATION_DOMAIN_SEPARATOR, separator);
 
-  // The twelve words of `base`, laid out by hand in the order of the DailyAuthorization struct: 8453 = 0x2105,
+  // The thirteen words of `base`, laid out by hand in the order of the DailyAuthorization struct: 8453 = 0x2105,
   // 1_500_000_000_000_000 = 0x5543df729c000, 1_800_000_000 = 0x6b49d200.
   const word = (digits: string): string => digits.padStart(64, "0");
   const struct = fromHex(
@@ -238,10 +241,11 @@ test("the domain separator and the digest of a fixed authorization match an inde
     "44".repeat(32),
     "11".repeat(32),
     "22".repeat(32),
+    EMPTY_PAYMASTER_HASH,
     word("5543df729c000"),
     word("6b49d200"),
   );
-  assert.equal(struct.length, 12 * 32);
+  assert.equal(struct.length, 13 * 32);
   assert.equal(encodeDailyAuthorization(base), `0x${Array.from(struct, (b) => b.toString(16).padStart(2, "0")).join("")}`);
   const digest = referenceKeccak256(fromHex("1901", separator, referenceKeccak256(struct)));
   // The same digest as the module answers for the same authorization.
@@ -249,14 +253,14 @@ test("the domain separator and the digest of a fixed authorization match an inde
   assert.equal(hashDailyAuthorization(base), digest);
 });
 
-test("the encoding is twelve words that start with the type hash and follow the declared order", () => {
+test("the encoding is thirteen words that start with the type hash and follow the declared order", () => {
   assert.equal(
     DAILY_AUTHORIZATION_TYPEHASH,
     bytesToHex(keccak_256(utf8ToBytes(DAILY_AUTHORIZATION_TYPE))),
   );
   const encoded = hexToBytes(encodeDailyAuthorization(base));
-  assert.equal(encoded.length, 12 * 32);
-  const words = Array.from({ length: 12 }, (_, i) => bytesToHex(encoded.subarray(32 * i, 32 * i + 32)));
+  assert.equal(encoded.length, 13 * 32);
+  const words = Array.from({ length: 13 }, (_, i) => bytesToHex(encoded.subarray(32 * i, 32 * i + 32)));
   assert.deepEqual(words, [
     DAILY_AUTHORIZATION_TYPEHASH,
     `0x${"00".repeat(12)}${CHECKSUMMED.slice(2).toLowerCase()}`,
@@ -268,6 +272,7 @@ test("the encoding is twelve words that start with the type hash and follow the 
     base.limitsHash,
     base.policyHash,
     base.gasHash,
+    base.paymasterHash,
     `0x${(1_500_000_000_000_000).toString(16).padStart(64, "0")}`,
     `0x${(1_800_000_000).toString(16).padStart(64, "0")}`,
   ]);
@@ -314,6 +319,7 @@ test("mutating any single field gives a distinct hash and a distinct encoding", 
     limitsHash: `0x${"45".repeat(32)}`,
     policyHash: `0x${"12".repeat(32)}`,
     gasHash: `0x${"23".repeat(32)}`,
+    paymasterHash: `0x${"55".repeat(32)}`,
     maxFeeWei: 1_500_000_000_000_001n,
     validUntil: 1_800_000_001,
   };
@@ -866,7 +872,7 @@ test("hashDailySignerSet refuses a zero first key id, as setDailySigners does", 
   assert.equal(DAILY_MAX_SIGNERS, 4);
 });
 
-/** `PAYEE` and the token of `test_calldataMatchesWalletEncoding` in `test/modules/GlauxPqDailyModuleProd.t.sol`. */
+/** `PAYEE` and the token of `test_calldataMatchesWalletEncoding` in `test/modules/GlauxPqDailyModule.t.sol`. */
 const PAYEE = `0x${"00".repeat(18)}1001`;
 const VECTOR_CALLS: readonly DailyAuthorizedCall[] = [
   { target: PAYEE, value: 9n, data: "0x" },
@@ -1085,17 +1091,22 @@ test("encodeDailyExecuteCalldata is executeDaily of the canonical payload", () =
   assert.throws(() => encodeDailyExecuteCalldata({ ...payload, extra: 1 } as never), CodecError);
 });
 
-test("the dailyAuthorization view takes the calldata and the three gas fields, and answers two words", () => {
+test("the dailyAuthorization view encodes calldata, gas fields and paymaster data and returns two words", () => {
   const callData = encodeDailyExecuteCalldata({ nonce: 7n, validUntil: 1_800_000_000, maxFeeWei: 1n, calls: VECTOR_CALLS, limits: VECTOR_LIMITS });
   const digits = callData.slice(2);
-  const expected =
+  const callTail = W(digits.length / 2) + R(digits);
+  const head =
     DAILY_SELECTORS.dailyAuthorization +
-    W(0x80) + H(60_000, 30_000) + W(10_000) + H(1_000_000_000, 15_000_000_000) +
-    W(digits.length / 2) + R(digits);
-  assert.equal(encodeDailyAuthorizationQueryCalldata({ callData, ...GAS }), expected);
+    W(0xa0) + H(60_000, 30_000) + W(10_000) + H(1_000_000_000, 15_000_000_000);
+  const expected = head + W(0xa0 + callTail.length / 2) + callTail;
+  assert.equal(encodeDailyAuthorizationQueryCalldata({ callData, ...GAS }), expected + W(0));
+  assert.equal(
+    encodeDailyAuthorizationQueryCalldata({ callData, ...GAS, paymasterAndData: PAYMASTER }),
+    expected + W(53) + R(PAYMASTER.slice(2)),
+  );
   assert.equal(
     encodeDailyAuthorizationQueryCalldata({ callData: "0x", ...GAS }),
-    DAILY_SELECTORS.dailyAuthorization + W(0x80) + H(60_000, 30_000) + W(10_000) + H(1_000_000_000, 15_000_000_000) + W(0),
+    head + W(0xc0) + W(0) + W(0),
   );
   assert.throws(() => encodeDailyAuthorizationQueryCalldata({ callData } as never), CodecError);
   assert.throws(() => encodeDailyAuthorizationQueryCalldata({ callData, ...GAS, nonce: 7 } as never), CodecError);
@@ -1114,15 +1125,15 @@ test("the functions and the errors of the module are catalogued under their Soli
   assert.equal(DAILY_ASSET_LIMIT_ABI, "(address,bytes4,address,uint256)");
   assert.equal(DAILY_RULE_ABI, "(address,bytes4,address,uint256,uint256)");
   assert.equal(DAILY_PAYLOAD_ABI, "(uint64,uint40,uint256,(address,uint256,bytes)[],(address,bytes4,address,uint256)[])");
-  assert.equal(DAILY_AUTHORIZATION_ABI, "(address,uint256,uint32,uint64,uint256,bytes32,bytes32,bytes32,bytes32,uint256,uint48)");
+  assert.equal(DAILY_AUTHORIZATION_ABI, "(address,uint256,uint32,uint64,uint256,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,uint48)");
   assert.equal(DAILY_CONFIG_ABI, "(address,address,uint32,uint256,uint256,uint256,uint256)");
   assert.deepEqual(DAILY_SIGNATURES, {
     executeDaily: "executeDaily((uint64,uint40,uint256,(address,uint256,bytes)[],(address,bytes4,address,uint256)[]))",
     setDailySigners: "setDailySigners(bytes32[])",
-    dailyAuthorization: "dailyAuthorization(bytes,bytes32,uint256,bytes32)",
+    dailyAuthorization: "dailyAuthorization(bytes,bytes32,uint256,bytes32,bytes)",
     policyHash: "policyHash()",
     hashDailyAuthorization:
-      "hashDailyAuthorization((address,uint256,uint32,uint64,uint256,bytes32,bytes32,bytes32,bytes32,uint256,uint48))",
+      "hashDailyAuthorization((address,uint256,uint32,uint64,uint256,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,uint48))",
     installedRules: "installedRules()",
     DAILY_AUTH_TYPEHASH: "DAILY_AUTH_TYPEHASH()",
     DAILY_DOMAIN_SEPARATOR: "DAILY_DOMAIN_SEPARATOR()",
@@ -1257,6 +1268,7 @@ test("buildDailyAuthorization builds the commitments, the encoding, the digest a
     limitsHash: VECTOR_LIMITS_HASH,
     policyHash: base.policyHash,
     gasHash: built.gasHash,
+    paymasterHash: EMPTY_PAYMASTER_HASH,
     maxFeeWei: 1_500_000_000_000_000n,
     validUntil: 1_800_000_000n,
   };
@@ -1279,6 +1291,21 @@ test("buildDailyAuthorization builds the commitments, the encoding, the digest a
     "maxOperationFeeWei",
     "fee",
   ]);
+});
+
+test("sponsored daily authorizations bind the final paymaster bytes and keep the gas ceiling", () => {
+  const selfFunded = buildDailyAuthorization(buildBase());
+  const params = { ...buildBase(), paymasterAndData: PAYMASTER };
+  const sponsored = buildDailyAuthorization(params);
+  assert.equal(sponsored.params.paymasterHash, referenceKeccak256(fromHex(PAYMASTER)));
+  assert.equal(sponsored.maxOperationFeeWei, 0n);
+  assert.equal(sponsored.callData, selfFunded.callData);
+  assert.notEqual(sponsored.digest, selfFunded.digest);
+  assert.notEqual(sponsored.digest, buildDailyAuthorization({ ...params, paymasterAndData: `${PAYMASTER}01` }).digest);
+  assert.throws(() => buildDailyAuthorization({ ...params, preVerificationGas: 10_001 }), refusedAs("FeeCapExceeded"));
+  for (const paymasterAndData of ["0x01", `0x${"00".repeat(52)}`] as const) {
+    assert.throws(() => buildDailyAuthorization({ ...params, paymasterAndData }), refusedAs("InvalidOperation"));
+  }
 });
 
 test("the digest of a built authorization binds every gas field", () => {
