@@ -12,12 +12,18 @@ The normative technical specification lives in English under [`docs/spec/`](spec
 
 ## 1. The problem and why glaux was born
 
-The design goal is to preserve one account address as devices, wallet software and signing algorithms change. Four risks shape the protocol.
+Recovery after loss and revocation after theft require different operations. A seed phrase lets a holder reconstruct the same keys on a replacement device. Anyone with a complete copy can do the same. Restoring those keys leaves the copy valid and cannot reverse a finalized transfer.
 
-1. **Loss or theft.** Restoring a backup leaves a stolen copy valid. Two current classical keys can replace the affected key. The holder must also prove control of the incoming key. [Specification §7.4](spec/spec-part-03.md#74-key-replacement-and-deferred-delivery)
-2. **Stale authority.** A holder signs a replacement once. A retired key retains its vote on each network until that network applies the update. [Specification §7.5](spec/spec-part-03.md#75-device-replacement)
-3. **Loss of a provider.** A compatible client can recover published changes from account events and transaction calldata. The core requires no provider approval. Unpublished updates require saved records. [Specification §7.9](spec/spec-part-03.md#79-recovery)
-4. **Failure of classical signatures.** Two usable reserve keys can authorize `MIGRA` without classical signatures. Until migration executes on a network, forged classical signatures could still authorize spending there. [Specification §6.7](spec/spec-part-02.md#67-consequences-of-broken-curves)
+A holder might separate everyday spending, experimental applications and long-term savings across three wallets. A shared seed exposes all three to one leak. Independent seeds reduce that exposure, but each adds a secret to back up, distribute across locations and recover. Storing all three backups together restores the original point of failure.
+
+The [wallet comparison](comparison.md) identifies four relevant trade-offs. A single-owner or `1-of-n` passkey account lets one credential authorize spending. An EIP-7702 delegation leaves the underlying EOA key able to replace the delegation. Service-assisted signing or recovery can fail when a required cosigner, MPC share or enclave becomes unavailable. A chain-bound multisig can require fresh votes from retired keys on a network that missed an update.
+
+The design goal is to preserve one deterministic account address as the holder changes devices, wallet software, networks and signing algorithms. Four risks shape the protocol.
+
+1. **Loss or theft of a key.** Any two current classical keys can replace a missing key. The incoming key proves possession separately. With four keys, a pair kept off the phone (`C+D`) can replace both daily keys (`A+B`). If one unlocked device or sync account controls both daily keys, they form a single compromise domain and can authorize spending before replacement. [Specification §7.4](spec/spec-part-03.md#74-key-replacement-and-deferred-delivery), [§7.6](spec/spec-part-03.md#76-fourth-key-addition-and-removal)
+2. **Stale authority.** A holder signs a classical replacement once without a chain ID or expiry. Each network applies changes in `updateNonce` order. A retired key retains its vote until delivery there. On an untouched network, `GlauxEntry` and `updateAndSpend` can combine creation, replay of signed changes and a spend by the current pair in one transaction. [Specification §5.7](spec/spec-part-02.md#57-signature-domains), [§7.5](spec/spec-part-03.md#75-device-replacement)
+3. **Loss of a wallet provider.** The core requires no vendor key or cosigner. With the account address or `BirthSegment` and accessible history, another client can reconstruct published changes from events and calldata. Unpublished updates require saved records. Recovery still needs usable signers. A WebAuthn credential may depend on the original relying party domain. [Specification §7.9](spec/spec-part-03.md#79-recovery), [§9](spec/spec-part-03.md#9-device-compatibility)
+4. **Failure of classical signatures.** Two distinct usable `SLH-DSA` reserve keys (`m >= 2`) can authorize `MIGRA` without classical signatures. Forged classical votes could still authorize spending on a network until migration executes there. Native `n = 0` accounts start with no classical signing window. The same reserve threshold governs core replacement through `SEL_UPGRADE`. [Specification §6.7](spec/spec-part-02.md#67-consequences-of-broken-curves), [§8](spec/spec-part-03.md#8-code-upgrades)
 
 The name *glaux* (γλαύξ) refers to the little owl on the Athenian silver tetradrachm.
 
