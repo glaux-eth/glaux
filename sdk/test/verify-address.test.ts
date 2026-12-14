@@ -4,12 +4,13 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-  NICK, TESTNET_CANDIDATE_MANIFESTS, ZERO_ADDRESS, ZERO_WORD, birthpqDigest, bytesToHex, computePqBirthCommitment,
+  isAddressVerificationErrorLike, NICK, TESTNET_CANDIDATE_MANIFESTS, ZERO_ADDRESS, ZERO_WORD, birthpqDigest, bytesToHex, computePqBirthCommitment,
   checksumAddress, create2Address, encodeBirthSegment, hexToBytes, initHash, keyId, signSlhDsaSha2_128s, slhKeygen, type Hex,
 } from "../src/index.js";
 import { KNOWN_TEST_INIT_HASHES, TEST_CANDIDATE_IDENTIFIERS } from "../src/deployments.js";
@@ -85,6 +86,29 @@ function code(expected: string) {
 function tsCli(input: string | Buffer, ...args: string[]) {
   return spawnSync(process.execPath, ["--import", "tsx", "src/cli/main.ts", "verify-address", "--claim", "-", ...args], { cwd: sdk, input, encoding: "utf8" });
 }
+
+test("isAddressVerificationErrorLike distinguishes verification findings and input errors", () => {
+  const shape = { name: "AddressVerificationError", code: "ACCOUNT_MISMATCH", exitCode: 1 };
+  assert.ok(isAddressVerificationErrorLike(new AddressVerificationError("BAD_INPUT", 2)));
+  assert.ok(isAddressVerificationErrorLike(Object.assign(new Error(), shape)));
+  for (const value of [null, undefined, shape, new Error(), ...[
+    { name: "Error" }, { code: 1 }, { exitCode: 0 }, { exitCode: 3 }, { exitCode: "1" },
+  ].map(patch => Object.assign(new Error(), shape, patch))]) {
+    assert.equal(isAddressVerificationErrorLike(value), false);
+  }
+});
+
+test("each build recognizes address errors thrown by the other build", async () => {
+  type Built = Pick<typeof import("../src/index.js"), "verifyAddressClaim" | "isAddressVerificationErrorLike">;
+  const esm = await import(pathToFileURL(join(sdk, "dist/esm/index.js")).href) as Built;
+  const cjs = createRequire(import.meta.url)(join(sdk, "dist/cjs/index.js")) as Built;
+  for (const [producer, consumer] of [[esm, cjs], [cjs, esm]] as const) {
+    assert.throws(() => producer.verifyAddressClaim(native, { address: ZERO_ADDRESS }), (error: unknown) =>
+      consumer.isAddressVerificationErrorLike(error) && error.code === "ACCOUNT_MISMATCH" && error.exitCode === 1);
+    assert.throws(() => producer.verifyAddressClaim(null), (error: unknown) =>
+      consumer.isAddressVerificationErrorLike(error) && error.code === "BAD_INPUT" && error.exitCode === 2);
+  }
+});
 
 test("full verification of every published hybrid birth and sparse, two-key native birth", () => {
   const kinds = new Set<number>();

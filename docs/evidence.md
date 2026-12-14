@@ -2,7 +2,7 @@
 
 This page tracks what is specified, what has been exercised in the local test bench, and which real-world demonstrations and measurements are still required before claiming production readiness.
 
-> **Status:** glaux is an unaudited reference implementation. Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`), with the opt-in `src/modules/` suite expanded and locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet. See the [deployment record](#public-testnet-candidate-deployment-canonical-false) for the live checks and open qualification work.
+> **Status:** glaux is an unaudited reference implementation. Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`). The raw candidate manifest omits `chains`. The SDK normalizes it to `chains: {}`. The expanded opt-in `src/modules/` suite is locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet. See the [deployment record](#public-testnet-candidate-deployment-canonical-false) for the live checks and open qualification work.
 
 ## Evidence levels
 
@@ -36,17 +36,31 @@ Every acceptance item below states a core protocol or ownership claim, the test 
 
 Release `v0.8.0` leaves the six-node core DAG, its constructor pins, and the core entries of [`codehash.lock`](../codehash.lock) unchanged from the [v0.6.0 candidate](#v060-pre-canonical-candidate). The opt-in `src/modules/` suite is expanded and its new or changed entries are locked with `canonical: false`. Every module below is unaudited, outside the core manifest, and exercised only in the local test bench.
 
+The production contract suites in `test/modules/` exercise the code under `src/modules/`. The proof-of-concept suites in `test/pq-daily/` exercise earlier designs with separate mocks and encodings. Their results describe those prototypes only.
+
 | Component | Local evidence | Recorded qualification status |
 |---|---|---|
-| `Glaux7579Adapter` `1.1.0` (`setAggregator`, `isAggregatorAuthorized`) | `test/modules/Glaux7579AdapterAggregator.t.sol` alongside the existing `test/modules/Glaux7579Adapter.t.sol` | Local only. The STARK route uses a mock validator. Third-party validator and live bundler admission remain open |
-| `StarkBatchAggregator` | `test/modules/StarkBatchAggregatorProd.t.sol`, the commitment, Merkle, and ERC-7766 parity suite `test/pq-daily/StarkBatchAggregator.t.sol`, and the Python codec `scripts/tools/pq_stark_batch_codec.py` with `scripts/tools/test_pq_stark_batch_codec.py` | Local only. No transparent STARK verifier, proof program, or soundness parameter set is qualified ([qualification before activation](pq-stark-aggregator-spec.md#7-qualification-before-activation)) |
-| `GlauxPqDailyModule` | `test/modules/GlauxPqDailyModuleProd.t.sol` and the EIP-712 PoC suite `test/pq-daily/GlauxPqDailyModule.t.sol`, with SDK digest parity in `sdk/test/pq-daily.test.ts` | Local only. The batch test uses a mock aggregator with a one-byte signature. Real SLH-DSA daily signers, ERC-7562 validation, and production budgets remain open |
-| `GlauxPqPolicyModule` | `test/modules/GlauxPqPolicyModuleProd.t.sol` and the separate prototype in `test/pq-daily/GlauxPqPolicyVault.t.sol`, with SDK builders tested in `sdk/test/pq-policy.test.ts` | Local only. Audit and network qualification remain open |
+| `Glaux7579Adapter` `1.1.0` (`setAggregator`, `isAggregatorAuthorized`) | `test/modules/Glaux7579AdapterAggregator.t.sol` and `test/modules/Glaux7579Adapter.t.sol` | The STARK route uses a mock validator. Third-party validator and live bundler admission remain open |
+| `StarkBatchAggregator` | `test/modules/StarkBatchAggregatorProd.t.sol`, `scripts/tools/test_pq_stark_batch_codec.py` and `sdk/test/cross-language.test.ts` | No transparent STARK verifier, proof program or soundness parameter set is qualified ([qualification before activation](pq-stark-aggregator-spec.md#7-qualification-before-activation)) |
+| `GlauxPqDailyModule` | `test/modules/GlauxPqDailyModuleProd.t.sol` and `sdk/test/pq-daily.test.ts` | The mock aggregator uses a one-byte signature. Real SLH-DSA daily signers, ERC-7562 validation and production budgets remain open |
+| `GlauxPqPolicyModule` | `test/modules/GlauxPqPolicyModuleProd.t.sol` and `sdk/test/pq-policy.test.ts` | Audit and network qualification remain open |
 | Offline L1→L2 keystore proofs | `scripts/tools/verify_l1_l2_proof.py` with `scripts/tools/test_verify_l1_l2_proof.py` | Offline checks only. The on-chain anchor, settlement adapters, and finality verifier remain proposals ([L1→L2 keystore proofs](l1-l2-keystore-proofs.md)) |
+
+### v0.8.0 module sizes
+
+The compiler size report below excludes constructor arguments from both initcode columns. The [strict deployment tests](../test/size/GlauxSize.t.sol) include the arguments and exercise the maximum rule tables of 16 daily rows and 32 policy rows.
+
+| Module | Runtime | EIP-170 margin | Initcode | EIP-3860 margin |
+|---|---:|---:|---:|---:|
+| `Glaux7579Adapter` `1.1.0` | 22,093 B | 2,483 B | 22,318 B | 26,834 B |
+| `FalconSessionValidator` | 10,699 B | 13,877 B | 11,006 B | 38,146 B |
+| `StarkBatchAggregator` | 8,859 B | 15,717 B | 9,355 B | 39,797 B |
+| `GlauxPqDailyModule` | 14,091 B | 10,485 B | 17,061 B | 32,091 B |
+| `GlauxPqPolicyModule` | 13,382 B | 11,194 B | 16,085 B | 33,067 B |
 
 ## v0.6.0 pre-canonical candidate
 
-The v0.6.0 deployment manifest records the six-node NICK CREATE2 DAG with `canonical: false` and no chain deployment entries (`chains: {}`). The salts are `keccak256("glaux/deploy/v1/" || role)`. The supporting `F` and `V` addresses carry forward from the historical DAG. The other four nodes have new addresses. `Glaux7579Adapter` and `FalconSessionValidator` are optional modules outside the six-node core DAG (the current [`codehash.lock`](../codehash.lock) pins adapter `1.1.0`, which supersedes the adapter measured below), and `CompactModule v2` lives in its companion repository.
+The v0.6.0 deployment manifest records the six-node NICK CREATE2 DAG with `canonical: false` and omits `chains`. The SDK supplies `chains: {}` when loading it. The salts are `keccak256("glaux/deploy/v1/" || role)`. The supporting `F` and `V` addresses carry forward from the historical DAG. The other four nodes have new addresses. `Glaux7579Adapter` and `FalconSessionValidator` are optional modules outside the six-node core DAG (see [current module sizes](#v080-module-sizes)), and `CompactModule v2` lives in its companion repository.
 
 | Role | Contract | Candidate address |
 |---|---|---|
@@ -73,8 +87,6 @@ The v0.6.0 runtime and unlinked initcode below are measured from pinned compiler
 | `GlauxEntry` | 6,250 B | 18,326 B | 6,595 B | 42,525 B |
 | `GlauxSlhVerifier` | 2,058 B | 22,518 B | 2,086 B | 47,066 B |
 | `P256Verifier` | 3,470 B | 21,106 B | 3,497 B | 45,655 B |
-| `Glaux7579Adapter` `1.0.0` (optional) | 20,567 B | 4,009 B | 20,785 B | 28,335 B |
-| `FalconSessionValidator` (optional) | 10,699 B | 13,877 B | 11,006 B | 38,082 B |
 
 ## v0.5.0 pre-canonical candidate
 
@@ -184,8 +196,8 @@ Read-only ERC-6492 counterfactual `eth_call` probes against the earlier pre-`v0.
 
 The current [CI workflow](../.github/workflows/ci.yml) verifies reproducible `src/` bytecode (`codehash_lock.py`, identical across Prague and Osaka), runs the Python oracle and tool tests across four shards, checks documentation separately, and runs the offline Foundry test suite with explicit exclusions documented in [`test/pq/README.md`](../test/pq/README.md#expected-failures):
 
-- **Branch coverage and parity.** The v0.6.0 Prague coverage run passed 3,582 of 3,582 tests. LCOV recorded 485/485 branches across 13 executable `src/` files outside inline assembly. The committed parity manifest lists 64 parity files with 15,057 vectors for the Prague and Osaka runs and 12 machine files, for 76 files total. See [build and test instructions](../BUILDING.md#run-the-tests).
-- **Solidity exclusions recorded for v0.5.0.** `543` test methods on Prague and `618` on Osaka, including `132` `PqbProps` negative mutation tests (`3,262` signature mutation cases), `13` `-vvv` trace tests (the `2` return-guard tests pass separately at `-vvv`), `CorpusReplayTest` and `2` `PqaWorldsTest` cases listed in [`test/tools/glaux_expected_reds.txt`](../test/tools/glaux_expected_reds.txt) (`65` closed keys), and the Solidity-to-oracle parity writer (`ParityRead` runs in full). The former `PqbProps` fixture-address collision on `0xa005`/`0xa006` is resolved now that `GlauxChecks` and `GlauxCold` sit at their deterministic NICK CREATE2 testnet-candidate addresses: locally, `PqbProps` runs `136/136` tests and all `3,262` signature mutation cases once the untracked PQB corpus is generated, while CI still excludes `PqbPropsTest` because the 7,585-file PQB corpus is untracked.
+- **Branch coverage and parity.** The v0.8.0 Prague coverage run recorded 3,846 passed, 0 failed and 0 skipped. LCOV recorded 634/634 branches (100%) across 16 executable `src/` files outside inline assembly. The committed parity manifest lists 64 parity files with 15,057 vectors for the Prague and Osaka runs and 12 machine files, for 76 files total. See [build and test instructions](../BUILDING.md#run-the-tests).
+- **Solidity exclusions for v0.8.0.** `543` test methods on Prague and `618` on Osaka, including `132` `PqbProps` negative mutation tests (`3,262` signature mutation cases), `13` `-vvv` trace tests (the `2` return-guard tests pass separately at `-vvv`), `CorpusReplayTest` and `2` `PqaWorldsTest` cases listed in [`test/tools/glaux_expected_reds.txt`](../test/tools/glaux_expected_reds.txt) (`65` closed keys), and the Solidity-to-oracle parity writer (`ParityRead` runs in full). The former `PqbProps` fixture-address collision on `0xa005`/`0xa006` is resolved now that `GlauxChecks` and `GlauxCold` sit at their deterministic NICK CREATE2 testnet-candidate addresses: locally, `PqbProps` runs `136/136` tests and all `3,262` signature mutation cases once the untracked PQB corpus is generated, while CI still excludes `PqbPropsTest` because the 7,585-file PQB corpus is untracked.
 - **Live Anvil recovery and comparative tests:** CI runs `scripts/recovery/tests/test_e2e_anvil.py` (recovery prototype evidence) live in the Solidity job after the full build, with `GLAUX_OUT_DIR=out`. In that run a missing `anvil` binary or missing artifacts fail the test instead of skipping it ([build instructions](../BUILDING.md#run-the-live-anvil-recovery-test)). The same file skips in the Python job, which has neither `anvil` nor compiled artifacts. The live test cases in `scripts/e8/tests/` (comparative fixtures) skip in CI because they also need out-of-tree upstream clones. The offline `scripts/e8/tests/` unit tests run in CI, and the live comparative suite runs locally when `GLAUX_OUT_DIR` and `E8_UPSTREAM_DIR` are provided.
 - **Leak scan coverage:** CI runs `gitleaks` and `tree_scan.py` on test fixtures; `check_docs_consistency.py` checks root and `docs/` Markdown files for stale status banners, broken links/anchors, unlinked specification references, factual regressions, and forbidden internal tokens.
 

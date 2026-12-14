@@ -95,12 +95,14 @@ known reds on the current tree:
 - `test/pqb-modlock/EXPECTED_RED.txt`: none, with the 11
   `ModLockOrderTrace` tests run at `-vvv` as above.
 
-The `pqb-migra` and `pqb-pqspend` reds have the same cause. With `UPGRADED`
-set, the account does not route toward the upgraded copy and returns
-`BadState()` (`0x8523b62a`). These files cover the local directory sweeps
-only. The global list holds the 11 `ModLockOrderTrace` keys but none of these 3
-reds. While they stay red, an unfiltered bench run reports them as unlisted
-reds and the gas-margin gate fails.
+The three synthetic cases assume that an upgraded copy forwards compact
+selectors even when `LOCK` is set. In `src/GlauxAccount.sol:81` the account
+checks `LOCK` after checking `ANCHORED` and before attempting to forward.
+A locked copy reverts with `BadState()` (`0x8523b62a`). With the lock clear,
+an admissible module receives the call and an inadmissible one yields
+`NoModule()`. The local sweep files record the earlier expectations.
+These three cases are outside the 65-key global list. A bench log containing
+them fails the gas-margin check as unlisted failures.
 
 ## PqbProps mutation cases
 

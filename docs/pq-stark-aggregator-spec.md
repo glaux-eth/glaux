@@ -1,6 +1,6 @@
 # Transparent STARK aggregator for post-quantum daily authorization
 
-> **Status.** glaux is an unaudited reference implementation. Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`, `chains: {}`), with the opt-in `src/modules/` suite expanded and locked with `canonical: false`. Do not use the candidate to hold real funds.
+> **Status.** glaux is an unaudited reference implementation. Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`). The raw candidate manifest omits `chains`. The SDK normalizes it to `chains: {}`. The expanded opt-in `src/modules/` suite is locked with `canonical: false`. Do not use the candidate to hold real funds.
 
 **Aggregator contract and proposed proof system for `v0.8.0`.** The core baseline is `v0.6.0` (`d7dfcb46`).
 `StarkBatchAggregator` is implemented in
@@ -71,7 +71,7 @@ struct OpCommitment {
     address sender;
     uint256 nonce;
     uint8   schemeId;    // 0x01 = SLH-DSA-SHA2-128s; 0x02 reserved for leanSPHINCS after its gates pass
-    uint8   signerCount; // 1 or 2, fixed by the daily module policy
+    uint8   signerCount; // 1 or 2, fixed by the account validator
     bytes32 keySetHash;  // keccak256(abi.encode(bytes32[] keyIds)) in ascending signer order
 }
 
@@ -83,7 +83,7 @@ For SLH-DSA use Pure SLH-DSA-SHA2-128s with an empty context, as for the reserve
 ([signature format](post-quantum.md#signature-scheme-and-fixed-format)). The circuit must
 enforce all of the following for every leaf.
 
-- `keccak256(pk_i) == keyIds[i]` for each signer, with distinct, strictly ascending `keyIds`.
+- `keccak256(pk_i) == keyIds[i]` for each signer, with `keyIds[0] != 0` and strictly ascending `keyIds`.
 - `verify(schemeId, pk_i, opDigest, sig_i)` succeeds under the exact parameter set named by `schemeId`.
 - `signerCount` equals the number of signers, and `keySetHash` matches the ordered `keyIds`.
 
@@ -103,7 +103,13 @@ padding     = bytes32(0) for indices opCount .. 2^depth - 1
 depth       = ceil(log2(opCount)), 1 <= opCount <= 65,536
 ```
 
-Leaves are never sorted. The leaf index fixes the left or right position at each level.
+Pad only the leaf level. Hash every pair at every level, including `inner(0, 0)`
+for adjacent padding words. A single leaf has an empty path and its leaf node
+is the root. The [cross-language tests](../sdk/test/cross-language.test.ts)
+compare every sibling for 1 through 10 and 50 operations.
+
+The SDK and Python tree builders reject repeated operation leaves and preserve input order.
+The leaf index fixes the left or right position at each level.
 A verifier must reject `leafIndex >= opCount` and paths whose length differs from `depth`.
 
 ### Batch header and public inputs
@@ -114,8 +120,8 @@ struct BatchHeader {
     uint64  chainId;          // must equal block.chainid
     address entryPoint;       // pinned EntryPoint v0.7
     address aggregator;       // address(this) of the verifying aggregator
-    uint64  batchSeq;         // lastSeq + 1
-    bytes32 prevHeaderHash;   // header hash recorded for lastSeq, zero for the first batch
+    uint64  batchSeq;         // At least 1, chosen by the prover
+    bytes32 prevHeaderHash;   // Any bytes32 committed by the prover
     uint32  opCount;
     bytes32 merkleBatchRoot;
     uint48  validUntil;       // registered when block.timestamp < validUntil <= block.timestamp + MAX_BATCH_TTL; valid through block.timestamp <= validUntil
@@ -185,27 +191,32 @@ The constructor accepts a `uint16 sigPrefixLength` and stores it in
 `uint256 public immutable SIG_PREFIX_LENGTH`. The aggregator skips exactly that many
 bytes and decodes the canonical body. A length of zero means the signature starts
 with the body. The ERC-7579 adapter test uses a 60-byte prefix. The
-[Python codec](../scripts/tools/pq_stark_batch_codec.py) handles the body alone.
+[Python codec](../scripts/tools/pq_stark_batch_codec.py) accepts bare signatures
+by default. Use `--sig-prefix-length 60` to verify a bundle with adapter envelopes.
 
 `submitBatch` is a permissionless transaction outside ERC-4337 validation. It checks
-the header version, chain, EntryPoint, aggregator and program ID. The sequence must
-advance by one and the previous hash must match. The root must be nonzero,
+the header version, chain, EntryPoint, aggregator and program ID. Each prover chooses
+`batchSeq >= 1` and any `prevHeaderHash`. Both fields enter the proof commitment.
+There is no global sequence or predecessor check. Concurrent submissions
+can use the same sequence number without blocking one another. The root must be nonzero,
 `1 <= opCount <= MAX_BATCH_SIZE` and
 `block.timestamp < validUntil <= block.timestamp + MAX_BATCH_TTL`.
-The aggregator checks the verifier's code pin and calls
+An already registered hash raises `BatchAlreadySubmitted(headerHash)`
+before proof verification. The aggregator checks the verifier's code pin and calls
 `IStarkBatchVerifier.verifyProof(publicInputsHash(header), proof)` by static call.
 Only a successful call returning exactly the 32-byte ABI encoding of `true` qualifies.
 The aggregator records the root, operation count and expiry under `headerHash`,
-advances `lastBatchSeq` and `lastHeaderHash`, emits `BatchSubmitted` and returns
+emits `BatchSubmitted` and returns
 `headerHash`. A failed proof writes nothing.
 
 All three hooks use `_verifyPerOp(userOp, expected, bound)` without external calls
 or timestamp reads. The helper checks canonical offsets, lengths, integer widths
 and the absence of trailing bytes. It requires a registered header, an exact
-match to its expiry, `schemeId == 1`, one or two strictly ascending key IDs,
+match to its expiry, `schemeId == 1`, one or two strictly ascending key IDs with `keyIds[0] != 0`,
 `leafIndex < opCount` and a path of depth `ceil(log2(opCount))`. It reconstructs
 the leaf and verifies membership against the stored root. The local EntryPoint
-v0.7 hash excludes the signature.
+v0.7 hash excludes the signature. Membership alone does not establish key ownership.
+The account validator must check the scheme and keys against the sender's enrolled set.
 
 ```text
 packed = keccak256(abi.encode(op.sender, op.nonce, keccak256(op.initCode),
@@ -253,6 +264,20 @@ differs from `opDigest` above. The module cannot consume the STARK envelope,
 even with a zero-length prefix. The [daily tests](../test/modules/GlauxPqDailyModuleProd.t.sol)
 use a separate mock aggregator. Neither route changes the frozen core or
 reserve rules.
+
+The [standalone spending policies](pq-daily-aggregation.md#implemented-policies-in-v080)
+bind `gasHash = keccak256(abi.encode(accountGasLimits, preVerificationGas, gasFees))`.
+Daily `maxPeriodFeeWei` uses fixed windows, so the boundary can admit 2× the
+budget in quick succession. The policy vault uses a rolling fee ring and
+an allowlisted transfer-only queue with `MIN_DELAY = 1 hour`. Both require
+ERC-20 calls to return exactly one ABI word with `ret == 1`, excluding
+no-return tokens such as USDT on Ethereum.
+
+The STARK hooks' lack of timestamp reads does not establish bundler compatibility
+for other modules. Their fee caps can read `block.timestamp` during validation,
+which conflicts with [ERC-7562](https://eips.ethereum.org/EIPS/eip-7562#opcode-rules)
+`[OP-011]`. Trace the daily module's `EXTCODECOPY(RULES)` access with the
+target bundler as well.
 
 ## 3. Post-quantum soundness rules
 

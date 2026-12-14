@@ -384,6 +384,7 @@ def ceil_log2(op_count: int) -> int:
 def build_merkle_tree(op_leaves: Sequence[bytes]) -> tuple[bytes, list[list[bytes]]]:
     """Return `(root, proofs)` where `proofs[i]` lists the siblings of leaf `i` from the bottom up.
 
+    Each operation leaf must be unique, as in the SDK.
     Leaf nodes are `leaf_node(opLeaf)`. Indices `opCount .. 2^depth - 1` hold `bytes32(0)` as padding
     and every inner node, including one whose children are both padding, is `inner_node(left, right)`.
     """
@@ -391,7 +392,10 @@ def build_merkle_tree(op_leaves: Sequence[bytes]) -> tuple[bytes, list[list[byte
         raise CodecError("opLeaves must be a sequence of 32-byte values")
     count = len(op_leaves)
     depth = ceil_log2(count)
-    level = [leaf_node(leaf) for leaf in op_leaves] + [ZERO32] * ((1 << depth) - count)
+    level = [leaf_node(leaf) for leaf in op_leaves]
+    if len(set(level)) != count:
+        raise CodecError("opLeaves repeats an earlier operation")
+    level.extend([ZERO32] * ((1 << depth) - count))
     proofs: list[list[bytes]] = [[] for _ in range(count)]
     for height in range(depth):
         for index in range(count):
@@ -483,7 +487,7 @@ def encode_per_op_signature(
         _uint(sig.leaf_index, 32, "leafIndex"),
         _check_scheme(sig.scheme_id),
         _uint(sig.valid_until, 48, "validUntil"),
-        sig.key_ids,
+        _key_id_list(sig.key_ids),
         sig.path,
     ]
     return head + encode(list(PER_OP_ABI_TYPES), values)
@@ -507,8 +511,8 @@ def decode_per_op_signature(raw: bytes, sig_prefix_length: int = 0) -> PerOpSign
     Rejects: a body shorter than its 192-byte head, a `keyIds` offset other than 192, a `path` offset
     other than `224 + 32 * keyCount`, any length other than the exact canonical size, trailing bytes,
     and dirty high bits in the `uint32`, `uint8` and `uint48` words. Requires scheme ID 1, one or two
-    key IDs and at most 16 path entries. The key-set rule of `_verifyPerOp` (a nonzero first key ID,
-    strictly ascending) is applied by `check_per_op_signature`.
+    nonzero, strictly ascending key IDs and at most 16 path entries. The key-set check comes
+    from `_verifyPerOp` and needs no batch record.
     """
     full = _raw_bytes(raw, None, "signature")
     prefix = _prefix_length(sig_prefix_length)
@@ -544,7 +548,7 @@ def decode_per_op_signature(raw: bytes, sig_prefix_length: int = 0) -> PerOpSign
         leaf_index=leaf_index,
         scheme_id=_check_scheme(scheme_id),
         valid_until=valid_until,
-        key_ids=_words(data, keys_offset + ABI_WORD, key_count),
+        key_ids=_key_id_list(_words(data, keys_offset + ABI_WORD, key_count)),
         path=_words(data, path_offset + ABI_WORD, path_count),
     )
 

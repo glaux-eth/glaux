@@ -671,21 +671,25 @@ export function classifyPqPolicyCall(call: PqPolicyCallParams, options?: PqPolic
   return requireLeg(readCall(call, "call"), accountOption(options), "call");
 }
 
-function readCalls(value: unknown, name: string, account: Address | undefined): readonly PqPolicyCall[] {
+function readCalls(value: unknown, name: string, account: Address | undefined, transfersOnly = false): readonly PqPolicyCall[] {
   const items = readPlainArray(value, name, READ_BOUND);
-  if (items.length === 0 || items.length > PQ_POLICY_MAX_CALLS) {
-    refuse(`${name} must have 1 to ${PQ_POLICY_MAX_CALLS} calls, got ${items.length}`, "InvalidCalls");
-  }
+  requireCallCount(items, name);
   const calls = items.map((item, index) => readCall(item, `${name}[${index}]`));
-  calls.forEach((call, index) => requireLeg(call, account, `${name}[${index}]`));
-  return calls;
+  return checkLegs(calls, name, account, transfersOnly);
 }
 
-function checkCalls(calls: readonly PqPolicyCall[], name: string, account: Address | undefined): readonly PqPolicyCall[] {
+function requireCallCount(calls: readonly unknown[], name: string): void {
   if (calls.length === 0 || calls.length > PQ_POLICY_MAX_CALLS) {
     refuse(`${name} must have 1 to ${PQ_POLICY_MAX_CALLS} calls, got ${calls.length}`, "InvalidCalls");
   }
-  calls.forEach((call, index) => requireLeg(call, account, `${name}[${index}]`));
+}
+
+function checkLegs(calls: readonly PqPolicyCall[], name: string, account: Address | undefined, transfersOnly: boolean): readonly PqPolicyCall[] {
+  calls.forEach((call, index) => {
+    const label = `${name}[${index}]`;
+    const leg = requireLeg(call, account, label);
+    if (transfersOnly && leg.approval) refuse(`${label} must be a transfer in the large-spend queue`, "UnsupportedCall");
+  });
   return calls;
 }
 
@@ -763,11 +767,11 @@ export function encodePqPolicySpendCalldata(calls: readonly PqPolicyCallParams[]
 }
 
 /**
- * `proposeLargeSpend(calls)`: queue 1 to 8 supported calls above the caps. The queue id is the EntryPoint nonce of
+ * `proposeLargeSpend(calls)`: queue 1 to 8 allowlisted transfers above the caps. The queue id is the EntryPoint nonce of
  * the proposing operation, and the spend becomes executable at `block.timestamp + DELAY`.
  */
 export function encodePqPolicyProposeLargeSpendCalldata(calls: readonly PqPolicyCallParams[], options?: PqPolicyAccountOptions): Hex {
-  return actionCalldata("proposeLargeSpend", callsEncoding(readCalls(calls, "calls", accountOption(options))));
+  return actionCalldata("proposeLargeSpend", callsEncoding(readCalls(calls, "calls", accountOption(options), true)));
 }
 
 /** `executeLargeSpend(id, calls)`: the calls must be exactly those queued under `id`, the proposing nonce. */
@@ -781,7 +785,7 @@ export function encodePqPolicyExecuteLargeSpendCalldata(
     "executeLargeSpend",
     uintWord(queueId),
     uintWord(2 * WORD_LENGTH),
-    callsArray(readCalls(calls, "calls", accountOption(options))),
+    callsArray(readCalls(calls, "calls", accountOption(options), true)),
   );
 }
 
@@ -838,7 +842,8 @@ function decodeAction(bytes: Uint8Array, name: string, account: Address | undefi
     if (end !== body.length) {
       throw new CodecError(`${name} has trailing bytes`);
     }
-    return checkCalls(calls, `${name}.calls`, account);
+    requireCallCount(calls, `${name}.calls`);
+    return checkLegs(calls, `${name}.calls`, account, action !== "spend");
   };
   switch (action) {
     case "spend":

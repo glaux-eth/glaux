@@ -143,7 +143,9 @@ def mutated(bundle, index, **changes):
     """Copy `bundle` with the decoded signature of operation `index` changed and re-encoded."""
     clone = copy.deepcopy(bundle)
     changed = dataclasses.replace(sig_of(bundle, index), **changes)
-    clone["ops"][index]["signature"] = "0x" + codec.encode_per_op_signature(changed).hex()
+    # Encode malformed test cases independently so rejection occurs inside bundle verification.
+    raw = encode(list(codec.PER_OP_ABI_TYPES), dataclasses.astuple(changed))
+    clone["ops"][index]["signature"] = "0x" + raw.hex()
     return clone
 
 
@@ -665,6 +667,18 @@ class TestPerOpSignature(unittest.TestCase):
                 self.assertEqual(tuple(values[4]), sig.key_ids)
                 self.assertEqual(tuple(values[5]), sig.path)
 
+    def test_signature_codec_rejects_invalid_key_sets(self):
+        base = sample_signature()
+        a, b = base.key_ids
+        for ids in ((ZERO,), (ZERO, b), (a, a), (b, a)):
+            sig = dataclasses.replace(base, key_ids=ids)
+            raw = encode(list(codec.PER_OP_ABI_TYPES), dataclasses.astuple(sig))
+            with self.subTest(ids=ids):
+                with self.assertRaisesRegex(codec.CodecError, "keyIds"):
+                    codec.encode_per_op_signature(sig)
+                with self.assertRaisesRegex(codec.CodecError, "keyIds"):
+                    codec.decode_per_op_signature(raw)
+
     def test_encoder_matches_manual_layout(self):
         sig = sample_signature(1, 2)
         manual = (
@@ -1165,7 +1179,21 @@ class TestBundleVerification(unittest.TestCase):
 
     def test_rejects_the_same_operation_twice(self):
         ops = make_ops(2)
-        _, _, _, bundle = make_batch(ops=[ops[0], ops[0]])
+        with self.assertRaisesRegex(codec.CodecError, "repeats"):
+            make_batch(ops=[ops[0], ops[0]])
+
+        # Build a duplicate pair independently to exercise the verifier as well.
+        op = ops[0]
+        header, _, _, _ = make_batch(ops=[op])
+        sibling = header.merkle_batch_root
+        header = dataclasses.replace(header, op_count=2, merkle_batch_root=codec.inner_node(sibling, sibling))
+        signatures = [
+            codec.encode_per_op_signature(
+                codec.PerOpSignature(codec.header_hash(header), i, op.scheme_id, VALID_UNTIL, op.key_ids, (sibling,))
+            )
+            for i in range(2)
+        ]
+        bundle = codec.make_bundle(header, [op, op], signatures, block_timestamp=BLOCK_TS)
         with self.assertRaisesRegex(codec.CodecError, "repeats"):
             codec.verify_batch_bundle(bundle)
 
