@@ -1,8 +1,8 @@
 # Transparent STARK aggregator for post-quantum daily authorization
 
-> **Status.** glaux is an unaudited reference implementation. Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`). The raw candidate manifest omits `chains`. The SDK normalizes it to `chains: {}`. The expanded opt-in `src/modules/` suite is locked with `canonical: false`. Do not use the candidate to hold real funds.
+> **Status.** glaux is an unaudited reference implementation. Release `v0.9.0` (2026-12-14) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`). The raw candidate manifest omits `chains`. The SDK normalizes it to `chains: {}`. The expanded opt-in `src/modules/` suite is locked with `canonical: false`. Do not use the candidate to hold real funds.
 
-**Aggregator contract and proposed proof system for `v0.8.0`.** The core baseline is `v0.6.0` (`d7dfcb46`).
+**Aggregator contract and proposed proof system for `v0.9.0`.** The core baseline is `v0.6.0` (`d7dfcb46`).
 `StarkBatchAggregator` is implemented in
 [`src/modules/StarkBatchAggregator.sol`](../src/modules/StarkBatchAggregator.sol) and the
 [standalone daily module](../src/modules/GlauxPqDailyModule.sol) uses a different
@@ -10,6 +10,15 @@
 opt-in, OFF by default, unaudited and locked in `codehash.lock` with `canonical: false`. The core
 contracts are unchanged. No transparent STARK verifier, proof program or parameter set is qualified,
 and no network is qualified for this protocol. The batch cost figures are `analytical-model` estimates.
+
+The opt-in [`GlauxStarkDailyValidator`](../src/modules/GlauxStarkDailyValidator.sol)
+checks enrollment and the account threshold before returning the pinned aggregator.
+The experimental [`TransparentFriBatchVerifier`](../src/modules/TransparentFriBatchVerifier.sol)
+checks Goldilocks FRI proximity and boundary openings. The [Python prover](../scripts/stark/fri_batch_prover.py)
+can produce a proof for any header. Proof-of-work grinding adds computational cost.
+SLH-DSA signature verification remains outside this proof. The
+[benchmark](../scripts/stark/benchmark_fri_params.py) models verification gas from
+measurements at 16 and 32 queries.
 
 ### Contract constants
 

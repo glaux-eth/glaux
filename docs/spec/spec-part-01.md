@@ -1,6 +1,6 @@
 # glaux Specification — Part 1: Scope, Assumptions, and Cost Measurement
 
-> **Status.** Release `v0.8.0` is an unaudited, unbroadcast candidate for the local test bench only. Do not use it with real funds. The raw `deploy/glaux-k1-testnet-candidate.json` sets `canonical: false` and omits `chains`. The SDK normalizes the missing field to `chains: {}`.
+> **Status.** Release `v0.9.0` (2026-12-14) is an unaudited, unbroadcast candidate for the local test bench only. Do not use it with real funds. The raw `deploy/glaux-k1-testnet-candidate.json` sets `canonical: false` and omits `chains`. The SDK normalizes the missing field to `chains: {}`.
 
 > **Scope note:** This document is Part 1 of the public `glaux` specification, covering [`§0`](#0-qualification-requirements), [`§0.1`](#01-creation-and-qualification-requirements), [`§1`](#1-intent-and-non-goals) ([`§1.1`](#11-intent)–[`§1.3`](#13-non-goals)), [`§3`](#3-assumptions), and [`§4`](#4-cost-measurement) ([`§4.1`](#41-measurement-method)–[`§4.6`](#46-derived-design-deltas)). Section 2 is intentionally omitted from the public specification.
 >

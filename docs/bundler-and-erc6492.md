@@ -1,6 +1,6 @@
 # ERC-4337 bundler qualification and ERC-6492 verification
 
-> **Status.** glaux is an unaudited reference implementation. Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`; the raw manifest omits `chains`, which `@glaux-eth/sdk` normalizes to `chains: {}`), with the opt-in `src/modules/` suite expanded and locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet.
+> **Status.** glaux is an unaudited reference implementation. Release `v0.9.0` (2026-12-14) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`; the raw manifest omits `chains`, which `@glaux-eth/sdk` normalizes to `chains: {}`), with the opt-in `src/modules/` suite expanded and locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet.
 
 This page describes three pieces of evidence for the ERC-4337 and ERC-6492 paths of the account, and the limits of each:
 

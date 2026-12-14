@@ -1,8 +1,8 @@
 # Stateless post-quantum daily authorization
 
-> **Status.** glaux is an unaudited reference implementation. Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`). The raw candidate manifest omits `chains`. The SDK normalizes it to `chains: {}`. The expanded opt-in `src/modules/` suite is locked with `canonical: false`. Do not use the candidate to hold real funds.
+> **Status.** glaux is an unaudited reference implementation. Release `v0.9.0` (2026-12-14) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`). The raw candidate manifest omits `chains`. The SDK normalizes it to `chains: {}`. The expanded opt-in `src/modules/` suite is locked with `canonical: false`. Do not use the candidate to hold real funds.
 
-**Opt-in modules in `v0.8.0`.**
+**Opt-in modules in `v0.9.0`.**
 [`GlauxPqDailyModule`](../src/modules/GlauxPqDailyModule.sol),
 [`GlauxPqPolicyModule`](../src/modules/GlauxPqPolicyModule.sol),
 [`StarkBatchAggregator`](../src/modules/StarkBatchAggregator.sol) and
@@ -26,7 +26,9 @@ its separate two-key SLH-DSA authority. See [PQ recovery](post-quantum.md).
 
 The [STARK batch protocol](pq-stark-aggregator-spec.md#daily-module-integration)
 uses a different signed digest and requires a Merkle witness in each operation.
-Its aggregator cannot directly serve the one-byte daily route in `v0.8.0`.
+Its aggregator cannot directly serve the one-byte daily route in `v0.9.0`.
+[`GlauxStarkDailyValidator`](../src/modules/GlauxStarkDailyValidator.sol) uses
+the separate ERC-7579 adapter route and checks the account’s enrolled keys and threshold.
 STARK registration accepts independent headers with `batchSeq >= 1` and
 any `prevHeaderHash`. Registering the same hash twice raises `BatchAlreadySubmitted`.
 

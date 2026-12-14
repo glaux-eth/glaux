@@ -1,8 +1,8 @@
 # glaux specification
 
-> **Status.** Release `v0.8.0` is an unaudited, unbroadcast candidate for the local test bench only. Do not use it with real funds. The raw `deploy/glaux-k1-testnet-candidate.json` sets `canonical: false` and omits `chains`. The SDK normalizes the missing field to `chains: {}`.
+> **Status.** Release `v0.9.0` (2026-12-14) is an unaudited, unbroadcast candidate for the local test bench only. Do not use it with real funds. The raw `deploy/glaux-k1-testnet-candidate.json` sets `canonical: false` and omits `chains`. The SDK normalizes the missing field to `chains: {}`.
 
-Normative English specification for the **glaux** smart account (`v0.8.0` candidate, core contracts frozen at `v0.6.0`).
+Normative English specification for the **glaux** smart account (`v0.9.0` candidate, core contracts frozen at `v0.6.0`).
 
 ## Scope and conventions
 

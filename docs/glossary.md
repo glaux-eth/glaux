@@ -156,13 +156,33 @@ An optional classical key registered at creation (`n = 4`) or added later to a t
 
 An optional singleton (`1.1.0`, in `src/modules/`) that connects glaux to ERC-7579 validator, executor, and hook interfaces. The account installs it in its module slot and reaches it by `DELEGATECALL`. Its instance namespace binds the account mode, module epoch, and initialization policy hash. See the [adapter specification](spec/spec-part-02.md#sender-aware-adapter-and-bootstrap).
 
+### GlauxClassicalPolicyModule
+
+An opt-in, pre-`MIGRA` policy for a hybrid account. It limits immediate module spending over 24 hours and delays queued transfers. A freeze leaves core spending available. See [custody profiles](client-guidance.md#custody-profiles).
+
+### GlauxKeystoreAnchor
+
+An L1 contract that records a chain of [post-quantum checkpoints](l1-l2-keystore-proofs.md) for each enrolled account. Two reserve signatures authorize each change.
+
+### GlauxL2KeystoreAdapter
+
+An L2 mirror of the [L1 anchor](#glauxkeystoreanchor). It verifies account and storage inclusion against a finalized L1 state root supplied by a separate oracle.
+
+### GlauxPqAccountFactsLens
+
+A stateless reader of the core’s post-quantum mode and reserve commitment. `GlauxPqAccountFactsShim` exposes the proposed `IPostQuantumAccount` interface for one account. `GlauxPqAccountFactsAdapter` serves callers through an ERC-7579 fallback handler.
+
 ### GlauxPqDailyModule
 
-An opt-in module in `src/modules/` for capped everyday post-quantum spending in `MODE_PQ`. The account installs it in its module slot and reaches it by `DELEGATECALL`. It verifies a daily authorization through a pinned verifier or [`StarkBatchAggregator`](#starkbatchaggregator) and enforces signed and installed limits. It is unaudited, off by default and locked with `canonical: false` ([Stateless post-quantum daily authorization](pq-daily-aggregation.md)).
+An opt-in module in `src/modules/` for capped everyday post-quantum spending in `MODE_PQ`. The account installs it in its module slot and reaches it by `DELEGATECALL`. It verifies a daily authorization through a pinned verifier or a compatible one-byte [aggregation route](pq-daily-aggregation.md#aggregate-path) and enforces signed and installed limits. It is unaudited, off by default and locked with `canonical: false` ([Stateless post-quantum daily authorization](pq-daily-aggregation.md)).
 
 ### GlauxPqPolicyModule
 
 An opt-in anti-theft policy module in `src/modules/` for a personal account in `MODE_PQ`, installed in the module slot and reached by `DELEGATECALL`. A pinned verifier authenticates each operation of its operating key, and rolling fee and spending rings cap what it allows. It is unaudited, off by default and locked with `canonical: false` ([Implemented policies](pq-daily-aggregation.md#implemented-policies)).
+
+### GlauxStarkDailyValidator
+
+An opt-in ERC-7579 validator that checks the account’s enrolled signer set and threshold before returning the pinned [`StarkBatchAggregator`](#starkbatchaggregator) address.
 
 ## H
 
@@ -298,7 +318,7 @@ A non-secret, versioned public record (protocol version, deployment manifest ref
 
 ### Reference implementation
 
-Code published to show and test the design. The `v0.4.0` deployments on three Sepolia testnets are historical. Release `v0.8.0` (with core contracts frozen at the unaudited `v0.6.0` baseline `d7dfcb46` and an expanded opt-in `src/modules/` suite) is computed and unbroadcast. Do not use real funds.
+Code published to show and test the design. The `v0.4.0` deployments on three Sepolia testnets are historical. Release `v0.9.0` (with core contracts frozen at the unaudited `v0.6.0` baseline `d7dfcb46` and an expanded opt-in `src/modules/` suite) is computed and unbroadcast. Do not use real funds.
 
 ### Relayer
 
@@ -339,6 +359,10 @@ Whoever sends the outer transaction on the target network. On the native path, a
 ### Threshold
 
 The number of distinct keys needed to act: two ([Specification §1.2](spec/spec-part-01.md#12-requirements), [Specification §5.2](spec/spec-part-02.md#52-key-types), [Specification §6.2](spec/spec-part-02.md#62-reserve-vector-and-epoch)).
+
+### TransparentFriBatchVerifier
+
+An experimental [batch verifier](pq-stark-aggregator-spec.md) for Goldilocks FRI proximity and boundary checks with optional proof-of-work grinding. Anyone can prove an arbitrary header. The proof alone cannot authorize spending.
 
 ## U
 

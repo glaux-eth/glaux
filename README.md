@@ -3,26 +3,32 @@
 [![ci](https://github.com/glaux-eth/glaux/actions/workflows/ci.yml/badge.svg)](https://github.com/glaux-eth/glaux/actions/workflows/ci.yml)
 [![Licence: MIT](https://img.shields.io/badge/Licence-MIT-blue.svg)](docs/licences.md)
 
-glaux is a **personal self-custody smart account** for Ethereum and compatible EVM networks. A holder can change signing keys without moving assets to a new address.
+glaux is a **personal self-custody smart account** for Ethereum and compatible EVM networks. A holder can spread keys across separate devices, replace a lost or stolen key at the same address without a provider, and evolve the account as hardware and cryptography change.
 
-## Why glaux
+- **Hybrid (`n = 3` or `4`, `m = 0..4`).** Any two of three or four equal classical keys authorize a built-in spend. Two usable post-quantum reserve keys can retire classical signing with `MIGRA` at the same address.
+- **Post-quantum from creation (`n = 0`, `m = 2..4`).** Starts with two to four `SLH-DSA-SHA2-128s` keys and zero classical exposure from block 0.
 
-A backup can restore a lost key. It cannot revoke a stolen copy. In a hybrid glaux account, one key alone cannot authorize a built-in spend. Two current classical keys can replace the affected key. It loses its vote on each network when the update takes effect there.
-
-- **Hybrid.** Any two of three or four classical keys can authorize a built-in spend. Two usable post-quantum reserve keys can retire classical signing with `MIGRA` at the same address.
-- **Post-quantum from creation.** A native `n = 0` account starts with two to four `SLH-DSA-SHA2-128s` keys. Any two can authorize a built-in spend.
-
-Neither model requires a master seed phrase. Individual signers can still have seeds. glaux does not target teams, DAOs, or enterprise multi-party treasuries.
+Neither model requires a master seed phrase (individual signers can still have seeds). glaux does not target teams, DAOs, or enterprise multi-party treasuries.
 
 ## Status
 
-**Unaudited reference implementation.** Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only. The core contracts, their runtime and initcode hashes in `codehash.lock`, and constructor pins and deterministic addresses in `deploy/glaux-k1-testnet-candidate.json` remain frozen at the unaudited `v0.6.0` (`d7dfcb46`) baseline. The opt-in `src/modules/` suite is expanded for `v0.8.0` and locked with `canonical: false`. The raw candidate manifest has `canonical: false` and omits `chains`. The SDK normalizes it to `chains: {}`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. Per-network qualification, real-device verification, live bundler acceptance, and an external security audit remain open.
+**Unaudited reference implementation.** Release `v0.9.0` (2026-12-14) is an unbroadcast candidate for the local test bench only. The core contracts, their runtime and initcode hashes in `codehash.lock`, and constructor pins and deterministic addresses in `deploy/glaux-k1-testnet-candidate.json` remain frozen at the unaudited `v0.6.0` (`d7dfcb46`) baseline. The opt-in `src/modules/` suite is expanded for `v0.9.0` and locked with `canonical: false`. The raw candidate manifest has `canonical: false` and omits `chains`. The SDK normalizes it to `chains: {}`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. Per-network qualification, real-device verification, live bundler acceptance, and an external security audit remain open.
 
 Formal quantum random oracle model (QROM) analysis remains open. [Post-quantum design](docs/post-quantum.md)
 
 - **Candidate protocol.** The immutable core supports hybrid 3-or-4-key birth with dormant `SLH-DSA` reserve and `MIGRA`, native `100% PQ-only` birth (`n = 0`) with an optional address-committed module for daily PQ spending, opt-in ERC-7579 modularity (`OP_SET_MODULE = 5` / `SEL_PQ_MODULE` via external singleton `Glaux7579Adapter`, OFF by default) guarded by the 8-slot `_moduleFrameFault` check and `O(1)` `INIT_POLICY_SLOT`-bound kill-switch, user-authorized PQ-only core replacement (`SEL_UPGRADE`), the static ERC-1271 relay, and the PQ mode discovery interface. [Specification](docs/spec/README.md)
 - **Candidate pins and sizes.** The runtime and initcode hashes belong in [`codehash.lock`](codehash.lock), and the constructor pins (`CHECKS_HASH`, `COLD_HASH`, `P256_SOFT_HASH`, `SLH_VERIFIER_HASH`) and deterministic addresses belong in the [candidate manifest](deploy/glaux-k1-testnet-candidate.json). The [v0.6.0 evidence record](docs/evidence.md#v060-pre-canonical-candidate) tracks the release freeze.
 - **Historical Sepolia deployment.** The 2026-12-10 `v0.4.0` broadcasts completed the earlier candidate DAG. The [deployment record](docs/evidence.md#public-testnet-candidate-deployment-canonical-false) preserves the receipts and probe results.
+
+## Why glaux
+
+A seed phrase puts spending power and backup into one secret. A backup can restore a lost key, but it cannot revoke a stolen copy. Splitting and duplicating backups across locations—repeated across the several wallets an active holder maintains—turns security into operational friction and pushes holders toward custodians or single-copy shortcuts. Many seedless smart accounts ease daily use by reintroducing a single spending key or a provider cosigner whose disappearance can block recovery.
+
+glaux separates convenience from lock-in across three design choices:
+
+- **No single secret and no vendor gate.** A hybrid account uses three or four equal keys; any two spend or replace a lost or compromised key at the same address, with no administrator, server, or third-party recovery approval. What the holder keeps off device is public recovery data (the account address or `BirthSegment`), not a secret backup.
+- **Multi-device freedom (`2-of-3` or `2-of-4`).** Any mix of separate devices and signers fits the four closed classical key kinds—phone secure element (`P256_RAW`), synced passkey or roaming FIDO2 security key (`P256_WEBAUTHN`), and hardware or software wallets (`SECP256K1_RAW`, `SECP256K1_EIP712`). Adding or enrolling a fourth key lets a holder pair daily convenience (`A+B`) with an independent exit pair (`C+D`) kept off the phone and its cloud account.
+- **Built to evolve, not frozen in one rigid scaffold.** Unlike seed-only EOAs locked into one curve and one static signing model, glaux combines an immutable core with opt-in modularity (`Glaux7579Adapter` and policy modules, OFF by default, bounded by an 8-slot core guard and `O(1)` kill-switch), chain-agnostic post-quantum migration (`MIGRA`), and holder-authorized core replacement (`SEL_UPGRADE`, requiring two usable `SLH-DSA` reserve keys) at the same deterministic address ([docs/overview.md](docs/overview.md)).
 
 ## Why a fourth key matters
 
@@ -78,11 +84,22 @@ In the canonical deployment design, every shared component deploys via `CREATE2`
 | `StarkBatchAggregator`, `GlauxPqDailyModule`, `GlauxPqPolicyModule` *(optional)* | Opt-in post-quantum daily modules in `src/modules/`, added in `v0.8.0`. The aggregator is an EntryPoint v0.7 `IAggregator` for transparent STARK batches. The daily module enforces gas-bound EIP-712 authorizations with fixed-period token and fee caps. The policy module adds rolling 24-hour spending and fee limits, a delay queue for allowlisted transfers, and an emergency freeze that only the reserve can lift within the same module epoch. All three are pinned in `codehash.lock` (`canonical: false`), sit outside the core manifest, and require separate audit and qualification. [Daily aggregation](docs/pq-daily-aggregation.md), [STARK aggregator](docs/pq-stark-aggregator-spec.md) |
 | [`CompactModule v2`](https://github.com/glaux-eth/pq-compact-module) *(external companion)* | Experimental, unaudited Falcon-512 singleton (off by default) for daily post-quantum spending via ERC-4337 v0.7, with optional paymasters. Lives in the separate [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module) repository; local tests here exercise the module interface with mocks and fixtures. |
 
+The [v0.9.0 additions](docs/overview.md#opt-in-contracts-in-v090) cover pre-`MIGRA` spending policies, L1→L2 keystore proofs, daily batch validation, experimental FRI verification and post-quantum account facts.
+
 The opt-in modules use external verifier interfaces `IStarkBatchVerifier`, `IDailyPqVerifier` and `IPqPolicyVerifier`. This repository includes no audited production STARK or Falcon verifier.
 
 For the full mechanism catalogue, guarantees, limits, and prior-art classification, see [docs/primitives.md](docs/primitives.md). For the architectural walkthrough, see [docs/overview.md](docs/overview.md).
 
-## Use cases
+## Use cases and custody profiles
+
+Because the core enforces `2-of-3` or `2-of-4` equal seats across four classical key kinds—or `2-of-2..4` `SLH-DSA` keys on native `n = 0` accounts—the same immutable contract adapts to different personal setups. Every built-in core spend requires two signatures; physical device compatibility and prompt counts remain unverified ([custody profiles](docs/client-guidance.md#custody-profiles)).
+
+| Custody profile | Example devices and seats | What it gives | Stated limits |
+|---|---|---|---|
+| **Everyday phone + independent exit (`2-of-4`)** | `A`: phone secure element (`kind 1`) + `B`: synced passkey (`kind 2`) for daily use; `C` + `D`: separate hardware wallet (`kind 4`) and FIDO2 security key (`kind 2`) stored elsewhere. | Daily phone convenience without vendor lock-in; `C+D` replace `A+B` across chains if the phone and cloud account are lost. | `A+B` usable from one unlocked phone or sync account form a **single compromise domain** (covers loss, not an unlocked-phone compromise). |
+| **Zero-seed FIDO2 hardware vault (`2-of-3` or `2-of-4`)** | Three or four separate roaming FIDO2 security keys (`kind 2`) kept offline in different locations. | Zero paper seed phrases or shard backups; losing or losing control of one key cannot spend or lock funds. | Credentials bind to a WebAuthn `rpId`; security keys do not display full calldata, require `UV`, and cannot hold `SLH-DSA` reserve keys today (no `MIGRA`/`SEL_UPGRADE` while `m < 2`). |
+| **Hardware-wallet / mixed quorum (`2-of-3` or `2-of-4`)** | Three or four hardware wallets (`kind 4`) with separate seeds, or two hardware wallets (`kind 4`) + two FIDO2 security keys (`kind 2`). | Readable chain-agnostic EIP-712 fields on device displays; losing one device does not require touching its seed backup. | Each hardware wallet retains its own seed; chainless EIP-712 display is unverified on commercial devices; separate offline `SLH-DSA` keys are needed for `m >= 2`. |
+| **Native `100% PQ-only` vault (`n = 0`, `m = 2..4`)** | Zero classical seats; two to four `SLH-DSA-SHA2-128s` reserve keys (`m >= 3` recommended), with optional `MODE_PQ` daily/policy module. | Zero classical curve exposure from block 0; two-key built-in `pqSpend` and core replacement without `MIGRA`. | Native creation uses `GlauxEntry` (not ERC-4337 mempool) and emits no `Discover` log; address or `BirthSegment` must be retained; QROM analysis remains open. |
 
 - **Recovery after losing the wallet app.** Another client can use the account address or `BirthSegment`, signed history and a usable pair to restore control. The [recovery walkthrough](docs/recovery-walkthrough.md) covers an untouched network and the gas needed there.
 - **Wallet integration.** A client can [verify the address and creation proofs offline](docs/client-guidance.md#14-verify-counterfactual-addresses-and-all-birth-proofs-offline-before-funding). [ERC-7579](docs/overview.md#opt-in-erc-7579-modularity-glaux7579adapter) is off by default. An enabled module can move funds under its own rules.
@@ -123,7 +140,7 @@ python3 -I -S scripts/tools/verify_address.py --proofs all \
 
 Set `GLAUX_INIT_HASH` to the independently verified clone initcode hash for the target deployment.
 
-Follow [BUILDING.md](BUILDING.md) to build and test a clean checkout. The [CI workflow](.github/workflows/ci.yml) records the automated checks, including [`.github/tools/check_docs_consistency.py`](.github/tools/check_docs_consistency.py) for status versions, links, anchors, factual regressions, and internal-leak boundaries. Note that the main CI test steps for `v0.8.0` exclude 543 Solidity test methods on Prague and 618 on Osaka (including 132 `PqbProps` negative mutation tests / 3,262 cases, whose former fixture-address collision is resolved locally but which stay excluded because the PQB corpus is untracked, 13 `-vvv` trace tests, of which the 2 return-guard tests run in a dedicated `-vvv` step, and the Solidity-to-oracle parity writer). CI also checks `CHECKS_HASH` with `check_checks_hash.py --pre-canonical`, Prague/Osaka bytecode identity against `codehash.lock`, and strict Osaka EIP-170 sizes (`test/size/GlauxSize.t.sol`), scans the tracked tree with `tree_scan.py`, and scans the tracked release tree with `gitleaks` (in addition to fixture checks). See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution requirements.
+Follow [BUILDING.md](BUILDING.md) to build and test a clean checkout. The [CI workflow](.github/workflows/ci.yml) records the automated checks, including [`.github/tools/check_docs_consistency.py`](.github/tools/check_docs_consistency.py) for status versions, links, anchors, factual regressions, and internal-leak boundaries. Note that the main CI test steps for `v0.9.0` exclude 543 Solidity test methods on Prague and 618 on Osaka (including 132 `PqbProps` negative mutation tests / 3,262 cases, whose former fixture-address collision is resolved locally but which stay excluded because the PQB corpus is untracked, 13 `-vvv` trace tests, of which the 2 return-guard tests run in a dedicated `-vvv` step, and the Solidity-to-oracle parity writer). CI also checks `CHECKS_HASH` with `check_checks_hash.py --pre-canonical`, Prague/Osaka bytecode identity against `codehash.lock`, and strict Osaka EIP-170 sizes (`test/size/GlauxSize.t.sol`), scans the tracked tree with `tree_scan.py`, and scans the tracked release tree with `gitleaks` (in addition to fixture checks). See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution requirements.
 
 ## Documentation
 
@@ -145,7 +162,7 @@ The English normative specification lives in [docs/spec/](docs/spec/README.md).
 - [docs/post-quantum.md](docs/post-quantum.md) — post-quantum reserve, certificates, MIGRA, `n = 0` PQ-only birth, post-migration modules, and declared risks.
 - [docs/threat-model.md](docs/threat-model.md) — assets, adversaries, guarantees, declared limits, and open proof obligations.
 - [docs/client-guidance.md](docs/client-guidance.md) — safeguards, optional Independent Exit Profile, recovery descriptor, opt-in ERC-7579, `n = 0` PQ birth, offline address verification, and operational rules for wallets integrating glaux.
-- [docs/sdk.md](docs/sdk.md) — technical reference for the TypeScript client SDK `@glaux-eth/sdk` (`0.8.0`, [`sdk/`](sdk/README.md)).
+- [docs/sdk.md](docs/sdk.md) — technical reference for the TypeScript client SDK `@glaux-eth/sdk` (`0.9.0`, [`sdk/`](sdk/README.md)).
 - [docs/pq-daily-aggregation.md](docs/pq-daily-aggregation.md) — stateless post-quantum daily authorization with the opt-in `GlauxPqDailyModule` and `GlauxPqPolicyModule`.
 - [docs/pq-stark-aggregator-spec.md](docs/pq-stark-aggregator-spec.md) — transparent STARK aggregator (`StarkBatchAggregator`) for post-quantum daily authorization.
 - [docs/pq-aa-matrix.md](docs/pq-aa-matrix.md) — PQ-AA compatibility matrix: simulation, admission, and inclusion across networks.
@@ -166,7 +183,7 @@ The English normative specification lives in [docs/spec/](docs/spec/README.md).
 
 The glaux contract source is licensed under MIT ([Specification §1.2](docs/spec/spec-part-01.md#12-requirements)). Vendored Solidity and direct Python dependencies carry permissive licences except test-only tooling:
 
-- `forge-std` (tests) is MIT or Apache-2.0. `p256-verifier` is MIT and is compiled for tests and optional deployment as `P256SoftVerifier`. `openzeppelin-contracts` `v5.0.2` is MIT and is used only through `account-abstraction` in tests.
+- `forge-std` (tests) is MIT or Apache-2.0. `p256-verifier` is MIT and is compiled for tests and optional deployment as `P256SoftVerifier`. The [licence inventory](docs/licences.md) lists the MIT dependency used only through `account-abstraction` in tests.
 - `account-abstraction` `v0.7.0` is excluded from the committed release tree. CI fetches and verifies it for tests only. Its package-root licence is GPL-3.0, and sources used in tests carry GPL-3.0, GPL-3.0-only, and LGPL-3.0-only identifiers.
 - Python tooling: `eth-account`, `web3`, `eth-abi`, `eth-utils`, `pytest`, `ruff` (MIT); `cryptography` (Apache-2.0 or BSD-3-Clause); external Solidity compilers are GPL-3.0, and transitive Python licences (`certifi` MPL-2.0, `typing-extensions`/`bitarray`/`aiohappyeyeballs` PSF-2.0, `regex` Apache-2.0 and CNRI-Python, `pycryptodome` BSD and Public Domain, `cffi` MIT-0) are detailed in [docs/licences.md](docs/licences.md).
 - Two test-only exceptions apply: the NIST ACVP test vectors (used to test the SLH-DSA verifier, [Specification §11.3-bis](docs/spec/spec-part-04.md#113-bis-reserve-and-wrapper-qualification)) and the Unlicense file in `account-abstraction`.
@@ -175,7 +192,7 @@ No patent review has been performed; this is not legal advice.
 
 ## Contributing
 
-The repository is [`github.com/glaux-eth/glaux`](https://github.com/glaux-eth/glaux), with initial release `v0.1.0` and current reference release `v0.8.0` (frozen `v0.6.0` core contract baseline, expanded opt-in `src/modules/`). Contributions are welcome through [issues](https://github.com/glaux-eth/glaux/issues) and [pull requests](https://github.com/glaux-eth/glaux/pulls); pull requests are reviewed and merged by the repository owner. See [CONTRIBUTING.md](CONTRIBUTING.md) for repository constraints and [SECURITY.md](SECURITY.md) for vulnerability reporting.
+The repository is [`github.com/glaux-eth/glaux`](https://github.com/glaux-eth/glaux), with initial release `v0.1.0` and current reference release `v0.9.0` (frozen `v0.6.0` core contract baseline, expanded opt-in `src/modules/`). Contributions are welcome through [issues](https://github.com/glaux-eth/glaux/issues) and [pull requests](https://github.com/glaux-eth/glaux/pulls); pull requests are reviewed and merged by the repository owner. See [CONTRIBUTING.md](CONTRIBUTING.md) for repository constraints and [SECURITY.md](SECURITY.md) for vulnerability reporting.
 
 ## Contact
 

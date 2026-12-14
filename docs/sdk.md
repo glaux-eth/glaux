@@ -1,12 +1,12 @@
 # TypeScript SDK
 
-> **Status.** glaux is an unaudited reference implementation. Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`). The raw candidate manifest omits `chains`. The SDK normalizes it to `chains: {}`. The expanded opt-in `src/modules/` suite is locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet.
+> **Status.** glaux is an unaudited reference implementation. Release `v0.9.0` (2026-12-14) is an unbroadcast candidate for the local test bench only, keeping the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`). The raw candidate manifest omits `chains`. The SDK normalizes it to `chains: {}`. The expanded opt-in `src/modules/` suite is locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet.
 
 This page is the technical reference for `@glaux-eth/sdk`, the TypeScript client library in [sdk/](../sdk/README.md). It covers the public interface exported from `sdk/src/index.ts`, the embedded testnet candidate manifest, the runnable multi-network example, and the CI job that guards the package. For the operational rules every wallet must follow, read [client guidance](client-guidance.md) first. This page describes the tools, and that page defines how to use them safely.
 
 ## Package
 
-The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.8.0` (an earlier alpha was published to npm under the `alpha` tag for `v0.4.0`). The examples and addresses on this page describe the `0.8.0` SDK interface over the frozen `v0.6.0` core contract baseline and the opt-in `src/modules/` suite of `v0.8.0`. See the [specification](spec/README.md) for the candidate wire formats. See [Development](#development).
+The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.9.0` (an earlier alpha was published to npm under the `alpha` tag for `v0.4.0`). The examples and addresses on this page describe the `0.9.0` SDK interface over the frozen `v0.6.0` core contract baseline and the opt-in `src/modules/` suite of `v0.9.0`. See the [specification](spec/README.md) for the candidate wire formats. See [Development](#development).
 
 ```bash
 npm --prefix sdk run build
@@ -14,7 +14,7 @@ npm --prefix sdk run build
 
 | Property | Value |
 | --- | --- |
-| Name and version | `@glaux-eth/sdk` `0.8.0` (MIT) |
+| Name and version | `@glaux-eth/sdk` `0.9.0` (MIT) |
 | Runtime | Node.js 20 or later, or any modern bundler. ESM (`dist/esm`), CommonJS (`dist/cjs`), and declarations (`dist/types`). `sideEffects: false`. |
 | Runtime dependencies | `@noble/hashes` and `@noble/curves` only |
 | Compiler settings | `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `verbatimModuleSyntax`, target ES2022, `NodeNext` modules |
@@ -339,9 +339,9 @@ The result includes `displayLines`, `risks`, the ordered `digests`, and `callsHa
 
 ## Post-quantum daily modules
 
-These helpers build the off-chain commitments for the opt-in `src/modules/` daily modules of `v0.8.0`. They sign nothing, send nothing, and read no chain state. The modules themselves are unaudited and qualified for the local test bench only.
+These helpers build the off-chain commitments for the opt-in `src/modules/` daily modules of `v0.9.0`. They sign nothing, send nothing, and read no chain state. The modules themselves are unaudited and qualified for the local test bench only.
 
-The five opt-in contracts have different roles. `GlauxPqDailyModule`, `GlauxPqPolicyModule`, and `Glaux7579Adapter` occupy the account's `MODULE_SLOT` (one at a time) and run by `DELEGATECALL`. `FalconSessionValidator` is an ERC-7579 validator installed inside the adapter. `StarkBatchAggregator` is an external ERC-7766 aggregator. From `policy.ts`, `compute7579BootstrapPolicyHash` computes the adapter's bootstrap `initPolicyHash` for a module triple, and `compute7579Namespace` derives its active namespace from the account mode, module epoch, and policy hash. `computeCompactPolicyHash` and `encodeCompactEnrollment` encode the policy of the external `CompactModule v2`. `checkModuleCode` returns the code hash to sign for any module route. [Daily aggregation](pq-daily-aggregation.md), [STARK aggregator](pq-stark-aggregator-spec.md)
+`GlauxPqDailyModule`, `GlauxPqPolicyModule`, `GlauxClassicalPolicyModule` and `Glaux7579Adapter` occupy the account's `MODULE_SLOT` (one at a time) and run by `DELEGATECALL`. `FalconSessionValidator` is an ERC-7579 validator installed inside the adapter. `StarkBatchAggregator` is an external ERC-7766 aggregator. From `policy.ts`, `compute7579BootstrapPolicyHash` computes the adapter's bootstrap `initPolicyHash` for a module triple, and `compute7579Namespace` derives its active namespace from the account mode, module epoch, and policy hash. `computeCompactPolicyHash` and `encodeCompactEnrollment` encode the policy of the external `CompactModule v2`. `checkModuleCode` returns the code hash to sign for any module route. [Daily aggregation](pq-daily-aggregation.md), [STARK aggregator](pq-stark-aggregator-spec.md)
 
 ### Daily authorization
 
@@ -386,6 +386,21 @@ Exit `0` prints the build, including `gasHash` and `maxOperationFeeWei`. Exit `1
 
 `encodeStarkPerOpSignature` produces the bare ABI body. `encodeStarkUserOpSignature(envelope, signature)` prepends the account envelope. Pass `{ sigPrefixLength: 60 }` to `decodeStarkPerOpSignature` for the adapter. The [daily module's aggregate format](pq-daily-aggregation.md#aggregate-path) accepts only `0x01` and uses a separate digest.
 
+## Opt-in contracts and client checks
+
+The `0.9.0` package exports these helpers from `@glaux-eth/sdk`. The associated contracts are unaudited, off by default and outside the frozen core manifest.
+
+| Contract | Client workflow |
+|---|---|
+| `GlauxClassicalPolicyModule` | Use [`classicalPolicy`](../sdk/src/classicalPolicy.ts) to build a pre-`MIGRA` operation with `buildClassicalPolicyOperation`. Check ordinary and emergency fee rings separately. |
+| `GlauxKeystoreAnchor` | [`l1L2Keystore`](../sdk/src/l1L2Keystore.ts) encodes enrollment and checkpoint publication with `encodeKeystoreEnrollCalldata` and `encodeKeystorePublishCheckpointCalldata`. |
+| `GlauxL2KeystoreAdapter` | `verifyL1KeystoreProof` checks inclusion against a supplied root. Establish finality independently before preparing `encodeKeystoreApplyL1CheckpointProofCalldata`. |
+| `GlauxStarkDailyValidator` | [`starkDailyValidator`](../sdk/src/starkDailyValidator.ts) builds the signer configuration and wraps a per-operation proof with `buildStarkDailyUserOpSignature` for the adapter and `StarkBatchAggregator`. |
+| `TransparentFriBatchVerifier` | `starkBatch` computes the public-input hash. The [reference prover](../scripts/stark/fri_batch_prover.py) runs in Python. Its FRI proof alone cannot verify SLH-DSA signatures. |
+| `GlauxPqAccountFactsLens` | [`pqAccountFacts`](../sdk/src/pqAccountFacts.ts) encodes lens queries, decodes responses from the lens, shim or adapter and classifies core state with `classifyPqAccountFacts`. |
+
+[`preflightGuards`](../sdk/src/preflightGuards.ts) checks destinations for lookalike addresses, verifies EIP-7702 delegate pins and checks post-sweep state. [`sponsoredSweep`](../sdk/src/sponsoredSweep.ts) provides `planSponsoredVaultSweep` and `verifySponsoredSweepReceipt`.
+
 ## Multi-testnet example
 
 [sdk/examples/multi-testnet-demo.ts](../sdk/examples/multi-testnet-demo.ts) runs from `sdk/` with `node --import tsx examples/multi-testnet-demo.ts`. By default it is fully offline and read-only:
@@ -415,7 +430,7 @@ The `sdk` job in `.github/workflows/ci.yml` uses Node.js 22, runs SDK commands f
 2. `npm ci --ignore-scripts`, then `npm run typecheck`, which runs `tsc` on the library and on the library plus tests.
 3. It type-checks both multi-testnet examples with the SDK compiler settings and Node.js types.
 4. `npm run build` produces the ESM, CommonJS, and declaration outputs.
-5. `npm test` runs `node --import tsx --test test/*.test.ts`. The SDK has 764 tests across 56 suites. It covers the codecs against `test/vectors/codec/`, constants and deployment parity against the Solidity sources and the candidate manifest, the built ESM and CommonJS exports, signers and SLH-DSA vectors, ERC-4337, ERC-1271, ERC-6492, the journal, EIP-5792, `GlauxPqPolicyModule` and `StarkBatchAggregator` codecs/evaluators, and recovery (descriptors, chain reconstruction, and discovery). `sdk/test/cross-language.test.ts` compares TypeScript encodings with the Python oracle, recovery and STARK batch codecs and checks both EIP-712 type hashes against the Solidity sources. It finds the interpreter through `GLAUX_PYTHON`, which the job points at `.venv`. A missing Python dependency fails the test.
+5. `npm test` runs `node --import tsx --test test/*.test.ts`. The SDK has 1,043 tests across 70 suites. It covers the codecs against `test/vectors/codec/`, constants and deployment parity against the Solidity sources and the candidate manifest, the built ESM and CommonJS exports, signers and SLH-DSA vectors, ERC-4337, ERC-1271, ERC-6492, the journal, EIP-5792, `GlauxPqPolicyModule` and `StarkBatchAggregator` codecs/evaluators, and recovery (descriptors, chain reconstruction, and discovery). `sdk/test/cross-language.test.ts` compares TypeScript encodings with the Python oracle, recovery and STARK batch codecs and checks both EIP-712 type hashes against the Solidity sources. It finds the interpreter through `GLAUX_PYTHON`, which the job points at `.venv`. A missing Python dependency fails the test.
 6. It runs both multi-testnet examples offline with simulated providers.
 7. It uses `npm pack --offline` to rebuild and pack the SDK, checks the tarball contents, and exercises the CLI and the ESM and CommonJS exports from an external consumer directory.
 

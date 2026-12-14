@@ -1,6 +1,6 @@
 # glaux Specification — Part 4: Threat Model, Property Tests, and Boundaries
 
-> **Status.** Release `v0.8.0` is an unaudited, unbroadcast candidate for the local test bench only. Do not use it with real funds. The raw `deploy/glaux-k1-testnet-candidate.json` sets `canonical: false` and omits `chains`. The SDK normalizes the missing field to `chains: {}`.
+> **Status.** Release `v0.9.0` (2026-12-14) is an unaudited, unbroadcast candidate for the local test bench only. Do not use it with real funds. The raw `deploy/glaux-k1-testnet-candidate.json` sets `canonical: false` and omits `chains`. The SDK normalizes the missing field to `chains: {}`.
 
 > **Scope note:** This document is Part 4 of the public `glaux` specification, covering [`§10`](#10-threat-model) ([`§10.1`](#101-assets-and-adversaries)–[`§10.6`](#106-additional-protocol-obligations)), [`§11`](#11-property-tests) ([`§11.1`](#111-calldata-parser)–[`§11.5`](#115-gas), including [`§11.3-bis`](#113-bis-reserve-and-wrapper-qualification)), and [`§14`](#14-specification-boundaries). Sections 12 and 13 (internal migration phase tracking and future-iteration inventories) are intentionally omitted from the public specification.
 >
