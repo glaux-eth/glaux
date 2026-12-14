@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: MIT
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { type Address, type Hex, hexToBytes, utf8ToBytes } from "../src/bytes.js";
+import { ZERO_ADDRESS, ZERO_WORD, entryPointAddress } from "../src/constants.js";
+import { checksumAddress } from "../src/deployments.js";
+import {
+  INITCODE_EIP7702_MARKER, computeUserOpHash, unpackAccountGasLimits, unpackGasFees, userOpHashV08,
+} from "../src/erc4337.js";
+import { CodecError, CommitmentError } from "../src/errors.js";
+import { type PostSweepLog, applyL1ToL2Alias, verifyPostSweepState } from "../src/preflightGuards.js";
+import {
+  type PlanSponsoredVaultSweepParams, type SponsoredSweepPlan, type SponsoredSweepReceiptParams,
+  planSponsoredVaultSweep, verifySponsoredSweepReceipt,
+} from "../src/sponsoredSweep.js";
+import { hashText } from "../src/strict.js";
+
+const source: Address = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8";
+const vault: Address = "0x5fbdb2315678afecb367f032d93f642f64180aa3";
+const delegate: Address = "0xe7f1725e7734ce288f8367e1bb143e90bb3f0512";
+const token: Address = `0x${"ab".repeat(20)}`;
+const other: Address = `0x${"cd".repeat(20)}`;
+const paymaster: Address = `0x${"45".repeat(20)}`;
+const designator: Hex = `0xef0100${delegate.slice(2)}`;
+const pin = { sourceCode: designator, delegateCode: utf8ToBytes("runtime"), expectedDelegateCodeHash: hashText("runtime") };
+const base = {
+  source, sourceCode: "0x", destination: vault, expectedDestination: vault,
+  chainId: 1, entryPointVersion: "0.8", nonce: 42, verificationGasLimit: 100_000, callGasLimit: 200_000,
+  preVerificationGas: 50_000, maxFeePerGas: 10, maxPriorityFeePerGas: 3, maxFeeWei: 4_000_000n,
+} as const satisfies PlanSponsoredVaultSweepParams;
+const native = { ...base, nativeAmountWei: 20_000_000n };
+const tokens = { ...base, erc20Transfers: [{ token, amount: 1000n }] };
+
+function word(n: number | bigint | Address, width = 64): string {
+  return BigInt(n).toString(16).padStart(width, "0");
+}
+
+function header(address: Address, verification = 30_000n, postOp = 20_000n): Hex {
+  return `${address}${word(verification, 32)}${word(postOp, 32)}`;
+}
+
+const sponsored = {
+  ...native, ...tokens, ...pin, paymaster, paymasterAndData: header(paymaster),
+  maxFeeBps: 1000, paymasterFee: { token, feeBps: 500 },
+};
+
+function transfer(amount = 950n, to = vault, address = token, from = source): PostSweepLog {
+  return {
+    address,
+    topics: [hashText("Transfer(address,address,uint256)"), `0x${word(from)}`, `0x${word(to)}`],
+    data: `0x${word(amount)}`,
+  };
+}
+
+function evidence(plan: SponsoredSweepPlan): SponsoredSweepReceiptParams {
+  return {
+    userOpHash: plan.userOpHash, success: true, finalAccountCode: "0x",
+    receipt: { status: 1, logs: [transfer()] },
+    recipientBalanceBefore: 12n, recipientBalanceAfter: 20_000_012n,
+  };
+}
+
+function reject(params: unknown, error: RegExp | typeof CodecError | typeof CommitmentError = CodecError): void {
+  assert.throws(() => planSponsoredVaultSweep(params as PlanSponsoredVaultSweepParams), error);
+}
+
+for (const version of ["0.7", "0.8", "0.9"] as const) {
+  for (const delegated of [false, true]) {
+    test(`EntryPoint v${version} hashes a ${delegated ? "pinned delegated" : "plain"} source`, () => {
+      const plan = planSponsoredVaultSweep({
+        ...native, ...(delegated ? pin : {}), entryPointVersion: version,
+        source: checksumAddress(source) as Address, destination: checksumAddress(vault) as Address,
+      });
+      const { userOp } = plan;
+      assert.equal(plan.source, source);
+      assert.equal(plan.destination, vault);
+      assert.equal(plan.entryPointVersion, version);
+      assert.equal(plan.entryPoint, entryPointAddress(version));
+      assert.equal(userOp.sender, source);
+      assert.equal(userOp.nonce, 42n);
+      assert.equal(userOp.signature, "0x");
+      assert.equal(userOp.paymasterAndData, "0x");
+      assert.deepEqual(plan.sourceDelegatePin, delegated ? { delegate, delegateCodeHash: pin.expectedDelegateCodeHash } : null);
+      const marker = delegated && version !== "0.7";
+      assert.equal(userOp.initCode, marker ? INITCODE_EIP7702_MARKER : "0x");
+      const hash = version === "0.7" ? computeUserOpHash(userOp, 1)
+        : userOpHashV08(userOp, 1, entryPointAddress(version), marker ? { eip7702Delegate: delegate } : {});
+      assert.equal(plan.userOpHash, hash);
+      assert.equal(verifySponsoredSweepReceipt(plan, {
+        ...evidence(plan), receipt: { status: 1, logs: [] }, recipientBalanceAfter: 16_500_012n,
+      }).nativeDelta, 16_500_000n);
+    });
+  }
+}
+
+test("self-funding reserves exactly the gas ceiling and packs high and low halves in order", () => {
+  const plan = planSponsoredVaultSweep({ ...native, maxFeeWei: 3_500_000n, paymasterAndData: "0x" });
+  assert.equal(plan.worstCaseFeeWei, 3_500_000n);
+  assert.equal(plan.userOp.preVerificationGas, 50_000n);
+  assert.deepEqual(unpackAccountGasLimits(plan.userOp.accountGasLimits), { verificationGasLimit: 100_000n, callGasLimit: 200_000n });
+  assert.deepEqual(unpackGasFees(plan.userOp.gasFees), { maxPriorityFeePerGas: 3n, maxFeePerGas: 10n });
+  assert.deepEqual(plan.netExpectedTransfers, [{ kind: "native", amount: 16_500_000n }]);
+  assert.equal(plan.userOp.callData, "0x34fcd5be" + [32, 1, 32, vault, 16_500_000, 96, 0].map(n => word(n)).join(""));
+});
+
+test("sponsored batch binds both net transfers to the vault, token first, with both paymaster gas limits", () => {
+  const plan = planSponsoredVaultSweep(sponsored);
+  assert.equal(plan.worstCaseFeeWei, 4_000_000n);
+  assert.deepEqual(plan.netExpectedTransfers, [
+    { kind: "erc20", token, amount: 950n }, { kind: "native", amount: 20_000_000n },
+  ]);
+  assert.equal(plan.userOp.callData, "0x34fcd5be" +
+    [32, 2, 64, 288, token, 0, 96, 68].map(n => word(n)).join("") +
+    "a9059cbb" + word(vault) + word(950) + "00".repeat(28) +
+    [vault, 20_000_000, 96, 0].map(n => word(n)).join(""));
+  assert.deepEqual(plan.postSweepExpectations, {
+    account: source, recipient: vault, native: { minAmount: 20_000_000n }, erc20: [{ token, minAmount: 950n }],
+  });
+});
+
+test("v0.9 excludes appended paymaster signatures while v0.8 commits to them", () => {
+  const hash = (entryPointVersion: "0.8" | "0.9", signature: string) => planSponsoredVaultSweep({
+    ...sponsored, entryPointVersion, paymasterAndData: `${header(paymaster)}ff${signature}000222e325a297439656`,
+  }).userOpHash;
+  assert.equal(hash("0.9", "aabb"), hash("0.9", "ccdd"));
+  assert.notEqual(hash("0.8", "aabb"), hash("0.8", "ccdd"));
+  reject({ ...sponsored, entryPointVersion: "0.9", paymasterAndData: `${header(paymaster)}000122e325a297439656` }, CommitmentError);
+});
+
+test("fee and intent changes affect the operation hash", () => {
+  const plan = planSponsoredVaultSweep(sponsored);
+  for (const change of [
+    { chainId: 2 }, { nonce: 43 }, { destination: other, expectedDestination: other },
+    { paymasterFee: { amount: 49n, token } }, { nativeAmountWei: native.nativeAmountWei + 1n },
+    { sourceCode: `0xef0100${other.slice(2)}` as Hex },
+  ]) assert.notEqual(planSponsoredVaultSweep({ ...sponsored, ...change }).userOpHash, plan.userOpHash);
+});
+
+test("plans are deterministic, deeply frozen and independent of mutable byte inputs", () => {
+  const data = hexToBytes(header(paymaster));
+  const entries = [{ token, amount: 1000n }];
+  const plan = planSponsoredVaultSweep({ ...sponsored, erc20Transfers: entries, paymasterAndData: data });
+  entries[0]!.amount = 2n;
+  data.fill(0);
+  assert.deepEqual(plan, planSponsoredVaultSweep(sponsored));
+  function frozen(value: unknown): void {
+    if (value && typeof value === "object") {
+      assert.ok(Object.isFrozen(value));
+      Object.values(value).forEach(frozen);
+    }
+  }
+  frozen(plan);
+});
+
+test("token-only self-funding never subtracts wei from token units", () => {
+  const plan = planSponsoredVaultSweep(tokens);
+  assert.deepEqual(plan.netExpectedTransfers, [{ kind: "erc20", token, amount: 1000n }]);
+  assert.ok(verifySponsoredSweepReceipt(plan, {
+    userOpHash: plan.userOpHash, success: true, finalAccountCode: "0x", receipt: { status: 1, logs: [transfer(1000n)] },
+  }).safe);
+  assert.throws(() => verifySponsoredSweepReceipt(plan, evidence(plan)), CodecError);
+});
+
+test("native sponsorship reserves only the quoted amount and accepts the exact relative cap", () => {
+  const plan = planSponsoredVaultSweep({ ...sponsored, paymasterFee: { amount: 4_000_000n }, maxFeeBps: 2000 });
+  assert.deepEqual(plan.netExpectedTransfers, [
+    { kind: "erc20", token, amount: 1000n }, { kind: "native", amount: 16_000_000n },
+  ]);
+});
+
+test("percentage fees round up and the actual rounded deduction must respect the cap", () => {
+  const input = { ...sponsored, erc20Transfers: [{ token, amount: 101n }] };
+  assert.equal(planSponsoredVaultSweep(input).netExpectedTransfers[0]?.amount, 95n);
+  reject({ ...input, maxFeeBps: 500 }, /exceeds maxFeeBps/);
+});
+
+test("the independently verified address is mandatory and must match exactly", () => {
+  reject({ ...native, expectedDestination: undefined });
+  reject({ ...native, expectedDestination: other }, /expected address/);
+});
+
+test("a poisoned address is refused even when it also appears as an exact reference", () => {
+  reject({ ...native, references: [vault, `0x5fbd${"0".repeat(32)}0aa3`] }, /shares its first/);
+});
+
+for (const [label, address] of [
+  ["zero", ZERO_ADDRESS], ["burn", `0x${"0".repeat(36)}dead`], ["precompile", `0x${"0".repeat(37)}100`],
+  ["L2 alias", applyL1ToL2Alias(other)], ["self-sweep", checksumAddress(source)],
+] as const) {
+  test(`rejects a ${label} destination`, () => {
+    reject({ ...native, destination: address, expectedDestination: address, knownL1Contracts: [other] }, CommitmentError);
+  });
+}
+
+test("designators cannot stand in for vault runtime code", () => {
+  reject({ ...native, destinationCode: designator }, CommitmentError);
+  reject({ ...native, destinationCode: "0xef0100" }, CommitmentError);
+});
+
+test("requires source code and refuses contradictory or malformed source evidence", () => {
+  reject({ ...native, sourceCode: undefined });
+  reject({ ...sponsored, sourceCode: "0x" });
+  reject({ ...sponsored, sourceCode: "0x6000" });
+  reject({ ...sponsored, sourceCode: `0xef0100${source.slice(2)}` }, /delegates to itself/);
+});
+
+test("rejects absent and empty delegate pins", () => {
+  for (const expectedDelegateCodeHash of [undefined, ZERO_WORD, hashText("")]) {
+    reject({ ...sponsored, expectedDelegateCodeHash });
+  }
+});
+
+test("rejects tampered, empty, missing and chained delegate code", () => {
+  for (const delegateCode of ["0x60", "0x", designator]) reject({ ...sponsored, delegateCode }, CommitmentError);
+  reject({ ...sponsored, delegateCode: undefined });
+  reject({ ...sponsored, expectedDelegate: other }, CommitmentError);
+});
+
+test("only the pinned delegate can be retained", () => {
+  reject({ ...native, expectedFinalDelegate: delegate }, CommitmentError);
+  reject({ ...sponsored, expectedFinalDelegate: other }, CommitmentError);
+});
+
+test("requires positive, explicit, bounded gas and fee values", () => {
+  for (const name of ["verificationGasLimit", "callGasLimit", "preVerificationGas", "maxFeePerGas", "maxFeeWei"]) {
+    for (const value of [undefined, 0, -1, 0.1, 2 ** 53, 1n << 256n]) reject({ ...native, [name]: value });
+  }
+  reject({ ...native, verificationGasLimit: 1n << 120n });
+  reject({ ...native, maxPriorityFeePerGas: undefined });
+  reject({ ...native, maxPriorityFeePerGas: -1 });
+  assert.equal(planSponsoredVaultSweep({ ...native, maxPriorityFeePerGas: 0 }).worstCaseFeeWei, 3_500_000n);
+});
+
+test("rejects priority fees above the price ceiling", () => {
+  reject({ ...native, maxPriorityFeePerGas: 11 }, /maxPriorityFeePerGas exceeds/);
+});
+
+test("rejects excess prefund even when the paymaster pays", () => {
+  reject({ ...native, maxFeeWei: 3_499_999n }, /worstCaseFeeWei/);
+  reject({ ...sponsored, maxFeeWei: 3_999_999n }, /worstCaseFeeWei/);
+});
+
+test("enforces the absolute and relative fee limits independently", () => {
+  reject({ ...native, maxFeeBps: 2001 }, /2000/);
+  reject({ ...native, maxFeeBps: 1749 }, /exceeds maxFeeBps/);
+  reject({ ...sponsored, maxFeeBps: undefined });
+  reject({ ...sponsored, maxFeeBps: 499 }, /exceeds maxFeeBps/);
+  reject({ ...sponsored, nativeAmountWei: 100_000_000n, paymasterFee: { amount: 4_000_001n } }, /exceeds maxFeeWei/);
+});
+
+test("refuses a gas reserve or quoted fee that consumes the entire amount or more", () => {
+  for (const extra of [0n, 1n]) {
+    reject({ ...native, nativeAmountWei: 3_500_000n - extra }, /below the swept amount/);
+    reject({ ...sponsored, paymasterFee: { token, amount: 1000n + extra } }, /below the swept amount/);
+  }
+  reject({ ...sponsored, erc20Transfers: [{ token, amount: 1n }] }, /below the swept amount/);
+});
+
+test("refuses ambiguous, missing and unrelated fee assets", () => {
+  reject({ ...sponsored, paymasterFee: { token, amount: 1, feeBps: 10 } });
+  reject({ ...sponsored, paymasterFee: { token } });
+  reject({ ...sponsored, paymasterFee: { token: other, amount: 1 } });
+  reject({ ...sponsored, nativeAmountWei: undefined, paymasterFee: { amount: 1 } });
+});
+
+test("refuses empty, truncated, malformed or oversized paymaster headers", () => {
+  for (const paymasterAndData of ["0x", paymaster, header(paymaster).slice(0, -2), header(paymaster, 0n),
+    header(paymaster, 1n << 120n), header(paymaster, 1n, 1n << 120n), "0xFf"]) {
+    reject({ ...sponsored, paymasterAndData });
+  }
+  reject({ ...native, paymaster });
+  reject({ ...native, paymasterFee: { amount: 1 } });
+});
+
+test("checks the actual paymaster address and rejects pins that disagree", () => {
+  reject({ ...sponsored, paymaster: other }, /expected paymaster/);
+  reject({ ...native, paymasterAndData: header(ZERO_ADDRESS) }, CommitmentError);
+  reject({ ...native, knownL1Contracts: [other], paymasterAndData: header(applyL1ToL2Alias(other)) }, CommitmentError);
+});
+
+test("refuses empty, duplicate, zero and unsafe token transfers", () => {
+  reject(base);
+  reject({ ...base, erc20Transfers: [] });
+  reject({ ...native, nativeAmountWei: 0 });
+  for (const amount of [0, -1, 1n << 256n]) reject({ ...base, erc20Transfers: [{ token, amount }] });
+  for (const address of [source, vault, ZERO_ADDRESS]) {
+    reject({ ...base, erc20Transfers: [{ token: address, amount: 1 }] }, CommitmentError);
+  }
+  reject({ ...tokens, erc20Transfers: [...tokens.erc20Transfers, { token: checksumAddress(token), amount: 2 }] }, /twice/);
+});
+
+test("rejects unsupported domains, malformed addresses and invalid nonce", () => {
+  reject({ ...native, entryPointVersion: "0.6" });
+  reject({ ...native, chainId: 0 });
+  reject({ ...native, source: "0x1234" });
+  reject({ ...native, nonce: 1n << 256n });
+});
+
+test("honest mixed receipt agrees with the underlying guard, including split transfer logs", () => {
+  const plan = planSponsoredVaultSweep(sponsored);
+  const receipt = { status: 1, logs: [transfer(300n), transfer(650n)] };
+  const verdict = verifySponsoredSweepReceipt(plan, { ...evidence(plan), receipt });
+  assert.deepEqual(verdict, verifyPostSweepState({
+    ...plan.postSweepExpectations, receipt, finalAccountCode: "0x",
+    native: { ...plan.postSweepExpectations.native!, recipientBalanceBefore: 12n, recipientBalanceAfter: 20_000_012n },
+  }));
+  assert.deepEqual(verdict.tokensReceived, [{ token, amount: 950n }]);
+  assert.equal(verdict.nativeDelta, 20_000_000n);
+  assert.ok(verdict.safe);
+});
+
+test("every token must arrive regardless of log order", () => {
+  const plan = planSponsoredVaultSweep({ ...sponsored, erc20Transfers: [...tokens.erc20Transfers, { token: other, amount: 2 }] });
+  assert.throws(() => verifySponsoredSweepReceipt(plan, evidence(plan)), /no Transfer/);
+  const receipt = { status: 1, logs: [transfer(2n, vault, other), transfer()] };
+  assert.ok(verifySponsoredSweepReceipt(plan, { ...evidence(plan), receipt }).safe);
+});
+
+for (const [label, change, reason] of [
+  ["outer revert", { receipt: { status: 0, logs: [transfer()] } }, /status is 0/],
+  ["inner revert", { success: false }, /operation failed/],
+  ["unrelated operation", { userOpHash: ZERO_WORD }, /userOpHash/],
+  ["silent token revert", { receipt: { status: 1, logs: [] } }, /no Transfer/],
+  ["partial token transfer", { receipt: { status: 1, logs: [transfer(949n)] } }, /below the minimum/],
+  ["wrong recipient", { receipt: { status: 1, logs: [transfer(), transfer(1n, other)] } }, /not to the recipient/],
+  ["wrong token", { receipt: { status: 1, logs: [transfer(950n, vault, other)] } }, /no Transfer/],
+  ["wrong sender", { receipt: { status: 1, logs: [transfer(950n, vault, token, other)] } }, /no Transfer/],
+  ["removed log", { receipt: { status: 1, logs: [{ ...transfer(), removed: true }] } }, /removed/],
+  ["silent native revert", { recipientBalanceAfter: 12n }, /below the minimum/],
+  ["partial native transfer", { recipientBalanceAfter: 20_000_011n }, /below the minimum/],
+  ["residual delegation", { finalAccountCode: designator }, /not cleared/],
+] as const) {
+  test(`receipt rejects ${label}`, () => {
+    const plan = planSponsoredVaultSweep(sponsored);
+    assert.throws(() => verifySponsoredSweepReceipt(plan, { ...evidence(plan), ...change }), reason);
+  });
+}
+
+test("preserving the pinned delegation requires exactly the expected final designator", () => {
+  const plan = planSponsoredVaultSweep({ ...sponsored, expectedFinalDelegate: delegate });
+  assert.equal(verifySponsoredSweepReceipt(plan, { ...evidence(plan), finalAccountCode: designator }).finalDelegate, delegate);
+  assert.throws(() => verifySponsoredSweepReceipt(plan, evidence(plan)), /cleared/);
+  assert.throws(() => verifySponsoredSweepReceipt(plan, {
+    ...evidence(plan), finalAccountCode: `0xef0100${other.slice(2)}`,
+  }), /expected final delegate/);
+});
+
+test("rejects forged plans and overrides of recipient, amounts or final delegation", () => {
+  const plan = planSponsoredVaultSweep(sponsored);
+  const forged = { ...plan, postSweepExpectations: { ...plan.postSweepExpectations, erc20: [] } };
+  assert.throws(() => verifySponsoredSweepReceipt(forged, evidence(plan)), CommitmentError);
+  for (const key of ["recipient", "expectedFinalDelegate", "erc20", "native", "minAmount", "__proto__"]) {
+    assert.throws(() => verifySponsoredSweepReceipt(plan, { ...evidence(plan), [key]: undefined }), CodecError);
+  }
+  const input = { ...evidence(plan), receipt: { status: 1, logs: [transfer()], extra: true } };
+  assert.throws(() => verifySponsoredSweepReceipt(plan, input), CodecError);
+});
+
+test("rejects missing evidence and receipt accessors without invoking them", () => {
+  const plan = planSponsoredVaultSweep(sponsored);
+  for (const key of ["userOpHash", "success", "receipt", "finalAccountCode", "recipientBalanceBefore", "recipientBalanceAfter"]) {
+    assert.throws(() => verifySponsoredSweepReceipt(plan, { ...evidence(plan), [key]: undefined }), CodecError);
+  }
+  const input = Object.defineProperty(evidence(plan), "receipt", { get() { assert.fail("getter invoked"); } });
+  assert.throws(() => verifySponsoredSweepReceipt(plan, input), CodecError);
+});
+
+test("rejects foreign prototypes, unknown keys, symbols and own __proto__ at structured boundaries", () => {
+  reject(Object.assign(Object.create({ source }), native));
+  reject({ ...native, ["__proto__"]: {} });
+  reject({ ...native, [Symbol("unknown")]: 1 });
+  reject({ ...native, callData: "0x" });
+  reject({ ...native, extra: undefined });
+  reject({ ...native, erc20Transfers: [{ token, amount: 1, recipient: other }] });
+  reject({ ...sponsored, paymasterFee: { token, amount: 1, ["__proto__"]: null } });
+  reject({ ...sponsored, paymasterFee: Object.create({ token, amount: 1 }) });
+});
+
+test("rejects sparse arrays, extra properties and accessors without reading them", () => {
+  const getter = { get() { assert.fail("getter invoked"); } };
+  reject(Object.defineProperty({ ...native }, "source", getter));
+  reject({ ...tokens, erc20Transfers: new Array(1) });
+  reject({ ...tokens, erc20Transfers: Object.defineProperty([{}], 0, getter) });
+  reject({ ...tokens, erc20Transfers: [Object.defineProperty({ token }, "amount", getter)] });
+  reject({ ...native, references: Object.assign([vault], { extra: true }) });
+  reject({ ...native, erc20Transfers: new Array(257) }, /at most 256/);
+});
+
+test("polluted Object.prototype cannot supply planning fields or override receipt expectations", () => {
+  const clean = planSponsoredVaultSweep(native);
+  const plan = planSponsoredVaultSweep(sponsored);
+  const { maxFeeWei, ...uncapped } = native;
+  const { expectedDelegateCodeHash, ...unpinned } = sponsored;
+  const { recipientBalanceAfter, ...incomplete } = evidence(plan);
+  const pollution = {
+    maxFeeWei, expectedDelegateCodeHash, recipientBalanceAfter, eip7702Delegate: delegate, expectedFinalDelegate: delegate,
+    paymasterAndData: header(paymaster), erc20Transfers: tokens.erc20Transfers, native: { minAmount: 1n },
+  };
+  const prototype = Object.prototype as Record<string, unknown>;
+  try {
+    Object.assign(prototype, pollution);
+    reject(uncapped);
+    reject(unpinned);
+    assert.deepEqual(planSponsoredVaultSweep(native), clean);
+    assert.throws(() => verifySponsoredSweepReceipt(plan, incomplete), CodecError);
+    assert.throws(() => verifySponsoredSweepReceipt(plan, { ...evidence(plan), finalAccountCode: designator }), /not cleared/);
+  } finally {
+    for (const key of Object.keys(pollution)) delete prototype[key];
+  }
+});
