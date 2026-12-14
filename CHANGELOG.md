@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.9.0] - 2026-12-14
 
-**Unaudited, unbroadcast candidate for the local test bench only.** Do not use real funds. The core contracts and [deployment manifest](deploy/glaux-k1-testnet-candidate.json) remain frozen at `v0.6.0` (`d7dfcb46`). All 28 contracts in [`codehash.lock`](codehash.lock) have `canonical: false` and identical Prague and Osaka bytecode. The strict Osaka [`GlauxSize`](test/size/GlauxSize.t.sol) checks passed 31/31. The 2026-12-10 broadcasts on Ethereum, Base and Arbitrum Sepolia deployed `v0.4.0`.
+**Unaudited, unbroadcast candidate for the local test bench only.** Do not use real funds. The core contracts and [deployment manifest](deploy/glaux-k1-testnet-candidate.json) remain frozen at `v0.6.0` (`d7dfcb46`). All 28 contracts in [`codehash.lock`](codehash.lock) have `canonical: false` and identical Prague and Osaka bytecode. The strict Osaka [`GlauxSize`](test/size/GlauxSize.t.sol) checks passed 31/31, and the [coverage gate](docs/evidence.md#current-ci-scope-and-exclusions) recorded 854/854 LCOV branches (100%) across 22 executable `src/` files (4,022 coverage tests passed). The 2026-12-10 broadcasts on Ethereum, Base and Arbitrum Sepolia deployed `v0.4.0`.
 
 ### Opt-in contracts
 
