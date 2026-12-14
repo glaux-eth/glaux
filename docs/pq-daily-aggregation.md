@@ -241,9 +241,10 @@ This trades persistent storage for witness data and verification work.
 
 Both constructors require `0 < maxFeeWei <= maxPeriodFeeWei`. On successful
 validation each nonzero worst-case fee consumes budget even if execution later
-reverts inside the bundle. Sponsored operations and policy emergency freeze
-and cancellation skip this debit while remaining subject to the per-operation
-ceiling on account gas fields. Paymaster verification and post-operation
+reverts inside the bundle. Sponsored operations skip this debit while
+remaining subject to the per-operation ceiling on account gas fields. Policy
+emergency freeze and cancellation debit a separate emergency budget of the
+same size instead of the regular one. Paymaster verification and post-operation
 gas limits belong to the sponsor's prefund. The account fee bound is
 `(verificationGasLimit + callGasLimit + preVerificationGas) * maxFeePerGas`.
 The price is the low 128 bits of `gasFees`. Both halves enter `gasHash`.
@@ -272,6 +273,14 @@ the same `gasHash` and `paymasterHash` formulas as the daily module. A separate 
 ring in each module epoch holds up to eight live nonzero fees, capped in total by
 `MAX_PERIOD_FEE_WEI`. A slot expires at `timestamp + 86,400`. A ninth
 live fee fails with `WindowFull` even if budget remains.
+Self-funded `emergencyFreeze` and `cancelLargeSpend` operations debit a second
+ring with the same eight entries and the same cap, stored 16 words after the
+first. Regular fees cannot exhaust it, so both actions stay available when the
+regular ring is full. EntryPoint charges a validated operation even when its
+execution fails or repeats, so neither ring is optional: self-funded fees are
+bounded by `2 × MAX_PERIOD_FEE_WEI` in any 24 hours. A holder of the operating
+key can fill the emergency ring. A sponsored or zero-price operation and the
+reserve self-call need no budget.
 The signature contains the six-byte expiry followed by the proof.
 EntryPoint calls `validateUserOp` and `executeUserOp`. Two spending paths
 are available.

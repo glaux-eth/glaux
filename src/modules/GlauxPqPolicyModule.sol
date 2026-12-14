@@ -80,7 +80,9 @@ contract PolicyVaultRulesCode {
 /// @dev Runs by DELEGATECALL from the frozen account's module route. The EntryPoint v0.7 reaches it through
 /// `validateUserOp` and `executeUserOp`. An operating key, committed to by `authority`, signs each operation.
 /// Validation charges the worst-case fee to a rolling 24-hour budget and leaves a one-use transient ticket over (account, moduleEpoch, authorityGeneration, nonce,
-/// keccak256(callData)), which only the EntryPoint can consume. Execution then enforces:
+/// keccak256(callData)), which only the EntryPoint can consume. `emergencyFreeze` and `cancelLargeSpend` charge a
+/// second budget of the same size, so the account pays at most 2 * MAX_PERIOD_FEE_WEI in any 24 hours.
+/// Execution then enforces:
 /// - rolling 24-hour caps per asset and per allowlisted counterparty, over ring buffers of `RING` entries;
 /// - zero-first ERC-20 approvals (`ApprovalOutstanding`), with capped approvals reserved until explicitly revoked
 ///   and charged for a full window from revocation;
@@ -326,9 +328,10 @@ contract GlauxPqPolicyModule {
             uint256 end = validAfter + EXPIRY;
             if (end < validUntil) validUntil = uint48(end);
         }
-        // Keep emergency defenses available even when the rolling fee budget is exhausted.
-        if (maxOpFee != 0 && kind != FREEZE && kind != CANCEL) {
-            _debitRing(uint256(_slot(FEE_RING_TAG, epoch)), MAX_PERIOD_FEE_WEI, maxOpFee, false, true);
+        // Every self-funded fee is debited. Emergency defenses draw on their own ring, so ordinary fees cannot
+        // exhaust it, and a validated freeze or cancellation that fails or repeats at execution stays bounded.
+        if (maxOpFee != 0) {
+            _debitRing(_feeRing(epoch, kind), MAX_PERIOD_FEE_WEI, maxOpFee, false, true);
         }
         _tstore(_ticket(epoch, op.nonce, callDataHash), 1);
         return (validAfter << 208) | (uint256(validUntil) << 160);
@@ -563,6 +566,12 @@ contract GlauxPqPolicyModule {
             uint256 stamp = approval ? RESERVED_TIMESTAMP : block.timestamp;
             _store(bytes32(base + free), bytes32((stamp << 192) | amount));
         }
+    }
+
+    /// @dev The fee ring of an action kind. FREEZE and CANCEL sort below SPEND and use the emergency ring, which
+    /// follows the 2 * RING words of the regular ring. Each ring is capped by MAX_PERIOD_FEE_WEI over RING entries.
+    function _feeRing(uint32 epoch, uint256 kind) private pure returns (uint256) {
+        return uint256(_slot(FEE_RING_TAG, epoch)) + (1 - kind / SPEND) * 2 * RING;
     }
 
     function _find(PolicyRule[] memory table, address asset, address counterparty) private pure returns (uint256) {

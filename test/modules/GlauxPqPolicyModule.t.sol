@@ -825,8 +825,9 @@ contract GlauxPqPolicyModuleProdFrameTest is PolicyProdFixture {
     }
 
     function _isPolicySlot(bytes32 s) internal view returns (bool) {
+        // The regular fee ring, then the emergency fee ring: eight fees and eight timestamps each.
         uint256 fee = uint256(_slot(keccak256("glaux.pqPolicy.feeRing"), EPOCH));
-        if (uint256(s) >= fee && uint256(s) < fee + 16) return true;
+        if (uint256(s) >= fee && uint256(s) < fee + 32) return true;
         if (s == _slot(AUTHORITY_TAG, EPOCH) || s == _slot(GENERATION_TAG, EPOCH) || s == _slot(FROZEN_TAG, EPOCH)) {
             return true;
         }
@@ -884,6 +885,77 @@ contract PolicyFeeValidationTest is PolicyProdFixture {
 
         _reserve(abi.encodeCall(GlauxPqPolicyModule.unfreeze, ()));
         _expectValidate(_signed(11, spend), capped);
+    }
+
+    /// @dev Regression: the EntryPoint charges a validated operation even when its execution fails or repeats, so
+    /// a freeze that never lands and a repeated cancellation must not be free of the rolling budget. Each of the
+    /// eight validations below prefunds the full per-operation ceiling and none executes; the ninth is refused.
+    function test_emergencyFeesAreCappedByTheirOwnRing() public {
+        ep.run(_signed(1, _proposeData(_one(_native(PAYEE, 2 ether)))), 0);
+        assertEq(_feeEntries(0), 1, "proposal on the regular ring");
+        assertEq(_feeEntries(16), 0, "emergency ring empty");
+
+        uint256 paid = G.ENTRYPOINT.balance;
+        for (uint256 i = 2; i <= 9; ++i) {
+            bytes memory data = i % 2 == 0 ? _freezeData() : _cancelData(1);
+            assertEq(ep.validate(_signed(i, data), MAX_FEE), _accepted());
+        }
+        assertEq(G.ENTRYPOINT.balance, paid + 8 * MAX_FEE, "eight prefunds");
+        assertEq(_feeEntries(16), 8, "emergency ring debited");
+        assertEq(_feeEntries(0), 1, "regular ring untouched");
+
+        bytes memory capped = _err(GlauxPqPolicyModule.FeeCapExceeded.selector);
+        PackedUserOperation memory freeze = _signed(10, _freezeData());
+        vm.expectRevert(capped);
+        ep.validate(freeze, MAX_FEE);
+        PackedUserOperation memory cancel = _signed(10, _cancelData(1));
+        vm.expectRevert(capped);
+        ep.validate(cancel, MAX_FEE);
+        assertEq(G.ENTRYPOINT.balance, paid + 8 * MAX_FEE, "no prefund past the emergency budget");
+
+        // The regular budget is independent, and an operation that costs the account nothing needs no budget.
+        assertEq(ep.validate(_signedSpend(10, _one(_native(PAYEE, 1))), 0), _accepted(), "regular ring open");
+        PackedUserOperation memory free = _op(10, _freezeData());
+        free.gasFees = 0;
+        _sign(free);
+        assertEq(ep.validate(free, 0), _accepted(), "zero price");
+        PackedUserOperation memory sponsored = _op(10, _freezeData());
+        sponsored.paymasterAndData = abi.encodePacked(STRANGER, uint128(50_000), uint128(0));
+        _sign(sponsored);
+        assertEq(ep.validate(sponsored, 0), _accepted(), "sponsored");
+        _reserve(abi.encodeCall(GlauxPqPolicyModule.emergencyFreeze, ()));
+        (,,, bool frozen) = GlauxPqPolicyModule(address(core)).policyState();
+        assertTrue(frozen, "reserve freeze needs no budget");
+        _reserve(abi.encodeCall(GlauxPqPolicyModule.unfreeze, ()));
+
+        vm.warp(START + DAY - 1);
+        _expectValidate(_signed(10, _freezeData()), capped);
+        vm.warp(START + DAY);
+        assertEq(ep.run(_signed(10, _freezeData()), 0), _accepted(), "emergency entries expire after 24 hours");
+    }
+
+    function test_emergencyRingHoldsEightEntries() public {
+        ep.run(_signed(1, _proposeData(_one(_native(PAYEE, 2 ether)))), 0);
+        for (uint256 i = 2; i <= 9; ++i) {
+            PackedUserOperation memory small = _op(i, _cancelData(1));
+            small.gasFees = bytes32(uint256(1));
+            _sign(small);
+            assertEq(ep.validate(small, 0), _accepted());
+        }
+        bytes memory full = _err(GlauxPqPolicyModule.WindowFull.selector);
+        _expectValidate(_signed(10, _cancelData(1)), full);
+        _expectValidate(_signed(10, _freezeData()), full);
+        assertEq(ep.validate(_signedSpend(10, _one(_native(PAYEE, 1))), 0), _accepted(), "regular ring open");
+        vm.warp(START + DAY);
+        assertEq(ep.run(_signed(10, _cancelData(1)), 0), _accepted());
+    }
+
+    /// @dev Fees recorded in the ring that starts `offset` words after the fee ring base: 0 regular, 16 emergency.
+    function _feeEntries(uint256 offset) private view returns (uint256 n) {
+        uint256 base = uint256(_slot(keccak256("glaux.pqPolicy.feeRing"), EPOCH)) + offset;
+        for (uint256 i; i < 8; ++i) {
+            if (vm.load(address(core), bytes32(base + i)) != bytes32(0)) ++n;
+        }
     }
 
     function test_frozenAndUnknownActionsRejectedAtValidation() public {

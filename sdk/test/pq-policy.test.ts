@@ -87,6 +87,7 @@ import {
   packPqPolicyWindowEntry,
   pqLargeSpendStatus,
   pqPolicyAuthoritySlot,
+  pqPolicyEmergencyFeeRingSlots,
   pqPolicyFeeRingSlots,
   pqPolicyFrozenSlot,
   pqPolicyGenerationSlot,
@@ -911,7 +912,7 @@ test("validation accumulates the operation fee across the epoch fee ring", () =>
   assert.throws(() => checkPqPolicyOperation({ ...params, period: { ...period, ring: feeRing } }), refusal("FeeCapExceeded"));
 });
 
-test("sponsorship and emergency actions bypass a full fee ring and keep the fee ceiling", () => {
+test("sponsorship and emergency actions bypass a full regular fee ring and keep the fee ceiling", () => {
   const ring = Array.from({ length: 8 }, () => ({ amount: 1n, timestamp: BigInt(NOW) }));
   const period = { ring, now: NOW, maxPeriodFeeWei: BigInt(fee.maxFeeWei) + 8n };
   const params = { account: ACCOUNT, maxFeeWei: fee.maxFeeWei, period };
@@ -925,6 +926,38 @@ test("sponsorship and emergency actions bypass a full fee ring and keep the fee 
     const expensive = { ...op, preVerificationGas: BigInt(op.preVerificationGas) + 1n };
     assert.throws(() => checkPqPolicyOperation({ ...params, userOp: expensive, queued: true }), refusal("FeeCapExceeded"));
   }
+});
+
+test("emergency actions debit their own capped fee ring, which sponsorship and regular actions leave alone", () => {
+  const full = Array.from({ length: 8 }, () => ({ amount: 1n, timestamp: BigInt(NOW) }));
+  const fullPeriod = { ring: full, now: NOW, maxPeriodFeeWei: BigInt(fee.maxFeeWei) + 8n };
+  const emergencyPeriod = { now: NOW, maxPeriodFeeWei: fee.maxFeeWei };
+  const params = { account: ACCOUNT, maxFeeWei: fee.maxFeeWei, queued: true };
+  for (const data of [encodePqPolicyEmergencyFreezeCalldata(), encodePqPolicyCancelLargeSpendCalldata(1)]) {
+    const op = { ...userOp, callData: encodePqPolicyUserOpCallData(data) };
+    const checked = checkPqPolicyOperation({ ...params, userOp: op, period: fullPeriod, emergencyPeriod });
+    assert.deepEqual(checked.feeRing, full, "the regular ring is untouched");
+    const { emergencyFeeRing } = checked;
+    assert.ok(emergencyFeeRing);
+    assert.deepEqual(emergencyFeeRing[7], { amount: BigInt(fee.maxFeeWei), timestamp: BigInt(NOW) });
+    // A validated emergency operation is charged even when its execution fails, so a second one must fit too.
+    const spent = { ...emergencyPeriod, ring: emergencyFeeRing };
+    assert.throws(() => checkPqPolicyOperation({ ...params, userOp: op, emergencyPeriod: spent }), refusal("FeeCapExceeded"));
+    assert.throws(() => checkPqPolicyOperation({ ...params, userOp: op, emergencyPeriod: fullPeriod }), refusal("WindowFull"));
+    assert.equal(checkPqPolicyOperation({ ...params, userOp: op, emergencyPeriod: { ...spent, now: NOW + WINDOW } }).action, checked.action);
+    // Sponsorship and a zero price cost the account nothing and debit neither ring.
+    for (const free of [{ ...op, paymasterAndData }, { ...op, gasFees: packGasFees(10n ** 12n, 0) }]) {
+      const result = checkPqPolicyOperation({ ...params, userOp: free, period: fullPeriod, emergencyPeriod: fullPeriod });
+      assert.deepEqual(result.feeRing, full);
+      assert.deepEqual(result.emergencyFeeRing, full);
+    }
+  }
+  // A spend debits the regular ring only.
+  const spend = checkPqPolicyOperation({ account: ACCOUNT, maxFeeWei: fee.maxFeeWei, userOp, period: emergencyPeriod, emergencyPeriod: fullPeriod });
+  assert.deepEqual(spend.emergencyFeeRing, full);
+  assert.equal(spend.feeRing?.[7]?.amount, fee.maxFeeWei);
+  assert.equal(checkPqPolicyOperation({ account: ACCOUNT, maxFeeWei: fee.maxFeeWei, userOp }).emergencyFeeRing, undefined);
+  assert.throws(() => checkPqPolicyOperation({ ...params, userOp, emergencyPeriod: { ...emergencyPeriod, ring: full.slice(1) } }), CodecError);
 });
 
 test("the validation data intersects the signed interval with the queue window of a large spend", () => {
@@ -1020,6 +1053,10 @@ test("every persistent word lives under a glaux.pqPolicy namespace keyed by the 
   assert.deepEqual(pqPolicyFeeRingSlots(3), {
     amounts: Array.from({ length: 8 }, (_, i) => plus(base, i)),
     timestamps: Array.from({ length: 8 }, (_, i) => plus(base, i + 8)),
+  });
+  assert.deepEqual(pqPolicyEmergencyFeeRingSlots(3), {
+    amounts: Array.from({ length: 8 }, (_, i) => plus(base, i + 16)),
+    timestamps: Array.from({ length: 8 }, (_, i) => plus(base, i + 24)),
   });
   const queue = keccakHex(D(keccakText("glaux.pqPolicy.queue")) + W(3) + W(2) + W(id));
   assert.deepEqual(pqPolicyQueueSlots({ moduleEpoch: 3, authorityGeneration: 2, id }), { callsHash: queue, eta: plus(queue, 1) });

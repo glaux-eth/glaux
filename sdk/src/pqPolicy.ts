@@ -21,7 +21,9 @@
  *
  * so a bundler cannot raise a gas limit or a fee of a signed operation. Validation caps the worst-case fee of one
  * operation's account gas fields by `MAX_FEE_WEI`. Self-funded operations debit a rolling 24-hour budget of
- * `MAX_PERIOD_FEE_WEI` over `RING` entries. Sponsorship, emergency freeze and cancellation skip that debit.
+ * `MAX_PERIOD_FEE_WEI` over `RING` entries. Emergency freeze and cancellation debit a second ring of the same size,
+ * so ordinary fees cannot exhaust it and the account pays at most `2 * MAX_PERIOD_FEE_WEI` in any 24 hours.
+ * Sponsored and zero-price operations debit neither ring.
  *
  * Execution enforces, per module epoch:
  *
@@ -1188,8 +1190,8 @@ export interface PqPolicyFeeEvaluation {
   /** `MAX_FEE_WEI / maxFeePerGas`, rounded down; absent when `maxFeePerGas` is zero, which the module never caps. */
   readonly gasBudget?: bigint;
   /**
-   * `gas * maxFeePerGas`: the account gas bound in wei. A rolling budget debit applies to self-funded,
-   * non-emergency operations with a nonzero fee.
+   * `gas * maxFeePerGas`: the account gas bound in wei. A self-funded operation with a nonzero fee debits it from
+   * a rolling budget: the emergency ring for a freeze or a cancellation, the regular ring otherwise.
    */
   readonly maxOperationFeeWei: bigint;
   readonly allowed: boolean;
@@ -1398,16 +1400,26 @@ export interface CheckPqPolicyOperationParams {
    * whether `largeSpend(id)` answers a `callsHash` that is not zero.
    */
   readonly queued?: boolean;
-  /** The rolling fee budget. When given, its debit is replayed after the fee cap. */
+  /**
+   * The regular rolling fee budget (`pqPolicyFeeRingSlots`), which a spend, a proposal and a queued execution debit.
+   * When given, the debit is replayed after the fee cap.
+   */
   readonly period?: PqPolicyFeeRingParams;
+  /**
+   * The emergency rolling fee budget (`pqPolicyEmergencyFeeRingSlots`), which `emergencyFreeze` and
+   * `cancelLargeSpend` debit. When given, the debit is replayed after the fee cap.
+   */
+  readonly emergencyPeriod?: PqPolicyFeeRingParams;
 }
 
 /** The outcome of `checkPqPolicyOperation`. */
 export interface PqPolicyOperationCheck {
   readonly action: PqPolicyAction;
   readonly fee: PqPolicyFeeEvaluation;
-  /** The fee ring after the debit of this operation; present when `period` was given. */
+  /** The regular fee ring after this operation; present when `period` was given. */
   readonly feeRing?: readonly PqPolicyFeeEntry[];
+  /** The emergency fee ring after this operation; present when `emergencyPeriod` was given. */
+  readonly emergencyFeeRing?: readonly PqPolicyFeeEntry[];
 }
 
 /**
@@ -1422,7 +1434,10 @@ export interface PqPolicyOperationCheck {
  * - any other selector is `UnsupportedAction`.
  *
  * The fee cap applies to every action (`FeeCapExceeded`). When `period` is given, a self-funded spend, proposal
- * or queued execution must also fit the rolling budget (`FeeCapExceeded`, `WindowFull`).
+ * or queued execution must also fit the regular rolling budget (`FeeCapExceeded`, `WindowFull`). When
+ * `emergencyPeriod` is given, a self-funded freeze or cancellation must fit the emergency rolling budget in the same
+ * way. The EntryPoint charges a validated operation even when its execution fails, so no self-funded action is
+ * free of a budget. A sponsored or zero-price operation debits neither ring.
  *
  * Like validation, this reads only the action selector, and the id of a cancellation: the other arguments are decoded
  * at execution. The module debits the rolling budget only once the signature has verified.
@@ -1430,7 +1445,7 @@ export interface PqPolicyOperationCheck {
 export function checkPqPolicyOperation(params: CheckPqPolicyOperationParams): PqPolicyOperationCheck {
   const record = readPlainObject(
     params,
-    ["userOp", "account", "maxFeeWei", "frozen", "queued", "period"],
+    ["userOp", "account", "maxFeeWei", "frozen", "queued", "period", "emergencyPeriod"],
     "params",
     "checkPqPolicyOperation",
   );
@@ -1442,10 +1457,12 @@ export function checkPqPolicyOperation(params: CheckPqPolicyOperationParams): Pq
   if (queued !== undefined && typeof queued !== "boolean") {
     throw new CodecError("params.queued must be a boolean");
   }
-  const period =
-    record["period"] === undefined
+  const readBudget = (field: "period" | "emergencyPeriod", owner: string): FeeRing | undefined =>
+    record[field] === undefined
       ? undefined
-      : readFeeRing(readPlainObject(record["period"], FEE_RING_FIELDS, "params.period", "the rolling fee budget"), "params.period");
+      : readFeeRing(readPlainObject(record[field], FEE_RING_FIELDS, `params.${field}`, owner), `params.${field}`);
+  const period = readBudget("period", "the rolling fee budget");
+  const emergencyPeriod = readBudget("emergencyPeriod", "the emergency rolling fee budget");
   const callData = requireBytes(op.callData, "params.userOp.callData");
   const head = new Uint8Array(8);
   head.set(callData.subarray(0, 8));
@@ -1483,20 +1500,30 @@ export function checkPqPolicyOperation(params: CheckPqPolicyOperationParams): Pq
   if (!fee.allowed) {
     refuse("params.userOp may pay more than MAX_FEE_WEI", "FeeCapExceeded");
   }
-  if (period === undefined) {
-    return { action, fee };
-  }
-  const exempt = sponsored || action === "emergencyFreeze" || action === "cancelLargeSpend";
-  const debit = debitFeeRing(period, exempt ? 0n : fee.maxOperationFeeWei);
-  if (!debit.ok) {
-    refuse(
-      debit.error === "WindowFull"
-        ? "params.userOp: the rolling fee ring has no free entry in this window"
-        : "params.userOp may take the fees of the window above MAX_PERIOD_FEE_WEI",
-      debit.error,
-    );
-  }
-  return { action, fee, feeRing: debit.ring };
+  // `_feeRing`: a freeze and a cancellation debit the emergency ring, every other action the regular ring.
+  const emergency = action === "emergencyFreeze" || action === "cancelLargeSpend";
+  const owed = sponsored ? 0n : fee.maxOperationFeeWei;
+  const replay = (budget: FeeRing | undefined, amount: bigint, label: string): readonly PqPolicyFeeEntry[] | undefined => {
+    if (budget === undefined) return undefined;
+    const debit = debitFeeRing(budget, amount);
+    if (!debit.ok) {
+      refuse(
+        debit.error === "WindowFull"
+          ? `params.userOp: the ${label} has no free entry in this window`
+          : `params.userOp may take the fees of the ${label} above MAX_PERIOD_FEE_WEI`,
+        debit.error,
+      );
+    }
+    return debit.ring;
+  };
+  const feeRing = replay(period, emergency ? 0n : owed, "rolling fee ring");
+  const emergencyFeeRing = replay(emergencyPeriod, emergency ? owed : 0n, "emergency fee ring");
+  return {
+    action,
+    fee,
+    ...(feeRing === undefined ? {} : { feeRing }),
+    ...(emergencyFeeRing === undefined ? {} : { emergencyFeeRing }),
+  };
 }
 
 /** The inputs of `pqPolicyValidationData`. */
@@ -1731,21 +1758,39 @@ export function pqPolicyFrozenSlot(moduleEpoch: UintLike): Hex32 {
   return slotOf(bytes32Word(PQ_POLICY_FROZEN_TAG), epochWord(moduleEpoch, "moduleEpoch"));
 }
 
-/** The slots of the rolling fee budget of an epoch. */
+/**
+ * The slots of one rolling fee budget of an epoch. With `base = keccak256(abi.encode(FEE_RING_TAG, moduleEpoch))`, the
+ * regular ring starts at `base` and the emergency ring at `base + 2 * RING`.
+ */
 export interface PqPolicyFeeRingSlots {
-  /** `base + 0 .. base + RING - 1`, with `base = keccak256(abi.encode(FEE_RING_TAG, moduleEpoch))`: the fees, one full word each. */
+  /** The first `RING` words of the ring: the fees, one full word each. */
   readonly amounts: readonly Hex32[];
-  /** `base + RING .. base + 2 * RING - 1`: the timestamp of each fee. */
+  /** The next `RING` words: the timestamp of each fee. */
   readonly timestamps: readonly Hex32[];
 }
 
-/** The slots of the rolling fee budget: a fee and its timestamp take one word each, so a fee keeps the full `uint256` range. */
-export function pqPolicyFeeRingSlots(moduleEpoch: UintLike): PqPolicyFeeRingSlots {
+function feeRingSlots(moduleEpoch: UintLike, offset: bigint): PqPolicyFeeRingSlots {
   const base = slotOf(bytes32Word(PQ_POLICY_FEE_RING_TAG), epochWord(moduleEpoch, "moduleEpoch"));
   return {
-    amounts: Array.from({ length: PQ_POLICY_RING }, (_, index) => offsetSlot(base, BigInt(index))),
-    timestamps: Array.from({ length: PQ_POLICY_RING }, (_, index) => offsetSlot(base, RING + BigInt(index))),
+    amounts: Array.from({ length: PQ_POLICY_RING }, (_, index) => offsetSlot(base, offset + BigInt(index))),
+    timestamps: Array.from({ length: PQ_POLICY_RING }, (_, index) => offsetSlot(base, offset + RING + BigInt(index))),
   };
+}
+
+/**
+ * The slots of the regular rolling fee budget, which a spend, a proposal and a queued execution debit: a fee and its
+ * timestamp take one word each, so a fee keeps the full `uint256` range.
+ */
+export function pqPolicyFeeRingSlots(moduleEpoch: UintLike): PqPolicyFeeRingSlots {
+  return feeRingSlots(moduleEpoch, 0n);
+}
+
+/**
+ * The slots of the emergency rolling fee budget, which `emergencyFreeze` and `cancelLargeSpend` debit: the same layout
+ * as the regular ring, `2 * RING` words after it.
+ */
+export function pqPolicyEmergencyFeeRingSlots(moduleEpoch: UintLike): PqPolicyFeeRingSlots {
+  return feeRingSlots(moduleEpoch, 2n * RING);
 }
 
 /** The queue slots of a large spend. */
@@ -2107,9 +2152,9 @@ export type PqPolicySimulation =
  *   approval, which also records `1 + aggregateSlot * RING + counterpartySlot` as the pair's reservation.
  *
  * An executed approval sets the modelled allowance. The replay assumes every call succeeds and that every token
- * target has code; the module reverts `CallFailed(i)` when a call fails or a token call does not return exactly
- * one word equal to 1, which excludes a token that returns nothing. Malformed input is a `CodecError` and an invalid
- * rule table a `CommitmentError`.
+ * target has code; the module reverts `CallFailed(i)` when a call fails or a token call returns data other than
+ * exactly one word equal to 1. A token that returns nothing is accepted. Malformed input is a `CodecError` and an
+ * invalid rule table a `CommitmentError`.
  */
 export function simulatePqPolicyCalls(params: SimulatePqPolicyCallsParams): PqPolicySimulation {
   const record = readPlainObject(params, ["rules", "action", "calls", "state", "account", "queue"], "params", "simulatePqPolicyCalls");
