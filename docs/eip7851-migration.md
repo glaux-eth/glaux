@@ -1,0 +1,147 @@
+# Same-address EOA migration (draft EIP-7851 and EIP-8151)
+
+This page describes the opt-in contracts that move an existing externally owned account (EOA) to a post-quantum-only glaux account at the same address. They depend on two draft protocol changes, [EIP-7851](https://eips.ethereum.org/EIPS/eip-7851) and EIP-8151, which no network has activated. Every measurement below comes from a local EVM simulation of those drafts.
+
+The six frozen core contracts are unchanged. The migrated account runs the same `GlauxAccount` code, storage layout and built-in `pqSpend` as a native `n = 0` account.
+
+## Why an EOA cannot retire its key today
+
+An EOA address is derived from a `secp256k1` public key, and the protocol treats that key as the account's root authority. Two things keep it alive on Ethereum today:
+
+- **EIP-7702 delegation is reversible.** A delegated EOA runs contract code, but its key still signs transactions, and any new authorization tuple it signs replaces the delegation. Whatever policy the delegated code enforces, the key can remove it in one transaction.
+- **`ecrecover` keeps answering for the key.** Contracts that accept ECDSA signatures (`permit`, signed orders, multisig owner checks) keep honoring signatures from the EOA regardless of the code it runs.
+
+Once an EOA has sent a transaction, its public key is on chain. An adversary who can derive the private key from it controls the address on every chain. Until now the only remedy has been to move assets to a new address, which leaves approvals, positions, names and allowlist entries behind ([FAQ](faq.md#can-i-convert-an-existing-seed-phrase-wallet-eoa-into-glaux-at-the-same-address)).
+
+## What the drafts add
+
+- **EIP-7851** adds `SETSELFDELEGATE` (opcode `0xA7`). Executed by an account whose code is a delegation indicator, it sets the indicator to `0xef0101 || target` when the transaction ends. An account carrying `0xef0101` can no longer originate transactions or accept EIP-7702 authorizations.
+- **EIP-8151** restricts the `ecRecover` precompile. When the recovered address carries `0xef0101`, the precompile returns empty output, the same shape as an invalid signature. The exception is an input that the account has vouched for in its own transient storage.
+
+Together they let an EOA hand control to contract code permanently, at its existing address. The opcode number, gas charges and vouch slot used here follow the local model in [`Eip7851VmHarness.sol`](../test/modules/eip7851/Eip7851VmHarness.sol). Both drafts can still change.
+
+## Architecture
+
+The new code lives in `src/modules/` and adds five opt-in entries to [`codehash.lock`](../codehash.lock) with `canonical: false`: four contracts and the `Glaux7851ShellCode` library. The anchor is an ordinary glaux clone with no new code.
+
+| Contract | Role |
+|---|---|
+| `Glaux7851Shell` | EIP-7702 bootstrap target, `127 B` of runtime. The last instruction is `0xA7`. Library `Glaux7851ShellCode` builds the bytecode. |
+| `Glaux7851Migration` | Migration logic. The shell reaches it by `DELEGATECALL`, so it runs in the EOA's storage. |
+| Anchor clone | An ordinary 52-byte glaux clone of the pinned `GlauxAccount`. It becomes the permanent delegate. |
+| `Glaux8151VouchModule` | Optional post-quantum module that vouches for one exact `ecRecover` input during a signed call. |
+| `Glaux7851AccountFactsLens` | Reader that extends the frozen `GlauxPqAccountFactsLens` to `0xef0101 \|\| ANCHOR` accounts. |
+
+[`test/size/GlauxSize.t.sol`](../test/size/GlauxSize.t.sol) deploys the set under the strict Osaka limits and asserts the `127 B` shell and the `52 B` anchor runtime.
+
+### Deployment
+
+Per chain, deploy once and share across holders:
+
+1. The anchor clone, the vouch module and the migration logic. `Glaux7851Migration(account, checks, anchor, vouch, shell)` takes the predicted `CREATE` address of the shell. Its constructor reverts if `account` has no code, if `shell` is zero, or if any pin fails: `account` and `checks` must keep their code hashes, `anchor` must carry the clone runtime of `account`, and `vouch` must carry the `Glaux8151VouchModule` runtime.
+2. `Glaux7851Shell(logic, anchor)`, which embeds both addresses in its runtime.
+
+### The migration transaction
+
+The holder signs an EIP-7702 authorization for the shell and sends one transaction from the EOA to itself calling `migrate(bytes payload)`. The authorization can ride in the same type-4 transaction.
+
+```text
+payload = 0x01 ‖ birthLen(2) ‖ PQ BirthSegment(birthLen) ‖ pqSpend canary
+```
+
+1. **Shell.** Empty calldata stops. A caller other than the account itself reverts. Otherwise the shell copies the calldata, `DELEGATECALL`s the migration logic and requires exactly 32 bytes of return data equal to `keccak256("glaux.eip7851.migrate.ok.v1")`. A logic revert is bubbled. Any other reply reverts empty.
+2. **Guards.** `migrate` refuses a direct call on the logic contract and any caller except the account. The account code must be exactly `0xef0100 || EXPECTED_SHELL`, the shell runtime must match its expected hash, and all four constructor pins are checked again.
+3. **Foreign birth.** The birth segment is an `n = 0` post-quantum birth. It must carry `pqEpoch = 1`, a zero salt, two to four distinct key IDs, and one `SLH-DSA-SHA2-128s` possession proof per key, checked by the frozen `GlauxChecks.checkBirthProofs`. The module triple is empty or exactly the pinned vouch module with a zero `initPolicyHash`. "Foreign" means the segment is not tied to a `CREATE2` address: the proofs bind the account address through the EIP-191 digest, and the address is the EOA's.
+4. **Authoritative overwrite.** The logic writes all eight protected glaux slots, whatever they held before: `STATE_SLOT = ANCHORED | MODE_PQ`, `PQ_ROOT_SLOT`, the module triple in `MODULE_SLOT`, `MODULE_HASH_SLOT` and `INIT_POLICY_SLOT` (module epoch `1` when a module is set), and zero in `PQ_SCHEME_SLOT`, `PQ_SCHEME_HASH_SLOT` and `PUBLISHED_SLOT`. An EOA that used other EIP-7702 delegates can carry leftover storage in any of them. It emits `Configured` and `Migrated` as a native `n = 0` birth does.
+5. **Readback.** The logic `DELEGATECALL`s the anchor for `state()`, `isPqMode()`, `pqRoot()` and `module()` and compares each reply byte for byte.
+6. **Live canary.** The canary is a complete `SEL_PQ_SPEND` operation with zero call items. It runs through the anchor and the frozen core, so two reserve keys must produce valid `SLH-DSA` signatures bound to the current root, `chainId`, nonce `0` and an expiry. Afterwards the state word must read `ANCHORED | MODE_PQ | 1`.
+7. **Switch.** The logic returns the magic word. The shell pushes the anchor address and executes `0xA7`. When the transaction ends, the account code becomes `0xef0101 || ANCHOR`.
+
+If any step fails, the whole transaction reverts. The EOA keeps its key, and no glaux state survives. `0xA7` runs only after two reserve keys have proved, on that chain and in that transaction, that they can spend.
+
+With the two-key test vectors in [`vectors.py`](../test/modules/eip7851/vectors.py), the birth segment is 16,027 bytes, the canary 15,920 bytes and the payload 31,950 bytes.
+
+### The permanent delegate
+
+The account delegates to the anchor clone, not to `GlauxAccount`. The clone's 52-byte runtime returns before any `DELEGATECALL` on empty calldata, so 2,300-gas ETH transfers succeed, and every other call reaches `GlauxAccount` the same way it does on a native clone. A delegation straight to `GlauxAccount` would behave differently on zero-value calls ([threat model](threat-model.md#guarantees-and-trust-boundaries)).
+
+After migration the account behaves as a native `n = 0` account in `MODE_PQ`. In the tests, classical `SEL_INIT` and `SEL_SPEND` revert with `BadState()`, plain ETH transfers in succeed, and a third party relays a two-key `pqSpend` that moves funds and advances the nonce. The account cannot originate transactions, so a relayer or bundler submits every operation, and the signed batch can reimburse it ([built-in post-quantum spend](post-quantum.md#built-in-post-quantum-spend)).
+
+### `Glaux8151VouchModule`
+
+Under EIP-8151, contracts that verify ECDSA signatures from the migrated address stop accepting them. That is the point, but some holders still need a legacy contract to accept one specific signature, for example as an owner of an existing multisig. The vouch module allows exactly that, inside a post-quantum authorized call.
+
+```solidity
+function vouchAndCall(
+    bytes32 hash, uint8 v, bytes32 r, bytes32 s,
+    address target, uint256 value, bytes calldata data
+) external payable returns (bytes memory ret);
+```
+
+- The caller must be the account itself, which means a call item of a built-in `pqSpend`. The state word must have `ANCHORED`, `MODE_PQ` and `LOCK` set and `UPGRADED` clear, so the module only acts while the core holds the spend lock.
+- `target` cannot be the account or zero, and `v` must be `27` or `28`.
+- The module computes `slot = keccak256(keccak256("EIP-8151 vouch") ‖ hash ‖ uint256(v) ‖ r ‖ s)`, the exact 128-byte precompile input under a domain prefix. It runs `TSTORE(slot, 1)`, `CALL`s the target, runs `TSTORE(slot, 0)` and bubbles any revert.
+- The target and its subcalls can recover that one input as the account until the target returns. The high-`s` twin and `v + 256` are different inputs and stay refused.
+- `isValidSignature` returns `0xffffffff`. The module does not serve ERC-1271.
+
+The module can be committed in the birth segment or installed later with `pqSetModule`. The ECDSA signature still comes from the old key. The vouch adds no authority outside a call that two reserve keys signed for that exact input.
+
+### `Glaux7851AccountFactsLens`
+
+The lens extends the frozen [`GlauxPqAccountFactsLens`](../src/modules/GlauxPqAccountFactsLens.sol), which reports facts for the proposed [`IPostQuantumAccount` interface](https://github.com/ethereum/ERCs/pull/2327).
+
+- `isEcdsaDisabled(address)` returns true when the account code is exactly 23 bytes and starts with `0xef0101`.
+- For such an account, `getPqAccountFacts`, `labelOf` and `factsOf` require the delegate to carry the clone runtime of the base lens's implementation and that implementation to keep its code hash. The lens then probes `isPqMode()` and `pqRoot()` on the account with 100,000 gas each (`ProbeGasTooLow` below 110,000 gas left). A migrated account reports `PostQuantumOnly`, scheme `SLH-DSA-SHA2-128s`, its root as the key commitment, itself as the upgrade authority and no classical authority.
+- Any other account goes to the base lens. EIP-7702 `0xef0100` accounts get a label without facts. An unrecognized `0xef0101` delegate is `NotStated`.
+
+## Local simulation results
+
+Foundry does not implement either draft. [`Eip7851VmHarness.sol`](../test/modules/eip7851/Eip7851VmHarness.sol) models them:
+
+- `SETSELFDELEGATE` is a `CALL` into a host contract. The simulation shell matches the production shell's first 126 bytes (`Glaux7851ShellTest.test_bytecode`) and replaces the final `0xA7` with that call.
+- The host records a pending target, applies `0xef0101` at a modeled end of transaction, and refuses originations and new authorizations afterwards.
+- The host models the restricted `ecRecover` output and the vouch lookup.
+
+A real EIP-7702 pointer supplies dispatch, and only the raw code seen by the simulated protocol changes to `0xef0101`. These are local results. Nothing here ran on a fork with the drafts active.
+
+| Check | Recorded result |
+|---|---|
+| One-transaction migration, two-key reserve (`MigrationStateTest.test_prefixGas --isolate`, optimized build) | `4,112,212` gas, `24.51%` of Osaka's EIP-7825 cap of `16,777,216` |
+| Prague and Osaka bytecode for the five new lock entries | Identical |
+| Branch coverage of the three new sources | 100% |
+| Targeted mutants in [`run_mutation_campaign.py`](../scripts/tools/run_mutation_campaign.py) (11 `eip7851-*`, 5 `eip8151-*`) | 16/16 killed |
+
+`test_prefixGas` with `--isolate` measures the isolated transaction through the shell with `STOP` in place of `0xA7` (`4,078,112` gas including intrinsic and 31,950-byte calldata), adds a modeled `9,100` gas for `SETSELFDELEGATE` (`4,087,212`) and `25,000` gas for one EIP-7702 authorization before refunds (`4,112,212`), and asserts that the total stays under the cap. The transaction verifies four `SLH-DSA` signatures: two possession proofs in the birth segment and two in the canary.
+
+## Threat model and operational limits
+
+- **One chain at a time.** `0xA7` changes the account on the chain where it runs. On every other chain the same address is still an EOA controlled by its `secp256k1` key, with whatever it holds there. The canary binds `chainId`, so each chain needs its own canary pair. The birth proofs bind only the address and can be reused. Unlike `MIGRA`, which anyone can deliver, this migration is an ECDSA transaction from the EOA itself, so the holder needs native gas on each chain.
+- **Migrate before the key falls.** The migration transaction is signed by the key it retires. Once an attacker can derive that key, the attacker can drain the account, re-delegate it, or migrate it to the attacker's own reserve keys first. The window closes when a cryptographically relevant quantum computer appears, and earlier for a key that leaks.
+- **Sending before activation.** On a chain without EIP-7851, `0xA7` is an undefined opcode. The transaction halts exceptionally, reverts every write and consumes its whole gas limit. The EIP-7702 authorization stays applied, so the EOA is left as `0xef0100 || shell`. The shell is inert: empty calldata stops (ETH still arrives), other callers revert, and a self-call fails the same way. The key still controls the account and can delegate elsewhere (`MigrationGuardsTest.test_productionPreforkRollback`). Clients must confirm activation and simulate before sending.
+- **No ECDSA fallback afterwards.** Losing the reserve keys loses the account on that chain. Two keys are the minimum. Three or four tolerate the loss of one ([how many fingerprints](post-quantum.md#how-many-fingerprints-and-why)).
+- **Old signatures stop working.** Unused `permit` signatures and signed orders from the EOA stop verifying under EIP-8151 (`Glaux8151VouchTest.test_permitBeforeAndAfter`). On-chain token allowances are storage in the token contract. They survive, and the holder revokes them separately if needed.
+- **Code running in the account frame can reach `0xA7`.** In the modeled draft, an account already carrying `0xef0101` can still execute `SETSELFDELEGATE` and re-point its delegate (`Eip7851VmTest.test_replacementAndRollback`). A module runs by `DELEGATECALL` in the account frame, so a module containing `0xA7` could move the delegate away from the anchor. The eight-slot return guard covers storage, not the delegation indicator. `test_bytecode` walks the runtimes of `Glaux7851Migration`, `Glaux7851AccountFactsLens` and `Glaux8151VouchModule` and asserts they contain no `0xA7` instruction. Any module installed on a migrated EOA needs the same check.
+- **`0xef0101` and admissibility checks.** `GlauxState.admissible` refuses code that starts with `0xef0100` but not `0xef0101`. A migrated EOA has 23 bytes of code whose hash is the hash of its indicator, so a call site that pins `target.codehash` would admit it as a module, verifier or aggregator. The frozen core keeps its check. Clients should refuse any `0xef01` prefix when they authorize a module or pin a dependency ([module forwarding](post-quantum.md#optional-post-quantum-module)).
+- **Discovery.** The migrated account emits no `Discover` log, and recovery tools that require the canonical clone runtime at the address do not list it. The holder keeps the address and the birth segment. The facts lens identifies the account from chain state.
+
+## Notes for EIP-7851 and EIP-8151 implementers
+
+These points came up while building and testing the reference contracts.
+
+1. **Pending versus applied.** The model applies the new indicator when the transaction ends, journaled like storage: a reverted frame discards it and the last write wins. Code reads inside the transaction still return `0xef0100 || shell`. The migration therefore checks the anchor path with `DELEGATECALL` instead of reading its own code. The draft should say what `EXTCODE*` and dispatch return between the opcode and the end of the transaction.
+2. **Halting cases.** The model halts in a static context, when the caller's code is not a 23-byte indicator, and when the target is zero. Each case leaves nothing pending (`Eip7851VmTest.test_exceptionalHalts`).
+3. **Re-pointing from `0xef0101`.** If the draft lets an account that already carries `0xef0101` execute the opcode again, any code in its frame can change the delegate, including modules. Stating this in the security considerations, or forbidding it, would remove a class of module review.
+4. **Undefined opcode before activation.** A bootstrap that ends in `0xA7` fails closed on clients without the draft. That makes it safe to publish and test before activation, at the cost of the burned gas described above.
+5. **Restricted output shape.** Returning empty output matches a failed recovery. Legacy callers see `address(0)` or a decode failure, the same as an invalid signature, so no new error path appears.
+6. **Vouch slot encoding.** Hash the exact 128-byte precompile input with `v` as a full 32-byte word under a domain prefix. With `v` packed into one byte, `v` and `v + 256` share a slot (mutant `eip8151-word`). The draft also needs the precompile to read the transient storage of the recovered address, which is a cross-account read.
+7. **Vouch lifetime.** Transient storage clears only at the end of the transaction. Without the explicit `TSTORE(slot, 0)`, later call items in the same transaction would still see the vouch (mutant `eip8151-clear`). A call-scoped primitive in the draft would make that convention unnecessary.
+8. **Indicator checks in existing code.** Wallets, lenses and admissibility checks that match `0xef0100` exactly miss `0xef0101`. Matching the two-byte `0xef01` prefix with a 23-byte length covers both.
+9. **Delegate choice.** Delegating to a minimal proxy that answers empty calldata before any `DELEGATECALL` keeps 2,300-gas transfers working and makes the migrated EOA dispatch like any other clone of the same implementation.
+
+## Related documentation
+
+- [Post-quantum design](post-quantum.md)
+- [Threat model](threat-model.md)
+- [Multi-chain operation](multichain.md)
+- [Evidence](evidence.md)
+- [Comparison](comparison.md#post-quantum-comparison)

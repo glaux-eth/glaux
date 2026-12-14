@@ -186,6 +186,12 @@ c(32) ‖ birthLen(2) ‖ BirthSegment(birthLen) ‖ SEL_MIGRA calldata
 
 where the `SEL_MIGRA` calldata is the complete MIGRA operation (selector, zero to four leading certificates, and the signed MIGRA tail), sent with zero value. Hybrid `initialize` verifies its classical and post-quantum birth proofs, and the ordinary MIGRA operation sets `MODE_PQ` inside the same transaction. The recommended `m >= 2` policy above makes this pattern available from creation. The `GlauxMigra` digest binds the creation root, which is known before creation, so the two reserve keys can sign it in advance; clients must still not pre-sign MIGRA with a non-zero module ([Specification §6.4](spec/spec-part-02.md#64-migra), [§10.5](spec/spec-part-04.md#105-client-and-contract-obligations)). This is optional: the combined transaction carries the SLH-DSA creation proofs and the MIGRA pair and must fit the per-transaction gas cap, and it has not been measured as a single release transaction ([Specification §4.1](spec/spec-part-01.md#41-measurement-method), [§6.6](spec/spec-part-02.md#66-post-quantum-cost-references)). It does not remove the race on networks where anyone holding the published creation data can create the copy first with classical signatures.
 
+### Same-address EOA migration
+
+MIGRA applies to glaux clones. An existing EOA can reach the same end state at its own address through the opt-in contracts described in [EOA migration](eip7851-migration.md). They target draft EIP-7851 (`SETSELFDELEGATE`, indicator `0xef0101`) and EIP-8151 (restricted `ecRecover` with transient vouching). One transaction signed by the EOA writes an `n = 0` post-quantum configuration into the EOA's storage and runs a two-key `pqSpend` canary through an ordinary glaux clone. It then delegates permanently to that clone with the `secp256k1` key disabled. The six core contracts are unchanged.
+
+Neither draft is active on any network. In local simulation the whole migration takes `4,112,212` gas, `24.51%` of the EIP-7825 cap. The switch applies only on the chain where the transaction runs, and it must land before the EOA key can be derived ([threat model and limits](eip7851-migration.md#threat-model-and-operational-limits)).
+
 ## After MIGRA: built-in spend, optional module, and future schemes
 
 ### Built-in post-quantum spend
@@ -251,6 +257,16 @@ Daily keys never replace the reserve. The reserve quorum keeps built-in `pqSpend
 
 **[`CompactModule v2`](https://github.com/glaux-eth/pq-compact-module)** is an experimental Falcon-512 singleton (off by default) for daily post-quantum spending via ERC-4337 v0.7, with optional paymasters, published in the separate [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module) repository (qualification pending). This repository’s local tests exercise the module interface with mocks and fixtures. The core accepts only SLH-DSA-SHA2-128s for reserve keys. The module interface can support other signature schemes at the same address as implementations become available. [Specification §6.5](spec/spec-part-02.md#65-spending-after-migra), [Milestones](milestones.md#next-steps-after-v090)
 
+### Transparent STARK prover and verifier
+
+[`glaux-eth/pq-stark-prover`](https://github.com/glaux-eth/pq-stark-prover) is a separate repository with a transparent STARK prover in Rust and its Solidity verifier. The pair runs end to end on chain in local tests:
+
+- `P2SpxBatchVerifier` (`14,264 B`) and `P2SpxAirEval` (`9,482 B`) compile byte-identical on Prague and Osaka.
+- A direct `verifyProof` call costs `6.22M` to `6.90M` gas. A full ERC-4337 v0.7 flow costs `6.37M` to `7.25M` gas for one to four operations and signers.
+- Native verification takes `675` to `749 µs`. All `70/70` tests pass.
+
+The `V1` parameter set gives about 62 bits of proven soundness (Johnson bound) and about 100 bits under the conjectured FRI query bound. No account in this repository pins the verifier, and [qualification before activation](pq-stark-aggregator-spec.md#7-qualification-before-activation) still applies. The repository's [evidence](https://github.com/glaux-eth/pq-stark-prover/blob/main/docs/evidence.md) and [wire format](https://github.com/glaux-eth/pq-stark-prover/blob/main/docs/wire-format.md) pages record the statement, proof layout and measurements.
+
 ### Core upgrade channel
 
 Two distinct current SLH-DSA reserve keys authorize each core replacement at the same account address. The signed digest binds the destination, exact runtime hash, increasing epoch, expiry, full PQ root, and account. The destination must return the expected layout sentinel. [Specification §8](spec/spec-part-03.md#8-code-upgrades)
@@ -295,6 +311,7 @@ For the design history and patent notice, see the [prior-art review](primitives.
 - [Primitives](primitives.md)
 - [Keys and signatures](keys-and-signatures.md)
 - [Multi-chain behaviour](multichain.md)
+- [Same-address EOA migration](eip7851-migration.md)
 - [Threat model](threat-model.md)
 - [Client guidance](client-guidance.md)
 - [Comparison](comparison.md)

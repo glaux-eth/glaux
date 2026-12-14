@@ -44,6 +44,7 @@ Everything the core needs already exists on Ethereum L1 and EVM L2s: `ecrecover`
 - `GlauxSlhVerifier` is `2,058 B` of runtime, keeps no storage, calls only the SHA-256 precompile and is tested against the NIST ACVP vectors for FIPS 205 ([Specification §6.1](docs/spec/spec-part-02.md#61-reserve-at-creation)).
 - The experimental transparent STARK contracts (`StarkBatchAggregator`, `Poseidon2DeepFriBatchVerifier`) use Keccak-256 Merkle commitments and field arithmetic, with no pairings and no trusted setup ([Poseidon2 verifier](docs/poseidon2-deep-fri.md)).
 - The core does not depend on protocol proposals such as EIP-7851. For the proposed [`IPostQuantumAccount` interface](https://github.com/ethereum/ERCs/pull/2327), `GlauxPqAccountFactsLens` already reports whether an account's post-quantum reserve is dormant or active ([Post-quantum comparison](docs/comparison.md#post-quantum-comparison)).
+- Separate opt-in contracts target draft EIP-7851 and EIP-8151 to move an existing EOA to a post-quantum-only glaux account at the same address, disabling its `secp256k1` key one chain at a time. No network has activated those drafts, and the contracts are tested in a local simulation ([Same-address EOA migration](docs/eip7851-migration.md)).
 
 ### Built for the phone you already carry
 
@@ -110,7 +111,7 @@ flowchart TD
 
 The [six shared contracts](deploy/glaux-k1-testnet-candidate.json) use deterministic `CREATE2` deployment through `NICK`. The candidate uses role-specific salts in the `glaux/deploy/v1/` namespace. Canonical deployment awaits a post-audit ceremony. Each holder's clone uses the creation configuration commitment as its `CREATE2` salt. [Deployment rules](docs/spec/spec-part-02.md#51-components-and-addresses)
 
-Constructors check dependency code hashes (`CHECKS_HASH`, `COLD_HASH`, `P256_SOFT_HASH` and `SLH_VERIFIER_HASH`). For `v0.9.0`, the [release record](CHANGELOG.md) reports identical Prague and Osaka bytecode for all 28 entries in [`codehash.lock`](codehash.lock), including the optional contracts. The current tree adds a 29th entry, `Poseidon2DeepFriBatchVerifier`, which also compiles identically on both profiles and leaves the other 28 unchanged. [Frozen core evidence](docs/evidence.md#v060-pre-canonical-candidate)
+Constructors check dependency code hashes (`CHECKS_HASH`, `COLD_HASH`, `P256_SOFT_HASH` and `SLH_VERIFIER_HASH`). For `v0.9.0`, the [release record](CHANGELOG.md) reports identical Prague and Osaka bytecode for all 28 entries in [`codehash.lock`](codehash.lock), including the optional contracts. The current tree adds six entries, `Poseidon2DeepFriBatchVerifier` and the five [EOA migration](docs/eip7851-migration.md) entries, for 34 in total. They also compile identically on both profiles and leave the other 28 unchanged. [Frozen core evidence](docs/evidence.md#v060-pre-canonical-candidate)
 
 | Contract | Role |
 |---|---|
@@ -124,7 +125,7 @@ Constructors check dependency code hashes (`CHECKS_HASH`, `COLD_HASH`, `P256_SOF
 
 ### Opt-in contracts
 
-The contracts below are off by default and outside the six-contract deployment manifest. Each is pinned in `codehash.lock` with `canonical: false` and needs its own audit and qualification before use. All except `Poseidon2DeepFriBatchVerifier` shipped in `v0.9.0`. [Module evidence](docs/evidence.md#v090-module-and-client-evidence)
+The contracts below are off by default and outside the six-contract deployment manifest. Each is pinned in `codehash.lock` with `canonical: false` and needs its own audit and qualification before use. All except `Poseidon2DeepFriBatchVerifier` and the EOA migration set shipped in `v0.9.0`. [Module evidence](docs/evidence.md#v090-module-and-client-evidence)
 
 | Contract | Role and limits |
 |---|---|
@@ -140,6 +141,7 @@ The contracts below are off by default and outside the six-contract deployment m
 | `GlauxKeystoreAnchor` | Records ordered L1 checkpoints for reserve rotations and migration. Two current `SLH-DSA` keys authorize each step. [Keystore proofs](docs/l1-l2-keystore-proofs.md) |
 | `GlauxL2KeystoreAdapter` | Carries those checkpoints to L2: it advances an L2 mirror with account and storage Merkle Patricia proofs against a finalized L1 root supplied by a separate oracle (`IL1StateRootOracle`). A proof covers one block. A newer checkpoint may exist. |
 | `GlauxPqAccountFactsLens`, `GlauxPqAccountFactsShim`, `GlauxPqAccountFactsAdapter` | A standalone reader, single-account shim and ERC-7579 fallback handler expose `isPqMode()` and `pqRoot()` under the proposed [`IPostQuantumAccount` interface](https://github.com/ethereum/ERCs/pull/2327), so a client can tell a dormant reserve (classical spending still active) from an active post-quantum mode. Installed modules need separate checks. |
+| `Glaux7851Shell`, `Glaux7851Migration`, `Glaux8151VouchModule`, `Glaux7851AccountFactsLens` *(in the repository tree, after `v0.9.0`)* | Same-address EOA migration under draft EIP-7851 and EIP-8151. One EOA-signed transaction writes a two-to-four-key `SLH-DSA` configuration, proves it with a live `pqSpend`, then executes `SETSELFDELEGATE` (`0xA7`) to delegate permanently to an ordinary glaux clone (`0xef0101`). The vouch module lets a signed `pqSpend` call item allow one exact `ecRecover` input, and the lens reports migrated accounts. Measured only in a local simulation, per chain. [EOA migration](docs/eip7851-migration.md) |
 
 **Spending controls.** All three spending modules bind gas fields and ERC-4337 paymaster data to the signature. For supported token calls they accept an empty successful return or a single 32-byte word equal to one (`SafeERC20`-style handling for tokens such as USDT). Both policy modules isolate fees for freezes and cancellations from ordinary spending fees.
 
@@ -147,7 +149,7 @@ The contracts below are off by default and outside the six-contract deployment m
 
 **Activation and revocation.** Two classical votes can set a module with `OP_SET_MODULE = 5` through standalone `config` only. `updateAndSpend` rejects it. Post-quantum authorization can select a module at `n = 0` creation, during `MIGRA` or via `SEL_PQ_MODULE`. The core rejects EIP-7702 delegation targets (`0xef0100`). A fresh `initPolicyHash` isolates a new adapter activation on the base core. An upgraded copy preserves `INIT_POLICY_SLOT` and relies on epoch rotation. [Module lifecycle](docs/overview.md#opt-in-erc-7579-modularity-glaux7579adapter)
 
-**Verification limits.** No STARK verifier, proof program or parameter set is qualified. The [reference prover](scripts/stark/fri_batch_prover.py) and [gas benchmark](scripts/stark/benchmark_fri_params.py) cover the FRI experiment, and the [DEEP-FRI prover](scripts/stark/deep_fri_prover.py) covers the Poseidon2 verifier. A proof system for SLH-DSA signatures is not implemented, and the repository includes no production STARK or Falcon verifier. [CompactModule v2](https://github.com/glaux-eth/pq-compact-module) is a separate, experimental Falcon-512 module for daily `MODE_PQ` spending via ERC-4337 v0.7 with optional paymasters. Local tests here use mocks and fixtures for its interface.
+**Verification limits.** No STARK verifier, proof program or parameter set is qualified. The [reference prover](scripts/stark/fri_batch_prover.py) and [gas benchmark](scripts/stark/benchmark_fri_params.py) cover the FRI experiment, and the [DEEP-FRI prover](scripts/stark/deep_fri_prover.py) covers the Poseidon2 verifier. A proof system for SLH-DSA signatures is not implemented here, and this repository includes no production STARK or Falcon verifier. The separate [`glaux-eth/pq-stark-prover`](https://github.com/glaux-eth/pq-stark-prover) repository completes an end-to-end Rust prover and Solidity verifier. `P2SpxBatchVerifier` (`14,264 B`) and `P2SpxAirEval` (`9,482 B`) compile byte-identical on Prague and Osaka. A direct `verifyProof` call costs `6.22M` to `6.90M` gas, an ERC-4337 v0.7 flow costs `6.37M` to `7.25M` gas for one to four operations and signers, native verification takes `675` to `749 µs`, and `70/70` tests pass. Its `V1` parameters give about 62 bits of proven soundness (Johnson bound) and about 100 bits under the conjectured FRI query bound ([evidence](https://github.com/glaux-eth/pq-stark-prover/blob/main/docs/evidence.md)). [CompactModule v2](https://github.com/glaux-eth/pq-compact-module) is a separate, experimental Falcon-512 module for daily `MODE_PQ` spending via ERC-4337 v0.7 with optional paymasters. Local tests here use mocks and fixtures for its interface.
 
 ### TypeScript SDK for wallet builders
 
@@ -163,10 +165,10 @@ These are local test-bench results. Each figure applies to the scope named.
 
 | Check | `v0.9.0` release | Current tree |
 |---|---|---|
-| Lock entries with identical Prague and Osaka bytecode | 28/28 | 29/29 (adds `Poseidon2DeepFriBatchVerifier`) |
-| LCOV branch coverage of executable `src/` files | 854/854 (100%) across 22 files, 4,022 coverage tests | Not yet recorded |
-| Targeted mutation catalog | 43 cases across 11 module sources | 47 cases across 12 module sources; the four new cases remove the out-of-domain, grinding, DEEP fold and Merkle root checks of the Poseidon2 verifier |
-| Strict Osaka size suite (`GlauxSize`) | 31/31 | Includes the Poseidon2 verifier's `11,761 B` initcode |
+| Lock entries with identical Prague and Osaka bytecode | 28/28 | 34/34 (adds `Poseidon2DeepFriBatchVerifier` and the five EOA migration entries) |
+| LCOV branch coverage of executable `src/` files | 854/854 (100%) across 22 files, 4,022 coverage tests | Not yet recorded for the whole tree. The three EOA migration sources record 100% |
+| Targeted mutation catalog | 43 cases across 11 module sources | 63 cases across 15 module sources. Four remove the out-of-domain, grinding, DEEP fold and Merkle root checks of the Poseidon2 verifier. Sixteen target the EOA migration set, all killed |
+| Strict Osaka size suite (`GlauxSize`) | 31/31 | Includes the Poseidon2 verifier's `11,761 B` initcode and the EOA migration set (`127 B` shell runtime) |
 
 See [evidence](docs/evidence.md) for the full matrix and the open qualification work.
 
@@ -228,6 +230,7 @@ The English normative specification lives in [docs/spec/](docs/spec/README.md).
 - [docs/keys-and-signatures.md](docs/keys-and-signatures.md) — classical key types, device classes, WebAuthn rules, EIP-712 envelope, and signing domains.
 - [docs/multichain.md](docs/multichain.md) — deterministic addresses, immediate vs deferred delivery, lagging networks, and on-chain recovery.
 - [docs/post-quantum.md](docs/post-quantum.md) — post-quantum reserve, certificates, MIGRA, `n = 0` PQ-only birth, post-migration modules, and declared risks.
+- [docs/eip7851-migration.md](docs/eip7851-migration.md) — same-address migration of an existing EOA to a post-quantum-only account under draft EIP-7851 and EIP-8151: design, local simulation results, per-chain limits, and notes for implementers.
 - [docs/threat-model.md](docs/threat-model.md) — assets, adversaries, guarantees, declared limits, and open proof obligations.
 - [docs/client-guidance.md](docs/client-guidance.md) — safeguards, optional Independent Exit Profile, recovery descriptor, opt-in ERC-7579, `n = 0` PQ birth, offline address verification, and operational rules for wallets integrating glaux.
 - [docs/sdk.md](docs/sdk.md) — technical reference for the TypeScript client SDK `@glaux-eth/sdk` (`0.9.0`, [`sdk/`](sdk/README.md)).
