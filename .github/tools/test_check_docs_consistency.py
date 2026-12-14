@@ -434,17 +434,20 @@ class DocsConsistencyGateTests(unittest.TestCase):
             comparison.write_text(comparison.read_text() + ", ".join(names))
             for rel in ("README.md", "docs/overview.md"):
                 page = root / rel
-                clean = page.read_text() + "\nSafeguards and `SafeERC20` are ready for a test sequence.\n"
+                clean = (
+                    page.read_text()
+                    + "\nSafeguards and `SafeERC20` are ready for a test sequence (https://example.com/safe).\n"
+                )
                 page.write_text(clean)
                 self.assertEqual(gate.check_repo(root), [])
                 page.write_text(
                     clean + "\n".join(names) + "\n[**MetaMask**](https://example.com)\n"
-                    + "`COINBASE`\nAbstract Global\nWallet\n"
+                    + "`COINBASE`\n[multisig](https://app.safe.global/welcome)\nAbstract Global\nWallet\n"
                 )
                 start = clean.count("\n") + 1
                 self.assertEqual(
                     [(f.code, f.path, f.line) for f in gate.check_repo(root)],
-                    [("COMPETITOR_NAME", rel, start + i) for i in range(len(names) + 3)],
+                    [("COMPETITOR_NAME", rel, start + i) for i in range(len(names) + 4)],
                 )
                 page.write_text(clean)
 

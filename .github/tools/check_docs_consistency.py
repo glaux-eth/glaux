@@ -92,10 +92,12 @@ UNRELEASED_VERSION_TEMPLATE = (
 )
 AUTHOR_VOICE_RE = re.compile(r"\b(?:we|our|ours|ourselves|us)\b", re.IGNORECASE)
 URL_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
-# Keep ordinary adjectives and nouns such as "ready" and "sequence" usable in prose.
+# Keep ordinary adjectives and nouns such as "ready" and "sequence" usable in prose. A URL whose host
+# carries one of those names as a full label still matches, so a link destination cannot name the product alone.
 COMPETITOR_RE = re.compile(
     r"\b(?:Safe|Ready|Fuse|Sequence|Turnkey|"
-    r"(?i:Coinbase|ZeroDev|Biconomy|Nexus|Argent|Squads|MetaMask|Zengo|Privy|Fireblocks|Candide|"
+    r"(?i:https?://(?:[\w-]+\.)*(?:safe|ready|fuse|sequence|turnkey)\.[a-z]{2,}|"
+    r"Coinbase|ZeroDev|Biconomy|Nexus|Argent|Squads|MetaMask|Zengo|Privy|Fireblocks|Candide|"
     r"Ambire|Clave|thirdweb|Etherspot|Alchemy|OpenZeppelin|Porto|Daimo|Rhinestone|Abstract\s+Global\s+Wallet))\b"
 )
 MARKDOWN_LINK_TEXT_RE = re.compile(r"\[([^\]]*)\]\(([^)]*)\)")
