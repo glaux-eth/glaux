@@ -28,7 +28,7 @@ import "../../src/lib/GlauxConstants.sol" as G;
 // - eip7623_total_gas = 21000 + max(4 * tokens + exec_gas, 10 * tokens), tokens = zero + 4 * nonzero calldata bytes;
 // - a row is "local-measured" when exec_gas comes from this run, "protocol-constant" when the transaction is a plain
 //   value transfer whose cost is fixed by the protocol (21000, no calldata, no execution).
-//   The execution fork is recorded in each row. Glaux rows use the frozen v0.6.0 core in the v0.8.0 candidate tree.
+//   The execution fork is recorded in each row. Glaux rows use the frozen v0.6.0 core in the v0.9.0 candidate tree.
 // The rows make no claim about which system is cheaper; the multisig is a minimal clean-room reference, not a
 // production multisig, and it has no batching, so its batch is five transactions.
 
@@ -41,8 +41,8 @@ library AnnualRow {
 
     string internal constant EOA = "eoa";
     string internal constant SAFE = "safe-2of3-reference";
-    string internal constant CLASSICAL = "glaux-v0.8.0-classical";
-    string internal constant PQ = "glaux-v0.8.0-pq";
+    string internal constant CLASSICAL = "glaux-v0.9.0-classical";
+    string internal constant PQ = "glaux-v0.9.0-pq";
 
     string internal constant ETH = "eth_transfer";
     string internal constant ERC20_TRANSFER = "erc20_transfer";

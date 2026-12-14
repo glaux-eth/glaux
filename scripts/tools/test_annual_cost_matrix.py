@@ -56,8 +56,8 @@ def _all_rows():
     return (
         _eoa()
         + _system("safe-2of3-reference", batch_txs=5)
-        + _system("glaux-v0.8.0-classical")
-        + _system("glaux-v0.8.0-pq", rotation=False, migration=True)
+        + _system("glaux-v0.9.0-classical")
+        + _system("glaux-v0.9.0-pq", rotation=False, migration=True)
     )
 
 
@@ -107,7 +107,7 @@ class ValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             annual.validate([_row("eoa", "key_rotation", index=1)])
         with self.assertRaises(ValueError):
-            annual.validate([_row("glaux-v0.8.0-classical", "batch_spend_5", ops=4)])
+            annual.validate([_row("glaux-v0.9.0-classical", "batch_spend_5", ops=4)])
         rows = [_row("safe-2of3-reference", "batch_spend_5", index=i) for i in range(4)]
         with self.assertRaises(ValueError):
             annual.validate(rows)
@@ -132,14 +132,14 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(rotation["sources"], ["local-measured", "protocol-constant"])
         self.assertEqual(rotation["provenance"], "derived")
         self.assertEqual(ops["safe-2of3-reference"]["batch_spend_5"]["transactions"], 5)
-        self.assertEqual(ops["glaux-v0.8.0-classical"]["batch_spend_5"]["ops"], 5)
+        self.assertEqual(ops["glaux-v0.9.0-classical"]["batch_spend_5"]["ops"], 5)
         share = ops["eoa"]["eth_transfer"]["blob_gas_share"]
         self.assertAlmostEqual(share, annual.OVERHEAD * annual.BLOB_GAS / annual.USABLE_BYTES)
 
     def test_fee_arithmetic(self):
         report = annual.matrix(_all_rows(), eth_usd=2000)
-        agg = report["operations"]["glaux-v0.8.0-classical"]["erc20_transfer"]
-        costs = report["operation-costs"]["glaux-v0.8.0-classical"]["erc20_transfer"]
+        agg = report["operations"]["glaux-v0.9.0-classical"]["erc20_transfer"]
+        costs = report["operation-costs"]["glaux-v0.9.0-classical"]["erc20_transfer"]
         l1 = costs["ethereum-l1"]["busy"]
         self.assertAlmostEqual(l1["usd"], agg["eip7623_total_gas"] * 20 * 2000 / 1e9)
         self.assertEqual(l1["data_usd"], 0.0)
@@ -156,17 +156,17 @@ class MatrixTests(unittest.TestCase):
         costs = report["operation-costs"]["eoa"]
         expected = sum(count * costs[op]["arbitrum"]["busy"]["usd"] for op, count in annual.PROFILES["light"].items())
         self.assertAlmostEqual(light["systems"]["eoa"]["usd_per_year"]["arbitrum"]["busy"]["usd"], expected)
-        pq = light["systems"]["glaux-v0.8.0-pq"]
+        pq = light["systems"]["glaux-v0.9.0-pq"]
         self.assertEqual((pq["status"], pq["missing"]), ("n/a", ["key_rotation"]))
         reserve = report["annual"]["pq-reserve"]["systems"]
-        self.assertEqual(reserve["glaux-v0.8.0-pq"]["status"], "ok")
-        for system in ("eoa", "safe-2of3-reference", "glaux-v0.8.0-classical"):
+        self.assertEqual(reserve["glaux-v0.9.0-pq"]["status"], "ok")
+        for system in ("eoa", "safe-2of3-reference", "glaux-v0.9.0-classical"):
             self.assertEqual(reserve[system]["missing"], ["pq_reserve_migration"])
 
     def test_missing_system_is_not_priced(self):
         report = annual.matrix(_eoa())
         for profile in report["annual"].values():
-            self.assertEqual(profile["systems"]["glaux-v0.8.0-classical"]["status"], "n/a")
+            self.assertEqual(profile["systems"]["glaux-v0.9.0-classical"]["status"], "n/a")
 
     def test_every_value_is_labeled(self):
         report = annual.matrix(_all_rows())

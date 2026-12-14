@@ -242,8 +242,8 @@ SDK_STALE_CLAIMS: tuple[tuple[str, re.Pattern[str]], ...] = (
 README_REQUIRED_TOKENS: tuple[str, ...] = (
     "COLD_HASH",
     "CHECKS_HASH",
-    "543",
-    "618",
+    "540",
+    "615",
     "BUILDING.md",
     "CONTRIBUTING.md",
     "SECURITY.md",

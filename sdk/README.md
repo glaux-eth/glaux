@@ -11,6 +11,7 @@ The full technical reference is in [docs/sdk.md](https://github.com/glaux-eth/gl
 Build the SDK from the matching repository checkout for the Glaux `v0.9.0` SDK interfaces (`GlauxVault`, EntryPoint `v0.8`/`v0.9` `userOpHash` helpers, EIP-7702 sweep source planning, `FileJournalStore`, and the post-quantum `pqDaily`, `pqPolicy`, and `starkBatch` builders) and frozen `v0.6.0` candidate contract pins. New exports cover `classicalPolicy`, `l1L2Keystore`, `starkDailyValidator`, `pqAccountFacts`, `preflightGuards` and `sponsoredSweep`. The MIT-licensed npm alpha was originally published for Glaux v0.4.0.
 
 ```bash
+npm --prefix sdk ci --ignore-scripts
 npm --prefix sdk run build
 ```
 

@@ -9,6 +9,7 @@ This page is the technical reference for `@glaux-eth/sdk`, the TypeScript client
 The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.9.0` (an earlier alpha was published to npm under the `alpha` tag for `v0.4.0`). The examples and addresses on this page describe the `0.9.0` SDK interface over the frozen `v0.6.0` core contract baseline and the opt-in `src/modules/` suite of `v0.9.0`. See the [specification](spec/README.md) for the candidate wire formats. See [Development](#development).
 
 ```bash
+npm --prefix sdk ci --ignore-scripts
 npm --prefix sdk run build
 ```
 

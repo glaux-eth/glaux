@@ -131,7 +131,7 @@ jobs:
       - name: Run default-profile Solidity tests offline
         if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.packages.outcome == 'success' }}
         run: |
-          # Exclusions below cover only: (a) ParityWrite (write-back helper; ParityRead runs in full across 46 ops / 76 vector files),
+          # Exclusions below cover only: (a) ParityWrite (write-back helper; ParityRead runs in full across 46 ops / 64 parity vector files, 15,057 vectors; the other 12 of 76 manifest files are machine vectors),
           # (b) test/pqb-{migra,modlock,pqspend}/, PqbPropsTest, PqbKitParityTest, PqbReaderTest, and
           #     PqbMissingVectorTest::test_presentVectorPreservesDirectReadBytes (require the untracked 7,585-file PQB corpus
           #     and parity cases documented in test/pq/README.md; PQB generator/reader smoke runs in pytest),

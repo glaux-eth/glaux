@@ -43,7 +43,7 @@ def _write_clean_fixture(root: Path) -> None:
         "## Status",
         "",
         "Release `v0.1.1` runs in the local test bench only (`COLD_HASH`/`CHECKS_HASH`); do not use real funds.",
-        "CI excludes 543 Prague and 618 Osaka methods.",
+        "CI excludes 540 Prague and 615 Osaka methods.",
         "",
         "Everyday pair A+B and independent exit pair C+D share equal authority.",
         "Two keys usable from one unlocked device form a single compromise domain.",
