@@ -25,6 +25,7 @@ struct PolicyRule {
 struct PolicyConfig {
     address verifier;
     uint256 maxFeeWei;
+    uint256 maxPeriodFeeWei;
     uint256 delay;
     uint256 expiry;
 }
@@ -37,6 +38,7 @@ struct PolicyOperation {
     uint64 authorityGeneration;
     uint256 nonce;
     bytes32 callDataHash;
+    bytes32 gasHash;
     uint48 validUntil;
 }
 
@@ -76,7 +78,7 @@ contract PolicyVaultRulesCode {
 /// @notice Opt-in anti-theft policy for a personal self-custody account in PQ mode.
 /// @dev Runs by DELEGATECALL from the frozen account's module route. The EntryPoint v0.7 reaches it through
 /// `validateUserOp` and `executeUserOp`. An operating key, committed to by `authority`, signs each operation.
-/// Validation leaves a one-use transient ticket over (account, moduleEpoch, authorityGeneration, nonce,
+/// Validation charges the worst-case fee to a rolling 24-hour budget and leaves a one-use transient ticket over (account, moduleEpoch, authorityGeneration, nonce,
 /// keccak256(callData)), which only the EntryPoint can consume. Execution then enforces:
 /// - rolling 24-hour caps per asset and per allowlisted counterparty, over ring buffers of `RING` entries;
 /// - zero-first ERC-20 approvals (`ApprovalOutstanding`), with capped approvals reserved until explicitly revoked
@@ -101,10 +103,11 @@ contract GlauxPqPolicyModule {
     uint256 public constant RING = 8;
     uint256 public constant MAX_RULES = 32;
     uint256 public constant MAX_CALLS = 8;
+    uint48 public constant MIN_DELAY = 1 hours;
     uint256 public constant MAX_DELAY = 30 days;
-    bytes32 public constant POLICY_OPERATION_TYPEHASH = keccak256(
-        "GlauxPqPolicyOperation(address account,uint256 chainId,uint32 moduleEpoch,uint64 authorityGeneration,"
-        "uint256 nonce,bytes32 callDataHash,uint48 validUntil)"
+    bytes32 public constant POLICY_OP_TYPEHASH = keccak256(
+        "PolicyOperation(address account,uint256 chainId,uint32 moduleEpoch,uint64 authorityGeneration,"
+        "uint256 nonce,bytes32 callDataHash,bytes32 gasHash,uint48 validUntil)"
     );
 
     bytes4 private constant TRANSFER = 0xa9059cbb;
@@ -118,6 +121,7 @@ contract GlauxPqPolicyModule {
     bytes32 private constant AUTHORITY_TAG = keccak256("glaux.pqPolicy.authority");
     bytes32 private constant GENERATION_TAG = keccak256("glaux.pqPolicy.authorityGeneration");
     bytes32 private constant FROZEN_TAG = keccak256("glaux.pqPolicy.frozen");
+    bytes32 private constant FEE_RING_TAG = keccak256("glaux.pqPolicy.feeRing");
     bytes32 private constant WINDOW_TAG = keccak256("glaux.pqPolicy.window");
     bytes32 private constant QUEUE_TAG = keccak256("glaux.pqPolicy.queue");
     bytes32 private constant TICKET_TAG = keccak256("glaux.pqPolicy.ticket");
@@ -125,6 +129,7 @@ contract GlauxPqPolicyModule {
     bytes32 public immutable POLICY_DOMAIN_SEPARATOR;
     address public immutable VERIFIER;
     uint256 public immutable MAX_FEE_WEI;
+    uint256 public immutable MAX_PERIOD_FEE_WEI;
     uint256 public immutable DELAY;
     uint256 public immutable EXPIRY;
     address public immutable RULES;
@@ -138,7 +143,7 @@ contract GlauxPqPolicyModule {
     event LargeSpendCancelled(uint32 indexed moduleEpoch, uint256 indexed id);
 
     error Unauthorized();
-    error InvalidPolicy();
+    error InvalidConfig();
     error InvalidOperation();
     error UnsupportedAction();
     error Frozen();
@@ -156,22 +161,20 @@ contract GlauxPqPolicyModule {
     error CallFailed(uint256 index);
     error InvalidAuthority();
 
-    /// @param config Verifier (pinned by code hash), fee cap, queue delay and execution window.
+    /// @param config Verifier (pinned by code hash), per-operation and rolling fee caps, queue delay and execution window.
     /// @param rules At most `MAX_RULES` rows, strictly ascending by (asset, counterparty), each cap below 2^192.
     constructor(PolicyConfig memory config, PolicyRule[] memory rules) {
         address verifier = config.verifier;
-        if (
-            !GlauxState.admissible(verifier, verifier.codehash) || config.maxFeeWei == 0 || config.delay == 0
-                || config.delay > MAX_DELAY || config.expiry == 0 || config.expiry > MAX_DELAY || rules.length == 0
-                || rules.length > MAX_RULES
-        ) revert InvalidPolicy();
-        for (uint256 i; i < rules.length; ++i) {
-            if (!_ruleOk(rules[i]) || (i != 0 && !_ruleBefore(rules[i - 1], rules[i]))) revert InvalidPolicy();
-        }
+        if (!GlauxState.admissible(verifier, verifier.codehash)) revert InvalidConfig();
+        if (config.maxFeeWei == 0 || config.maxPeriodFeeWei < config.maxFeeWei) revert InvalidConfig();
+        if (config.delay < MIN_DELAY || config.expiry == 0) revert InvalidConfig();
+        if (config.delay > MAX_DELAY || config.expiry > MAX_DELAY) revert InvalidConfig();
+        _checkRules(rules);
         SELF = address(this);
         VERIFIER = verifier;
         VERIFIER_HASH = verifier.codehash;
         MAX_FEE_WEI = config.maxFeeWei;
+        MAX_PERIOD_FEE_WEI = config.maxPeriodFeeWei;
         DELAY = config.delay;
         EXPIRY = config.expiry;
         RULES = address(new PolicyVaultRulesCode(rules));
@@ -259,12 +262,16 @@ contract GlauxPqPolicyModule {
 
     /// @notice The digest that the operating key signs for `callData` at `nonce`, under the live epoch and
     /// generation.
-    function operationDigest(uint256 nonce, bytes calldata callData, uint48 validUntil)
-        external
-        view
-        returns (bytes32)
-    {
-        return _digest(_epoch(), nonce, keccak256(callData), validUntil);
+    function operationDigest(
+        uint256 nonce,
+        bytes calldata callData,
+        bytes32 accountGasLimits,
+        uint256 preVerificationGas,
+        bytes32 gasFees,
+        uint48 validUntil
+    ) external view returns (bytes32) {
+        bytes32 gasHash = keccak256(abi.encode(accountGasLimits, preVerificationGas, gasFees));
+        return _digest(_epoch(), nonce, keccak256(callData), gasHash, validUntil);
     }
 
     /// @notice The EIP-712 digest of a policy operation.
@@ -299,13 +306,14 @@ contract GlauxPqPolicyModule {
 
     function _validate(PackedUserOperation calldata op) private returns (uint256) {
         uint32 epoch = _epoch();
-        uint256 kind = _checkOperation(op, epoch);
+        (uint256 kind, uint256 maxOpFee) = _checkOperation(op, epoch);
         bytes32 authority = _load(_slot(AUTHORITY_TAG, epoch));
         if (authority == bytes32(0)) revert NotConfigured();
         if (op.signature.length < 6) return 1;
         uint48 validUntil = uint48(bytes6(op.signature[:6]));
         bytes32 callDataHash = keccak256(op.callData);
-        bytes32 digest = _digest(epoch, op.nonce, callDataHash, validUntil);
+        bytes32 gasHash = keccak256(abi.encode(op.accountGasLimits, op.preVerificationGas, op.gasFees));
+        bytes32 digest = _digest(epoch, op.nonce, callDataHash, gasHash, validUntil);
         if (validUntil == 0 || !_verify(digest, authority, op.signature[6:])) return 1;
         uint256 validAfter;
         if (kind == EXECUTE) {
@@ -316,11 +324,18 @@ contract GlauxPqPolicyModule {
             uint256 end = validAfter + EXPIRY;
             if (end < validUntil) validUntil = uint48(end);
         }
+        if (maxOpFee != 0) {
+            _debitRing(uint256(_slot(FEE_RING_TAG, epoch)), MAX_PERIOD_FEE_WEI, maxOpFee, false, true);
+        }
         _tstore(_ticket(epoch, op.nonce, callDataHash), 1);
         return (validAfter << 208) | (uint256(validUntil) << 160);
     }
 
-    function _checkOperation(PackedUserOperation calldata op, uint32 epoch) private view returns (uint256 kind) {
+    function _checkOperation(PackedUserOperation calldata op, uint32 epoch)
+        private
+        view
+        returns (uint256 kind, uint256 maxOpFee)
+    {
         if (
             op.sender != address(this) || op.initCode.length != 0 || op.paymasterAndData.length != 0
                 || bytes4(op.callData) != GlauxPqPolicyModule.executeUserOp.selector
@@ -332,14 +347,23 @@ contract GlauxPqPolicyModule {
             uint256 limits = uint256(op.accountGasLimits);
             uint256 gas = (limits >> 128) + uint128(limits);
             if (gas > budget || op.preVerificationGas > budget - gas) revert FeeCapExceeded();
+            maxOpFee = (gas + op.preVerificationGas) * price;
         }
     }
 
-    /// @dev The kind of the action. A freeze and a cancellation stay open while frozen; every spend does not.
+    /// @dev The kind of the action. Only cancellations of existing proposals stay open while frozen.
     function _admit(uint32 epoch, bytes calldata inner) private view returns (uint256 kind) {
         bytes4 sel = bytes4(inner);
-        if (sel == IGlauxPqPolicyActions.emergencyFreeze.selector) return FREEZE;
-        if (sel == IGlauxPqPolicyActions.cancelLargeSpend.selector) return CANCEL;
+        if (sel == IGlauxPqPolicyActions.emergencyFreeze.selector) {
+            if (_frozen(epoch)) revert Frozen();
+            return FREEZE;
+        }
+        if (sel == IGlauxPqPolicyActions.cancelLargeSpend.selector) {
+            if (inner.length != 36) revert InvalidOperation();
+            uint256 id = abi.decode(inner[4:], (uint256));
+            if (_load(_queue(epoch, id)) == bytes32(0)) revert UnknownSpend();
+            return CANCEL;
+        }
         if (sel == IGlauxPqPolicyActions.spend.selector) {
             kind = SPEND;
         } else if (sel == IGlauxPqPolicyActions.proposeLargeSpend.selector) {
@@ -370,7 +394,10 @@ contract GlauxPqPolicyModule {
         for (uint256 i; i < calls.length; ++i) {
             PolicyCall memory item = calls[i];
             Leg memory leg = _classify(item);
-            if (leg.approval && leg.amount == 0) {
+            if (!capped) {
+                _checkLargeLeg(table, leg);
+            } else if (leg.approval && leg.amount == 0) {
+                _checkAllowed(table, leg);
                 _revoke(epoch, leg);
             } else {
                 if (
@@ -378,7 +405,7 @@ contract GlauxPqPolicyModule {
                         && (_reservation(epoch, leg) != 0
                             || IERC20Allowance(leg.asset).allowance(address(this), leg.counterparty) != 0)
                 ) revert ApprovalOutstanding();
-                if (capped) _charge(epoch, table, leg);
+                _charge(epoch, table, leg);
             }
             (bool ok, bytes memory ret) = item.target.call{value: item.value}(item.data);
             if (!ok || (item.data.length != 0 && (ret.length != 32 || uint256(bytes32(ret)) != 1))) {
@@ -390,8 +417,9 @@ contract GlauxPqPolicyModule {
     /// @dev Queue a spend above the caps. The id is the nonce of the proposing operation, unique per account.
     function _propose(uint32 epoch, uint256 id, PolicyCall[] memory calls) private {
         _requireCount(calls);
+        PolicyRule[] memory table = _rules();
         for (uint256 i; i < calls.length; ++i) {
-            _classify(calls[i]);
+            _checkLargeLeg(table, _classify(calls[i]));
         }
         bytes32 callsHash = keccak256(abi.encode(calls));
         if (block.timestamp > type(uint48).max - DELAY - EXPIRY) revert G.Overflow();
@@ -400,6 +428,16 @@ contract GlauxPqPolicyModule {
         _store(base, callsHash);
         _store(_next(base), bytes32(eta));
         emit LargeSpendProposed(epoch, id, callsHash, eta);
+    }
+
+    function _checkLargeLeg(PolicyRule[] memory table, Leg memory leg) private pure {
+        if (leg.approval) revert UnsupportedCall();
+        _checkAllowed(table, leg);
+    }
+
+    function _checkAllowed(PolicyRule[] memory table, Leg memory leg) private pure {
+        _find(table, leg.asset, address(0));
+        _find(table, leg.asset, leg.counterparty);
     }
 
     function _executeLarge(uint32 epoch, uint256 id, PolicyCall[] memory calls) private {
@@ -461,8 +499,11 @@ contract GlauxPqPolicyModule {
     function _charge(uint32 epoch, PolicyRule[] memory table, Leg memory leg) private {
         uint256 aggregate = _window(epoch, leg.asset, address(0));
         uint256 pair = _window(epoch, leg.asset, leg.counterparty);
-        uint256 a = _debit(aggregate, table[_find(table, leg.asset, address(0))].dailyCap, leg);
-        uint256 b = _debit(pair, table[_find(table, leg.asset, leg.counterparty)].dailyCap, leg);
+        uint256 a =
+            _debitRing(aggregate, table[_find(table, leg.asset, address(0))].dailyCap, leg.amount, leg.approval, false);
+        uint256 b = _debitRing(
+            pair, table[_find(table, leg.asset, leg.counterparty)].dailyCap, leg.amount, leg.approval, false
+        );
         // The extra word after the pair ring holds both indices. Zero denotes no reservation.
         if (leg.approval) _store(bytes32(pair + RING), bytes32(1 + a * RING + b));
     }
@@ -485,25 +526,34 @@ contract GlauxPqPolicyModule {
         _store(bytes32(pair + RING), bytes32(0));
     }
 
-    /// @dev The high 64 bits hold a timestamp or a reservation. The cap bounds the new amount to 192 bits
-    /// before summing it with up to RING equally bounded entries.
-    function _debit(uint256 base, uint256 cap, Leg memory leg) private returns (uint256 free) {
-        if (leg.amount > cap) revert WindowCapExceeded();
-        uint256 total = leg.amount;
+    /// @dev Asset rings pack a timestamp and a 192-bit amount. Fees use a second word for each
+    /// timestamp so the full uint256 fee range is preserved. Subtract live entries to avoid overflow.
+    function _debitRing(uint256 base, uint256 remaining, uint256 amount, bool approval, bool fee)
+        private
+        returns (uint256 free)
+    {
         free = RING;
         for (uint256 i; i < RING; ++i) {
             uint256 entry = uint256(_load(bytes32(base + i)));
-            uint256 timestamp = entry >> 192;
+            uint256 timestamp = fee ? uint256(_load(bytes32(base + RING + i))) : entry >> 192;
             if (entry != 0 && (timestamp == RESERVED_TIMESTAMP || timestamp + WINDOW > block.timestamp)) {
-                total += uint192(entry);
+                remaining -= fee ? entry : uint192(entry);
             } else {
                 free = i;
             }
         }
-        if (total > cap) revert WindowCapExceeded();
+        if (amount > remaining) {
+            if (fee) revert FeeCapExceeded();
+            revert WindowCapExceeded();
+        }
         if (free == RING) revert WindowFull();
-        uint256 stamp = leg.approval ? RESERVED_TIMESTAMP : block.timestamp;
-        _store(bytes32(base + free), bytes32((stamp << 192) | leg.amount));
+        if (fee) {
+            _store(bytes32(base + free), bytes32(amount));
+            _store(bytes32(base + RING + free), bytes32(block.timestamp));
+        } else {
+            uint256 stamp = approval ? RESERVED_TIMESTAMP : block.timestamp;
+            _store(bytes32(base + free), bytes32((stamp << 192) | amount));
+        }
     }
 
     function _find(PolicyRule[] memory table, address asset, address counterparty) private pure returns (uint256) {
@@ -515,7 +565,7 @@ contract GlauxPqPolicyModule {
 
     // ------------------------------------------------------------------------------------------ commitments
 
-    function _digest(uint32 epoch, uint256 nonce, bytes32 callDataHash, uint48 validUntil)
+    function _digest(uint32 epoch, uint256 nonce, bytes32 callDataHash, bytes32 gasHash, uint48 validUntil)
         private
         view
         returns (bytes32)
@@ -527,14 +577,16 @@ contract GlauxPqPolicyModule {
         o.authorityGeneration = uint64(_generation(epoch));
         o.nonce = nonce;
         o.callDataHash = callDataHash;
+        o.gasHash = gasHash;
         o.validUntil = validUntil;
         return _hash(o);
     }
 
     function _hash(PolicyOperation memory o) private view returns (bytes32) {
-        return keccak256(
-            abi.encodePacked("\x19\x01", POLICY_DOMAIN_SEPARATOR, keccak256(abi.encode(POLICY_OPERATION_TYPEHASH, o)))
-        );
+        return
+            keccak256(
+                abi.encodePacked("\x19\x01", POLICY_DOMAIN_SEPARATOR, keccak256(abi.encode(POLICY_OP_TYPEHASH, o)))
+            );
     }
 
     function _ticket(uint32 epoch, uint256 nonce, bytes32 callDataHash) private view returns (bytes32) {
@@ -581,6 +633,17 @@ contract GlauxPqPolicyModule {
     }
 
     // ------------------------------------------------------------------------------------------ helpers
+
+    function _checkRules(PolicyRule[] memory rules) private view {
+        if (rules.length == 0 || rules.length > MAX_RULES) revert InvalidConfig();
+        for (uint256 i; i < rules.length; ++i) {
+            if (!_ruleOk(rules[i]) || (i != 0 && !_ruleBefore(rules[i - 1], rules[i]))) revert InvalidConfig();
+            // The aggregate must be the first row of each strictly sorted asset group.
+            if ((i == 0 || rules[i - 1].asset != rules[i].asset) && rules[i].counterparty != address(0)) {
+                revert InvalidConfig();
+            }
+        }
+    }
 
     function _ruleOk(PolicyRule memory r) private view returns (bool) {
         return (r.asset == address(0) || r.asset.code.length != 0) && r.dailyCap != 0 && r.dailyCap <= type(uint192).max;

@@ -2,6 +2,8 @@
 pragma solidity =0.8.28;
 
 import {Test, console} from "forge-std/Test.sol";
+import {GlauxPqDailyModule, DailyConfig, DailyRule} from "../../src/modules/GlauxPqDailyModule.sol";
+import {GlauxPqPolicyModule, PolicyConfig, PolicyRule} from "../../src/modules/GlauxPqPolicyModule.sol";
 import {ChainCode} from "../base/ChainCode.sol";
 
 /// @notice Size limits of the deployed components: EIP-170 (runtime) and EIP-3860 (initcode), read from the compiled
@@ -175,6 +177,65 @@ contract GlauxSizeTest is Test {
         uint256 initcode = vm.getCode(SLH_VERIFIER_ARTIFACT).length;
         assertGt(initcode, 0, "SLH verifier initcode is empty");
         assertLe(initcode, MAX_INITCODE, "SLH verifier initcode above EIP-3860");
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // Opt-in modules. The verifier stand-in supplies a nonempty, non-delegated runtime for constructor checks.
+    // ---------------------------------------------------------------------------------------------------------------
+
+    function test_EIP170_EIP3860_adapter() public {
+        _deployModule("Glaux7579Adapter.sol:Glaux7579Adapter", abi.encode(CHECKS_ADDR));
+    }
+
+    function test_EIP170_EIP3860_falconSessionValidator() public {
+        _deployModule(
+            "FalconSessionValidator.sol:FalconSessionValidator", abi.encode(address(this), address(this).codehash)
+        );
+    }
+
+    function test_EIP170_EIP3860_starkBatchAggregator() public {
+        _deployModule(
+            "StarkBatchAggregator.sol:StarkBatchAggregator",
+            abi.encode(address(0x4337), address(this), address(this).codehash, keccak256("program"), uint16(60))
+        );
+    }
+
+    function test_EIP170_EIP3860_dailyWithMaximumRules() public {
+        DailyConfig memory config = DailyConfig(address(this), address(0), 1, 1, 1 days, 1 ether, 2 ether);
+        DailyRule[] memory rules = new DailyRule[](16);
+        for (uint256 i; i < rules.length; ++i) {
+            rules[i] = DailyRule(address(0), bytes4(0), address(uint160(i + 1)), 1, 1);
+        }
+        GlauxPqDailyModule daily =
+            GlauxPqDailyModule(_deployModule("GlauxPqDailyModule.sol:GlauxPqDailyModule", abi.encode(config, rules)));
+        assertEq(daily.MAX_RULES(), rules.length);
+        _checkTable(daily.RULES(), abi.encode(rules));
+    }
+
+    function test_EIP170_EIP3860_policyWithMaximumRules() public {
+        PolicyConfig memory config = PolicyConfig(address(this), 1 ether, 2 ether, 1 hours, 1 days);
+        PolicyRule[] memory rules = new PolicyRule[](32);
+        for (uint256 i; i < rules.length; ++i) {
+            rules[i] = PolicyRule(address(0), address(uint160(i)), 1);
+        }
+        GlauxPqPolicyModule policy = GlauxPqPolicyModule(
+            _deployModule("GlauxPqPolicyModule.sol:GlauxPqPolicyModule", abi.encode(config, rules))
+        );
+        assertEq(policy.MAX_RULES(), rules.length);
+        _checkTable(policy.RULES(), abi.encode(rules));
+    }
+
+    function _deployModule(string memory artifact, bytes memory args) private returns (address deployed) {
+        bytes memory initcode = bytes.concat(vm.getCode(artifact), args);
+        assertLe(initcode.length, MAX_INITCODE, "module initcode above EIP-3860");
+        deployed = _deployViaNick(keccak256(bytes(artifact)), initcode);
+        assertGt(deployed.code.length, 0, "module runtime is empty");
+        assertLe(deployed.code.length, MAX_RUNTIME, "module runtime above EIP-170");
+    }
+
+    function _checkTable(address table, bytes memory rules) private view {
+        assertEq(table.code, bytes.concat(hex"00", rules), "rule table runtime");
+        assertLe(table.code.length, MAX_RUNTIME, "rule table runtime above EIP-170");
     }
 
     // ---------------------------------------------------------------------------------------------------------------

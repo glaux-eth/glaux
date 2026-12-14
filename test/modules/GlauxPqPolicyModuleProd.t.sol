@@ -268,7 +268,7 @@ abstract contract PolicyProdFixture is Test {
     }
 
     function _config() internal view returns (PolicyConfig memory) {
-        return PolicyConfig(address(verifier), MAX_FEE, DELAY, EXPIRY);
+        return PolicyConfig(address(verifier), MAX_FEE, 8 * MAX_FEE, DELAY, EXPIRY);
     }
 
     /// @dev Strictly ascending by (asset, counterparty): native rows first, each asset's aggregate row first.
@@ -402,7 +402,8 @@ abstract contract PolicyProdFixture is Test {
     }
 
     function _digest(PackedUserOperation memory op, uint48 validUntil) internal view returns (bytes32) {
-        return GlauxPqPolicyModule(op.sender).operationDigest(op.nonce, op.callData, validUntil);
+        return GlauxPqPolicyModule(op.sender)
+            .operationDigest(op.nonce, op.callData, op.accountGasLimits, op.preVerificationGas, op.gasFees, validUntil);
     }
 
     function _sign(PackedUserOperation memory op) internal view {
@@ -496,6 +497,8 @@ contract GlauxPqPolicyModuleProdDeployTest is PolicyProdFixture {
         assertLe(size, 24_576, "EIP-170");
         assertEq(policy.VERIFIER(), address(verifier));
         assertEq(policy.MAX_FEE_WEI(), MAX_FEE);
+        assertEq(policy.MAX_PERIOD_FEE_WEI(), 8 * MAX_FEE);
+        assertEq(policy.MIN_DELAY(), 1 hours);
         assertEq(policy.DELAY(), DELAY);
         assertEq(policy.EXPIRY(), EXPIRY);
         assertEq(policy.WINDOW(), 86_400);
@@ -507,10 +510,10 @@ contract GlauxPqPolicyModuleProdDeployTest is PolicyProdFixture {
 
     function test_eip712Commitments() public view {
         assertEq(
-            policy.POLICY_OPERATION_TYPEHASH(),
+            policy.POLICY_OP_TYPEHASH(),
             keccak256(
-                "GlauxPqPolicyOperation(address account,uint256 chainId,uint32 moduleEpoch,uint64 authorityGeneration,"
-                "uint256 nonce,bytes32 callDataHash,uint48 validUntil)"
+                "PolicyOperation(address account,uint256 chainId,uint32 moduleEpoch,uint64 authorityGeneration,"
+                "uint256 nonce,bytes32 callDataHash,bytes32 gasHash,uint48 validUntil)"
             )
         );
         bytes32 domain = keccak256(
@@ -520,24 +523,34 @@ contract GlauxPqPolicyModuleProdDeployTest is PolicyProdFixture {
         );
         assertEq(policy.POLICY_DOMAIN_SEPARATOR(), domain);
 
-        PolicyOperation memory o =
-            PolicyOperation(address(core), block.chainid, EPOCH, 1, 42, keccak256(hex"c0ffee"), 1_800_000_000);
+        PolicyOperation memory o = PolicyOperation(
+            address(core),
+            block.chainid,
+            EPOCH,
+            1,
+            42,
+            keccak256(hex"c0ffee"),
+            keccak256(abi.encode(bytes32(uint256(1)), uint256(2), bytes32(uint256(3)))),
+            1_800_000_000
+        );
         bytes32 structHash = keccak256(
             abi.encode(
-                policy.POLICY_OPERATION_TYPEHASH(),
+                policy.POLICY_OP_TYPEHASH(),
                 o.account,
                 o.chainId,
                 o.moduleEpoch,
                 o.authorityGeneration,
                 o.nonce,
                 o.callDataHash,
+                o.gasHash,
                 o.validUntil
             )
         );
         assertEq(policy.hashPolicyOperation(o), keccak256(abi.encodePacked("\x19\x01", domain, structHash)));
         // The live digest binds the account, the chain, the live epoch and the live generation.
         assertEq(
-            GlauxPqPolicyModule(address(core)).operationDigest(42, hex"c0ffee", 1_800_000_000),
+            GlauxPqPolicyModule(address(core))
+                .operationDigest(42, hex"c0ffee", bytes32(uint256(1)), 2, bytes32(uint256(3)), 1_800_000_000),
             policy.hashPolicyOperation(o)
         );
     }
@@ -573,6 +586,11 @@ contract GlauxPqPolicyModuleProdDeployTest is PolicyProdFixture {
         c.maxFeeWei = 0;
         _expectInvalid(c, _rules(), "zero fee cap");
         c = _config();
+        c.maxPeriodFeeWei = MAX_FEE - 1;
+        _expectInvalid(c, _rules(), "period fee cap below operation cap");
+        c = _config();
+        c.delay = 1 hours - 1;
+        _expectInvalid(c, _rules(), "delay below minimum");
         c.delay = 0;
         _expectInvalid(c, _rules(), "zero delay");
         c.delay = 30 days + 1;
@@ -604,6 +622,12 @@ contract GlauxPqPolicyModuleProdDeployTest is PolicyProdFixture {
         r = _rules();
         r[2] = r[1];
         _expectInvalid(_config(), r, "duplicate row");
+        r = _rules();
+        r[3].counterparty = address(1);
+        _expectInvalid(_config(), r, "missing token aggregate");
+        r = _rules();
+        r[0].counterparty = address(1);
+        _expectInvalid(_config(), r, "missing native aggregate");
     }
 
     function test_constructorAcceptsBoundaries() public {
@@ -616,23 +640,25 @@ contract GlauxPqPolicyModuleProdDeployTest is PolicyProdFixture {
         assertEq(wide.installedRules().length, 32);
 
         PolicyRule[] memory r = new PolicyRule[](2);
-        r[0] = PolicyRule(address(0), PAYEE_TWO, type(uint192).max);
-        r[1] = PolicyRule(address(token), PAYEE, 1);
-        GlauxPqPolicyModule edge = GlauxPqPolicyModule(_deployModule(_config(), r));
+        r[0] = PolicyRule(address(0), address(0), type(uint192).max);
+        r[1] = PolicyRule(address(token), address(0), 1);
+        c.delay = 1 hours;
+        c.maxPeriodFeeWei = c.maxFeeWei;
+        GlauxPqPolicyModule edge = GlauxPqPolicyModule(_deployModule(c, r));
         assertEq(edge.installedRules()[0].dailyCap, type(uint192).max, "cap at 2^192 - 1");
     }
 
     function _ascending(uint256 n) internal pure returns (PolicyRule[] memory r) {
         r = new PolicyRule[](n);
         for (uint256 i; i < n; ++i) {
-            r[i] = PolicyRule(address(0), address(uint160(0x1000 + i)), 1);
+            r[i] = PolicyRule(address(0), address(uint160(i)), 1);
         }
     }
 
     function _expectInvalid(PolicyConfig memory c, PolicyRule[] memory r, string memory tag) internal {
         (address deployed, bytes memory err) = _create(_init(c, r));
         assertEq(deployed, address(0), tag);
-        assertEq(err, _err(GlauxPqPolicyModule.InvalidPolicy.selector), tag);
+        assertEq(err, _err(GlauxPqPolicyModule.InvalidConfig.selector), tag);
     }
 }
 
@@ -782,6 +808,8 @@ contract GlauxPqPolicyModuleProdFrameTest is PolicyProdFixture {
     }
 
     function _isPolicySlot(bytes32 s) internal view returns (bool) {
+        uint256 fee = uint256(_slot(keccak256("glaux.pqPolicy.feeRing"), EPOCH));
+        if (uint256(s) >= fee && uint256(s) < fee + 16) return true;
         if (s == _slot(AUTHORITY_TAG, EPOCH) || s == _slot(GENERATION_TAG, EPOCH) || s == _slot(FROZEN_TAG, EPOCH)) {
             return true;
         }
@@ -810,6 +838,71 @@ contract GlauxPqPolicyModuleProdFrameTest is PolicyProdFixture {
 // ================================================================================================== validation
 
 /// @notice Operation shape, fee ceiling, signature verdicts, prefund and the one-use execution ticket.
+contract PolicyFeeValidationTest is PolicyProdFixture {
+    function test_frozenAndUnknownActionsRejectedAtValidation() public {
+        bytes memory unknown = _err(GlauxPqPolicyModule.UnknownSpend.selector);
+        _expectValidate(_signed(1, _cancelData(77)), unknown);
+        _expectValidate(
+            _signed(1, bytes.concat(_cancelData(77), hex"00")), _err(GlauxPqPolicyModule.InvalidOperation.selector)
+        );
+        ep.run(_signed(1, _freezeData()), 0);
+        _expectValidate(_signed(2, _freezeData()), _err(GlauxPqPolicyModule.Frozen.selector));
+        _expectValidate(_signed(2, _cancelData(77)), unknown);
+    }
+
+    function test_gasTamperingInvalidatesPolicySignature() public {
+        PackedUserOperation memory op = _signedSpend(1, _one(_native(PAYEE, 1)));
+        op.accountGasLimits = bytes32(uint256(op.accountGasLimits) - 1);
+        assertEq(ep.validate(op, 0), 1);
+        op.accountGasLimits = bytes32(uint256(op.accountGasLimits) + 1);
+        --op.preVerificationGas;
+        assertEq(ep.validate(op, 0), 1);
+        ++op.preVerificationGas;
+        op.gasFees ^= bytes32(uint256(1) << 128);
+        assertEq(ep.validate(op, 0), 1);
+    }
+
+    function test_rollingFeeCapExpiresOneOperationAtATime() public {
+        PolicyConfig memory config = _config();
+        config.maxPeriodFeeWei = 2 * MAX_FEE;
+        core.configure(_deployModule(config, _rules()), EPOCH + 1, G.ANCHORED | G.MODE_PQ);
+        _setAuthority(AUTH);
+        bytes memory data = _spendData(_one(_native(PAYEE, 1)));
+        assertEq(ep.validate(_signed(1, data), 0), _accepted());
+        vm.warp(START + 1);
+        assertEq(ep.validate(_signed(2, data), 0), _accepted());
+        vm.warp(START + DAY - 1);
+        PackedUserOperation memory op = _signed(3, data);
+        uint256 before = G.ENTRYPOINT.balance;
+        vm.expectRevert(GlauxPqPolicyModule.FeeCapExceeded.selector);
+        ep.validate(op, 1);
+        assertEq(G.ENTRYPOINT.balance, before);
+        vm.warp(START + DAY);
+        assertEq(ep.validate(_signed(3, data), 0), _accepted());
+        _expectValidate(_signed(4, data), _err(GlauxPqPolicyModule.FeeCapExceeded.selector));
+        vm.warp(START + DAY + 1);
+        assertEq(ep.validate(_signed(4, data), 0), _accepted());
+    }
+
+    function test_feeRingFullAndZeroPriceBypass() public {
+        bytes memory data = _spendData(_one(_native(PAYEE, 1)));
+        for (uint256 i; i < 8; ++i) {
+            PackedUserOperation memory small = _op(i, data);
+            small.gasFees = bytes32(uint256(1));
+            _sign(small);
+            assertEq(ep.validate(small, 0), _accepted());
+        }
+        _expectValidate(_signed(8, data), _err(GlauxPqPolicyModule.WindowFull.selector));
+        PackedUserOperation memory free = _op(8, data);
+        free.gasFees = 0;
+        free.preVerificationGas = type(uint256).max;
+        _sign(free);
+        assertEq(ep.validate(free, 0), _accepted());
+        vm.warp(START + DAY);
+        assertEq(ep.validate(_signed(9, data), 0), _accepted());
+    }
+}
+
 contract GlauxPqPolicyModuleProdValidationTest is PolicyProdFixture {
     function test_operationShapeRejected() public {
         bytes memory invalid = _err(GlauxPqPolicyModule.InvalidOperation.selector);
@@ -874,9 +967,11 @@ contract GlauxPqPolicyModuleProdValidationTest is PolicyProdFixture {
 
         // The priority fee is not part of the bound; moving gas between fields at the same total stays inside.
         op.gasFees = bytes32((uint256(type(uint128).max) << 128) | PRICE);
-        assertEq(ep.validate(op, 0), _accepted(), "priority fee ignored");
+        _sign(op);
+        assertEq(ep.validate(op, 0), _accepted(), "priority fee outside fee bound");
         op.accountGasLimits = bytes32(((VERIFICATION_GAS + 1) << 128) | CALL_GAS);
         op.preVerificationGas = PRE_VERIFICATION_GAS - 1;
+        _sign(op);
         assertEq(ep.validate(op, 0), _accepted(), "same total");
 
         // Budget comparison rejects overflowing gas quantities with FeeCapExceeded rather than arithmetic panic.
@@ -1117,13 +1212,12 @@ contract GlauxPqPolicyModuleProdWindowTest is PolicyProdFixture {
         _expectRun(_signedSpend(1, _one(_native(STRANGER, 1))), notAllowed);
     }
 
-    function test_missingAggregateRowNotAllowed() public {
-        PolicyRule[] memory r = new PolicyRule[](1);
-        r[0] = PolicyRule(address(token), PAYEE, 100);
-        address bare = _deployModule(_config(), r);
-        core.configure(bare, EPOCH + 1, G.ANCHORED | G.MODE_PQ);
-        _setAuthority(AUTH);
-        _expectRun(_signedSpend(1, _one(_transfer(PAYEE, 1))), _err(GlauxPqPolicyModule.NotAllowed.selector));
+    function test_revocationRequiresListedTokenAndSpender() public {
+        bytes memory reason = _err(GlauxPqPolicyModule.NotAllowed.selector);
+        _expectRun(_signedSpend(1, _one(_approve(STRANGER, 0))), reason);
+        PolicyCall memory item = _approve(SPENDER, 0);
+        item.target = vm.deployCode(string.concat(FILE, "PolicyProdToken"));
+        _expectRun(_signedSpend(1, _one(item)), reason);
     }
 
     function test_failedCallsRevertExecution() public {
@@ -1211,22 +1305,24 @@ contract GlauxPqPolicyModuleProdQueueTest is PolicyProdFixture {
         assertEq(queued, keccak256(abi.encode(_many(_transfer(PAYEE, 200), 8))));
     }
 
-    function test_queuedApprovalStillZeroFirst() public {
-        PolicyCall[] memory calls = _one(_approve(SPENDER, 500));
-        ep.run(_signed(1, _proposeData(calls)), 0);
-        ep.run(_signedSpend(2, _one(_approve(SPENDER, 10))), 0);
-        vm.warp(block.timestamp + DELAY);
-        _expectRun(_signed(3, _executeData(1, calls)), _err(GlauxPqPolicyModule.ApprovalOutstanding.selector));
+    function test_largeSpendRequiresListedTransfersAtProposalAndExecution() public {
+        PolicyCall memory unlisted = _transfer(PAYEE, 1);
+        unlisted.target = vm.deployCode(string.concat(FILE, "PolicyProdToken"));
+        _rejectLarge(unlisted, GlauxPqPolicyModule.NotAllowed.selector);
+        _rejectLarge(_transfer(STRANGER, 1), GlauxPqPolicyModule.NotAllowed.selector);
+        _rejectLarge(_native(STRANGER, 1), GlauxPqPolicyModule.NotAllowed.selector);
+        _rejectLarge(_approve(SPENDER, type(uint256).max), GlauxPqPolicyModule.UnsupportedCall.selector);
+        _rejectLarge(_approve(SPENDER, 0), GlauxPqPolicyModule.UnsupportedCall.selector);
+    }
 
-        // Revoking directly on the token zeroes allowance, but the module reservation remains until cleared via approve(0).
-        core.reserveCall(address(token), 0, abi.encodeCall(PolicyProdToken.approve, (SPENDER, 0)));
-        _expectRun(_signed(3, _executeData(1, calls)), _err(GlauxPqPolicyModule.ApprovalOutstanding.selector));
-        ep.run(_signedSpend(3, _one(_approve(SPENDER, 0))), 0);
-
-        // Once the module reservation is cleared, the queued approval (500, above the 100 cap) runs uncharged.
-        ep.run(_signed(4, _executeData(1, calls)), 0);
-        assertEq(token.allowance(address(core), SPENDER), 500);
-        assertEq(_windowTotal(address(token), SPENDER), 10, "queued approval not charged");
+    function _rejectLarge(PolicyCall memory item, bytes4 reason) private {
+        PolicyCall[] memory calls = _one(item);
+        _expectRun(_signed(1, _proposeData(calls)), _err(reason));
+        // Seed an otherwise unreachable queued commitment to exercise the independent execution check.
+        bytes32 base = _queue(EPOCH, 1, 1);
+        vm.store(address(core), base, keccak256(abi.encode(calls)));
+        vm.store(address(core), bytes32(uint256(base) + 1), bytes32(block.timestamp));
+        _expectRun(_signed(2, _executeData(1, calls)), _err(reason));
     }
 
     function test_cancelLargeSpend() public {
@@ -1273,8 +1369,7 @@ contract GlauxPqPolicyModuleProdQueueTest is PolicyProdFixture {
         _expectValidate(_op(4, _proposeData(big)), blocked);
         _expectValidate(_op(4, _executeData(1, big)), blocked);
 
-        // A freeze and a cancellation stay open while frozen.
-        ep.run(_signed(4, _freezeData()), 0);
+        _expectValidate(_signed(4, _freezeData()), blocked);
         ep.run(_signed(5, _cancelData(2)), 0);
         (bytes32 queued,) = _largeSpend(2);
         assertEq(queued, bytes32(0));
@@ -1393,7 +1488,7 @@ contract GlauxPqPolicyModuleAccountTest is UpgradedKit {
         PolicyRule[] memory rules = new PolicyRule[](2);
         rules[0] = PolicyRule(address(0), address(0), 1 ether);
         rules[1] = PolicyRule(address(0), POLICY_PAYEE, 1 ether);
-        bytes memory args = abi.encode(PolicyConfig(address(policyVerifier), 1 ether, 1 days, 1 days), rules);
+        bytes memory args = abi.encode(PolicyConfig(address(policyVerifier), 1 ether, 8 ether, 1 days, 1 days), rules);
         policyModule = GlauxPqPolicyModule(vm.deployCode("GlauxPqPolicyModule.sol:GlauxPqPolicyModule", args));
         policyModuleNext = GlauxPqPolicyModule(vm.deployCode("GlauxPqPolicyModule.sol:GlauxPqPolicyModule", args));
     }
@@ -1469,7 +1564,8 @@ contract GlauxPqPolicyModuleAccountTest is UpgradedKit {
         );
         op.accountGasLimits = bytes32((uint256(1_000_000) << 128) | 1_000_000);
         uint48 validUntil = uint48(block.timestamp + 1 days);
-        bytes32 digest = GlauxPqPolicyModule(account).operationDigest(op.nonce, op.callData, validUntil);
+        bytes32 digest = GlauxPqPolicyModule(account)
+            .operationDigest(op.nonce, op.callData, op.accountGasLimits, op.preVerificationGas, op.gasFees, validUntil);
         op.signature = abi.encodePacked(validUntil, policyVerifier.proofFor(digest, POLICY_AUTH));
     }
 
