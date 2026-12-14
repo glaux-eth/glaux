@@ -1,12 +1,8 @@
 # Overview
 
-glaux is a deterministic EVM smart account for personal self-custody. A hybrid account starts with three or four equal classical keys and uses any two for core spending and key replacement. Native `n = 0` birth uses a two-key post-quantum quorum from creation. With two usable keys and public signed history, a compatible client can recover the same `CREATE2` address across eligible EVM networks, including networks where the account has never been initialized. [Specification §1.1](spec/spec-part-01.md#11-intent), [§7.9](spec/spec-part-03.md#79-recovery)
-
-A hybrid account can commit up to four `SLH-DSA-SHA2-128s` fingerprints to its address at birth at zero daily gas cost. With two usable reserve keys the holder can run `MIGRA` immediately, retiring classical authorization at the same address on each network where it executes. Native `n = 0` accounts start in `MODE_PQ` with zero classical keys and support built-in two-key SLH-DSA spending from block 0. [Specification §6.1](spec/spec-part-02.md#61-reserve-at-creation), [§6.4](spec/spec-part-02.md#64-migra), [§6.5](spec/spec-part-02.md#65-spending-after-migra)
+glaux is an EVM smart account for one holder. The holder can change signing devices and wallet software without moving assets to a new address.
 
 > **Status:** Unaudited reference implementation. Release `v0.8.0` (2026-12-13) is an unbroadcast candidate for the local test bench only, with the core contracts, their `codehash.lock` entries, and `deploy/glaux-k1-testnet-candidate.json` frozen at the `v0.6.0` (`d7dfcb46`) unaudited baseline (`canonical: false`; the raw manifest omits `chains`, which `@glaux-eth/sdk` normalizes to `chains: {}`), and the opt-in `src/modules/` suite expanded and locked with `canonical: false`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds. No network is qualified yet.
-
-This page explains the design goals, contract architecture, opt-in ERC-7579 modularity, key model, native `n = 0` PQ birth, multi-network mechanics, post-quantum reserve, integration ports, usage scenarios, security boundaries, and market positioning in one read. For definitions of every term, see [docs/glossary.md](glossary.md); for the full catalogue of mechanisms and their prior art, see [docs/primitives.md](primitives.md).
 
 ---
 
@@ -14,17 +10,24 @@ This page explains the design goals, contract architecture, opt-in ERC-7579 modu
 
 ### Problems glaux solves
 
-- **Loss of a device.** If the lost device held just one of your three classical keys, the other two can spend and replace it. A device that can use two keys already controls a spending pair ([Specification §1.2](spec/spec-part-01.md#12-requirements), [§7.4](spec/spec-part-03.md#74-key-replacement-and-deferred-delivery), [§10.1](spec/spec-part-04.md#101-assets-and-adversaries)–[§10.2](spec/spec-part-04.md#102-guarantees)).
-- **No vendor, app, or server lock-in.** Users mix supported key hardware freely, submit transactions through any relayer, bundler, or another account of their own, and recover state from public chain data if an app or service disappears ([Specification §1.1](spec/spec-part-01.md#11-intent), [Specification §7.9](spec/spec-part-03.md#79-recovery)).
-- **One identity across EVM networks.** The account keeps one address across eligible networks, including networks launched later, without an L1 registry or a bridge. Classical key changes are signed once and delivered either immediately across active networks or lazily as networks are used ([Specification §1.2](spec/spec-part-01.md#12-requirements), [Specification §7.4](spec/spec-part-03.md#74-key-replacement-and-deferred-delivery)).
-- **Quantum protection built in from birth without paying post-quantum fees every day.** Post-quantum fingerprints enter the address at creation and remain dormant during ordinary classical spending, governed separately from classical keys so compromised curve keys cannot remove an established reserve ([Specification §5.3](spec/spec-part-02.md#53-configuration-commitment), [Specification §6.1](spec/spec-part-02.md#61-reserve-at-creation), [Specification §6.2](spec/spec-part-02.md#62-reserve-vector-and-epoch)).
+**A lost key and a copied key pose different problems.** A single seed can restore many keys. Anyone with the complete backup can reproduce those keys. Separate seeds can limit the effect of a leak. Each adds recovery material to protect.
+
+A hybrid glaux account starts with three or four equal classical keys. Any two can authorize a built-in spend or replace a key. The holder must prove control of each incoming key. The account needs no master seed phrase, though a hardware wallet can still use its own seed. [Specification §1.2](spec/spec-part-01.md#12-requirements), [§7.4](spec/spec-part-03.md#74-key-replacement-and-deferred-delivery)
+
+**Loss of the daily pair.** With four classical keys, a holder can keep two away from the daily phone and its sync account. If the holder loses access to both daily keys, the other pair can replace them in two signed changes. This arrangement covers loss. Anyone who controls the daily pair can still spend before the holder acts. [Custody profiles](client-guidance.md#custody-profiles)
+
+**Loss of the wallet app.** The core requires no provider cosignature. Another client can reconstruct published changes from logs and transaction calldata. Unpublished changes need saved copies. Signers can still depend on a particular app or domain. [Recovery requirements](spec/spec-part-03.md#79-recovery)
+
+**An untouched network.** With matching deployments and creation data, the same `CREATE2` address can receive assets before initialization. In the [local recovery test](../scripts/recovery/tests/test_e2e_anvil.py), a client submits the original creation proofs, replays two classical replacements with `updateAndSpend` and spends with the current keys in one transaction. Two current keys sign the spend for that network. A submitter pays gas there. Old keys retain their votes on lagging networks until each applies the changes. [Local evidence and open tests](evidence.md#verification-matrix)
+
+**A change of signing algorithm.** Two usable reserve keys can authorize `MIGRA` without a classical signature. Classical spending remains possible until migration executes on each network. A native post-quantum account starts with no classical keys. [Post-quantum design](post-quantum.md)
 
 ### Non-goals
 
 The immutable core intentionally excludes features that introduce privileged roles, delays, or external dependencies ([Specification §1.3](spec/spec-part-01.md#13-non-goals)):
 
 - **No core spending limits, roles, or waiting periods.** The account defaults to ERC-7579 OFF and executes zero third-party `DELEGATECALL`s. Wallets can implement device-level protections in client software. Holders can opt into `Glaux7579Adapter` for policies such as spending limits or timelocks, subject to separate qualification. [Specification §1.3](spec/spec-part-01.md#13-non-goals)
-- **No single-key recovery and no EIP-7702 root EOA.** With a single key, nothing can be recovered. Every core operation requires two distinct keys of the same group (two classical keys before `MIGRA`, or two keys of the post-quantum reserve for `MIGRA`, post-quantum spending, and core upgrades). glaux rejects EIP-7702 as a root authority because delegating an EOA preserves the underlying single ECDSA private key (and quantum-vulnerable `secp256k1` root), which can unilaterally bypass any smart-account policy or replace the delegation ([Specification §1.3](spec/spec-part-01.md#13-non-goals), [§6.2](spec/spec-part-02.md#62-reserve-vector-and-epoch), [§6.4](spec/spec-part-02.md#64-migra)–[§6.5](spec/spec-part-02.md#65-spending-after-migra), [§7.9](spec/spec-part-03.md#79-recovery)); see [keys left and what can be recovered](client-guidance.md#keys-left-and-what-can-be-recovered).
+- **No single-key recovery or underlying EOA key.** Recovery needs two usable keys from the same group. One classical key and one reserve key cannot combine. [Recovery by key count](client-guidance.md#keys-left-and-what-can-be-recovered)
 - **No Ethereum L1 registry, remote lock, or vetoes.** Each network maintains its own state independently, and authorized changes apply immediately upon delivery ([Specification §1.2](spec/spec-part-01.md#12-requirements), [§1.3](spec/spec-part-01.md#13-non-goals)).
 - **No transaction privacy.** Public keys and calls appear in calldata as on ordinary EVM accounts ([Specification §1.3](spec/spec-part-01.md#13-non-goals), [§10.4](spec/spec-part-04.md#104-limits-and-qualification-gates)).
 - **No MPC threshold signatures.** Every slot holds an individual key verified on chain ([Specification §1.3](spec/spec-part-01.md#13-non-goals)).
@@ -34,7 +37,7 @@ The immutable core intentionally excludes features that introduce privileged rol
 
 glaux separates its minimal, administrator-free authorization kernel from optional policy modularity:
 
-- **Default personal mode (ERC-7579 OFF).** Each holder can place all keys on independent devices or hardware signers. A holder can also choose a one-phone convenience pattern using a device-bound key (`A`) and synced passkey (`B`), with separate backups (`C+D`). Two keys accessible from the same phone or sync account share one compromise domain. Device protections and confirmation prompts depend on the client and platform.
+- **Default personal mode (ERC-7579 off).** The contract checks distinct key material. The client must assess whether a single device, backup or service controls two signatures. [Signer independence](threat-model.md#correlated-key-quorum-and-third-party-supplied-key-assurance)
 - **Opt-in modular mode (ERC-7579 ON).** Holders can enable the external singleton `Glaux7579Adapter` through `OP_SET_MODULE = 5` with two classical votes (standalone `config` only, never inside `updateAndSpend`), or with post-quantum authorization through `MIGRA`, `SEL_PQ_MODULE`, or the `n = 0` birth commitment. Module policies can include spending limits, timelocks, or role-based execution. Compatibility with specific third-party ERC-7579 modules is not yet verified.
 
 Within that architecture, glaux combines six concrete properties that distinguish it from single-signer passkey accounts, EIP-7702 proxies, always-modular frameworks, and chain-bound multisigs (see [docs/comparison.md](comparison.md#where-glaux-stands)):
@@ -97,7 +100,7 @@ Bytecode must be reproducible from source alone. The canonical build pins Foundr
 
 ### Threshold and the optional fourth key
 
-A hybrid account starts with three or four classical key slots and a fixed threshold of two. A native `n = 0` account has no classical slots; its threshold is two of its two to four post-quantum reserve keys, and the rest of this section does not apply to it ([Specification §1.2](spec/spec-part-01.md#12-requirements), [Specification §5.3](spec/spec-part-02.md#53-configuration-commitment)). Every slot holds equal power: there are no master keys, no key roles, and no waiting periods ([Specification §1.2](spec/spec-part-01.md#12-requirements)). Any two distinct slots can authorize a spend or a classical configuration change. Placing the same physical key in two slots—even under two different key types on the same curve—is rejected at creation and at every key replacement, and a signing pair that reveals identical key material is refused before any signature verifier runs ([Specification §5.2](spec/spec-part-02.md#52-key-types), [Specification §5.8](spec/spec-part-02.md#58-atomic-creation-with-full-proofs), [Specification §7.4](spec/spec-part-03.md#74-key-replacement-and-deferred-delivery)).
+A hybrid account has three or four equal classical slots. The contract rejects duplicate key material even if the same P-256 point or secp256k1 address appears under two different key types. It cannot tell whether two distinct keys share a device. Native `n = 0` accounts have no classical slots. [Specification §5.2](spec/spec-part-02.md#52-key-types)
 
 A three-key account can add an optional fourth key at any time as an extra safeguard, raising redundancy so the account survives the loss of two keys while keeping the threshold at two ([Specification §7.6](spec/spec-part-03.md#76-fourth-key-addition-and-removal)). This post-creation `ADD` requires two valid current signatures plus a possession proof from the incoming fourth key ([Specification §7.4](spec/spec-part-03.md#74-key-replacement-and-deferred-delivery), [Specification §7.6](spec/spec-part-03.md#76-fourth-key-addition-and-removal)). The fourth slot can later be removed by two current signatures without touching the post-quantum reserve; removing a different slot requires removing slot 3 and replacing the retired slot with slot 3's key in two chained blocks ([Specification §7.6](spec/spec-part-03.md#76-fourth-key-addition-and-removal)). No operation takes an account below three keys or above four ([Specification §7.6](spec/spec-part-03.md#76-fourth-key-addition-and-removal)).
 
@@ -233,11 +236,7 @@ The account derives an address from the initial keys, checks possession when a k
 
 ## Usage scenarios
 
-Each scenario below reflects what the specification supports and states its limits directly alongside it.
-
-- **Personal account with independent exit (`A+B` everyday, `C+D` exit).** A holder registers four keys at creation (or adds the fourth later): a phone key (`A`), a synchronized passkey (`B`), and two independent signers (`C` and `D`) stored outside the phone and cloud account. Everyday spending uses `A+B`; if both disappear together, `C+D` can replace them via another compatible client without changing the address. *Limits:* unaudited reference implementation, no real funds; two keys usable from one unlocked phone or sync account form a single compromise domain; compatibility of specific devices is unverified; recovery requires the account address or `BirthSegment`, public signed history, and native gas ([recovery walkthrough](recovery-walkthrough.md), [Specification §9](spec/spec-part-03.md#9-device-compatibility)).
-- **Three-key personal account without a seed phrase.** A holder pairs a phone passkey, a second-device key, and a FIDO2 security key stored separately, plus SLH-DSA fingerprints on capable devices. Any two sign; losing one device costs one signed change across networks. *Limits:* losing two of three classical keys leaves one key, which cannot replace them (recovery then depends on two usable keys in a post-quantum reserve via `MIGRA`); specific device compatibility is unverified ([Specification §6.7](spec/spec-part-02.md#67-consequences-of-broken-curves), [Specification §9](spec/spec-part-03.md#9-device-compatibility)).
-- **Hardware-wallet multisig across networks.** A user combines two hardware wallets and a passkey—or three hardware wallets—using the EIP-712 envelope, with one address everywhere and no per-network owner setup. *Limits:* most hardware wallets do not hold SLH-DSA keys today, leaving such an account with reduced post-quantum protection; hardware wallet compatibility with a chainless EIP-712 domain is not verified ([Specification §6.1](spec/spec-part-02.md#61-reserve-at-creation), [Specification §9](spec/spec-part-03.md#9-device-compatibility)).
+- **Choosing signing devices.** The [custody profiles](client-guidance.md#custody-profiles) cover phones, security keys, hardware wallets and native post-quantum accounts. Physical device compatibility and prompt counts remain unverified.
 - **A wallet integrating glaux.** A wallet developer uses glaux as the account layer, choosing its own supported devices, submitter (relayer, bundler, or user account), and client-side policies (spending limits, biometrics), with ERC-1271 sign-in and optional ERC-4337. *Limits:* the TypeScript client SDK `@glaux-eth/sdk` (`0.8.0`, [TypeScript SDK](sdk.md)) is unaudited and a full end-user wallet application remains open; bundler acceptance of P-256 validation is not verified at run time on public networks; clients must implement the [client guidance](client-guidance.md).
 - **Long-term holdings.** A holder registers three or more post-quantum fingerprints so the reserve survives losing one post-quantum key, archives creation data and signed updates off the signing devices, and can sign MIGRA once for delivery on every network without changing address or relying on the project. *Limits:* MIGRA is a per-network race with no automatic alarm; no proven quantum resistance is claimed; recovery depends on available on-chain history or saved artifacts ([Specification §6.7](spec/spec-part-02.md#67-consequences-of-broken-curves), [Specification §7.9](spec/spec-part-03.md#79-recovery), [Specification §10.4](spec/spec-part-04.md#104-limits-and-qualification-gates)).
 - **Sign-in with the real account.** A user signs a message with two keys to authenticate to a site via a free ERC-1271 `eth_call` (or simulated creation under ERC-6492 before the account exists). *Limits:* signed messages leave no on-chain nonce trace and must be displayed as authorizations; ERC-6492 passes local end-to-end tests and counterfactual `eth_call` probes against the earlier pre-`v0.4.0` candidate DAG of `2026-12-08` on three Sepolia testnets, but external third-party verifiers on public networks remain unverified ([Specification §7.3](spec/spec-part-03.md#73-message-signatures)).
@@ -273,7 +272,7 @@ The specification includes client rules—journaling before signing to avoid equ
 
 ## Positioning and comparison
 
-When choosing between a seed-phrase wallet, a passkey wallet, and an MPC wallet, ask what someone who obtains your phone can sign and what you need if the phone is lost. In glaux, access to just one classical key gives no spending authority. Two current keys can replace the lost key, and the change takes effect on each network when delivered. No provider can restore access if you have lost the required keys ([Specification §1.2](spec/spec-part-01.md#12-requirements)–[§1.3](spec/spec-part-01.md#13-non-goals), [§6.2](spec/spec-part-02.md#62-reserve-vector-and-epoch), [§7.4](spec/spec-part-03.md#74-key-replacement-and-deferred-delivery), [§7.9](spec/spec-part-03.md#79-recovery)). See the [wallet comparison](comparison.md) for worked examples.
+What can someone with access to one phone sign? Which keys and records remain usable if that phone disappears? The [wallet comparison](comparison.md) applies both questions to common account designs.
 
 ### Costs and measurement method
 
@@ -309,44 +308,4 @@ Contract sources are released under the MIT licence, with offline-vendored depen
 
 ## Sources
 
-| Ref | Source | URL | Accessed |
-|---|---|---|---|
-| S01 | Safe Smart Account repository (README, audits, licence) | https://github.com/safe-global/safe-smart-account | 2026-11-24 |
-| S02 | `Safe.sol` (`execTransaction` and domain separator) | https://raw.githubusercontent.com/safe-global/safe-smart-account/main/contracts/Safe.sol | 2026-11-24 |
-| S03 | Safe Help Center, deploying a multi-chain Safe | https://help.safe.global/articles/9317165368 | 2026-11-24 |
-| S04 | Safe passkey module | https://github.com/safe-global/safe-modules/tree/main/modules/passkey | 2026-11-24 |
-| S05 | Safe docs, passkeys overview | https://docs.safe.global/advanced/passkeys/overview | 2026-11-24 |
-| S06 | Candide docs, Safe Unified Account | https://docs.candide.dev/wallet/guides/chain-abstraction-overview.md | 2026-11-24 |
-| S07 | Coinbase Smart Wallet README and factory | https://github.com/coinbase/smart-wallet | 2026-11-24 |
-| S08 | `CoinbaseSmartWallet.sol` and audits | https://raw.githubusercontent.com/coinbase/smart-wallet/main/src/CoinbaseSmartWallet.sol ; https://github.com/coinbase/smart-wallet/tree/main/audits | 2026-11-24 |
-| S09 | Sequence wallet contracts v3 and ecosystem wallet configuration | https://github.com/0xsequence/wallet-contracts-v3 ; https://docs.sequence.xyz/solutions/wallets/ecosystems/wallet-config.md | 2026-11-24 |
-| S10 | Sequence Code4rena contest and SDK state provider | https://github.com/code-423n4/2025-10-sequence ; https://github.com/0xsequence/sequence.js/blob/master/packages/wallet/core/src/wallet.ts | 2026-11-24 |
-| S11 | OpenZeppelin Contracts docs, multisig accounts | https://docs.openzeppelin.com/contracts/5.x/multisig | 2026-11-24 |
-| S12 | MetaMask Delegation Framework, `HybridDeleGator` | https://github.com/MetaMask/delegation-framework/blob/main/documents/HybridDeleGator.md | 2026-11-24 |
-| S13 | MetaMask Delegation Framework, `MultisigDeleGator` | https://github.com/MetaMask/delegation-framework/blob/main/documents/MultisigDeleGator.md | 2026-11-24 |
-| S14 | Zengo Help, security model | https://intercom.help/zengo/en/articles/2603678-our-security-model | 2026-11-24 |
-| S15 | Fireblocks blog, MPC vs multisig | https://www.fireblocks.com/blog/mpc-vs-multi-sig | 2026-11-24 |
-| S16 | PQbeat tracker README | https://raw.githubusercontent.com/ZKNoxHQ/PQbeat/main/readme.md | 2026-11-24 |
-| S17 | ERC-7562, account abstraction validation scope rules | https://eips.ethereum.org/EIPS/eip-7562 | 2026-11-24 |
-| S18 | EIP-8130, Keystore Accounts (draft) | https://eips.ethereum.org/EIPS/eip-8130 | 2026-11-24 |
-| S19 | Bitcoin fallback proposal (bitcoindev, 2024-12-15) | https://groups.google.com/g/bitcoindev/c/8O857bRSVV8 | 2026-11-13 |
-| S20 | KERI specification | https://trustoverip.github.io/kswg-keri-specification/ | 2026-11-13 |
-| S21 | Sei SIP-5 | https://github.com/sei-protocol/sips/blob/main/sips/sip-5.md | 2026-11-20 |
-| S22 | Aptos rotation proof challenge | https://github.com/aptos-labs/aptos-core/blob/1d2c26bf0cd60b55aa3c36dc535c8ef52ef33c0d/aptos-move/framework/aptos-framework/sources/account.move | 2026-11-13 |
-| S23 | Hedera account creation | https://docs.hedera.com/hedera/sdks-and-apis/sdks/accounts-and-hbar/create-an-account | 2026-11-13 |
-| S24 | Porto / Ithaca account (`MultiSigSigner.sol`) | https://raw.githubusercontent.com/ithacaxyz/account/main/src/MultiSigSigner.sol | 2026-11-13 |
-| S25 | Sequence Light State Sync | https://sequence.xyz/blog/sequence-wallet-light-state-sync-full-merkle-wallets | 2026-11-13 |
-| S26 | ERC-4337 | https://eips.ethereum.org/EIPS/eip-4337 | 2026-11-24 |
-| S27 | ERC-1271 | https://eips.ethereum.org/EIPS/eip-1271 | 2026-11-24 |
-| S28 | ERC-6492 | https://eips.ethereum.org/EIPS/eip-6492 | 2026-11-24 |
-| S29 | Ethereum Foundation Kohaku `pq-account` | https://github.com/ethereum/kohaku/tree/master/packages/pq-account | 2026-11-24 |
-| S30 | PQ1 smart-wallet contracts | https://github.com/EthereumPhone/PQ1/tree/master/contracts/smart-wallet | 2026-11-24 |
-| S31 | Freedom Factory, quantum wallet myths answered (PQ1) | https://freedomfactory.io/learn/25-quantum-wallet-myths-answered | 2026-11-24 |
-| S32 | ERC-8443 Quantum Bridge Shield | https://ethereum-magicians.org/t/erc-8443-quantum-bridge-shield/29969 | 2026-11-24 |
-| S33 | QRL blog, post-quantum secure multisignature wallets | https://www.theqrl.org/blog/post-quantum-secure-multisignature-wallets/ | 2026-11-24 |
-| S34 | QRL blog, the Bromine hard fork | https://www.theqrl.org/blog/the-qrl-bromine-hardfork-a-look-inside | 2026-11-24 |
-| S35 | Sui blog, making Sui quantum-ready | https://www.sui.io/blog/making-sui-quantum-ready | 2026-11-24 |
-| S36 | Algorand blog, post-quantum cryptography roadmap | https://algorand.co/blog/algorand-post-quantum-cryptography-roadmap | 2026-11-24 |
-| S37 | Safe Q1 2026 quarterly report | https://safefoundation.org/blog/safe-q1-2026-quarterly-report | 2026-11-24 |
-| S38 | Biconomy Nexus repository | https://github.com/bcnmy/nexus | 2026-11-24 |
-| S39 | ZeroDev Kernel repository and multisig docs | https://github.com/zerodevapp/kernel ; https://docs.zerodev.app/advanced/multisig | 2026-11-24 |
+[S17] [ERC-7562 validation rules](https://eips.ethereum.org/EIPS/eip-7562), accessed 2026-12-14. The [comparison sources](comparison.md#sources) document other account designs.

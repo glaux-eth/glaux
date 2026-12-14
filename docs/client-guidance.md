@@ -80,7 +80,7 @@ See [Rebuilding configuration and post-quantum state from the chain](#rebuilding
 
 ### 13. Require minimum signer diversity before funding
 
-Before displaying an address for funding, apply a default minimum diversity policy. The classical slots must span at least two independent key kinds or physically separate devices. Warn whenever one device, app session, or sync account can sign for two slots, because those two slots form a single compromise domain. The contract accepts any mix, including every slot of one type on one device ([Specification §5.2](spec/spec-part-02.md#52-key-types)). This policy is a client rule, not an on-chain check. See [Key types and signing rules](#key-types-and-signing-rules).
+Before displaying a funding address, require at least two independent key kinds or physically separate devices by default. Warn whenever one device, app session or sync account can sign for two slots. Different key kinds alone do not establish independence. [Custody profiles](#custody-profiles)
 
 ### 14. Verify counterfactual addresses and all birth proofs offline before funding
 
@@ -97,7 +97,7 @@ Running Python with `-I -S` executes the zero-dependency verifier in isolated mo
 
 ### 15. Keep ERC-7579 OFF by default and expose the `O(1)` kill-switch
 
-Personal wallet clients must keep ERC-7579 modularity **OFF** by default so the account makes zero third-party `DELEGATECALL`s. When a team, enterprise, or builder explicitly opts into `Glaux7579Adapter`:
+Personal wallet clients must keep ERC-7579 **off by default**. If the holder enables `Glaux7579Adapter`, the client must apply the following safeguards.
 
 - **Verify target bytecode and code hash on every target network** before committing a module at `n = 0` birth or signing `OP_SET_MODULE = 5`, `MIGRA`, or `SEL_PQ_MODULE`. Reject any target whose bytecode starts with `0xef0100`. [Rule 11](#11-check-module-code-before-signing-op_set_module-migra-or-pqsetmodule)
 - **Journal module epochs before signing** so conflicting module changes cannot fork lagging networks.
@@ -107,13 +107,26 @@ Personal wallet clients must keep ERC-7579 modularity **OFF** by default so the 
 
 ### 16. Handle native `100% PQ-only` birth (`n = 0`) and `CompactModule v2` explicitly
 
-When a user or organization chooses a native `100% PQ-only` account (`n = 0`, zero classical keys from block 0):
+For a native `n = 0` account, the client must apply the following checks.
 
 - **Require `m >= 2` (recommend `m >= 3`) distinct `SLH-DSA-SHA2-128s` fingerprints** and collect every `BIRTHPQ` possession proof before showing the address.
 - **Verify any initial module commitment.** When pairing `n = 0` birth with `CompactModule v2` (Falcon-512 singleton supporting ERC-4337 v0.7 `validateUserOp` and optional paymasters), verify the pinned `CompactModule v2` bytecode hash and confirm it does not carry an EIP-7702 designator (`0xef0100`) on every target network before deriving the address.
 - **Compare module commitments across networks.** Constructor-baked ERC-20 rules can make `initialModuleCodeHash` chain-specific because token addresses differ. That changes the `n = 0` birth commitment and account address. For identical addresses, create with a zero initial module, code hash and policy hash, then install each network's module after birth through `SEL_PQ_MODULE`.
 - **Submit creation via `GlauxEntry` (native path only).** Because `SLH-DSA` birth proofs exceed ERC-7562 mempool limits, `n = 0` birth always uses the native `GlauxEntry` path. Once initialized, daily spending can route through `CompactModule v2` over ERC-4337 v0.7 (with optional paymaster), while built-in two-key `SLH-DSA` spending (`pqSpend`) provides a fallback on the base core.
 - **Retain the account address or `BirthSegment` off device.** Native initialization emits no `Discover` log. Both SDK and Python discovery scans exclude copies in `MODE_PQ`. Use the retained locator to verify the signed birth calldata and derived clone address.
+
+## Custody profiles
+
+These examples assume one holder. Physical devices and prompt counts still need [qualification](evidence.md#verification-matrix).
+
+| Profile | Key placement | Client check |
+| --- | --- | --- |
+| Daily phone | Device key (kind 1) and synced passkey (kind 2) for `A+B`. Two separate signers elsewhere for `C+D`. | If one session can use both daily keys, flag a single compromise domain outside the [independence assumptions](threat-model.md#correlated-key-quorum-and-third-party-supplied-key-assurance). Test both exit signers without the phone, sync account or original app. |
+| Security keys | Three or four FIDO2 keys (kind 2) stored separately. | Check user presence and verification. Use `auditPasskeyRpIds` to flag shared relying party IDs. Test access if the original domain disappears. |
+| Hardware wallets | Three or four hardware wallets (kind 4), or two plus two security keys. | Check for shared seeds. Test EIP-712 display without a domain `chainId`. Independently decode the calls behind `callsHash`. |
+| Native post-quantum | Two to four `SLH-DSA-SHA2-128s` keys and no classical keys. | With two keys, losing one ends built-in spending. Recommend at least three. Keep the address or `BirthSegment` off device because native PQ birth emits no `Discover` log. |
+
+Keep the [recovery records](#5-store-public-artifacts-outside-the-signing-devices) outside the signing devices. Keep credential handles and other signer metadata out of public broadcasts. See the [Independent Exit Profile](#optional-independent-exit-profile-and-recovery-descriptor).
 
 ## Key types and signing rules
 
@@ -184,7 +197,7 @@ Today, the post-quantum reserve accepts only SLH-DSA-SHA2-128s fingerprints; ML-
 
 glaux supports two deterministic creation modes, neither requiring a seed phrase, deployer key, or single-ECDSA root key ([Specification §1.1](spec/spec-part-01.md#11-intent), [§5.8](spec/spec-part-02.md#58-atomic-creation-with-full-proofs)):
 
-- **Hybrid birth (`n = 3` or `n = 4` classical slots, `0 <= m <= 4` `SLH-DSA` fingerprints).** Everyday spending uses classical curves at classical gas cost (clients can pair a primary phone Secure Enclave/passkey with a synced passkey/cloud vault for single-confirmation UX, plus disjoint backup keys `C+D`—no mandatory second daily hardware device). The `SLH-DSA` reserve stays dormant until user-authorized `MIGRA`.
+- **Hybrid birth (`n = 3` or `4`, `m = 0..4`).** The client must register reserve fingerprints where hardware supports them. Zero or one gives no post-quantum authority. Two usable reserve keys can authorize migration. They can also authorize a replacement core before migration. Ordinary classical spending requires no SLH-DSA verification. [Specification §6.1](spec/spec-part-02.md#61-reserve-at-creation), [§8](spec/spec-part-03.md#8-code-upgrades)
 - **Native `100% PQ-only` birth (`n = 0` classical slots, `2 <= m <= 4` `SLH-DSA` fingerprints).** Zero classical keys exist from block 0 (`MODE_PQ` is active immediately), and the creation commitment can bind an initial daily post-quantum module (such as `CompactModule v2` for Falcon-512 ERC-4337 v0.7 spending with optional paymaster) directly into the `CREATE2` address.
 
 Because no contract constructor reads the chain ID, the same deployment manifest and initial configuration produce the same `CREATE2` clone address on every eligible EVM network, independent of who pays for creation ([Specification §5.1](spec/spec-part-02.md#51-components-and-addresses), [§5.8](spec/spec-part-02.md#58-atomic-creation-with-full-proofs)). Before showing any counterfactual address to receive funds, run `python3 -I -S scripts/tools/verify_address.py --proofs all` to verify the `CREATE2` address and all birth proofs offline (see [rule 14](#14-verify-counterfactual-addresses-and-all-birth-proofs-offline-before-funding)).

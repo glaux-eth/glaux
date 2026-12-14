@@ -3,19 +3,16 @@
 [![ci](https://github.com/glaux-eth/glaux/actions/workflows/ci.yml/badge.svg)](https://github.com/glaux-eth/glaux/actions/workflows/ci.yml)
 [![Licence: MIT](https://img.shields.io/badge/Licence-MIT-blue.svg)](docs/licences.md)
 
-glaux is a **personal self-custody account** for Ethereum and compatible EVM networks. It supports two account models at birth, and neither one requires the other:
+glaux is a **personal self-custody smart account** for Ethereum and compatible EVM networks. A holder can change signing keys without moving assets to a new address.
 
-- **Hybrid account (`n = 3` or `n = 4`).** Any two of three or four classical keys sign everyday spending. An optional dormant reserve of `SLH-DSA-SHA2-128s` keys is committed to the address and takes over only when the holder runs `MIGRA`.
-- **Native PQ-only account (`n = 0`, `m = 2..4`).** Any two of two to four `SLH-DSA-SHA2-128s` keys sign from block 0. No classical key exists and none is ever exposed. The account starts in `MODE_PQ` and never runs `MIGRA`.
+## Why glaux
 
-If you lose your phone, cloud account, and original wallet app, two surviving keys from the applicable quorum let you recover access at the same account address. A compatible client can reuse the original creation data and replay signed updates from public chain history, even on a network where the account has never been initialized. Recovery uses native gas and does not depend on a Glaux backend. [Recovery walkthrough](docs/recovery-walkthrough.md)
+A backup can restore a lost key. It cannot revoke a stolen copy. In a hybrid glaux account, one key alone cannot authorize a built-in spend. Two current classical keys can replace the affected key. It loses its vote on each network when the update takes effect there.
 
-glaux does not target teams, DAOs, or enterprise multi-party treasuries. **ERC-7579 is OFF by default.** The opt-in `Glaux7579Adapter` is included in the candidate and requires separate qualification. [Module activation and limits](docs/overview.md#opt-in-erc-7579-modularity-glaux7579adapter)
+- **Hybrid.** Any two of three or four classical keys can authorize a built-in spend. Two usable post-quantum reserve keys can retire classical signing with `MIGRA` at the same address.
+- **Post-quantum from creation.** A native `n = 0` account starts with two to four `SLH-DSA-SHA2-128s` keys. Any two can authorize a built-in spend.
 
-Holders concerned about the timeline of quantum threats to the 256-bit curves `secp256k1` and `P-256` can retire classical authorization without waiting for a protocol hard fork.
-
-- **Start PQ-only from block 0.** Native `n = 0` accounts start with zero classical elliptic-curve keys. Two distinct `SLH-DSA-SHA2-128s` (FIPS 205) keys authorize native spending from creation. [Specification §5.8](docs/spec/spec-part-02.md#58-atomic-creation-with-full-proofs)
-- **Run `MIGRA` immediately on a hybrid account.** Two usable reserve keys can authorize the switch as soon as the reserve is in place. `MIGRA` permanently disables classical authorization in the core on each network where it executes and preserves the account address. A hybrid copy with a usable reserve is **PQ-ready** and remains exposed to a classical curve break until `MIGRA` executes there. [Specification §6.4](docs/spec/spec-part-02.md#64-migra), [§6.7](docs/spec/spec-part-02.md#67-consequences-of-broken-curves)
+Neither model requires a master seed phrase. Individual signers can still have seeds. glaux does not target teams, DAOs, or enterprise multi-party treasuries.
 
 ## Status
 
@@ -27,13 +24,13 @@ Formal quantum random oracle model (QROM) analysis remains open. [Post-quantum d
 - **Candidate pins and sizes.** The runtime and initcode hashes belong in [`codehash.lock`](codehash.lock), and the constructor pins (`CHECKS_HASH`, `COLD_HASH`, `P256_SOFT_HASH`, `SLH_VERIFIER_HASH`) and deterministic addresses belong in the [candidate manifest](deploy/glaux-k1-testnet-candidate.json). The [v0.6.0 evidence record](docs/evidence.md#v060-pre-canonical-candidate) tracks the release freeze.
 - **Historical Sepolia deployment.** The 2026-12-10 `v0.4.0` broadcasts completed the earlier candidate DAG. The [deployment record](docs/evidence.md#public-testnet-candidate-deployment-canonical-false) preserves the receipts and probe results.
 
-## One rule: any two (and why a fourth key matters)
+## Why a fourth key matters
 
-The classical account uses a fixed threshold of two distinct keys from three or four equal key seats. You can register three or four classical keys at creation (each with a `BIRTH` proof), or start with three and add a fourth seat later (`ADD`) with two current signatures and an incoming possession proof ([Specification §1.2](docs/spec/spec-part-01.md#12-requirements), [§5.8](docs/spec/spec-part-02.md#58-atomic-creation-with-full-proofs), [§7.6](docs/spec/spec-part-03.md#76-fourth-key-addition-and-removal)). Every valid pair has equal authority, and there is no root key or single-key override.
+A holder can register three or four classical keys at creation. Adding a fourth later requires two current votes and proof that the new key can sign. [Specification §1.2](docs/spec/spec-part-01.md#12-requirements)
 
-**Optional single-device signing.** A holder can keep all three or four keys on independent devices or hardware signers. A client and holder can also choose the convenience of using a device-bound key (`A`) and a synced passkey (`B`) from one phone. The protocol checks distinct keys and leaves their placement to the holder and client. The number of prompts depends on the client and device and remains unverified on real devices.
+Suppose a phone can use both a device key and a synced passkey (`A+B`). Losing both leaves just one key in a three-key account. With four keys, the holder can keep `C+D` outside the phone and sync account. Those two can replace the lost pair.
 
-Two keys reachable from one unlocked phone or one sync account form a **single compromise domain**. Access to both lets an attacker spend. If the holder loses both, a three-key setup leaves only `C` and loses classical recovery. A fourth key (`D`) makes a disjoint recovery pair (`C+D`) when both backups are controlled outside that phone and sync account.
+If one unlocked phone or sync account can use both daily keys, they form a **single compromise domain**. Anyone who controls both can spend or replace keys before the holder acts.
 
 ```mermaid
 flowchart TD
@@ -52,7 +49,7 @@ flowchart TD
   G --> W["Same account address"]
 ```
 
-*`A+B` and `C+D` describe how the holder uses the keys. All six pairs have equal authority on chain. Independent recovery requires two usable keys, the account address or `BirthSegment`, public signed history, an eligible network, and native gas.* [Recovery walkthrough](docs/recovery-walkthrough.md)
+*All six pairs have equal authority. [Custody profiles](docs/client-guidance.md#custody-profiles) show how key placement affects recovery.*
 
 ## Core properties
 
@@ -87,10 +84,8 @@ For the full mechanism catalogue, guarantees, limits, and prior-art classificati
 
 ## Use cases
 
-- **Personal self-custody without a seed phrase.** A holder can use a phone key and synced passkey for everyday spending and keep a disjoint `C+D` recovery pair outside the phone and sync account. A holder can also place every key on a separate signer. [Key types and devices](docs/keys-and-signatures.md), [recovery walkthrough](docs/recovery-walkthrough.md)
-- **Personal vault with PQ-only authorization from block 0.** Native `n = 0` birth commits two to four `SLH-DSA-SHA2-128s` fingerprints to the account address. The built-in two-key spend path is available independently of any optional daily module. [Post-quantum design](docs/post-quantum.md)
-- **Hardware-wallet multisig across networks.** A holder combines two hardware wallets and a passkey, or three hardware wallets, signing through the chain-agnostic EIP-712 envelope at one address without per-network owner setup; hardware-wallet compatibility is not yet verified, and post-quantum hardware protection depends on devices capable of holding FIPS 205 SLH-DSA keys ([Specification §5.2](docs/spec/spec-part-02.md#52-key-types), [§6.1](docs/spec/spec-part-02.md#61-reserve-at-creation), [§9](docs/spec/spec-part-03.md#9-device-compatibility)).
-- **Wallet integration.** A wallet uses glaux as an independent MIT-licensed account layer with atomic `CALL`-only batches, gas-free ERC-1271 sign-in (and ERC-6492 simulation for undeployed accounts, verified locally in `test/entry/GlauxErc6492E2E.t.sol`), ERC-4337 where bundlers accept it, offline counterfactual address verification (`verify_address.py --proofs all` and `@glaux-eth/sdk`), and optional ERC-7579 modularity ([docs/client-guidance.md](docs/client-guidance.md), [Specification §1.3](docs/spec/spec-part-01.md#13-non-goals), [§7.1](docs/spec/spec-part-03.md#71-native-spending)–[§7.3](docs/spec/spec-part-03.md#73-message-signatures), [§10.5](docs/spec/spec-part-04.md#105-client-and-contract-obligations)).
+- **Recovery after losing the wallet app.** Another client can use the account address or `BirthSegment`, signed history and a usable pair to restore control. The [recovery walkthrough](docs/recovery-walkthrough.md) covers an untouched network and the gas needed there.
+- **Wallet integration.** A client can [verify the address and creation proofs offline](docs/client-guidance.md#14-verify-counterfactual-addresses-and-all-birth-proofs-offline-before-funding). [ERC-7579](docs/overview.md#opt-in-erc-7579-modularity-glaux7579adapter) is off by default. An enabled module can move funds under its own rules.
 
 ## Design boundaries and threat model
 
@@ -160,7 +155,7 @@ The English normative specification lives in [docs/spec/](docs/spec/README.md).
 - [docs/l1-l2-keystore-proofs.md](docs/l1-l2-keystore-proofs.md) — research proposal for L1→L2 state proofs of MIGRA and post-quantum reserve continuity.
 - [docs/replay-cost-curve.md](docs/replay-cost-curve.md) — long-history replay cost curve.
 - [docs/e8-comparative-fixtures.md](docs/e8-comparative-fixtures.md) — comparative untouched-network recovery fixtures across four smart-account stacks.
-- [docs/comparison.md](docs/comparison.md) — personal wallet signing and recovery models, smart-account comparisons (Safe, ZeroDev Kernel, Coinbase Smart Wallet, Biconomy Nexus, EIP-7702), untouched-network architecture comparisons, and the release fee measurement method.
+- [Wallet comparison](docs/comparison.md) covers signing authority, recovery across networks and fees.
 - [docs/whitepaper.md](docs/whitepaper.md) — technical whitepaper.
 - [docs/milestones.md](docs/milestones.md) — public roadmap, release phases, open items after `v0.1.0`, and open problems.
 - [docs/faq.md](docs/faq.md) — short answers to common questions.
