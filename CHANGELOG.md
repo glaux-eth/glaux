@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-15
+
+**Reference release for testing.** The six-contract audit baseline and candidate manifest are frozen at `v0.6.0` (`d7dfcb46`, `canonical: false`). The new opt-in contracts are experimental R&D outside that audit scope and ship off by default. The release candidate is unbroadcast. Do not use it to hold real funds. [Release status](README.md#status)
+
+### Added
+
+- **Poseidon2 DEEP-FRI verifier.** `Poseidon2DeepFriBatchVerifier` verifies a Goldilocks `Fp²` DEEP-ALI proof of knowledge of a Poseidon2 preimage. This release adds the Python prover and verifier, Solidity and EntryPoint integration tests, and `starkDeepFri` proof decoding, transcript derivation and verification in `@glaux-eth/sdk` `0.10.0`. The proof can disclose its witness and cannot authenticate SLH-DSA signatures. [Design and measurements](docs/poseidon2-deep-fri.md)
+- **Draft EIP-7851 and EIP-8151 migration.** An existing EOA can migrate to a post-quantum-only glaux account at the same address in the local draft simulation. The suite includes `Glaux7851Migration`, the `0xA7` self-delegation shell, `Glaux8151VouchModule` for scoped signature vouches, and `Glaux7851AccountFactsLens`. [Migration guide](docs/eip7851-migration.md)
+
+### Changed
+
+- **Immutable STARK scheme selection.** `StarkBatchAggregator` pins `SCHEME_ID` in its constructor, and `GlauxStarkDailyValidator` reads and pins the same value at deployment. The Poseidon2 integration fixture uses scheme `1` (`0x01`, the SLH-DSA-SHA2-128s identifier). Scheme `3` (`0x03`) selects the companion prover's experimental `P2SPX-C-GL8-128s` signature scheme. The Python batch codec and SDK support both identifiers (`STARK_SCHEME_P2SPX_C_GL8_128S = 3` in the SDK). [Scheme selection](docs/pq-stark-aggregator-spec.md#experimental-daily-scheme)
+- **Companion evidence.** The post-quantum guide records the end-to-end Rust prover and EVM verifier measurements from `glaux-eth/pq-stark-prover`. `P2SpxBatchVerifier` uses `14,264 B` of runtime and direct proof verification costs `6.22M` to `6.90M` gas. The guide also records ERC-4337 flow costs and soundness bounds. `glaux-eth/pq-compact-module` is an archived read-only Falcon-512 benchmark reference. [Companion measurements](docs/post-quantum.md#transparent-stark-prover-and-verifier)
+- **Public documentation.** The README consolidates release status, distinguishes the audit-ready core from experimental R&D, and explains how native post-quantum calls fit alongside optional ERC-4337. The guides align custody instructions and qualification limits, and the README carries the project attribution and AI assistance disclosure.
+
+### Verification
+
+- The `v0.10.0` code at `18077525` recorded 100.00% LCOV branch coverage across all 26 executable `src/` files (913/913 branches). The Prague coverage run passed 4,073 tests. Prague and Osaka bytecode agree for 34/34 lock entries. The strict Osaka `GlauxSize` suite passed 33/33. The targeted mutation catalog contains 65 mutants across 15 module sources. [Release evidence](docs/evidence.md#v0100-module-and-client-evidence)
+- SDK typechecking and builds passed, and 1,054 tests passed across 70 suites. [SDK verification](docs/sdk.md#development)
+
 ## [0.9.0] - 2026-12-14
 
 **Unaudited, unbroadcast candidate for the local test bench only.** Do not use real funds. The core contracts and [deployment manifest](deploy/glaux-k1-testnet-candidate.json) remain frozen at `v0.6.0` (`d7dfcb46`). All 28 contracts in [`codehash.lock`](codehash.lock) have `canonical: false` and identical Prague and Osaka bytecode. The strict Osaka [`GlauxSize`](test/size/GlauxSize.t.sol) checks passed 31/31, and the [coverage gate](docs/evidence.md#current-ci-scope-and-exclusions) recorded 854/854 LCOV branches (100%) across 22 executable `src/` files (4,022 coverage tests passed). The 2026-12-10 broadcasts on Ethereum, Base and Arbitrum Sepolia deployed `v0.4.0`.
@@ -304,7 +324,8 @@ First pre-release of the glaux reference implementation. **Unaudited; runs in th
 - Specific device compatibility, runtime ERC-4337 bundler acceptance of P-256 validation, and end-to-end ERC-6492 checks are not yet verified.
 - Formal post-quantum proofs and quorum-independence proof obligations for correlated or third-party keys remain declared work in [docs/milestones.md](docs/milestones.md).
 
-[Unreleased]: https://github.com/glaux-eth/glaux/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/glaux-eth/glaux/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/glaux-eth/glaux/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/glaux-eth/glaux/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/glaux-eth/glaux/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/glaux-eth/glaux/compare/v0.6.0...v0.7.0

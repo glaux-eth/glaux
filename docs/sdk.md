@@ -4,7 +4,7 @@ This page is the technical reference for `@glaux-eth/sdk`, the TypeScript client
 
 ## Package
 
-The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.9.0` (an earlier alpha was published to npm under the `alpha` tag for `v0.4.0`). The examples and addresses on this page describe the `0.9.0` SDK interface over the frozen `v0.6.0` core contract baseline and the opt-in `src/modules/` suite of `v0.9.0`. See the [specification](spec/README.md) for the candidate wire formats. See [Development](#development).
+The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.10.0` (an earlier alpha was published to npm under the `alpha` tag for `v0.4.0`). The examples and addresses on this page describe the `0.10.0` SDK interface over the frozen `v0.6.0` core contract baseline and the opt-in `src/modules/` suite of `v0.10.0`. See the [specification](spec/README.md) for the candidate wire formats. See [Development](#development).
 
 ```bash
 npm --prefix sdk ci --ignore-scripts
@@ -13,7 +13,7 @@ npm --prefix sdk run build
 
 | Property | Value |
 | --- | --- |
-| Name and version | `@glaux-eth/sdk` `0.9.0` (MIT) |
+| Name and version | `@glaux-eth/sdk` `0.10.0` (MIT) |
 | Runtime | Node.js 20 or later, or any modern bundler. ESM (`dist/esm`), CommonJS (`dist/cjs`), and declarations (`dist/types`). `sideEffects: false`. |
 | Runtime dependencies | `@noble/hashes` and `@noble/curves` only |
 | Compiler settings | `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `verbatimModuleSyntax`, target ES2022, `NodeNext` modules |
@@ -338,7 +338,7 @@ The result includes `displayLines`, `risks`, the ordered `digests`, and `callsHa
 
 ## Post-quantum daily modules
 
-These helpers build the off-chain commitments for the opt-in `src/modules/` daily modules of `v0.9.0`. They sign nothing, send nothing, and read no chain state. The modules themselves need their own audit and qualification.
+These helpers build the off-chain commitments for the opt-in `src/modules/` daily modules of `v0.10.0`. They sign nothing, send nothing, and read no chain state. The modules themselves need their own audit and qualification.
 
 `GlauxPqDailyModule`, `GlauxPqPolicyModule`, `GlauxClassicalPolicyModule` and `Glaux7579Adapter` occupy the account's `MODULE_SLOT` (one at a time) and run by `DELEGATECALL`. `FalconSessionValidator` is an ERC-7579 validator installed inside the adapter. `StarkBatchAggregator` is an external ERC-7766 aggregator. From `policy.ts`, `compute7579BootstrapPolicyHash` computes the adapter's bootstrap `initPolicyHash` for a module triple, and `compute7579Namespace` derives its active namespace from the account mode, module epoch, and policy hash. `computeCompactPolicyHash` and `encodeCompactEnrollment` encode the policy of the external `CompactModule v2`. `checkModuleCode` returns the code hash to sign for any module route. [Daily aggregation](pq-daily-aggregation.md), [STARK aggregator](pq-stark-aggregator-spec.md)
 
@@ -383,11 +383,15 @@ Exit `0` prints the build, including `gasHash` and `maxOperationFeeWei`. Exit `1
 
 **STARK batches.** In `sdk/src/starkBatch.ts`, `buildStarkOpLeaf` commits one or two strictly ascending nonzero key IDs. `buildStarkMerkleTree` rejects duplicate operation leaves and returns `root`, `depth` and `paths` after padding the leaf level to a power of two with zero words. `hashStarkBatchHeader(header)` and `hashStarkPublicInputs({ programId, header })` match the Python codec. `starkHeaderRejection` checks the domain and time window. Any `batchSeq >= 1` and any `prevHeaderHash` are permitted. Check `batches(headerHash)` separately for `BatchAlreadySubmitted`.
 
+`STARK_SCHEME_SLH_DSA_SHA2_128S = 1` selects SLH-DSA-SHA2-128s. `STARK_SCHEME_P2SPX_C_GL8_128S = 3` (`0x03`) selects the experimental daily scheme from [`glaux-eth/pq-stark-prover`](https://github.com/glaux-eth/pq-stark-prover). Use the deployment's immutable `SCHEME_ID` as `schemeId` when building the operation leaf and its per-operation signature, and as `expectedSchemeId` in `verifyStarkPerOp`, `starkDailyValidationData` and `buildStarkDailyUserOpSignature`. These helpers default to scheme `1`. The [Python batch codec](../scripts/tools/pq_stark_batch_codec.py) supports the same identifiers.
+
+**Poseidon2 DEEP-FRI.** [`starkDeepFri`](../sdk/src/starkDeepFri.ts) provides `decodeDeepFriProof`, `deriveDeepFriTranscript` and `verifyDeepFri` for the experimental Poseidon2 preimage verifier. Its statement is separate from the `P2SPX-C-GL8-128s` signature scheme. [Proof format and scope](poseidon2-deep-fri.md)
+
 `encodeStarkPerOpSignature` produces the bare ABI body. `encodeStarkUserOpSignature(envelope, signature)` prepends the account envelope. Pass `{ sigPrefixLength: 60 }` to `decodeStarkPerOpSignature` for the adapter. The [daily module's aggregate format](pq-daily-aggregation.md#aggregate-path) accepts only `0x01` and uses a separate digest.
 
 ## Opt-in contracts and client checks
 
-The `0.9.0` package exports these helpers from `@glaux-eth/sdk`. The associated contracts are off by default and outside the frozen core manifest.
+The `0.10.0` package exports these helpers from `@glaux-eth/sdk`. The associated contracts are off by default and outside the frozen core manifest.
 
 | Contract | Client workflow |
 |---|---|
@@ -429,7 +433,7 @@ The `sdk` job in `.github/workflows/ci.yml` uses Node.js 22, runs SDK commands f
 2. `npm ci --ignore-scripts`, then `npm run typecheck`, which runs `tsc` on the library and on the library plus tests.
 3. It type-checks both multi-testnet examples with the SDK compiler settings and Node.js types.
 4. `npm run build` produces the ESM, CommonJS, and declaration outputs.
-5. `npm test` runs `node --import tsx --test test/*.test.ts`. The SDK has 1,043 tests across 70 suites. It covers the codecs against `test/vectors/codec/`, constants and deployment parity against the Solidity sources and the candidate manifest, the built ESM and CommonJS exports, signers and SLH-DSA vectors, ERC-4337, ERC-1271, ERC-6492, the journal, EIP-5792, `GlauxPqPolicyModule` and `StarkBatchAggregator` codecs/evaluators, and recovery (descriptors, chain reconstruction, and discovery). `sdk/test/cross-language.test.ts` compares TypeScript encodings with the Python oracle, recovery and STARK batch codecs and checks both EIP-712 type hashes against the Solidity sources. It finds the interpreter through `GLAUX_PYTHON`, which the job points at `.venv`. A missing Python dependency fails the test.
+5. `npm test` runs `node --import tsx --test test/*.test.ts`. The SDK has 1,054 tests across 70 suites. It covers the codecs against `test/vectors/codec/`, constants and deployment parity against the Solidity sources and the candidate manifest, the built ESM and CommonJS exports, signers and SLH-DSA vectors, ERC-4337, ERC-1271, ERC-6492, the journal, EIP-5792, `GlauxPqPolicyModule` and `StarkBatchAggregator` codecs and both scheme IDs, Poseidon2 DEEP-FRI proof parity, and recovery (descriptors, chain reconstruction, and discovery). `sdk/test/cross-language.test.ts` compares TypeScript encodings with the Python oracle, recovery and STARK batch codecs and checks both EIP-712 type hashes against the Solidity sources. It finds the interpreter through `GLAUX_PYTHON`, which the job points at `.venv`. A missing Python dependency fails the test.
 6. It runs both multi-testnet examples offline with simulated providers.
 7. It uses `npm pack --offline` to rebuild and pack the SDK, checks the tarball contents, and exercises the CLI and the ESM and CommonJS exports from an external consumer directory.
 
