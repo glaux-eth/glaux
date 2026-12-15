@@ -456,6 +456,7 @@ SEPARATELY_OWNED = frozenset(
         "pqb",
         "stark",
         "eip7851",
+        "l1-headers",
     }
 )
 
@@ -476,6 +477,8 @@ def corpus_files(root: Path) -> dict[str, bytes]:
     `pqb` holds the manifest of the generated PQ account conformance vectors,
     with its own generator and Solidity pin;
     `stark` holds the DEEP-FRI proof vectors, with their own prover and parity tests.
+    `l1-headers` holds recorded L1 execution header fixtures verified by
+    `scripts/tools/test_verify_l1_l2_proof.py` and the Solidity oracle tests.
     """
     assert root.is_dir(), "committed/generated vector corpus is missing"
     return {

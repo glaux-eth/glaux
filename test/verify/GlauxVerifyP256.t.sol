@@ -1455,6 +1455,7 @@ contract GlauxVerifyP256SoftTest is GlauxVerifyP256SoftBase {
         _requireReadable(readable, "PACKED-NO-SELECTOR compiled selectors");
         console2.log("PACKED-NO-SELECTOR compiled selectors:", sels.length);
         for (uint256 i; i < sels.length; ++i) {
+            vm.resetGasMetering();
             _assertSelectorCollision(sels[i], false);
         }
     }
