@@ -37,11 +37,18 @@ import {
   checkModuleCode,
   create2Address,
   decodeStateWord,
+  hasDelegationPrefix,
 } from "./commitment.js";
 import { ABI_MODULE, ABI_STATE, ZERO_ADDRESS, ZERO_WORD } from "./constants.js";
 import { requireBirthProtocol } from "./deployments.js";
 import { birthpqDigest } from "./digests.js";
 import { CodecError, CommitmentError, GlauxError } from "./errors.js";
+import {
+  DELEGATION_DESIGNATOR_LENGTH,
+  EIP7702_DELEGATION_PREFIX,
+  EIP7851_DELEGATION_PREFIX,
+  parseDelegationDesignator,
+} from "./preflightGuards.js";
 import { verifyPqSig } from "./signers/index.js";
 import type { Eip1193Provider } from "./signers/types.js";
 import {
@@ -66,10 +73,9 @@ import {
 // EIP-7702 delegations.
 // ---------------------------------------------------------------------------------------------------------------
 
-/** Leading bytes of an EIP-7702 delegation designator: the code of a delegated account is `0xef0100 || address`. */
-export const EIP7702_DELEGATION_PREFIX: Hex = "0xef0100";
+export { EIP7702_DELEGATION_PREFIX } from "./preflightGuards.js";
 /** Length in bytes of an EIP-7702 delegation designator: the prefix, then the address. */
-export const EIP7702_DELEGATION_CODE_LENGTH = 23;
+export const EIP7702_DELEGATION_CODE_LENGTH = DELEGATION_DESIGNATOR_LENGTH;
 
 const DELEGATION_PREFIX_BYTES = hexToBytes(EIP7702_DELEGATION_PREFIX);
 const DELEGATION_REFUSED = "EIP-7702 delegation target refused";
@@ -79,7 +85,7 @@ const DELEGATION_REFUSED = "EIP-7702 delegation target refused";
  *
  * The account copies the three leading code bytes, zero-padded for shorter code, and compares them with `0xef0100`.
  * This function does the same: it answers `true` for the 23-byte designator, for any longer code with that prefix
- * and for the two-byte code `0xef01`, and `false` for empty code. It is the rule of `checkModuleCode`.
+ * and for the two-byte code `0xef01`, and `false` for empty code. Runtime-code pins use the broader `0xef01` guard.
  */
 export function isEip7702DelegationCode(code: BytesLike): boolean {
   const runtime = toBytes(code, "code");
@@ -99,22 +105,16 @@ async function codeWithoutDelegation(
   subject?: string,
 ): Promise<Hex> {
   const code = await readCode(provider, address, blockTag);
-  if (isEip7702DelegationCode(code)) {
+  if (hasDelegationPrefix(hexToBytes(code))) {
+    const reason = code.startsWith(EIP7851_DELEGATION_PREFIX) ? "EIP-7851 delegation target refused (0xef0101)" : DELEGATION_REFUSED;
     throw new CommitmentError(
-      subject === undefined ? DELEGATION_REFUSED : `${DELEGATION_REFUSED}: ${subject} (${address})`,
+      subject === undefined ? reason : `${reason}: ${subject} (${address})`,
     );
   }
   return code;
 }
 
-/**
- * Refuse an address whose code is an EIP-7702 delegation designator.
- *
- * It reads `eth_getCode(address, blockTag)` and throws `CommitmentError("EIP-7702 delegation target refused")` when
- * the code starts with `0xef0100`: the code hash of such an address pins the designator and not the code that a
- * call to it runs. `blockTag` defaults to `latest`. A request that fails is a `GlauxError`: an address whose code
- * cannot be read is never taken as clear.
- */
+/** Refuse any `0xef01` delegation prefix in raw code, including draft EIP-7851. Defaults to `latest`. */
 export async function assertNotEip7702Delegated(
   provider: Eip1193Provider,
   address: BytesLike,
@@ -157,7 +157,7 @@ const ERC1155_SAFE_TRANSFER_FROM = hexToBytes(ERC1155_SAFE_TRANSFER_FROM_SELECTO
 /** Offset of the `bytes` argument of the ERC-1155 transfer: the five head words. */
 const ERC1155_DATA_OFFSET = 5 * WORD_LENGTH;
 
-function erc20TransferData(to: Address, amount: bigint): Hex {
+export function erc20TransferData(to: Address, amount: bigint): Hex {
   return bytesToHex(concatBytes(ERC20_TRANSFER, abiAddressWord(to, "to"), abiUintWord(amount, "amount")));
 }
 
@@ -411,14 +411,20 @@ function classifySweepSource(code: Hex): SweepSource {
   if (code === "0x") {
     return { kind: "eoa", warnings: Object.freeze([] as const) };
   }
-  if (!/^0xef0100[0-9a-f]{40}$/i.test(code)) {
-    throw new CommitmentError("params.eoa has code: it is not an externally owned account");
+  const designator = parseDelegationDesignator(code);
+  if (designator.kind === "eip7851") {
+    throw new CommitmentError("params.eoa has retired ECDSA authority (0xef0101): the retired key cannot sign a legacy EOA sweep");
   }
-  const delegate: Address = `0x${code.slice(EIP7702_DELEGATION_PREFIX.length)}`;
-  if (delegate === ZERO_ADDRESS) {
+  if (code.startsWith(EIP7851_DELEGATION_PREFIX)) {
+    throw new CommitmentError("params.eoa has a malformed EIP-7851 delegation designator (0xef0101)");
+  }
+  if (code === `${EIP7702_DELEGATION_PREFIX}${ZERO_ADDRESS.slice(2)}`) {
     throw new CommitmentError("Invalid delegation target");
   }
-  return { kind: "eip7702", delegate, warnings: Object.freeze(["DELEGATED_SOURCE"] as const) };
+  if (designator.kind !== "eip7702") {
+    throw new CommitmentError("params.eoa has code: it is not an externally owned account");
+  }
+  return { kind: "eip7702", delegate: designator.delegate, warnings: Object.freeze(["DELEGATED_SOURCE"] as const) };
 }
 
 async function inspectModule(provider: Eip1193Provider, address: Address, hash: Hex32, blockTag: string): Promise<void> {
@@ -523,8 +529,7 @@ export async function inspectSweep(
  *
  * With `provider`, the chain is read at `blockTag` and the plan is refused when:
  *
- *   - the code of `targetClone`, of a token contract or of the module of the clone is an EIP-7702
- *     delegation designator (`CommitmentError`, "EIP-7702 delegation target refused");
+ *   - the code of `targetClone`, a token contract or the clone's module has the `0xef01` delegation prefix;
  *   - `eoa` has nonempty code other than an exact EIP-7702 designator with a nonzero delegate;
  *   - `targetClone` has code that is not the clone of the implementation, or a state that is neither untouched nor
  *     that of an initialized account that is not locked and not upgraded;

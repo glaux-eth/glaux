@@ -402,6 +402,7 @@ export class GlauxVault {
     return prepared;
   }
 
+  /** Plan transactions signed by the connected EOA. A source with retired ECDSA authority is refused. */
   async planSweep(params: VaultSweepParams): Promise<VaultSweepPlan> {
     requireKnownFields(requireRecord(params, "params"), ["erc20Transfers", "erc721Transfers", "erc1155Transfers", "native", "completed"],
       "params", "a vault sweep");

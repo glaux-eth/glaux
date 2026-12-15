@@ -2,7 +2,7 @@
 
 These contracts are experimental R&D, off by default and outside the frozen `v0.6.0` core audit scope.
 
-This page describes the opt-in contracts that move an existing externally owned account (EOA) to a post-quantum-only glaux account at the same address. They depend on two draft protocol changes, [EIP-7851](https://eips.ethereum.org/EIPS/eip-7851) and EIP-8151, which no network has activated. Every measurement below comes from a local EVM simulation of those drafts.
+This page describes the opt-in contracts that move an existing externally owned account (EOA) to a post-quantum-only glaux account at the same address. They depend on two draft protocol changes, [EIP-7851](https://eips.ethereum.org/EIPS/eip-7851) and [EIP-8151](https://eips.ethereum.org/EIPS/eip-8151), which have yet to activate on Ethereum mainnet. Every measurement below comes from a local EVM simulation of those drafts.
 
 The six frozen core contracts are unchanged. The migrated account runs the same `GlauxAccount` code, storage layout and built-in `pqSpend` as a native `n = 0` account.
 
@@ -95,6 +95,14 @@ The lens extends the frozen [`GlauxPqAccountFactsLens`](../src/modules/GlauxPqAc
 - `isEcdsaDisabled(address)` returns true when the account code is exactly 23 bytes and starts with `0xef0101`.
 - For such an account, `getPqAccountFacts`, `labelOf` and `factsOf` require the delegate to carry the clone runtime of the base lens's implementation and that implementation to keep its code hash. The lens then probes `isPqMode()` and `pqRoot()` on the account with 100,000 gas each (`ProbeGasTooLow` below 110,000 gas left). A migrated account reports `PostQuantumOnly`, scheme `SLH-DSA-SHA2-128s`, its root as the key commitment, itself as the upgrade authority and no classical authority.
 - Any other account goes to the base lens. EIP-7702 `0xef0100` accounts get a label without facts. An unrecognized `0xef0101` delegate is `NotStated`.
+
+## SDK classification and stealth receive
+
+`classifyDelegationPrefix` distinguishes ordinary code, malformed designators, `0xef0100` and `0xef0101`. `parseDelegationDesignator` extracts the target from an exact 23-byte designator. In account facts, `hasActiveEcdsaRoot` is `true` for EIP-7702 and `false` for draft EIP-7851, whose `requiresEip7851Activation` flag calls for a network check. The legacy EOA sweep refuses a `0xef0101` source because its old key cannot authorize transactions. SDK runtime pins refuse the `0xef01` prefix for modules and delegate targets.
+
+An initialized glaux clone or a glaux EIP-7851 account on an activated network can publish its meta-address with `encodeErc6538RegisterKeysCall`. Use the returned `target` as `to` when building a glaux spend call and set the call's `minCallGas`. `encodeErc5564AnnounceCall` prepares announcements with the caller's ephemeral public data and view tag. Both use ordinary `CALL` and require zero module installations. `parseStealthMetaAddress` accepts raw bytes or `st:eth:0x…` text. It recognizes the 66-byte, two-key scheme 1 form and the 1,250-byte draft scheme 3 form. Pass the registry scheme ID explicitly for other schemes and validate their payloads in the client. ERC-8441 uses ML-KEM for announcement privacy and secp256k1 for spending. [ERC-6538 registry](https://eips.ethereum.org/EIPS/eip-6538), [ERC-5564 announcements](https://eips.ethereum.org/EIPS/eip-5564), [ERC-8441 hybrid scheme](https://eips.ethereum.org/EIPS/eip-8441).
+
+After the client identifies a payment, `planStealthReceiveSweep` builds unsigned ETH and ERC-20 transactions from the one-time address to the independently verified vault. Supply raw code and vault state read at one trusted block, the expected implementation hash, and, for an EIP-7851 vault, its anchor code and network activation status. The source must have empty code. The client handles key derivation and signing, rechecks chain state before signing, and leaves enough ETH at the source for gas. An on-chain sweep publicly links the one-time address to the vault.
 
 ## Local simulation results
 

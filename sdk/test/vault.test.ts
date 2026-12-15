@@ -337,7 +337,9 @@ test("token-only confirmation pins fresh clone, module and token reads and inval
     ["destination", "0x6000", /not the clone/],
     ["moduleCode", "0x6001", /runtime code hash/],
     ["moduleCode", designator(third.key), /delegation/],
+    ["moduleCode", `0xef0101${third.key.slice(2)}`, /delegation/],
     ["tokenCode", designator(third.key), /delegation/],
+    ["tokenCode", `0xef0101${third.key.slice(2)}`, /delegation/],
     ["tokenCode", "0x", /no code/],
   ] as const) {
     const next = await vault.planSweep(params);
@@ -369,6 +371,28 @@ test("contract code, truncated, oversized and zero delegation designators fail c
     provider.code = code;
     await assert.rejects(vault.planSweep({}), CommitmentError);
   }
+});
+
+test("a retired ECDSA root blocks both planning and signing confirmation", async () => {
+  const { vault, provider, prepared } = await ready();
+  const plan = await vault.planSweep({ erc20Transfers: [transfer] });
+  const retired = `0xef0101${second.key.slice(2)}`;
+  provider.code = retired;
+  const refusal = /retired ECDSA authority \(0xef0101\).*retired key cannot sign a legacy EOA sweep/;
+  const params = {
+    eoa: account, targetClone: prepared.address, birth: decodeBirthSegment(prepared.birthRecord.segment_bytes),
+    impl: manifest.addresses.I, birthConfirmedPersisted: true, provider, nativeValueWei: 1n,
+  } as const;
+  await assert.rejects(planEoaSweep(params), refusal);
+  await assert.rejects(vault.planSweep({ native }), refusal);
+  await assert.rejects(vault.confirmSweep(plan), refusal);
+  for (const malformed of ["0xef0101", retired.slice(0, -2), `${retired}00`]) {
+    provider.code = malformed;
+    await assert.rejects(planEoaSweep(params), /malformed EIP-7851 delegation designator/);
+  }
+  provider.code = "0x";
+  await assert.rejects(vault.confirmSweep(plan), /invalidated/);
+  assert.ok(!provider.methods.some(m => /sign|send/i.test(m)));
 });
 
 test("chain and first account are checked at planning and confirmation without fresh permission prompts", async () => {

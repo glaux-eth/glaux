@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { keccak_256 } from "@noble/hashes/sha3";
 
 import { type Address, type Hex, type Hex32, bytesToHex, hexToBytes, utf8ToBytes } from "../src/bytes.js";
+import { checkModuleCode } from "../src/commitment.js";
 import { checksumAddress } from "../src/deployments.js";
 import { CodecError, CommitmentError, GlauxError } from "../src/errors.js";
 import {
@@ -22,6 +23,8 @@ import {
   checkAddressPoisoning,
   checkPostSweepState,
   checkSafeDestination,
+  classifyDelegationPrefix,
+  parseDelegationDesignator,
   parseEip7702Designator,
   undoL1ToL2Alias,
   verifyEip7702DelegatePin,
@@ -415,6 +418,38 @@ test("designator: truncated, oversized, foreign-prefix and zero-delegate codes a
   }
   assert.throws(() => parseEip7702Designator(designator(DELEGATE).toUpperCase() as Hex), CodecError);
   assert.throws(() => parseEip7702Designator(new Uint16Array(23) as unknown as Uint8Array), CodecError);
+});
+
+test("delegation prefixes distinguish active ECDSA authority, retired authority and malformed code", () => {
+  const active = designator(DELEGATE);
+  const retired: Hex = `0xef0101${DELEGATE.slice(2)}`;
+  assert.deepEqual(parseDelegationDesignator(active), { kind: "eip7702", delegate: DELEGATE });
+  assert.deepEqual(parseDelegationDesignator(hexToBytes(retired)), { kind: "eip7851", delegate: DELEGATE });
+  assert.deepEqual(parseDelegationDesignator("0x6000"), { kind: "none", delegate: null });
+  assert.equal(classifyDelegationPrefix("0x"), "none");
+  for (const code of ["0xef", "0xef01", "0xef0101", retired.slice(0, -2), `${retired}00`,
+    `0xef0101${ZERO.slice(2)}`, `0xef0102${DELEGATE.slice(2)}`] as Hex[]) {
+    assert.deepEqual(parseDelegationDesignator(code), { kind: "malformed", delegate: null });
+    assert.equal(classifyDelegationPrefix(code), "malformed");
+  }
+  assert.throws(() => classifyDelegationPrefix("0xef010"), CodecError);
+  assert.equal(parseEip7702Designator(active), DELEGATE);
+  assert.throws(() => parseEip7702Designator(retired), CodecError);
+  assert.throws(() => assertSafeDestination({ destination: VAULT, destinationCode: retired, allowDelegated: true }),
+    /draft EIP-7851/);
+});
+
+test("runtime pins reject both delegation designators even when their raw bytes match the pin", () => {
+  for (const delegateCode of [designator(OTHER), `0xef0101${OTHER.slice(2)}`, "0xef0101"] as const) {
+    assert.throws(() => checkModuleCode(delegateCode), /delegation prefix/);
+    assert.throws(() => verifyEip7702DelegatePin({
+      accountCode: designator(DELEGATE), delegateCode,
+      expectedDelegateCodeHash: bytesToHex(keccak_256(hexToBytes(delegateCode))),
+    }), /chained delegation/);
+  }
+  assert.throws(() => verifyEip7702DelegatePin({
+    accountCode: `0xef0101${DELEGATE.slice(2)}`, delegateCode: DELEGATE_CODE, expectedDelegateCodeHash: DELEGATE_CODE_HASH,
+  }), /not an EIP-7702 delegation designator/);
 });
 
 test("delegate pin: the pinned delegate code is accepted", () => {

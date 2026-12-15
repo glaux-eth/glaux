@@ -64,8 +64,6 @@ const CLONE_CREATION = hexToBytes("0x3d603480600a3d3981f3");
 const CLONE_RUNTIME_HEAD = hexToBytes("0x3615603257363d3d373d3d3d363d73");
 const CLONE_RUNTIME_TAIL = hexToBytes("0x5af43d82803e903d91603057fd5bf35b00");
 const CREATE2_PREFIX = Uint8Array.of(0xff);
-/** Leading bytes of an EIP-7702 delegation designator. */
-const DELEGATION_PREFIX = Uint8Array.of(0xef, 0x01, 0x00);
 
 /** Length in bytes of the clone runtime. */
 export const CLONE_RUNTIME_LENGTH = 52;
@@ -300,26 +298,19 @@ export function decodeStateWord(word: BytesLike | UintLike): StateWord {
   };
 }
 
-/**
- * Check the runtime code of a module and return its code hash, the value MIGRA and the module change sign.
- *
- * Empty code is refused: the account accepts no module whose hash is the hash of empty code. Code that starts with
- * the EIP-7702 delegation designator `0xef0100` is refused: its hash pins the designator and not the code that a
- * delegation to it would run, so the account never forwards to it. The account reads the three leading bytes
- * zero-padded, so the two-byte code `0xef01` is refused as well.
- */
+/** Runtime-code pins must refuse the entire 0xef01 prefix, including truncated and unknown designators. */
+export function hasDelegationPrefix(code: Uint8Array): boolean {
+  return code[0] === 0xef && code[1] === 0x01;
+}
+
+/** Return the module runtime code hash. The SDK refuses empty code and the 0xef01 delegation prefix. */
 export function checkModuleCode(code: BytesLike): Hex32 {
   const runtime = toBytes(code, "code");
   if (runtime.length === 0) {
     throw new CommitmentError("module code is empty");
   }
-  if (
-    runtime.length >= 2 &&
-    runtime[0] === DELEGATION_PREFIX[0] &&
-    runtime[1] === DELEGATION_PREFIX[1] &&
-    (runtime.length === 2 || runtime[2] === DELEGATION_PREFIX[2])
-  ) {
-    throw new CommitmentError("module code is an EIP-7702 delegation designator (0xef0100)");
+  if (hasDelegationPrefix(runtime)) {
+    throw new CommitmentError("module code has a delegation prefix (0xef01)");
   }
   return hashHex(runtime);
 }
