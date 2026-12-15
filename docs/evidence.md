@@ -71,6 +71,50 @@ entries to [`codehash.lock`](../codehash.lock), for 34 in total:
 The [mutation catalog](../scripts/tools/run_mutation_campaign.py) contains
 65 cases across 15 module sources. Two remove the scheme checks in the constructors of `StarkBatchAggregator` and `GlauxStarkDailyValidator`.
 
+## L1→L2 keystore oracles
+
+The local [EIP-170 and EIP-3860 suite](../test/size/GlauxSize.t.sol) deploys the
+oracles and their companion contracts through the deterministic deployment proxy.
+Prague and Osaka compile the same creation and runtime bytecode. The initcode
+sizes below include constructor arguments.
+
+| Component | Runtime (B) | Initcode (B) | LCOV branches |
+|---|---:|---:|---:|
+| `GlauxKeystoreAnchor` | 9,534 | 10,281 | 39/39 |
+| `GlauxL2KeystoreAdapter` | 10,100 | 10,882 | 51/51 |
+| `GlauxL1Header` library | 44 | 94 | 16/16 |
+| `GlauxOpStackL1StateRootOracle` | 2,537 | 2,692 | 6/6 |
+| `GlauxArbitrumL1StateRootOracle` | 2,767 | 3,127 | 13/13 for oracle and pusher |
+| `GlauxArbitrumL1BlockHashPusher` | 1,145 | 1,350 | Included with oracle |
+
+The isolated Forge LCOV run covered 959/959 branches across 29 production Solidity
+files. Local Prague measurements use `forge test --offline --gas-report --isolate
+--match-path test/modules/GlauxL1StateRootOracles.t.sol`. These are maxima among
+tested calls with mocked rollup dependencies. They exclude live L1 data fees and
+the costs of executing the real Arbitrum Inbox and redeeming a ticket.
+
+| Call | Maximum gas in fixture |
+|---|---:|
+| OP `cacheL1Origin` | 80,004 |
+| Arbitrum `receiveL1BlockHash` | 45,941 |
+| Arbitrum `cacheL1Header` | 70,723 |
+| Ethereum `pushL1BlockHash` | 34,731 |
+| `applyL1CheckpointProof` with either oracle | 337,129 |
+
+Forge, Python and the SDK check the same recorded headers. They cover mainnet
+block 20,953,745 (Cancun), mainnet block 26,543,450 (Osaka) and Sepolia block
+7,000,000. The generator reconstructs each RLP header and checks the published
+block hash. [Recorded headers](../test/vectors/l1-headers/)
+[Cancun RPC response](https://hackmd.io/@sp1derca7/eth-bloom)
+[Osaka RPC response](https://github.com/rya-sge/access-denied/blob/main/verification/eth-getproof-state-verification-step-by-step/data/block-26543450.json)
+[Sepolia RPC response](https://tech-lab.sios.jp/archives/47315)
+
+The local Solidity flows import anchor account and storage proofs through both
+oracle implementations. The Anvil generator deploys and enrolls a fixture anchor
+and checks `eth_getProof` against its execution header before writing a reusable
+fixture. Generating that fixture requires a running local Anvil.
+[State proof fixture generator](../scripts/tools/gen_l1_l2_e2e_vector.py)
+
 ## v0.10.0 module and client evidence
 
 All 34 [`codehash.lock`](../codehash.lock) entries have identical Prague and Osaka creation and runtime bytecode. The pins are `canonical: false`. The [strict Osaka size suite](../test/size/GlauxSize.t.sol) covers the core and the 19 opt-in entries (18 contracts and `Glaux7851ShellCode`). [Opt-in contracts](overview.md#opt-in-contracts)

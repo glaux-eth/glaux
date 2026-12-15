@@ -5,6 +5,8 @@ import {Test} from "forge-std/Test.sol";
 import "../../src/lib/GlauxConstants.sol" as G;
 import {GlauxCommit} from "../../src/lib/GlauxCommit.sol";
 import {GlauxSlhVerifier} from "../../src/GlauxSlhVerifier.sol";
+import {ChainCode} from "../base/ChainCode.sol";
+import {GlauxAccount} from "../../src/GlauxAccount.sol";
 import {
     GlauxKeystoreAnchor,
     ISlhVerifier,
@@ -1050,6 +1052,142 @@ contract GlauxKeystoreAnchorProofTest is KeystoreFixture {
     }
 }
 
+contract GlauxKeystoreAnchorLiveTest is KeystoreFixture {
+    address private constant NICK = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
+
+    function test_bareCloneCanEnrollAndPublish() public {
+        uint16[4] memory seats = _seats(1, 2, 3, 0);
+        KeystoreBirth memory birth = _hybridBirth(seats);
+        (Wallet memory w, PqVote[2] memory consent) = _enrollment(birth, seats);
+        _deployBareClone(w);
+        GlauxAccount live = GlauxAccount(payable(w.account));
+        assertEq(live.state(), 0);
+        assertEq(live.pqRoot(), bytes32(0));
+        anchor.enroll(w.account, birth, consent);
+        _assertRecord(w, START);
+
+        _rotate(w, _seats(1, 2, 4, 0));
+        _assertRecord(w, START);
+    }
+
+    function test_liveMatchingBirthCanEnroll() public {
+        uint16[4] memory seats = _seats(1, 2, 3, 0);
+        KeystoreBirth memory birth = _nativeBirth(seats);
+        (Wallet memory w, PqVote[2] memory consent) = _enrollment(birth, seats);
+        _deployClone(w);
+        anchor.enroll(w.account, birth, consent);
+        (bytes32 root,, bool modePq, bytes32 commitment,) = anchor.checkpointOf(w.account);
+        assertEq(root, w.pqRoot);
+        assertTrue(modePq);
+        assertEq(commitment, w.checkpointHash);
+    }
+
+    function test_liveRotatedReserveRejectsBirthConsent() public {
+        uint16[4] memory seats = _seats(1, 2, 3, 0);
+        KeystoreBirth memory birth = _hybridBirth(seats);
+        (Wallet memory w, PqVote[2] memory consent) = _enrollment(birth, seats);
+        _deployClone(w);
+        bytes32 rotatedRoot = GlauxCommit.pqRoot(2, _ids(_seats(1, 2, 4, 0)));
+        vm.store(w.account, bytes32(G.PQ_ROOT_SLOT), rotatedRoot);
+        assertEq(GlauxAccount(payable(w.account)).pqRoot(), rotatedRoot);
+        vm.expectRevert(GlauxKeystoreAnchor.AccountStateMismatch.selector);
+        anchor.enroll(w.account, birth, consent);
+    }
+
+    function test_liveModeMismatchRejectsBirthConsent() public {
+        uint16[4] memory seats = _seats(1, 2, 3, 0);
+        KeystoreBirth memory birth = _hybridBirth(seats);
+        (Wallet memory w, PqVote[2] memory consent) = _enrollment(birth, seats);
+        _deployClone(w);
+        vm.store(w.account, bytes32(G.STATE_SLOT), bytes32(G.ANCHORED | G.MODE_PQ));
+        vm.expectRevert(GlauxKeystoreAnchor.AccountStateMismatch.selector);
+        anchor.enroll(w.account, birth, consent);
+    }
+
+    function test_nonCloneRuntimeRejectsMatchingState() public {
+        uint16[4] memory seats = _seats(1, 2, 3, 0);
+        KeystoreBirth memory birth = _hybridBirth(seats);
+        (Wallet memory w, PqVote[2] memory consent) = _enrollment(birth, seats);
+        vm.etch(w.account, vm.getDeployedCode("GlauxAccount.sol:GlauxAccount"));
+        vm.store(w.account, bytes32(G.PQ_ROOT_SLOT), w.pqRoot);
+        assertEq(GlauxAccount(payable(w.account)).pqRoot(), w.pqRoot);
+        vm.expectRevert(GlauxKeystoreAnchor.AccountStateMismatch.selector);
+        anchor.enroll(w.account, birth, consent);
+    }
+
+    function test_publishMatchesLivePredecessor() public {
+        Wallet memory w = _enroll(_seats(1, 2, 3, 0));
+        _deployClone(w);
+        _rotate(w, _seats(1, 2, 4, 0));
+        _assertRecord(w, START);
+    }
+
+    function test_publishCatchesUpToLiveSuccessor() public {
+        Wallet memory w = _enroll(_seats(1, 2, 3, 0));
+        _deployClone(w);
+        Packet memory rotation = _rotation(w, _seats(1, 2, 4, 0));
+        vm.store(w.account, bytes32(G.PQ_ROOT_SLOT), rotation.pqRoot);
+        _publish(w, rotation);
+        _assertRecord(w, START);
+    }
+
+    function test_publishRejectsDivergedLiveState() public {
+        Wallet memory w = _enroll(_seats(1, 2, 3, 0));
+        _deployClone(w);
+        Packet memory rotation = _rotation(w, _seats(1, 2, 4, 0));
+        bytes32 otherRoot = GlauxCommit.pqRoot(2, _ids(_seats(5, 6, 7, 0)));
+        vm.store(w.account, bytes32(G.PQ_ROOT_SLOT), otherRoot);
+        _expectPublish(GlauxKeystoreAnchor.AccountStateMismatch.selector, w, rotation);
+        _assertRecord(w, START);
+    }
+
+    function test_enrollRejectsMalformedLiveState() public {
+        uint16[4] memory seats = _seats(1, 2, 3, 0);
+        KeystoreBirth memory birth = _hybridBirth(seats);
+        (Wallet memory w, PqVote[2] memory consent) = _enrollment(birth, seats);
+        _deployClone(w);
+        bytes memory stateCall = abi.encodeCall(GlauxAccount.state, ());
+        bytes memory rootCall = abi.encodeCall(GlauxAccount.pqRoot, ());
+
+        vm.mockCall(w.account, stateCall, "");
+        vm.expectRevert(GlauxKeystoreAnchor.AccountStateMismatch.selector);
+        anchor.enroll(w.account, birth, consent);
+        vm.clearMockedCalls();
+
+        vm.mockCall(w.account, rootCall, abi.encode(w.pqRoot, bytes32(0)));
+        vm.expectRevert(GlauxKeystoreAnchor.AccountStateMismatch.selector);
+        anchor.enroll(w.account, birth, consent);
+    }
+
+    function test_publishRejectsMalformedLiveState() public {
+        Wallet memory w = _enroll(_seats(1, 2, 3, 0));
+        _deployClone(w);
+        Packet memory rotation = _rotation(w, _seats(1, 2, 4, 0));
+        vm.mockCall(w.account, abi.encodeCall(GlauxAccount.state, ()), hex"01");
+        _expectPublish(GlauxKeystoreAnchor.AccountStateMismatch.selector, w, rotation);
+        vm.clearMockedCalls();
+
+        vm.mockCall(w.account, abi.encodeCall(GlauxAccount.pqRoot, ()), "");
+        _expectPublish(GlauxKeystoreAnchor.AccountStateMismatch.selector, w, rotation);
+        _assertRecord(w, START);
+    }
+
+    function _deployBareClone(Wallet memory w) private {
+        // The account getters only need storage. Use the actual runtime and the deterministic clone creation path.
+        vm.etch(IMPLEMENTATION, vm.getDeployedCode("GlauxAccount.sol:GlauxAccount"));
+        vm.etch(NICK, ChainCode.NICK_RUNTIME);
+        (bool ok,) = NICK.call(bytes.concat(w.c, GlauxCommit.cloneInitCode(IMPLEMENTATION)));
+        assertTrue(ok);
+        assertEq(w.account.codehash, anchor.CLONE_RUNTIME_HASH());
+    }
+
+    function _deployClone(Wallet memory w) private {
+        _deployBareClone(w);
+        vm.store(w.account, bytes32(G.PQ_ROOT_SLOT), w.pqRoot);
+        vm.store(w.account, bytes32(G.STATE_SLOT), bytes32(G.ANCHORED | (w.modePq ? G.MODE_PQ : 0)));
+    }
+}
+
 // ================================================================================================== proof fixture
 
 abstract contract KeystoreProofFixture is KeystoreFixture {
@@ -1457,6 +1595,7 @@ abstract contract KeystoreProofFixture is KeystoreFixture {
         (,,,, uint64 provenAt, uint32 pqEpoch,) = adapter.mirrors(w.account);
         assertEq(uint256(provenAt), blockNumber, "mirror block");
         assertEq(uint256(pqEpoch), uint256(w.pqEpoch), "mirror reserve epoch");
+        _assertStateWithBlock(w.account, pqRoot, epoch, modePq, checkpointHash, updatedAt, provenAt);
     }
 
     function _assertUnset(address account) internal view {
@@ -1468,6 +1607,22 @@ abstract contract KeystoreProofFixture is KeystoreFixture {
         assertEq(checkpointHash, bytes32(0));
         assertEq(uint256(updatedAt), 0);
         assertFalse(adapter.isRevokedOrMigrated(account, 0));
+        _assertStateWithBlock(account, bytes32(0), 0, false, bytes32(0), 0, 0);
+    }
+
+    function _assertStateWithBlock(
+        address account,
+        bytes32 root,
+        uint64 epoch,
+        bool modePq,
+        bytes32 commitment,
+        uint64 updatedAt,
+        uint64 provenAt
+    ) private view {
+        (bool ok, bytes memory result) =
+            address(adapter).staticcall(abi.encodeCall(adapter.effectiveStateWithBlock, (account)));
+        assertTrue(ok);
+        assertEq(result, abi.encode(root, epoch, modePq, commitment, updatedAt, provenAt));
     }
 }
 
@@ -1543,6 +1698,33 @@ contract GlauxL2KeystoreAdapterFlowTest is KeystoreProofFixture {
         oracle.set(L1_BLOCK + 9, firstRoot);
         _expectApply(GlauxL2KeystoreAdapter.StaleCheckpoint.selector, a.account, L1_BLOCK + 9, first, firstProofs);
         _assertMirror(a, START + 24, L1_BLOCK + 5);
+    }
+
+    function test_sameCheckpointRefreshesOnlyL1Block() public {
+        Wallet memory w = _enroll(_seats(1, 2, 3, 0));
+        vm.warp(START + 12);
+        _migrate(w);
+        _apply(w, L1_BLOCK);
+        _assertMirror(w, START + 12, L1_BLOCK);
+
+        vm.warp(START + 24);
+        _apply(w, L1_BLOCK + 2);
+        _assertMirror(w, START + 12, L1_BLOCK + 2);
+
+        CheckpointOpening memory opening = _opening(w);
+        Proofs memory p = _liveProofs(w.account, L1_BLOCK + 2);
+        _expectApply(GlauxL2KeystoreAdapter.StaleCheckpoint.selector, w.account, L1_BLOCK + 2, opening, p);
+        p = _liveProofs(w.account, L1_BLOCK + 1);
+        _expectApply(GlauxL2KeystoreAdapter.StaleCheckpoint.selector, w.account, L1_BLOCK + 1, opening, p);
+        _assertMirror(w, START + 12, L1_BLOCK + 2);
+    }
+
+    function test_differentCheckpointAtSameEpochReverts() public {
+        _applySynthetic(GHOST, _syntheticOpening(1, true), false, L1_BLOCK);
+        CheckpointOpening memory other = _syntheticOpening(1, true);
+        other.pqRoot = keccak256("different reserve");
+        Proofs memory p = _syntheticProofs(GHOST, _headValue(GHOST, other), false, D_NONE, L1_BLOCK + 1);
+        _expectApply(GlauxL2KeystoreAdapter.StaleCheckpoint.selector, GHOST, L1_BLOCK + 1, other, p);
     }
 
     /// @dev Even a proven later head cannot clear PQ mode on the mirror.

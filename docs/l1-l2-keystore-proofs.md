@@ -3,14 +3,18 @@
 **Implementation scope ([#58](https://github.com/glaux-eth/glaux/issues/58)).** The baseline is `v0.6.0` (`d7dfcb46`).
 The opt-in [L1 anchor](../src/modules/GlauxKeystoreAnchor.sol)
 records checkpoints authorized by two reserve keys. The [L2 mirror](../src/modules/GlauxL2KeystoreAdapter.sol)
-checks account and storage proofs against a finalized root from `IL1StateRootOracle`.
-Both contracts are off by default. Network-specific finality verification,
-settlement integration and the replacement core below remain proposals.
+checks account and storage proofs under a root from `IL1StateRootOracle`.
+The OP Stack and Arbitrum oracles authenticate Ethereum execution headers through
+native rollup data. Consumers wait for destination L2 finality before relying on
+an import. The modules are opt-in. The replacement core and enrollment across
+reference rollups remain proposals.
 
 The `v0.8.0` [offline verifier](../scripts/tools/verify_l1_l2_proof.py) checks account identity,
 commitments, cursor reconciliation and state inclusion as described in sections 2 to 5.
 The caller must supply trusted deployment, account and cursor data and independently establish
-finality for the execution block hash. The CLI reports signature verification as `deferred`.
+finality for the execution block hash. The CLI's `execution.finalized` flag affirms that
+the consumer's finality policy was met. With these oracles it means the destination
+L2 import reached finality. The CLI reports signature verification as `deferred`.
 Cryptographic checks require a caller-supplied `slh_verify` callback to `verify_checkpoint_bundle`.
 No network is qualified for this protocol. The frozen core contracts remain unchanged.
 
@@ -29,7 +33,7 @@ wins that race on another network.
 | Where does a submitter find the change? | Signed recovery history, published transactions and events | One canonical Ethereum checkpoint for an enrolled account, plus its openings and history |
 | Who authorizes and delivers it? | The required quorum signs once per change. Anyone can submit. | PQ enrollment and anchor-specific signatures cost extra. Anyone can submit proofs. |
 | What does each destination verify? | Local preconditions and signatures | Finalized L1 state, enrollment, ancestry and local preconditions |
-| When can it take effect? | On successful local execution | After L1 finality, proof availability and successful local execution |
+| When can a consumer rely on it? | After local execution reaches the required finality | After successful proof import and destination L2 finality |
 | What costs remain? | Delivery, execution and data on each chain | L1 setup and writes, proof or message delivery and execution on each chain |
 
 The proposed gain is L1-backed availability of a common discovery point and one rule
@@ -97,10 +101,16 @@ remain on direct delivery pending a separately verified bootstrap for those upda
 
 ### Establish a common starting point
 
-A birth proof establishes identity. It cannot prove that the birth keys still have
-authority. This proposal therefore requires an independent enrollment checkpoint,
-even when the Ethereum address has no code. The following conservative bootstrap
-adds a one-time settlement dependency.
+The implemented anchor verifies the birth-derived address and two birth-reserve
+votes. When the L1 address has code, it also compares the runtime to
+`CLONE_RUNTIME_HASH` and reads the live `state()` and `pqRoot()` from the clone.
+Enrollment requires both to match the birth opening. This rejects live copies that
+have rotated their reserve or migrated since birth. An undeployed L1 copy can enroll
+with the same birth proof and quorum. Its enrollment alone gives no assurance about
+the current reserves on other chains.
+
+The proposed bootstrap below adds a one-time settlement dependency for a profile
+that enrolls from the current reserves of reference rollups.
 
 1. Pin a nonempty set of reference rollups and their canonical settlement verifiers
    in the immutable anchor profile. Every reference copy must be initialized.
@@ -148,6 +158,20 @@ Consequently **`msg.sender == account` grants no authority**. Whoever submits th
 transaction, including the clone, must supply the same PQ evidence. The anchor
 checks it independently against its stored head. No caller-supplied mode or root,
 ERC-1271 result, event or module assertion can substitute for that check.
+
+`enroll` accepts an undeployed address or a bare clone deployed through `NICK`.
+For any deployed account, the anchor checks the pinned clone runtime and reads
+`state()` and `pqRoot()` with static calls that must each return exactly 32
+bytes. Zero state and zero root identify a bare clone and preserve
+counterfactual enrollment. An initialized clone must match the birth mode and
+reserve root.
+
+`publishCheckpoint` applies the same runtime and getter checks to a deployed
+account. For an initialized clone, the live PQ mode and root must match either
+the stored predecessor or the proposed successor. This allows the anchor to
+catch up after a matching native L1 change. If a native rotation leaves the
+live state outside those two endpoints, the old reserve cannot advance the
+anchor along the divergent step.
 
 ### Commitments and votes
 
@@ -227,6 +251,7 @@ Measure access costs separately from zero-to-nonzero and replacement writes.
 
 ### Atomic L1 handover
 
+The following handover rules apply to a qualified replacement core.
 Classify the L1 address **at execution** on enrollment, handover and every write.
 For an address with code, check the exact clone runtime, implementation code
 and `initHash()` before trusting the immutable views `state()`, `pqRoot()` and
@@ -275,6 +300,18 @@ base clone has no anchor hook. Until linked it can act locally and may diverge.
 
 ## 4. Destination acceptance and reconciliation
 
+The mirror accepts a newer checkpoint epoch from a strictly higher L1 block and
+keeps PQ mode latched. A proof of the same checkpoint hash at the same epoch
+from a strictly higher L1 block refreshes only `l1BlockNumber`. A proof at the
+same epoch with a different hash or a block height at or below the stored height
+reverts with `StaleCheckpoint`. Consumers can call
+`effectiveStateWithBlock(account)` to read the state and the L1 block that proves it
+in one call. An all-zero result means the mirror has no proof. Compare that L1
+height with a trusted reference height to enforce a maximum mirror age.
+`updatedAt` is the checkpoint's write time. Read the mirror at a finalized
+destination block when using its state for an irreversible decision.
+
+A replacement core would also reconcile its local state with the mirror.
 Store the enrolled domain, initial commitment, last applied `(sequence, Ci, Si)`
 and last finalized execution block number and hash in dedicated extension storage.
 Keep a digest of subsequent local PQ steps. Do not compare the 64-bit sequence
@@ -339,50 +376,44 @@ copy stays unsynchronized. No administrator can select the winning branch.
 
 ## 5. What proves Ethereum finality
 
-For every irreversible **import**, including a `MODE_PQ` latch, root change or
-reconciliation, require an authenticated Ethereum finalized checkpoint and the
-execution state it commits to. Native locally signed recovery retains its own
-rules. Neither 64 blocks nor 900 seconds, even together, proves finality. Blocks
-can continue during non-finality. Signatures, message delivery and an RPC
-`finalized` label alone do not authenticate the checkpoint.
+The OP Stack and Arbitrum oracles authenticate L1 roots through the destination
+rollup's derivation. A root can be cached and used within a destination block
+before Ethereum finalizes the associated data. A reorg that removes the
+authenticated origin or delayed-inbox message also removes its derived cache and
+mirror writes. Rely on an import, including a PQ mode latch, only after the
+destination block has finalized under the chain's derivation rules. Treat safe
+and unsafe observations as provisional, especially when making decisions outside
+the destination chain. A fixed number of confirmations or elapsed seconds gives
+no finality guarantee.
 
 ### OP Stack proof path
 
-Qualify the target chain's fork schedule and canonical derivation first. Under
-the [OP execution-engine rules](https://specs.optimism.io/protocol/exec-engine.html)
-the imported value is the **parent beacon block root of the L1 origin**.
-The [EIP-4788](https://eips.ethereum.org/EIPS/eip-4788) storage operation runs
-during L2 block processing.
+On Base and other OP Stack chains that settle directly on Ethereum, submit the
+RLP execution header of the current L1 origin to
+[`cacheL1Origin`](../src/modules/GlauxOpStackL1StateRootOracle.sol).
+The oracle checks its Keccak-256 hash against `L1Block.hash()` at
+`0x4200000000000000000000000000000000000015`, checks fields 8 and 11 against
+the predeploy's `number()` and `timestamp()`, then caches its state root
+(field 3). The constructor checks that the predeploy serves a nonzero hash.
+[OP Stack predeploys](https://specs.optimism.io/protocol/predeploys.html)
 
-1. Discover a retained **L2 execution block timestamp** from L2 headers. Call
-   `0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02` by `STATICCALL` with that timestamp
-   as a single 32-byte big-endian word, without a selector. A missing timestamp
-   reverts. Reject failure, malformed length and a zero placeholder. The index is
-   timestamp modulo 8,191. At steady two-second L2 blocks the ring cycles in
-   16,382 seconds (about 4.55 hours). Several entries can repeat one origin's root.
-2. Match the SSZ hash-tree-root of the supplied beacon header to that returned
-   root. From the header's beacon `state_root`, verify the SSZ branch for
-   `BeaconState.finalized_checkpoint.root`. Require a nonzero root and match it
-   to the hash-tree-root of the supplied **finalized beacon block header**.
-   Use the authenticated slots and pinned Ethereum fork schedule. For example,
-   the [Altair state index](https://github.com/ethereum/consensus-specs/blob/master/specs/altair/light-client/sync-protocol.md)
-   is 105 and the [Electra index](https://github.com/ethereum/consensus-specs/blob/master/specs/electra/light-client/sync-protocol.md)
-   is 169. Do not let the prover select an index or infer a block by subtracting slots.
-3. From the finalized header's `body_root`, verify the fork-correct
-   [execution payload branch](https://github.com/ethereum/consensus-specs/blob/master/specs/capella/light-client/sync-protocol.md)
-   and the matching SSZ execution payload header. Authenticate its execution
-   `state_root` (`stateRoot`), block number, block hash and timestamp together.
-   Select this layout by the finalized slot, which can precede a fork crossed
-   by the observation header. Check field encodings, branch lengths, direction,
-   SHA-256 hashing and slot ordering. Reject unknown forks and inconsistent metadata.
-4. Verify the account and storage proofs below against that execution root.
-   The anchor write must be reflected in the finalized state. Merely proving a
-   recent observation header or its own execution payload is insufficient.
+Qualify the destination's configured parent chain before using this path for
+Ethereum proofs. On an OP Stack L3 whose `L1Block` reports an L2 parent, the
+origin authenticates that parent's state. An Ethereum proof would need a separate
+authenticated path from Ethereum through the L2 parent.
 
-This path trusts the rollup's import of the canonical observation root. If the
-rollup does not authenticate that root, require a separately qualified Ethereum
-consensus light client with a trusted bootstrap and verified finality updates or
-disable permanent sync. A cached hash cannot acquire finality by aging.
+If the origin advances before the transaction executes, use the new origin and
+regenerate the proof at that block. Successful cache entries are write-once and
+may be used later with historical proofs. A submitter can batch cache and import
+in one transaction. Follow the receipt through destination finality. OP Stack
+derives finalized L2 blocks from finalized L1 data.
+[OP Stack derivation](https://specs.optimism.io/protocol/derivation.html)
+
+Both rollup oracles share a bounded header reader. It checks the canonical outer
+list, a maximum of 1,024 bytes, at least 15 byte-string fields, a nonzero 32-byte
+state root and canonical 64-bit block number and timestamp. Appended fork fields
+are skipped as canonical byte strings. The caller still needs to authenticate
+the header hash independently when using the Python or SDK decoder.
 
 ### Ethereum account and storage inclusion
 
@@ -398,31 +429,23 @@ storagePath = keccak256(abi.encodePacked(storageKey))
 Verify the Ethereum account trie path under `stateRoot`. Decode the four-field
 account, require the pinned immutable anchor code hash and extract `storageRoot`.
 Verify the storage trie path under that root. Decode the canonical RLP integer,
-left-pad to 32 bytes and compare with the recomputed nonzero `W`. Require
-`writtenAt <= executionTimestamp`. Enforce canonical lengths, node references,
-hex-prefix paths, complete key consumption and bounded proofs. Reject absence,
-wrong keys, duplicate or unused witness data and malformed or truncated nodes.
+left-pad to 32 bytes and compare with the recomputed nonzero `W`. Enforce
+canonical lengths, node references, hex-prefix paths, complete key consumption
+and bounded proofs. Reject absence, wrong keys, duplicate or unused witness data
+and malformed or truncated nodes.
+The Python offline verifier also checks `writtenAt <= executionTimestamp`.
 
-A witness can expire or be evicted during submission. A relayer can use a newer
-retained observation and regenerate proofs of the persistent **current** head
-if the needed state and history are available. An overwritten historical word
-requires historical evidence. Retention of the latest word does not archive every step.
-
-Track L1 finality separately from L2 delivery. On [OP Stack](https://specs.optimism.io/protocol/derivation.html),
-unsafe inclusion reflects the sequencer view, safe inclusion follows derivation
-from canonical L1 data, and L2 finality requires the relevant L1 data to finalize.
-An unsafe result can disappear. Recheck receipts, canonical block hashes and
-account state through destination finality. Retry on reorg.
+Use archive state if the cached block is outside a provider's proof retention
+window. If a historical witness is unavailable, obtain a newer authenticated root
+and prove the head at that newer block. The current head's storage slot only
+contains the latest update.
 
 ## 6. Optional provisional pause
 
-This feature is off by default. On an eligible OP chain use the current origin
-from the [`L1Block` predeploy](https://specs.optimism.io/protocol/predeploys.html)
-at `0x4200000000000000000000000000000000000015`. Require the canonical fork-specific
-RLP execution header to hash to [`L1Block.hash()`](https://github.com/ethereum-optimism/optimism/blob/develop/packages/contracts-bedrock/src/L2/L1Block.sol).
-Check fields 8 and 11 against `number()` and `timestamp()`. Use field 3
-(`stateRoot`) for both trie proofs in [§5](#5-what-proves-ethereum-finality). A changed origin requires a new proof.
-This path establishes provisional inclusion only.
+A future replacement core could use an authenticated OP origin
+([§5](#5-what-proves-ethereum-finality)) to pause classical spending while the
+destination block is provisional. The current mirror exposes the imported state
+and L1 height. It has no account spending controls.
 
 - Accept only the immediate next `MIGRA` from the exact synchronized classical
   predecessor, with no pending local changes. Verify its [§3](#allowed-steps) commitment and the
@@ -514,7 +537,7 @@ entrypoints of an unmodified base copy.
 
 Treat each route as a candidate for qualification. Pin the source chain, anchor,
 relay code, bridge version, canonical destination messenger or alias, receiver
-and destination chain. The L1 relay must read the anchor itself. Bind account,
+and destination chain. A relay that pushes a head must read the anchor itself. Bind account,
 domain, sequence, commitment, destination and message ID in the payload.
 Authenticate both the immediate transport and original sender. Deduplicate
 successful deliveries and enforce [§4](#4-destination-acceptance-and-reconciliation) even across different message IDs.
@@ -529,22 +552,56 @@ A bridge receipt, alias or sequencer assertion alone cannot latch mode.
 
 ### Arbitrum One and Nova
 
-[`ArbSys` at `0x64`](https://docs.arbitrum.io/arbitrum-essentials/precompiles)
-reports the L2 block number via `arbBlockNumber()`. Solidity
-[`block.number`](https://docs.arbitrum.io/arbitrum-essentials/arbitrum-vs-ethereum/solidity-support)
-estimates the first non-Arbitrum ancestor's height. Neither supplies a finalized
-Ethereum state root.
+Deploy one [L1 pusher and L2 oracle](../src/modules/GlauxArbitrumL1StateRootOracle.sol)
+per destination. Deploy the Ethereum pusher first with the destination's canonical
+Delayed Inbox. The published address for Arbitrum One is
+`0x4Dbd4fc535Ac27206064B68FfCf827b0A60BAB3f`. For Nova it is
+`0xc4448b71118c9071Bcb9734A0EAc55D18A153949`.
+[Arbitrum contract addresses](https://docs.arbitrum.io/arbitrum-essentials/reference/contract-addresses)
 
-For a [retryable](https://docs.arbitrum.io/how-arbitrum-works/deep-dives/l1-to-l2-messaging),
-fund the chain's canonical `Inbox.createRetryableTicket` from the pinned L1
-contract. On direct redemption require the expected L1 contract alias as
-`msg.sender` under that chain's alias rules. Track submission, ticket creation,
-auto-redemption and receiver success separately. Retry failed execution by
-manual redemption while live, extend where supported or resubmit after expiry
-with current fees and evidence. [Delayed Inbox force inclusion](https://docs.arbitrum.io/how-arbitrum-works/deep-dives/forced-transactions)
-depends on chain parameters and inbox availability. It can advance ordering
-without making a reverting or underfunded call succeed. Qualify settlement,
-data availability and administrative assumptions separately for each chain.
+Deploy the oracle on that destination with the pusher address. Its constructor
+checks `ArbSys.arbChainID()` against `block.chainid`. Deploy the adapter with the
+oracle address and pin the resulting runtime hash. Verify the pusher code, its
+Inbox and the destination parameters as part of deployment qualification.
+[Nitro ArbSys implementation](https://github.com/OffchainLabs/nitro/blob/master/precompiles/ArbSys.go)
+
+For Ethereum proofs, qualify that the destination's direct parent is Ethereum
+and that the pinned Inbox lives there. For an Arbitrum L3 with an L2 parent,
+the native retryable route authenticates messages from that L2. An Ethereum
+proof would need a separate authenticated Ethereum-to-parent hop.
+[Parent-to-child messaging](https://docs.arbitrum.io/arbitrum-essentials/bridging/cross-chain-messaging)
+
+1. Call `pushL1BlockHash` with the L2 oracle, `refundTo`, an L1 block within Ethereum's
+   256-block `BLOCKHASH` window and the retryable gas parameters and payment.
+   The pusher derives the hash and submits it to the Inbox. The caller supplies
+   no root or hash. Both addresses must be nonzero. The pusher passes `refundTo`
+   to `createRetryableTicket` for both refund addresses. The Inbox aliases
+   parent-chain contract addresses to their child-chain aliases, so choose a
+   `refundTo` whose resulting child-chain beneficiary you can control.
+   [Inbox refund aliasing](https://docs.arbitrum.io/build-decentralized-apps/troubleshooting-building)
+2. The retryable calls `receiveL1BlockHash` from the pusher's L1-to-L2 alias.
+   The oracle pins that alias and records the hash once per height. A repeated
+   identical delivery succeeds without changing it.
+3. Anyone can call `cacheL1Header` with the matching RLP header. The oracle
+   checks the recorded hash before publishing a root. Submit the anchor account
+   and storage proofs to the mirror and wait for destination L2 finality covering
+   the delayed-inbox message and the mirror import.
+
+The canonical Inbox and Nitro rules are part of the trust boundary. Track ticket
+creation, redemption and mirror application independently. The `ticketId` in the
+pusher's `L1BlockHashPushed` event is the delayed message number returned by the
+Inbox. Use the L1 transaction receipt with the Arbitrum SDK to obtain the L2
+retryable creation hash for `ArbRetryableTx.redeem`.
+[Nitro Inbox interface](https://github.com/OffchainLabs/nitro-contracts/blob/main/src/bridge/IInbox.sol)
+[Arbitrum SDK retryable ID derivation](https://github.com/OffchainLabs/arbitrum-sdk/blob/main/packages/sdk/src/lib/message/ParentToChildMessage.ts)
+
+Failed auto-redemption can be retried while the ticket is live. A refund
+beneficiary can cancel a ticket, and if necessary a submitter can send another
+ticket while the L1 hash is still available. Force inclusion can advance
+ordering, and redemption still needs sufficient gas. Qualify derivation, data
+availability and administrative assumptions per chain.
+[Arbitrum retryables](https://docs.arbitrum.io/how-arbitrum-works/deep-dives/l1-to-l2-messaging)
+[Delayed Inbox force inclusion](https://docs.arbitrum.io/how-arbitrum-works/deep-dives/forced-transactions)
 
 ### Scroll, Linea and ZKsync
 

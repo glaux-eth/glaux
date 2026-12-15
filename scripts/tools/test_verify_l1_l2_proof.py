@@ -209,6 +209,30 @@ class Case(unittest.TestCase):
         self.assertEqual(caught.exception.code, code, caught.exception.message)
 
 
+class ExecutionHeaderTest(Case):
+    def test_recorded_execution_headers(self):
+        cases = {"mainnet-cancun": 20, "mainnet-osaka": 21, "sepolia": 20}
+        for name, count in cases.items():
+            with self.subTest(header=name):
+                path = VECTORS.parent / "l1-headers" / f"{name}.json"
+                vector = json.loads(path.read_text(encoding="utf-8"))
+                raw = h(vector["rlp"])
+                block_hash = h(vector["hash"])
+                block = vp.verify_l1_origin_header(raw, block_hash)
+                self.assertEqual(
+                    block, vp.ExecutionBlock(vector["number"], block_hash, vector["timestamp"], h(vector["stateRoot"]))
+                )
+                fields = vp.decode_rlp(raw)
+                self.assertEqual(len(fields), count)
+
+                self.assertRejects("execution.block_hash", vp.verify_l1_origin_header, raw, vp.ZERO32)
+                fields[11] = b"\x00"
+                noncanonical = vp.encode_rlp(fields)
+                self.assertRejects(
+                    "execution.timestamp", vp.verify_l1_origin_header, noncanonical, vp.keccak(noncanonical)
+                )
+
+
 class RlpTest(Case):
     def test_known_encodings_round_trip(self):
         cases = [

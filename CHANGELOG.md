@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **L1 keystore roots on OP Stack and Arbitrum.** Base and other eligible OP Stack chains authenticate the current L1 origin. Arbitrum One and Nova authenticate an Ethereum block hash through a canonical retryable from the pinned L1 pusher. Both use the same execution header and keystore proof format. Consumers rely on finalized destination blocks. [Keystore proofs](docs/l1-l2-keystore-proofs.md#5-what-proves-ethereum-finality)
+- **Mirror freshness.** `effectiveStateWithBlock(account)` returns the mirrored checkpoint and its proven L1 block number.
+
+### Changed
+
+- **Live L1 enrollment.** When the account already exists on Ethereum, enrollment requires the pinned clone runtime and a live PQ mode and reserve root matching the birth opening.
+
 ## [0.10.0] - 2026-12-15
 
 **Reference release for testing.** The six-contract audit baseline and candidate manifest are frozen at `v0.6.0` (`d7dfcb46`, `canonical: false`). The new opt-in contracts are experimental R&D outside that audit scope and ship off by default. The release candidate is unbroadcast. Do not use it to hold real funds. [Release status](README.md#status)

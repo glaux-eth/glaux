@@ -4,10 +4,9 @@ pragma solidity =0.8.28;
 import {GlauxState} from "../lib/GlauxState.sol";
 import {GlauxKeystoreHash, KeystoreState} from "./GlauxKeystoreAnchor.sol";
 
-/// @notice A source of finalized Ethereum execution state roots on the destination chain.
-/// @dev An implementation authenticates each root on chain, for example from the EIP-4788 beacon root that an
-/// OP Stack chain imports, through the finalized checkpoint and its execution payload. It returns zero for a block
-/// it has not authenticated. No relayer or multisig may be able to write a root.
+/// @notice A source of authenticated Ethereum execution state roots on the destination chain.
+/// @dev Returns zero for any block it has not authenticated. With a reorg-coupled oracle, consumers must wait
+/// for the destination block to finalize before treating an imported checkpoint as irreversible.
 interface IL1StateRootOracle {
     function l1StateRoot(uint256 l1BlockNumber) external view returns (bytes32);
 }
@@ -29,13 +28,13 @@ struct CheckpointOpening {
 
 /// @notice Opt-in L2 mirror of the L1 keystore anchor, advanced only by Ethereum state proofs.
 /// @dev Anyone can submit. A submission opens the head word of an account, proves the pinned anchor account under
-/// a finalized L1 state root and proves the head word in the anchor's storage. Both proofs are Keccak-256 Merkle
+/// an authenticated L1 state root and proves the head word in the anchor's storage. Both proofs are Keccak-256 Merkle
 /// Patricia inclusion proofs as `eth_getProof` returns them, decoded with a strict canonical RLP reader. Anything
 /// malformed, absent, unused or oversized reverts.
 ///
-/// The mirror moves forward only: the revocation epoch and the L1 block number strictly increase and PQ mode never
-/// clears. It records the proven tip, so intermediate checkpoints need no replay: the pinned anchor verified every
-/// step it committed to. A proof authenticates a point in history and cannot show that no newer checkpoint exists.
+/// The L1 block number strictly increases, the revocation epoch never decreases and PQ mode never clears.
+/// A later proof of the same checkpoint refreshes only the L1 block number. The pinned anchor verifies every
+/// step, so intermediate checkpoints need no replay. A proof authenticates the head at one point in history.
 ///
 /// Short trie nodes are embedded in their parent. A storage word with enough leading zero bytes can have a short
 /// leaf, because its RLP integer omits those bytes.
@@ -144,7 +143,7 @@ contract GlauxL2KeystoreAdapter {
 
     /// @notice Advance the mirror of `account` to a checkpoint proven in the L1 anchor's storage.
     /// @param account The account whose head word is proven.
-    /// @param l1BlockNumber The finalized L1 block whose state root authenticates both proofs.
+    /// @param l1BlockNumber The authenticated L1 block whose state root authenticates both proofs.
     /// @param opening The preimage of the head word.
     /// @param accountProof The hashed state trie nodes from the root to the anchor account, in order.
     /// @param storageProof The hashed storage trie nodes from the root to the head word, in order.
@@ -155,8 +154,8 @@ contract GlauxL2KeystoreAdapter {
         bytes[] calldata accountProof,
         bytes[] calldata storageProof
     ) external {
-        _requireForward(account, l1BlockNumber, opening);
         (bytes32 commitment, bytes32 head) = _open(account, opening);
+        _requireForward(account, l1BlockNumber, opening, commitment);
         bytes32 storageRoot = _anchorStorageRoot(_l1StateRoot(l1BlockNumber), accountProof);
         bytes memory value = _mptValue(storageRoot, keccak256(abi.encodePacked(checkpointSlot(account))), storageProof);
         if (_storageWord(value) != head) revert CheckpointMismatch();
@@ -175,6 +174,23 @@ contract GlauxL2KeystoreAdapter {
         return (m.pqRoot, m.revocationEpoch, m.modePq, m.checkpointHash, m.updatedAt);
     }
 
+    /// @notice The mirrored checkpoint and its proof's L1 block. All zero when nothing was proven yet.
+    function effectiveStateWithBlock(address account)
+        external
+        view
+        returns (
+            bytes32 pqRoot,
+            uint64 revocationEpoch,
+            bool modePq,
+            bytes32 checkpointHash,
+            uint64 updatedAt,
+            uint64 l1BlockNumber
+        )
+    {
+        Mirror storage m = mirrors[account];
+        return (m.pqRoot, m.revocationEpoch, m.modePq, m.checkpointHash, m.updatedAt, m.l1BlockNumber);
+    }
+
     /// @notice Whether L1 has moved past the reserve a consumer knows at `localEpoch`, or latched PQ mode.
     function isRevokedOrMigrated(address account, uint64 localEpoch) external view returns (bool) {
         Mirror storage m = mirrors[account];
@@ -188,11 +204,20 @@ contract GlauxL2KeystoreAdapter {
 
     // ------------------------------------------------------------------------------------------ mirror
 
-    /// @dev Once a checkpoint is mirrored, only a higher epoch from a later L1 block that keeps PQ mode is accepted.
-    function _requireForward(address account, uint64 l1BlockNumber, CheckpointOpening calldata opening) private view {
+    /// @dev A later block can advance the epoch or prove the existing commitment again.
+    function _requireForward(
+        address account,
+        uint64 l1BlockNumber,
+        CheckpointOpening calldata opening,
+        bytes32 commitment
+    ) private view {
         Mirror storage m = mirrors[account];
         if (m.checkpointHash == bytes32(0)) return;
-        if (opening.revocationEpoch <= m.revocationEpoch) revert StaleCheckpoint();
+        if (opening.revocationEpoch < m.revocationEpoch) revert StaleCheckpoint();
+        if (opening.revocationEpoch == m.revocationEpoch) {
+            if (commitment != m.checkpointHash || l1BlockNumber <= m.l1BlockNumber) revert StaleCheckpoint();
+            return;
+        }
         if (l1BlockNumber <= m.l1BlockNumber) revert StaleL1Block();
         if (m.modePq && !opening.modePq) revert ModeDowngrade();
     }
@@ -221,6 +246,10 @@ contract GlauxL2KeystoreAdapter {
         private
     {
         Mirror storage m = mirrors[account];
+        if (m.checkpointHash != bytes32(0) && opening.revocationEpoch == m.revocationEpoch) {
+            m.l1BlockNumber = l1BlockNumber;
+            return;
+        }
         m.pqRoot = opening.pqRoot;
         m.checkpointHash = commitment;
         m.revocationEpoch = opening.revocationEpoch;
