@@ -41,6 +41,7 @@ import {
   KEYSTORE_CHECKPOINT_SLOT_SELECTOR,
   KEYSTORE_DOMAIN_SEPARATOR_SELECTOR,
   KEYSTORE_EFFECTIVE_STATE_SELECTOR,
+  KEYSTORE_EFFECTIVE_STATE_WITH_BLOCK_SELECTOR,
   KEYSTORE_ENROLLED_TOPIC,
   KEYSTORE_ENROLL_SELECTOR,
   KEYSTORE_IS_REVOKED_OR_MIGRATED_SELECTOR,
@@ -54,27 +55,38 @@ import {
   KEYSTORE_SLH_VERIFY_PURE_SELECTOR,
   KEYSTORE_TAGS,
   KEYSTORE_VERSION,
+  L1_ORACLE_ERROR_SELECTORS,
+  L1_ORACLE_SELECTORS,
+  L1_ORACLE_TOPICS,
   MPT_MAX_NODE_BYTES,
   MPT_MAX_PROOF_NODES,
   RLP_MAX_BYTES,
   RLP_MAX_DEPTH,
+  applyL1ToL2Alias,
   decodeKeystoreAnchorRecordResult,
   decodeKeystoreApplyL1CheckpointProofCalldata,
   decodeKeystoreCheckpointOfResult,
   decodeKeystoreEffectiveStateResult,
+  decodeKeystoreEffectiveStateWithBlockResult,
   decodeKeystoreEnrollCalldata,
   decodeKeystoreIsRevokedOrMigratedResult,
   decodeKeystoreMirrorsResult,
   decodeKeystorePublishCheckpointCalldata,
+  decodeL1ExecutionHeader,
   decodeRlpCanonical,
+  encodeCacheL1HeaderCalldata,
+  encodeCacheL1OriginCalldata,
   encodeKeystoreAnchorsCalldata,
   encodeKeystoreApplyL1CheckpointProofCalldata,
   encodeKeystoreCheckpointOfCalldata,
   encodeKeystoreEffectiveStateCalldata,
+  encodeKeystoreEffectiveStateWithBlockCalldata,
   encodeKeystoreEnrollCalldata,
   encodeKeystoreIsRevokedOrMigratedCalldata,
   encodeKeystoreMirrorsCalldata,
   encodeKeystorePublishCheckpointCalldata,
+  encodePushL1BlockHashCalldata,
+  encodeReceiveL1BlockHashCalldata,
   encodeRlp,
   encodeRlpUint,
   hashKeystoreCheckpointHead,
@@ -91,8 +103,10 @@ import {
   keystoreStepCommitment,
   keystoreStepDigest,
   keystoreStorageKey,
+  undoL1ToL2Alias,
   verifyAccountProof,
   verifyL1KeystoreProof,
+  verifyL1KeystoreProofWithHeader,
   verifyMptProof,
   verifyStorageProof,
 } from "../src/l1L2Keystore.js";
@@ -107,6 +121,64 @@ const ANCHOR_SOURCE = readFileSync(path.join(REPO_ROOT, "src", "modules", "Glaux
 const ADAPTER_SOURCE = readFileSync(path.join(REPO_ROOT, "src", "modules", "GlauxL2KeystoreAdapter.sol"), "utf8");
 const CONSTANTS_SOURCE = readFileSync(path.join(REPO_ROOT, "src", "lib", "GlauxConstants.sol"), "utf8");
 const PYTHON_SOURCE = readFileSync(path.join(REPO_ROOT, "scripts", "tools", "verify_l1_l2_proof.py"), "utf8");
+
+describe("execution headers and rollup oracle ABI", () => {
+  for (const [name, fieldCount] of [["mainnet-cancun", 20], ["mainnet-osaka", 21], ["sepolia", 20]] as const) {
+    it(`opens the recorded ${name} header`, () => {
+      const fixture = JSON.parse(readFileSync(path.join(REPO_ROOT, "test/vectors/l1-headers", `${name}.json`), "utf8"));
+      assert.deepEqual(decodeL1ExecutionHeader(fixture.rlp), {
+        blockHash: fixture.hash, stateRoot: fixture.stateRoot, number: BigInt(fixture.number),
+        timestamp: BigInt(fixture.timestamp), fieldCount,
+      });
+      assert.throws(() => decodeL1ExecutionHeader(concatBytes(hexToBytes(fixture.rlp), Uint8Array.of(0))), /InvalidHeader/);
+    });
+  }
+
+  it("encodes the two cache calls, a retryable payload, and the pusher call", () => {
+    const header = "0xf90100";
+    const headerArgs = `${bytesToHex(concatBytes(word(32n), word(3n))).slice(2)}f90100${"00".repeat(29)}`;
+    assert.equal(encodeCacheL1OriginCalldata(header), `${selector("cacheL1Origin(bytes)")}${headerArgs}`);
+    assert.equal(encodeCacheL1HeaderCalldata(header), `${selector("cacheL1Header(bytes)")}${headerArgs}`);
+    assert.equal(encodeReceiveL1BlockHashCalldata(42, SIBLING),
+      `${selector("receiveL1BlockHash(uint256,bytes32)")}${bytesToHex(concatBytes(word(42n), w32(SIBLING))).slice(2)}`);
+    assert.equal(encodePushL1BlockHashCalldata(GHOST, 42, 3, 4, 5),
+      `${selector("pushL1BlockHash(address,uint256,uint256,uint256,uint256)")}${bytesToHex(concatBytes(addr(GHOST), word(42n), word(3n), word(4n), word(5n))).slice(2)}`);
+    assert.equal(L1_ORACLE_SELECTORS.cacheL1Origin, selector("cacheL1Origin(bytes)"));
+    assert.equal(L1_ORACLE_ERROR_SELECTORS.HashConflict, selector("HashConflict()"));
+    assert.equal(L1_ORACLE_TOPICS.l1StateRootCached, text("L1StateRootCached(uint64,bytes32,bytes32,uint64)"));
+    const pusher = "0xffffffffffffffffffffffffffffffffffffffff";
+    const aliased = applyL1ToL2Alias(pusher);
+    assert.equal(aliased, "0x1111000000000000000000000000000000001110");
+    assert.equal(undoL1ToL2Alias(aliased), pusher);
+  });
+
+  it("decodes the mirror state and L1 height in one call", () => {
+    assert.equal(KEYSTORE_EFFECTIVE_STATE_WITH_BLOCK_SELECTOR, selector("effectiveStateWithBlock(address)"));
+    assert.equal(encodeKeystoreEffectiveStateWithBlockCalldata(GHOST), `${KEYSTORE_EFFECTIVE_STATE_WITH_BLOCK_SELECTOR}${bytesToHex(addr(GHOST)).slice(2)}`);
+    const result = bytesToHex(concatBytes(w32(SIBLING), word(3n), word(1n), w32(ZERO), word(4n), word(5n)));
+    assert.deepEqual(decodeKeystoreEffectiveStateWithBlockResult(result), {
+      pqRoot: SIBLING, revocationEpoch: 3n, modePq: true, checkpointHash: ZERO, updatedAt: 4n, l1BlockNumber: 5n,
+    });
+  });
+
+  it("verifies the existing state proof under the trusted header", () => {
+    const opening = syntheticOpening(3, true);
+    const { stateRoot, l1BlockNumber, ...proof } = applyParams(GHOST, opening, world(GHOST, headValue(GHOST, opening)));
+    const fields = Array<Hex>(21).fill("0x");
+    fields[3] = bytesToHex(hexToBytes(stateRoot));
+    fields[6] = bytesToHex(new Uint8Array(256));
+    const number = decodeRlpCanonical(encodeRlpUint(l1BlockNumber));
+    assert.equal(typeof number, "string");
+    fields[8] = number as Hex;
+    const header = encodeRlp(fields);
+    const trustedBlockHash = bytesToHex(keccak_256(hexToBytes(header)));
+    assert.deepEqual(verifyL1KeystoreProofWithHeader({ ...proof, header, trustedBlockHash }),
+      verifyL1KeystoreProof({ ...proof, stateRoot, l1BlockNumber }));
+    assert.throws(() => verifyL1KeystoreProofWithHeader({ ...proof, header, trustedBlockHash: ZERO }), /HeaderHashMismatch/);
+    fields[8] = "0x00";
+    assert.throws(() => decodeL1ExecutionHeader(encodeRlp(fields)), /InvalidHeader/);
+  });
+});
 
 function capture(source: string, pattern: RegExp, what: string): string {
   const match = pattern.exec(source);
@@ -625,7 +697,7 @@ describe("source parity", () => {
   it("error tables list every custom error of both contracts, in declaration order, with their selectors", () => {
     const anchorErrors = errorNames(ANCHOR_SOURCE);
     const adapterErrors = errorNames(ADAPTER_SOURCE);
-    assert.equal(anchorErrors.length, 17);
+    assert.equal(anchorErrors.length, 19);
     assert.equal(adapterErrors.length, 17);
     assert.deepEqual(Object.keys(KEYSTORE_ANCHOR_ERROR_SIGNATURES), anchorErrors);
     assert.deepEqual(Object.keys(KEYSTORE_ADAPTER_ERROR_SIGNATURES), adapterErrors);

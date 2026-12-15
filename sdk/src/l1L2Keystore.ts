@@ -55,6 +55,7 @@ import {
 import { commitC, commitX, create2Address, keyId, pqRoot } from "./commitment.js";
 import { EMPTY_CODE_HASH, TAG_C, ZERO_ADDRESS, ZERO_WORD } from "./constants.js";
 import { CodecError, CommitmentError } from "./errors.js";
+export { applyL1ToL2Alias, undoL1ToL2Alias } from "./preflightGuards.js";
 import {
   AbiReader,
   addressWord,
@@ -166,6 +167,7 @@ export const KEYSTORE_APPLY_L1_CHECKPOINT_PROOF_SELECTOR: Hex = selectorOf(
 );
 /** `GlauxL2KeystoreAdapter.effectiveState(address)`. */
 export const KEYSTORE_EFFECTIVE_STATE_SELECTOR: Hex = selectorOf("effectiveState(address)");
+export const KEYSTORE_EFFECTIVE_STATE_WITH_BLOCK_SELECTOR: Hex = selectorOf("effectiveStateWithBlock(address)");
 /** `GlauxL2KeystoreAdapter.isRevokedOrMigrated(address,uint64)`. */
 export const KEYSTORE_IS_REVOKED_OR_MIGRATED_SELECTOR: Hex = selectorOf("isRevokedOrMigrated(address,uint64)");
 /** `GlauxL2KeystoreAdapter.mirrors(address)`: the public getter of the mirror. */
@@ -193,6 +195,8 @@ const ANCHOR_ERROR_NAMES = [
   "NotEnrolled",
   "InvalidBirth",
   "AccountMismatch",
+  "AccountCodeHashMismatch",
+  "AccountStateMismatch",
   "InvalidReserve",
   "StaleCheckpoint",
   "NonSequentialEpoch",
@@ -249,6 +253,38 @@ export const KEYSTORE_ANCHOR_ERROR_SELECTORS = selectorTable(ANCHOR_ERROR_NAMES)
 export const KEYSTORE_ADAPTER_ERROR_SIGNATURES = signatureTable(ADAPTER_ERROR_NAMES);
 /** The selector of each custom error of `GlauxL2KeystoreAdapter`. */
 export const KEYSTORE_ADAPTER_ERROR_SELECTORS = selectorTable(ADAPTER_ERROR_NAMES);
+
+const L1_ORACLE_ERROR_NAMES = [
+  "InvalidHeader",
+  "L1BlockFailed",
+  "HeaderHashMismatch",
+  "HeaderMismatch",
+  "RootConflict",
+  "InvalidConfig",
+  "NotArbitrum",
+  "UnauthorizedSender",
+  "InvalidBlockHash",
+  "HashConflict",
+  "UnknownL1BlockHash",
+  "UnavailableBlockHash",
+] as const;
+
+export type L1OracleErrorName = (typeof L1_ORACLE_ERROR_NAMES)[number];
+export const L1_ORACLE_ERROR_SIGNATURES = signatureTable(L1_ORACLE_ERROR_NAMES);
+export const L1_ORACLE_ERROR_SELECTORS = selectorTable(L1_ORACLE_ERROR_NAMES);
+export const L1_ORACLE_SELECTORS = Object.freeze({
+  cacheL1Origin: selectorOf("cacheL1Origin(bytes)"),
+  cacheL1Header: selectorOf("cacheL1Header(bytes)"),
+  receiveL1BlockHash: selectorOf("receiveL1BlockHash(uint256,bytes32)"),
+  pushL1BlockHash: selectorOf("pushL1BlockHash(address,uint256,uint256,uint256,uint256)"),
+});
+export const L1_ORACLE_TOPICS = Object.freeze({
+  l1StateRootCached: hashText("L1StateRootCached(uint64,bytes32,bytes32,uint64)"),
+  l1BlockHashReceived: hashText("L1BlockHashReceived(uint256,bytes32)"),
+  l1BlockHashPushed: hashText("L1BlockHashPushed(address,uint256,bytes32,uint256)"),
+});
+
+export const L1_HEADER_MAX_BYTES = 1024;
 
 const UINT32_BITS = 32;
 const UINT64_BITS = 64;
@@ -1229,7 +1265,7 @@ export function decodeKeystorePublishCheckpointCalldata(data: BytesLike): Keysto
 /** The arguments of `applyL1CheckpointProof`, as given by a caller. */
 export interface KeystoreApplyL1CheckpointProofCallParams {
   readonly account: string;
-  /** The finalized L1 block whose state root authenticates both proofs: a `uint64`. */
+  /** The authenticated L1 block whose state root authenticates both proofs, as a `uint64`. */
   readonly l1BlockNumber: UintLike;
   readonly opening: KeystoreCheckpointOpeningParams;
   /** The state trie nodes from the root to the anchor account (`eth_getProof` `accountProof`). */
@@ -1399,8 +1435,7 @@ function resultReader(data: BytesLike, words: number): AbiReader {
   return new AbiReader(requireBytes(data, "result", words * WORD_LENGTH), "result");
 }
 
-function decodeCheckpointView(data: BytesLike): KeystoreCheckpointView {
-  const reader = resultReader(data, 5);
+function decodeCheckpointView(reader: AbiReader): KeystoreCheckpointView {
   return Object.freeze({
     pqRoot: reader.bytes32(0),
     revocationEpoch: reader.uint(32, UINT64_BITS, "revocationEpoch"),
@@ -1417,7 +1452,7 @@ export function encodeKeystoreCheckpointOfCalldata(account: string): Hex {
 
 /** Decode the 160-byte answer of `checkpointOf`, refusing dirty high bits. */
 export function decodeKeystoreCheckpointOfResult(data: BytesLike): KeystoreCheckpointView {
-  return decodeCheckpointView(data);
+  return decodeCheckpointView(resultReader(data, 5));
 }
 
 /** The calldata of the adapter view `effectiveState(account)`. */
@@ -1427,7 +1462,63 @@ export function encodeKeystoreEffectiveStateCalldata(account: string): Hex {
 
 /** Decode the 160-byte answer of `effectiveState`, refusing dirty high bits. */
 export function decodeKeystoreEffectiveStateResult(data: BytesLike): KeystoreCheckpointView {
-  return decodeCheckpointView(data);
+  return decodeCheckpointView(resultReader(data, 5));
+}
+
+export interface KeystoreCheckpointViewWithBlock extends KeystoreCheckpointView {
+  readonly l1BlockNumber: bigint;
+}
+
+/** The calldata of the adapter view `effectiveStateWithBlock(account)`. */
+export function encodeKeystoreEffectiveStateWithBlockCalldata(account: string): Hex {
+  return accountCall(KEYSTORE_EFFECTIVE_STATE_WITH_BLOCK_SELECTOR, account);
+}
+
+/** Decode the checkpoint and its proof's L1 block number. */
+export function decodeKeystoreEffectiveStateWithBlockResult(data: BytesLike): KeystoreCheckpointViewWithBlock {
+  const reader = resultReader(data, 6);
+  return Object.freeze({ ...decodeCheckpointView(reader), l1BlockNumber: reader.uint(160, UINT64_BITS, "l1BlockNumber") });
+}
+
+function encodeHeaderCall(selector: Hex, header: BytesLike): Hex {
+  return bytesToHex(concatBytes(hexToBytes(selector), uintWord(32n), bytesTail(requireBytes(header, "header"))));
+}
+
+/** Encode the OP Stack oracle's current-origin cache call. */
+export function encodeCacheL1OriginCalldata(header: BytesLike): Hex {
+  return encodeHeaderCall(L1_ORACLE_SELECTORS.cacheL1Origin, header);
+}
+
+/** Encode the Arbitrum oracle's header cache call. */
+export function encodeCacheL1HeaderCalldata(header: BytesLike): Hex {
+  return encodeHeaderCall(L1_ORACLE_SELECTORS.cacheL1Header, header);
+}
+
+/** Encode the retryable payload expected by the Arbitrum oracle. */
+export function encodeReceiveL1BlockHashCalldata(l1BlockNumber: UintLike, blockHash: BytesLike): Hex {
+  return bytesToHex(concatBytes(
+    hexToBytes(L1_ORACLE_SELECTORS.receiveL1BlockHash),
+    uintWord(toUint(l1BlockNumber, 256, "l1BlockNumber")),
+    bytes32Word(requireWord(blockHash, "blockHash")),
+  ));
+}
+
+/** Encode the pusher call. Set the retryable payment as the L1 transaction value. */
+export function encodePushL1BlockHashCalldata(
+  l2Oracle: string,
+  l1BlockNumber: UintLike,
+  maxSubmissionCost: UintLike,
+  gasLimit: UintLike,
+  maxFeePerGas: UintLike,
+): Hex {
+  return bytesToHex(concatBytes(
+    hexToBytes(L1_ORACLE_SELECTORS.pushL1BlockHash),
+    addressWord(requireAddress(l2Oracle, "l2Oracle")),
+    uintWord(toUint(l1BlockNumber, 256, "l1BlockNumber")),
+    uintWord(toUint(maxSubmissionCost, 256, "maxSubmissionCost")),
+    uintWord(toUint(gasLimit, 256, "gasLimit")),
+    uintWord(toUint(maxFeePerGas, 256, "maxFeePerGas")),
+  ));
 }
 
 /** The calldata of the adapter view `isRevokedOrMigrated(account, localEpoch)`. */
@@ -1661,6 +1752,50 @@ export function decodeRlpCanonical(data: BytesLike): RlpValue {
     }
     throw error;
   }
+}
+
+export interface L1ExecutionHeader {
+  readonly blockHash: Hex32;
+  readonly stateRoot: Hex32;
+  readonly number: bigint;
+  readonly timestamp: bigint;
+  readonly fieldCount: number;
+}
+
+function headerUint64(bytes: Hex): bigint {
+  const value = hexToBytes(bytes);
+  if (value.length > 8 || value[0] === 0) {
+    throw new CodecError("InvalidHeader: noncanonical uint64");
+  }
+  return bytesToUint(value);
+}
+
+/** Read the Ethereum execution header under the same canonical RLP rules as the on-chain oracles. */
+export function decodeL1ExecutionHeader(rlp: BytesLike): L1ExecutionHeader {
+  const bytes = requireBytes(rlp, "header");
+  if (bytes.length < 259 || bytes.length > L1_HEADER_MAX_BYTES || bytes[0] !== 0xf9) {
+    throw new CodecError("InvalidHeader: header bounds or list prefix");
+  }
+  let fields: RlpValue;
+  try {
+    fields = decodeRlpCanonical(bytes);
+  } catch (cause) {
+    throw new CodecError("InvalidHeader: noncanonical RLP", { cause });
+  }
+  if (typeof fields === "string" || fields.length < 15 || !fields.every((field) => typeof field === "string")) {
+    throw new CodecError("InvalidHeader: expected at least 15 byte strings");
+  }
+  const stateRoot = fields[3]!;
+  if (stateRoot.length !== 66 || stateRoot === ZERO_WORD) {
+    throw new CodecError("InvalidHeader: invalid state root");
+  }
+  return Object.freeze({
+    blockHash: bytesToHex(keccak_256(bytes)),
+    stateRoot,
+    number: headerUint64(fields[8]!),
+    timestamp: headerUint64(fields[11]!),
+    fieldCount: fields.length,
+  });
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2059,7 +2194,7 @@ export interface VerifyL1KeystoreProofParams {
   readonly profileHash: BytesLike;
   /** `INIT_HASH`: not zero. */
   readonly initHash: BytesLike;
-  /** The finalized L1 state root of `l1BlockNumber`; zero is an unknown root. */
+  /** The authenticated L1 state root of `l1BlockNumber`; zero is an unknown root. */
   readonly stateRoot: BytesLike;
   readonly l1BlockNumber: UintLike;
   readonly account: string;
@@ -2099,6 +2234,30 @@ const VERIFY_FIELDS: readonly string[] = [
   "storageProof",
   "mirror",
 ];
+
+export interface VerifyL1KeystoreProofWithHeaderParams extends Omit<VerifyL1KeystoreProofParams, "stateRoot" | "l1BlockNumber"> {
+  readonly header: BytesLike;
+  /** A block hash authenticated independently under the consumer's finality policy. */
+  readonly trustedBlockHash: BytesLike;
+}
+
+const VERIFY_HEADER_FIELDS = [
+  ...VERIFY_FIELDS.filter((field) => field !== "stateRoot" && field !== "l1BlockNumber"),
+  "header",
+  "trustedBlockHash",
+];
+
+/** Authenticate the execution header against a trusted hash and use the header's block number and state root. */
+export function verifyL1KeystoreProofWithHeader(params: VerifyL1KeystoreProofWithHeaderParams): L1KeystoreProofResult {
+  const { header, trustedBlockHash, ...proof } = readPlainObject(
+    params, VERIFY_HEADER_FIELDS, "params", "verifyL1KeystoreProofWithHeader",
+  );
+  const decoded = decodeL1ExecutionHeader(requireBytes(header, "params.header"));
+  if (decoded.blockHash !== requireWord(trustedBlockHash, "params.trustedBlockHash")) {
+    throw new CodecError("HeaderHashMismatch: header does not match the trusted block hash");
+  }
+  return verifyL1KeystoreProof({ ...proof, stateRoot: decoded.stateRoot, l1BlockNumber: decoded.number } as VerifyL1KeystoreProofParams);
+}
 
 /**
  * Replay `GlauxL2KeystoreAdapter.applyL1CheckpointProof` off chain, in its exact order: `_requireForward` against

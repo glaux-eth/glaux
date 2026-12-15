@@ -66,6 +66,22 @@
       "canonical": false
     },
     {
+      "name": "GlauxArbitrumL1BlockHashPusher",
+      "runtime_keccak": "0x3bf9be5c650352b1400ead4d6b9259ef01e25c3c3ccddf6df8808bcf93dfe799",
+      "initcode_keccak": "0x4b941a3dbe509a24f877bb25bd9b6c0055846129dddc1999d11edcf6285a54fd",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
+      "name": "GlauxArbitrumL1StateRootOracle",
+      "runtime_keccak": "0x3c166deaf70f6bedd05fae3d56980b2bf24e2c17eb5f7e57a4bd29ad2954f8a9",
+      "initcode_keccak": "0x7ea9841fa32cca73c7511191ae98df26a07d9ecfec39d3a2ef94452b3a336e75",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
       "name": "GlauxChecks",
       "runtime_keccak": "0x364ebb73e7990e931e0676020aa9a0ed3c46f20da867db60023e891dee3f01e7",
       "initcode_keccak": "0x093bc92e82947146ad29ff0455c6dc58cf6f44e7f0740006c11bb03513a3d959",
@@ -131,8 +147,8 @@
     },
     {
       "name": "GlauxKeystoreAnchor",
-      "runtime_keccak": "0x2c1055fe9be86759d1072cdc550e74e909a284c92bccdb60516742fbac6cebc6",
-      "initcode_keccak": "0x2914f229c2e42a53118a46c510d9127eb8a6fa865744d40ebdbd05d9060ab6d1",
+      "runtime_keccak": "0x67fff704e7a4a935b5537f0dde68c7acaadfb24b5813174b7f6564e7f0623fc5",
+      "initcode_keccak": "0x1aa1d5b853ec219fdd876a7e663df2539945f4aa2665e1be60b3e5d231574a9c",
       "solc": "0.8.28+commit.7893614a",
       "via_ir": false,
       "canonical": false
@@ -146,9 +162,25 @@
       "canonical": false
     },
     {
+      "name": "GlauxL1Header",
+      "runtime_keccak": "0xf46cba79260200f872f3b80f5b2327e928b2782a3e69626bfb87dbaf9d5e2e6b",
+      "initcode_keccak": "0x3eafe870b21d76453f17c762f203e16f4cabc437301a6e8d33a47431c805a272",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
       "name": "GlauxL2KeystoreAdapter",
-      "runtime_keccak": "0x7033452f60a87da07edc27926b03128d782c601389a72564fb1d2df77d116cc7",
-      "initcode_keccak": "0xf8f3f18caf680bb91464efef2f653ff9419d16725c33ad8da77c1af2522b60b4",
+      "runtime_keccak": "0x89a7f7752d127db1c5305b12b24cbe558993147758fb8cca3f93e5efb2879b20",
+      "initcode_keccak": "0xe09416c9ec0f33dc9425504c7ce16be4148e412b067e21fec545e9e1d4d4f7ce",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
+      "name": "GlauxOpStackL1StateRootOracle",
+      "runtime_keccak": "0x86237f89fdeb697310e78f8e939b46aca1abe0dac5f7598923ab12548a508a1e",
+      "initcode_keccak": "0x708b9a1493ec2d4c3b72def1befca6f0aaaa7da74a5955cbd16ef620777dcf38",
       "solc": "0.8.28+commit.7893614a",
       "via_ir": false,
       "canonical": false

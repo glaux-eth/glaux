@@ -12,7 +12,8 @@ Implements the network-free checks of docs/l1-l2-keystore-proofs.md:
 Trust boundary. The caller must match the bundle's deployment profile, account and cursor to
 trusted local values and its execution block hash to a qualified finality verifier's output.
 The RLP header binds that hash to the state root, number and timestamp. The bundle's finalized
-flag is required metadata. Birth and enrollment history are checked as commitment preimages;
+flag is required metadata. With reorg-coupled oracles it attests to destination L2 finality.
+Birth and enrollment history are checked as commitment preimages;
 the pinned anchor attests to their validation. SLH-DSA signatures are checked for length, seat
 and key binding. Cryptographic verification uses an optional slh_verify callback.
 
@@ -746,15 +747,33 @@ class ExecutionBlock:
     state_root: bytes
 
 
-def verify_execution_header(header_rlp: bytes, block: ExecutionBlock) -> None:
-    """Bind the block hash to its state root (field 3), number (field 8) and timestamp (field 11)."""
-    _require(isinstance(header_rlp, bytes) and keccak(header_rlp) == block.block_hash, "execution.block_hash")
+MAX_HEADER_BYTES = 1024
+
+
+def verify_l1_origin_header(header_rlp: bytes, trusted_hash: bytes) -> ExecutionBlock:
+    """Open a trusted L1 hash with the same header rules as GlauxL1Header."""
+    _require(isinstance(header_rlp, bytes), "execution.header")
+    _require(259 <= len(header_rlp) <= MAX_HEADER_BYTES and header_rlp[0] == 0xF9, "execution.header")
+    _require(keccak(header_rlp) == trusted_hash, "execution.block_hash")
     fields = _scoped_decode("execution", header_rlp)
     _require(isinstance(fields, list) and len(fields) >= 15, "execution.header", "not an execution header")
     _require(all(isinstance(f, bytes) for f in fields), "execution.header", "header fields are byte strings")
-    _require(fields[3] == block.state_root, "execution.state_root", "the header has another state root")
-    _require(rlp_to_uint(fields[8], "execution.number", 8) == block.number, "execution.number")
-    _require(rlp_to_uint(fields[11], "execution.timestamp", 8) == block.timestamp, "execution.timestamp")
+    root = fields[3]
+    _require(_is_bytes(root, 32) and root != ZERO32, "execution.state_root", "invalid header state root")
+    return ExecutionBlock(
+        rlp_to_uint(fields[8], "execution.number", 8),
+        trusted_hash,
+        rlp_to_uint(fields[11], "execution.timestamp", 8),
+        root,
+    )
+
+
+def verify_execution_header(header_rlp: bytes, block: ExecutionBlock) -> None:
+    """Bind the block hash to its state root, block number and timestamp."""
+    opened = verify_l1_origin_header(header_rlp, block.block_hash)
+    _require(opened.state_root == block.state_root, "execution.state_root", "the header has another state root")
+    _require(opened.number == block.number, "execution.number")
+    _require(opened.timestamp == block.timestamp, "execution.timestamp")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1013,14 +1032,14 @@ def _verify_step(
 
 def _execution(obj: Any) -> ExecutionBlock:
     _fields(obj, _EXECUTION_KEYS, "execution")
-    _require(obj["finalized"] is True, "execution.not_finalized", "only a finalized block can import")
+    _require(obj["finalized"] is True, "execution.not_finalized", "the consumer's finality requirement must be met")
     block = ExecutionBlock(
         _uint(obj["blockNumber"], "execution.blockNumber", 64),
         _hex(obj["blockHash"], "execution.blockHash", 32),
         _uint(obj["timestamp"], "execution.timestamp", 64),
         _hex(obj["stateRoot"], "execution.stateRoot", 32),
     )
-    verify_execution_header(_hex(obj["header"], "execution.header"), block)
+    verify_execution_header(_hex(obj["header"], "execution.header", max_size=MAX_HEADER_BYTES), block)
     return block
 
 

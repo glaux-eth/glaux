@@ -256,6 +256,24 @@ contract GlauxSizeTest is Test {
         );
     }
 
+    function test_EIP170_EIP3860_opStackOracle() public {
+        vm.etch(0x4200000000000000000000000000000000000015, hex"600160005260206000f3");
+        _deployModule("GlauxOpStackL1StateRootOracle.sol:GlauxOpStackL1StateRootOracle", "");
+    }
+
+    function test_EIP170_EIP3860_arbitrumOracle() public {
+        vm.etch(address(0x64), hex"4660005260206000f3");
+        _deployModule("GlauxArbitrumL1StateRootOracle.sol:GlauxArbitrumL1StateRootOracle", abi.encode(address(0xB0B)));
+    }
+
+    function test_EIP170_EIP3860_arbitrumPusher() public {
+        _deployModule("GlauxArbitrumL1StateRootOracle.sol:GlauxArbitrumL1BlockHashPusher", abi.encode(address(this)));
+    }
+
+    function test_EIP170_EIP3860_l1HeaderLibrary() public {
+        _deployModule("GlauxL1Header.sol:GlauxL1Header", "");
+    }
+
     function test_EIP170_EIP3860_starkDailyValidator() public {
         address agg = _deployModule(
             "StarkBatchAggregator.sol:StarkBatchAggregator",

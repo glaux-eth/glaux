@@ -27,6 +27,19 @@ def h(value: str) -> bytes:
     return bytes.fromhex(value[2:])
 
 
+def test_recorded_execution_headers():
+    cases = {"mainnet-cancun": 20, "mainnet-osaka": 21, "sepolia": 20}
+    for name, count in cases.items():
+        path = VECTORS.parent / "l1-headers" / f"{name}.json"
+        vector = json.loads(path.read_text(encoding="utf-8"))
+        raw = h(vector["rlp"])
+        block = vp.verify_l1_origin_header(raw, h(vector["hash"]))
+        assert block == vp.ExecutionBlock(
+            vector["number"], h(vector["hash"]), vector["timestamp"], h(vector["stateRoot"])
+        )
+        assert len(vp.decode_rlp(raw)) == count
+
+
 def hx(value: bytes) -> str:
     return "0x" + value.hex()
 

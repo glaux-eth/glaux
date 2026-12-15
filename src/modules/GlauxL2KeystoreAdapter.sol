@@ -4,10 +4,9 @@ pragma solidity =0.8.28;
 import {GlauxState} from "../lib/GlauxState.sol";
 import {GlauxKeystoreHash, KeystoreState} from "./GlauxKeystoreAnchor.sol";
 
-/// @notice A source of finalized Ethereum execution state roots on the destination chain.
-/// @dev An implementation authenticates each root on chain, for example from the EIP-4788 beacon root that an
-/// OP Stack chain imports, through the finalized checkpoint and its execution payload. It returns zero for a block
-/// it has not authenticated. No relayer or multisig may be able to write a root.
+/// @notice A source of authenticated Ethereum execution state roots on the destination chain.
+/// @dev Returns zero for any block it has not authenticated. With a reorg-coupled oracle, consumers must wait
+/// for the destination block to finalize before treating an imported checkpoint as irreversible.
 interface IL1StateRootOracle {
     function l1StateRoot(uint256 l1BlockNumber) external view returns (bytes32);
 }
@@ -29,7 +28,7 @@ struct CheckpointOpening {
 
 /// @notice Opt-in L2 mirror of the L1 keystore anchor, advanced only by Ethereum state proofs.
 /// @dev Anyone can submit. A submission opens the head word of an account, proves the pinned anchor account under
-/// a finalized L1 state root and proves the head word in the anchor's storage. Both proofs are Keccak-256 Merkle
+/// an authenticated L1 state root and proves the head word in the anchor's storage. Both proofs are Keccak-256 Merkle
 /// Patricia inclusion proofs as `eth_getProof` returns them, decoded with a strict canonical RLP reader. Anything
 /// malformed, absent, unused or oversized reverts.
 ///
@@ -144,7 +143,7 @@ contract GlauxL2KeystoreAdapter {
 
     /// @notice Advance the mirror of `account` to a checkpoint proven in the L1 anchor's storage.
     /// @param account The account whose head word is proven.
-    /// @param l1BlockNumber The finalized L1 block whose state root authenticates both proofs.
+    /// @param l1BlockNumber The authenticated L1 block whose state root authenticates both proofs.
     /// @param opening The preimage of the head word.
     /// @param accountProof The hashed state trie nodes from the root to the anchor account, in order.
     /// @param storageProof The hashed storage trie nodes from the root to the head word, in order.
@@ -173,6 +172,23 @@ contract GlauxL2KeystoreAdapter {
     {
         Mirror storage m = mirrors[account];
         return (m.pqRoot, m.revocationEpoch, m.modePq, m.checkpointHash, m.updatedAt);
+    }
+
+    /// @notice The mirrored checkpoint and its proof's L1 block. All zero when nothing was proven yet.
+    function effectiveStateWithBlock(address account)
+        external
+        view
+        returns (
+            bytes32 pqRoot,
+            uint64 revocationEpoch,
+            bool modePq,
+            bytes32 checkpointHash,
+            uint64 updatedAt,
+            uint64 l1BlockNumber
+        )
+    {
+        Mirror storage m = mirrors[account];
+        return (m.pqRoot, m.revocationEpoch, m.modePq, m.checkpointHash, m.updatedAt, m.l1BlockNumber);
     }
 
     /// @notice Whether L1 has moved past the reserve a consumer knows at `localEpoch`, or latched PQ mode.

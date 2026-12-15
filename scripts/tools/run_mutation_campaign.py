@@ -109,6 +109,9 @@ ADAPTER = "src/modules/Glaux7579Adapter.sol"
 CLASSICAL_POLICY = "src/modules/GlauxClassicalPolicyModule.sol"
 KEYSTORE_ANCHOR = "src/modules/GlauxKeystoreAnchor.sol"
 L2_KEYSTORE = "src/modules/GlauxL2KeystoreAdapter.sol"
+L1_HEADER = "src/modules/GlauxL1Header.sol"
+OP_ORACLE = "src/modules/GlauxOpStackL1StateRootOracle.sol"
+ARBITRUM_ORACLE = "src/modules/GlauxArbitrumL1StateRootOracle.sol"
 STARK_VALIDATOR = "src/modules/GlauxStarkDailyValidator.sol"
 DEEP_FRI = "src/modules/Poseidon2DeepFriBatchVerifier.sol"
 FRI_VERIFIER = "src/modules/TransparentFriBatchVerifier.sol"
@@ -123,6 +126,7 @@ ADAPTER_TESTS = "test/modules/Glaux7579Adapter.t.sol"
 ADAPTER_AGGREGATOR_TESTS = "test/modules/Glaux7579AdapterAggregator.t.sol"
 CLASSICAL_POLICY_TESTS = "test/modules/GlauxClassicalPolicyModule.t.sol"
 KEYSTORE_TESTS = "test/modules/GlauxKeystoreL1L2.t.sol"
+ORACLE_TESTS = "test/modules/GlauxL1StateRootOracles.t.sol"
 STARK_VALIDATOR_TESTS = "test/modules/GlauxStarkDailyValidator.t.sol"
 DEEP_FRI_TESTS = "test/modules/Poseidon2DeepFriBatchVerifier.t.sol"
 FRI_VERIFIER_TESTS = "test/modules/TransparentFriBatchVerifier.t.sol"
@@ -559,6 +563,16 @@ CATALOG: tuple[Mutant, ...] = (
     ),
     # ------------------------------------------------------------------------------ GlauxKeystoreAnchor
     Mutant(
+        mutant_id="keystore-anchor-live-state",
+        path=KEYSTORE_ANCHOR,
+        original=_i(8, "if (account.code.length != 0) _requireLiveState(account, s);"),
+        replacement="",
+        guard="an existing clone must match the birth mode and reserve",
+        test_path=KEYSTORE_TESTS,
+        test_contracts=("GlauxKeystoreAnchorLiveTest",),
+        test_names=("test_liveRotatedReserveRejectsBirthConsent",),
+    ),
+    Mutant(
         mutant_id="keystore-anchor-sequential-epoch",
         path=KEYSTORE_ANCHOR,
         original=_i(8, "if (uint256(update.newEpoch) != uint256(r.revocationEpoch) + 1) revert NonSequentialEpoch();"),
@@ -570,6 +584,18 @@ CATALOG: tuple[Mutant, ...] = (
     ),
     # ---------------------------------------------------------------------------- GlauxL2KeystoreAdapter
     Mutant(
+        mutant_id="l2-keystore-mirror-block",
+        path=L2_KEYSTORE,
+        original=_i(
+            8, "return (m.pqRoot, m.revocationEpoch, m.modePq, m.checkpointHash, m.updatedAt, m.l1BlockNumber);"
+        ),
+        replacement=_i(8, "return (m.pqRoot, m.revocationEpoch, m.modePq, m.checkpointHash, m.updatedAt, 0);"),
+        guard="the freshness view returns the L1 height of the proven checkpoint",
+        test_path=KEYSTORE_TESTS,
+        test_contracts=("GlauxL2KeystoreAdapterFlowTest",),
+        test_names=("test_endToEndAnchorToMirror",),
+    ),
+    Mutant(
         mutant_id="l2-keystore-monotonic-epoch",
         path=L2_KEYSTORE,
         original=_i(8, "if (opening.revocationEpoch <= m.revocationEpoch) revert StaleCheckpoint();"),
@@ -578,6 +604,47 @@ CATALOG: tuple[Mutant, ...] = (
         test_path=KEYSTORE_TESTS,
         test_contracts=("GlauxL2KeystoreAdapterFlowTest",),
         test_names=("test_staleAndRollbackEpochsRevert",),
+    ),
+    # ------------------------------------------------------------------------------ L1 oracles and header
+    Mutant(
+        mutant_id="l1-header-zero-root",
+        path=L1_HEADER,
+        original=_i(8, "if (field < MIN_FIELDS || stateRoot == bytes32(0)) revert InvalidHeader();"),
+        replacement=_i(8, "if (field < MIN_FIELDS) revert InvalidHeader();"),
+        guard="execution headers must carry a nonzero state root",
+        test_path=ORACLE_TESTS,
+        test_contracts=("GlauxL1HeaderTest",),
+        test_names=("test_missingFieldsAndInvalidRoots",),
+    ),
+    Mutant(
+        mutant_id="op-oracle-origin-hash",
+        path=OP_ORACLE,
+        original=_i(8, "if (uint256(blockHash) != _read(IL1Block.hash.selector)) revert HeaderHashMismatch();"),
+        replacement="",
+        guard="the cached OP header must hash to the current L1 origin's hash",
+        test_path=ORACLE_TESTS,
+        test_contracts=("GlauxOpStackOracleTest",),
+        test_names=("test_originAuthenticatesHashNumberAndTimestamp",),
+    ),
+    Mutant(
+        mutant_id="arbitrum-oracle-pusher-alias",
+        path=ARBITRUM_ORACLE,
+        original=_i(8, "if (msg.sender != L1_PUSHER_ALIAS) revert UnauthorizedSender();"),
+        replacement="",
+        guard="only the pinned L1 pusher alias can deliver an L1 block hash",
+        test_path=ORACLE_TESTS,
+        test_contracts=("GlauxArbitrumOracleTest",),
+        test_names=("test_receiveRejectsNonAliasInvalidAndConflictingHashes",),
+    ),
+    Mutant(
+        mutant_id="arbitrum-pusher-blockhash",
+        path=ARBITRUM_ORACLE,
+        original=_i(8, "if (blockHash == 0) revert UnavailableBlockHash();"),
+        replacement="",
+        guard="the L1 pusher rejects unavailable block hashes",
+        test_path=ORACLE_TESTS,
+        test_contracts=("GlauxArbitrumPusherTest",),
+        test_names=("test_pusherRejectsNoCodeAndUnavailableBlockHash",),
     ),
     # ------------------------------------------------------------------------- GlauxStarkDailyValidator
     Mutant(

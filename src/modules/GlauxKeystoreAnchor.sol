@@ -4,6 +4,7 @@ pragma solidity =0.8.28;
 import "../lib/GlauxConstants.sol" as G;
 import {GlauxCommit} from "../lib/GlauxCommit.sol";
 import {GlauxState} from "../lib/GlauxState.sol";
+import {IGlauxAccountPqViews} from "./GlauxPqAccountFactsLens.sol";
 
 /// @notice The only external function of the pinned SLH-DSA-SHA2-128s verifier (FIPS 205 Algorithm 24).
 interface ISlhVerifier {
@@ -164,9 +165,8 @@ library GlauxKeystoreHash {
 /// a digest that binds the chain, this anchor, the account, the predecessor checkpoint and the exact successor.
 ///
 /// A record is installed once, from the birth opening that derives the account address through the deterministic
-/// deployment proxy. A birth opening proves identity, not current authority. This profile therefore suits accounts
-/// whose reserve has not been rotated natively since birth. The anchor neither reads nor links a deployed copy of
-/// the account, and consumers opt in explicitly.
+/// deployment proxy. If the account exists on L1, enrollment requires the pinned clone runtime and a live mode
+/// and reserve root that match the birth opening. Consumers opt in explicitly.
 ///
 /// Storage: `anchors` is at slot zero. For an account, `checkpointSlot(account)` holds the head word W, a
 /// full-width commitment to the checkpoint and its write time, which a destination proves with one storage proof
@@ -193,6 +193,8 @@ contract GlauxKeystoreAnchor {
     bytes32 public immutable PROFILE_HASH;
     /// @notice The clone creation hash of the pinned account implementation.
     bytes32 public immutable INIT_HASH;
+    /// @notice The runtime code hash of the clone of the pinned implementation.
+    bytes32 public immutable CLONE_RUNTIME_HASH;
 
     event Enrolled(
         address indexed account,
@@ -221,6 +223,8 @@ contract GlauxKeystoreAnchor {
     error NotEnrolled();
     error InvalidBirth();
     error AccountMismatch();
+    error AccountCodeHashMismatch();
+    error AccountStateMismatch();
     error InvalidReserve();
     error StaleCheckpoint();
     error NonSequentialEpoch();
@@ -243,7 +247,14 @@ contract GlauxKeystoreAnchor {
         SLH_VERIFIER = slhVerifier;
         SLH_VERIFIER_CODE_HASH = slhVerifierHash;
         PROFILE_HASH = profileHash;
-        INIT_HASH = GlauxCommit.initHash(implementation);
+        bytes memory initCode = GlauxCommit.cloneInitCode(implementation);
+        INIT_HASH = keccak256(initCode);
+        bytes32 runtimeHash;
+        assembly ("memory-safe") {
+            // The first ten creation bytes copy and return the remaining runtime.
+            runtimeHash := keccak256(add(initCode, 42), sub(mload(initCode), 10))
+        }
+        CLONE_RUNTIME_HASH = runtimeHash;
     }
 
     // ------------------------------------------------------------------------------------------ writes
@@ -258,12 +269,19 @@ contract GlauxKeystoreAnchor {
         KeystoreState memory s = KeystoreState(birth.n == 0, 1, GlauxCommit.pqRoot(1, birth.keyIds));
         bytes32 c = _birthCommitment(birth, GlauxCommit.commitX(s.pqRoot, bytes32(0)));
         if (GlauxCommit.create2Address(c, INIT_HASH) != account) revert AccountMismatch();
+        if (account.code.length != 0) _requireLiveState(account, s);
         bytes32 d = _domain(account, c);
         bytes32 commitment = GlauxKeystoreHash.enrollCommitment(d, s);
         _requirePair(birth.keyIds, consent, GlauxKeystoreHash.consentDigest(d, commitment));
         r.birthCommitment = c;
         _store(r, d, commitment, s, 0);
         emit Enrolled(account, commitment, r.head, c, s.modePq, birth.keyIds, r.updatedAt);
+    }
+
+    function _requireLiveState(address account, KeystoreState memory s) private view {
+        if (account.codehash != CLONE_RUNTIME_HASH) revert AccountCodeHashMismatch();
+        IGlauxAccountPqViews live = IGlauxAccountPqViews(account);
+        if (live.isPqMode() != s.modePq || live.pqRoot() != s.pqRoot) revert AccountStateMismatch();
     }
 
     /// @notice Advance the checkpoint of an enrolled account by exactly one revocation epoch.
