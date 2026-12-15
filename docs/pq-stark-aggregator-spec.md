@@ -27,18 +27,27 @@ header to the verifier address and a fixed target. The proof reveals trace
 openings that can expose the preimage. It checks no SLH-DSA signatures.
 **Never use it alone for authorization.**
 
-### Contract constants
+### Contract constants and deployment settings
 
 | Constant | Value | Meaning |
 |---|---|---|
 | `HEADER_VERSION` | `1` | Required `BatchHeader.version` |
 | `MAX_BATCH_SIZE` | `1 << 16` (`65,536`) | Largest `opCount`, so the Merkle depth is at most 16 |
 | `MAX_BATCH_TTL` | `7 days` | Upper bound of the registration window for `validUntil` |
-| `SCHEME_ID` | `1` | Pure SLH-DSA-SHA2-128s. `0x02` stays reserved for leanSPHINCS and every other value is rejected |
-| `SIG_PREFIX_LENGTH` | `uint256` immutable initialized from `uint16 sigPrefixLength` | Length in bytes of the opaque leading prefix before the canonical per-operation signature body |
+| `SCHEME_ID` | `uint8` immutable | `1` selects Pure SLH-DSA-SHA2-128s with an empty context. `3` selects experimental P2SPX-C-GL8-128s. `2` stays reserved for leanSPHINCS. All values except `1` and `3` are rejected |
+| `SIG_PREFIX_LENGTH` | `uint256` immutable initialized from `uint256 sigPrefixLength_` | Length in bytes of the opaque leading prefix before the canonical per-operation signature body |
 
 [`src/modules/StarkBatchAggregator.sol`](../src/modules/StarkBatchAggregator.sol) is authoritative
-for every constant above.
+for these settings. Its sixth constructor argument, `uint8 schemeId_`, pins one scheme
+for the lifetime of the deployment. The deployer must pair that scheme with the matching
+verifier and `PROGRAM_ID`. Every operation commits to its scheme in the leaf. The header
+and public input encoding stay unchanged.
+
+`GlauxStarkDailyValidator(address aggregator, bytes32 aggregatorHash)` checks the
+aggregator code hash and the 60-byte prefix, then reads `AGGREGATOR.SCHEME_ID()` once.
+It rejects unsupported values and stores the result in its own immutable `SCHEME_ID`.
+A mismatched signature returns `SIG_VALIDATION_FAILED` at the account and raises
+`UnsupportedScheme` at the aggregator.
 
 ## 1. Scope and status
 
@@ -86,7 +95,7 @@ struct OpCommitment {
     bytes32 userOpHash;  // EntryPoint v0.7 getUserOpHash(op); binds chainId, EntryPoint and every non-signature field
     address sender;
     uint256 nonce;
-    uint8   schemeId;    // 0x01 = SLH-DSA-SHA2-128s; 0x02 reserved for leanSPHINCS after its gates pass
+    uint8   schemeId;    // 0x01 = SLH-DSA-SHA2-128s, 0x02 reserved, 0x03 = P2SPX-C-GL8-128s
     uint8   signerCount; // 1 or 2, fixed by the account validator
     bytes32 keySetHash;  // keccak256(abi.encode(bytes32[] keyIds)) in ascending signer order
 }
@@ -182,6 +191,10 @@ proof-registration call.
 
 ```solidity
 interface IStarkBatchAggregator /* is IAggregator */ {
+    // Deployment settings read by GlauxStarkDailyValidator
+    function SCHEME_ID() external view returns (uint8);
+    function SIG_PREFIX_LENGTH() external view returns (uint256);
+
     // Proof verification transaction. Permissionless.
     function submitBatch(BatchHeader calldata header, bytes calldata proof) external returns (bytes32 headerHash);
 
@@ -203,12 +216,16 @@ abi.encode(bytes32 headerHash, uint32 leafIndex, uint8 schemeId, uint48 validUnt
 abi.encode(bytes32 headerHash)
 ```
 
-The constructor accepts a `uint16 sigPrefixLength` and stores it in
+The constructor accepts a `uint256 sigPrefixLength_` and stores it in
 `uint256 public immutable SIG_PREFIX_LENGTH`. The aggregator skips exactly that many
 bytes and decodes the canonical body. A length of zero means the signature starts
 with the body. The ERC-7579 adapter test uses a 60-byte prefix. The
 [Python codec](../scripts/tools/pq_stark_batch_codec.py) accepts bare signatures
 by default. Use `--sig-prefix-length 60` to verify a bundle with adapter envelopes.
+The Python codec and SDK support prefixes up to 65,535 bytes. For deployment-specific
+verification, pass the pinned scheme as `expected_scheme_id` in Python,
+`--expected-scheme-id` on the command line or `expectedSchemeId` in the SDK. With no pin, Python accepts either supported scheme
+and requires a single scheme per batch. SDK verification defaults to scheme `1`.
 
 `submitBatch` is a permissionless transaction outside ERC-4337 validation. It checks
 the header version, chain, EntryPoint, aggregator and program ID. Each prover chooses
@@ -228,7 +245,7 @@ emits `BatchSubmitted` and returns
 All three hooks use `_verifyPerOp(userOp, expected, bound)` without external calls
 or timestamp reads. The helper checks canonical offsets, lengths, integer widths
 and the absence of trailing bytes. It requires a registered header, an exact
-match to its expiry, `schemeId == 1`, one or two strictly ascending key IDs with `keyIds[0] != 0`,
+match to its expiry, `schemeId == SCHEME_ID`, one or two strictly ascending key IDs with `keyIds[0] != 0`,
 `leafIndex < opCount` and a path of depth `ceil(log2(opCount))`. It reconstructs
 the leaf and verifies membership against the stored root. The local EntryPoint
 v0.7 hash excludes the signature. Membership alone does not establish key ownership.
@@ -485,6 +502,15 @@ FIPS 205 Pure SLH-DSA-SHA2-128s with an empty context remains the **only** reser
 and built-in `pqSpend` keep their native verification path. The aggregator never authorizes
 a reserve operation. `schemeId = 0x01` lets daily keys use the same standardized scheme inside
 the STARK.
+
+### Experimental daily scheme
+
+`schemeId = 0x03` selects P2SPX-C-GL8-128s from
+[`glaux-eth/pq-stark-prover`](https://github.com/glaux-eth/pq-stark-prover).
+The [aggregator tests](../test/modules/StarkBatchAggregatorProd.t.sol) check the
+`V1` `n1_single_op` public input hash. This vector checks encoding parity only.
+The [daily validator tests](../test/modules/GlauxStarkDailyValidator.t.sol) use a mock
+proof verifier for both schemes. The experimental scheme remains unqualified for real funds.
 
 ### leanSPHINCS qualification gates
 

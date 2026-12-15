@@ -29,8 +29,9 @@ contract StarkBatchAggregatorProdHarness is StarkBatchAggregator {
         IStarkBatchVerifier verifier,
         bytes32 verifierHash,
         bytes32 programId,
-        uint16 sigPrefixLength
-    ) StarkBatchAggregator(entryPoint, verifier, verifierHash, programId, sigPrefixLength) {}
+        uint256 sigPrefixLength,
+        uint8 schemeId
+    ) StarkBatchAggregator(entryPoint, verifier, verifierHash, programId, sigPrefixLength, schemeId) {}
 
     function verifyPerOp(PackedUserOperation calldata userOp, bytes32 expected, bool bound)
         external
@@ -100,13 +101,17 @@ abstract contract StarkProdBase is Test {
         vm.warp(NOW);
         // Artifacts keep the creation code of the harness out of every test contract.
         verifier = ProdMockStarkVerifier(deployCode("StarkBatchAggregatorProd.t.sol:ProdMockStarkVerifier"));
-        agg = _harnessAt(AGG, 0);
+        agg = _harnessAt(AGG, 0, 1);
     }
 
     /// @dev The golden header names AGG as its aggregator, so the runtime (immutables included) is placed there.
-    function _harnessAt(address where, uint16 prefix) internal returns (StarkBatchAggregatorProdHarness) {
+    function _harnessAt(address where, uint256 prefix, uint8 schemeId)
+        internal
+        returns (StarkBatchAggregatorProdHarness)
+    {
         address impl = deployCode(
-            HARNESS, abi.encode(ENTRY_POINT, address(verifier), address(verifier).codehash, PROGRAM_ID, prefix)
+            HARNESS,
+            abi.encode(ENTRY_POINT, address(verifier), address(verifier).codehash, PROGRAM_ID, prefix, schemeId)
         );
         vm.etch(where, impl.code);
         return StarkBatchAggregatorProdHarness(where);
@@ -207,18 +212,20 @@ abstract contract StarkProdBase is Test {
         internal
         returns (bytes32 h)
     {
+        uint8 schemeId = a.SCHEME_ID();
         uint256 n = ops.length;
         bytes32[] memory leaves = new bytes32[](n);
         bytes32[][] memory keySets = new bytes32[][](n);
         for (uint256 i; i < n; ++i) {
             keySets[i] = _keys(1 + (i % 2));
-            leaves[i] = _refLeafNode(ops[i], keySets[i]);
+            leaves[i] = _refLeafNode(ops[i], keySets[i], schemeId);
         }
         (bytes32 root, bytes32[][] memory paths) = _buildTree(leaves);
         h = _submitNext(a, uint32(n), root);
         bytes memory envelope = _envelope(a);
         for (uint256 i; i < n; ++i) {
-            ops[i].signature = bytes.concat(envelope, _sig(h, i, keySets[i], paths[i]));
+            ops[i].signature =
+                bytes.concat(envelope, _sigFull(h, uint32(i), schemeId, VALID_UNTIL, keySets[i], paths[i]));
         }
     }
 
@@ -273,14 +280,18 @@ abstract contract StarkProdBase is Test {
         return keccak256(abi.encode(packed, ENTRY_POINT, block.chainid));
     }
 
-    function _refLeafNode(PackedUserOperation memory op, bytes32[] memory keys) internal view returns (bytes32) {
+    function _refLeafNode(PackedUserOperation memory op, bytes32[] memory keys, uint8 schemeId)
+        internal
+        view
+        returns (bytes32)
+    {
         bytes32 leaf = keccak256(
             abi.encode(
                 V_OP_TAG,
                 _refUserOpHash(op),
                 op.sender,
                 op.nonce,
-                uint8(1),
+                schemeId,
                 uint8(keys.length),
                 keccak256(abi.encode(keys))
             )
@@ -441,27 +452,50 @@ contract StarkProdConstructorTest is Test {
         bytes4 bad = StarkBatchAggregator.InvalidConfiguration.selector;
 
         vm.expectRevert(bad);
-        new StarkBatchAggregator(address(0), v, hash, PROGRAM, 0);
+        new StarkBatchAggregator(address(0), v, hash, PROGRAM, 0, 1);
         vm.expectRevert(bad);
-        new StarkBatchAggregator(EP, v, hash, bytes32(0), 0);
+        new StarkBatchAggregator(EP, v, hash, bytes32(0), 0, 1);
         vm.expectRevert(bad);
-        new StarkBatchAggregator(EP, IStarkBatchVerifier(address(0)), bytes32(0), PROGRAM, 0);
+        new StarkBatchAggregator(EP, IStarkBatchVerifier(address(0)), bytes32(0), PROGRAM, 0, 1);
         // An address without code, a wrong pin, and an EIP-7702 delegation designator.
         vm.expectRevert(bad);
-        new StarkBatchAggregator(EP, IStarkBatchVerifier(address(0xBEEF)), keccak256(""), PROGRAM, 0);
+        new StarkBatchAggregator(EP, IStarkBatchVerifier(address(0xBEEF)), keccak256(""), PROGRAM, 0, 1);
         vm.expectRevert(bad);
-        new StarkBatchAggregator(EP, v, bytes32(uint256(hash) ^ 1), PROGRAM, 0);
+        new StarkBatchAggregator(EP, v, bytes32(uint256(hash) ^ 1), PROGRAM, 0, 1);
         address delegated = address(0xD7702);
         vm.etch(delegated, abi.encodePacked(hex"ef0100", address(v)));
         vm.expectRevert(bad);
-        new StarkBatchAggregator(EP, IStarkBatchVerifier(delegated), delegated.codehash, PROGRAM, 0);
+        new StarkBatchAggregator(EP, IStarkBatchVerifier(delegated), delegated.codehash, PROGRAM, 0, 1);
 
-        StarkBatchAggregator a = new StarkBatchAggregator(EP, v, hash, PROGRAM, 60);
+        StarkBatchAggregator a = new StarkBatchAggregator(EP, v, hash, PROGRAM, 60, 1);
         assertEq(a.ENTRY_POINT(), EP);
         assertEq(address(a.VERIFIER()), address(v));
         assertEq(a.VERIFIER_HASH(), hash);
         assertEq(a.PROGRAM_ID(), PROGRAM);
         assertEq(a.SIG_PREFIX_LENGTH(), 60);
+    }
+
+    function test_constructorPinsSupportedSchemesOnly() public {
+        ProdMockStarkVerifier v = new ProdMockStarkVerifier();
+        bytes32 hash = address(v).codehash;
+        StarkBatchAggregator slh = new StarkBatchAggregator(EP, v, hash, PROGRAM, 0, 1);
+        StarkBatchAggregator spx = new StarkBatchAggregator(EP, v, hash, PROGRAM, 0, 3);
+        assertEq(slh.SCHEME_ID(), 1);
+        assertEq(spx.SCHEME_ID(), 3);
+        uint8[4] memory invalid = [uint8(0), 2, 4, 255];
+        for (uint256 i; i < invalid.length; ++i) {
+            vm.expectRevert(abi.encodeWithSelector(StarkBatchAggregator.UnsupportedScheme.selector, invalid[i]));
+            new StarkBatchAggregator(EP, v, hash, PROGRAM, 0, invalid[i]);
+        }
+    }
+
+    function test_largePrefixRejectsShortSignature() public {
+        ProdMockStarkVerifier v = new ProdMockStarkVerifier();
+        StarkBatchAggregator a = new StarkBatchAggregator(EP, v, address(v).codehash, PROGRAM, type(uint256).max, 1);
+        PackedUserOperation memory op;
+        op.signature = new bytes(192);
+        vm.expectRevert(abi.encodeWithSelector(StarkBatchAggregator.MalformedSignature.selector, uint8(1)));
+        a.validateUserOpSignature(op);
     }
 
     /// @dev Deployment limits apply to the release build. Coverage produces separate unoptimized bytecode.
@@ -470,7 +504,42 @@ contract StarkProdConstructorTest is Test {
         bytes memory runtime = vm.getDeployedCode("StarkBatchAggregator.sol:StarkBatchAggregator");
         assertGt(runtime.length, 0);
         assertLe(runtime.length, 24_576, "StarkBatchAggregator runtime above EIP-170");
-        assertLe(vm.getCode("StarkBatchAggregator.sol:StarkBatchAggregator").length + 5 * 32, 49_152);
+        assertLe(vm.getCode("StarkBatchAggregator.sol:StarkBatchAggregator").length + 6 * 32, 49_152);
+    }
+}
+
+contract StarkProdSchemeTest is StarkProdBase {
+    function test_p2spxBatchAndSchemeIsolation() public {
+        StarkBatchAggregatorProdHarness spx = _harnessAt(address(0x3333), 0, 3);
+        PackedUserOperation[] memory ops = _makeOps(2, 0);
+        bytes32 h = _registerBatch(spx, ops);
+        for (uint256 i; i < ops.length; ++i) {
+            assertEq(spx.validateUserOpSignature(ops[i]), ops[i].signature);
+        }
+        assertEq(spx.aggregateSignatures(ops), abi.encode(h));
+        spx.validateSignatures(ops, abi.encode(h));
+
+        // Keep the registered header and all other fields intact in each direction.
+        ops[0].signature = _withByte(ops[0].signature, 95, 0x01);
+        vm.expectRevert(abi.encodeWithSelector(StarkBatchAggregator.UnsupportedScheme.selector, uint8(1)));
+        spx.validateUserOpSignature(ops[0]);
+        _registerBatch(agg, ops);
+        ops[0].signature = _withByte(ops[0].signature, 95, 0x03);
+        vm.expectRevert(abi.encodeWithSelector(StarkBatchAggregator.UnsupportedScheme.selector, uint8(3)));
+        agg.validateUserOpSignature(ops[0]);
+    }
+
+    /// @dev glaux-eth/pq-stark-prover V1 n1_single_op.
+    function test_p2spxProverPublicInputsHash() public {
+        StarkBatchAggregator.BatchHeader memory h = _goldenHeader();
+        h.entryPoint = 0x1111111111111111111111111111111111111111;
+        h.aggregator = 0x2222222222222222222222222222222222222222;
+        h.programId = 0xf532a720a6f0e63d444afcb4a7bba5d38588a1d44a44f9e9e21297bcbf2aa626;
+        h.merkleBatchRoot = 0xa9fdc3381dc7ea1b67ff64d80d673f26714442be911fcd1910ddc560577ef6e7;
+        h.validUntil = 0x6b49d200;
+        StarkBatchAggregator spx =
+            new StarkBatchAggregator(h.entryPoint, verifier, address(verifier).codehash, h.programId, 0, 3);
+        assertEq(spx.publicInputsHash(h), 0xbbb0f511b5cb1340170449acd7817e35a56be5e121acbe58434872dca0b8f07f);
     }
 }
 
@@ -651,7 +720,7 @@ contract StarkProdMerkleTest is StarkProdBase {
         bytes32[] memory keys = _keys(2);
         uint32 leafIndex = 0xA5C3;
         bytes32[] memory path = new bytes32[](16);
-        bytes32 node = _refLeafNode(op, keys);
+        bytes32 node = _refLeafNode(op, keys, 1);
         for (uint256 lvl; lvl < 16; ++lvl) {
             path[lvl] = keccak256(abi.encode("glaux.test.sibling", lvl));
             node = ((leafIndex >> lvl) & 1) == 0 ? _inner(node, path[lvl]) : _inner(path[lvl], node);
@@ -767,7 +836,7 @@ contract StarkProdEncodingTest is StarkProdBase {
     /// @dev With a 60-byte account envelope the aggregator skips exactly that many opaque bytes and applies every
     /// canonical rule to the remainder. The leaf does not hash the signature, so the envelope cannot move it.
     function test_envelopeIsOpaqueAndTheCanonicalTailStaysStrict() public {
-        StarkBatchAggregatorProdHarness env = _harnessAt(address(0x3000000000000000000000000000000000000003), 60);
+        StarkBatchAggregatorProdHarness env = _harnessAt(address(0x3000000000000000000000000000000000000003), 60, 1);
         PackedUserOperation[] memory ops = _makeOps(2, 0x300);
         bytes32 h = _registerBatch(env, ops);
         PackedUserOperation memory op = _clone(ops[0]);

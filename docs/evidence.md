@@ -72,7 +72,7 @@ entries to [`codehash.lock`](../codehash.lock), for 34 in total:
 | Strict Osaka sizes ([`GlauxSize`](../test/size/GlauxSize.t.sol)) | Shell `127 B`, anchor clone `52 B` |
 
 The [mutation catalog](../scripts/tools/run_mutation_campaign.py) now contains
-63 cases across 15 module sources.
+65 cases across 15 module sources. Two remove the scheme checks in the constructors of `StarkBatchAggregator` and `GlauxStarkDailyValidator`.
 
 ## v0.9.0 module and client evidence
 

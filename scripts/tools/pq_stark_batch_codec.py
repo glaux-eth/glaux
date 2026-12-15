@@ -10,7 +10,7 @@ The per-operation decoder is deliberately strict. Like ``_decode`` of ``StarkBat
 skips ``SIG_PREFIX_LENGTH`` bytes of account envelope and then accepts exactly the bytes that
 ``abi.encode(bytes32, uint32, uint8, uint48, bytes32[], bytes32[])`` produces: a 192-byte static head,
 the key array at offset 192, the path array directly after it, no trailing bytes and clean high bits
-in every narrow integer word. The only supported scheme is SLH-DSA-SHA2-128s (scheme ID 1).
+in every narrow integer word. Each aggregator pins SLH-DSA-SHA2-128s (1) or experimental P2SPX-C-GL8-128s (3).
 
 The envelope is 0 bytes for a bare signature and 60 bytes for ``Glaux7579Adapter``
 (``validator[20] || namespace[32] || generation[8]``). The aggregator never reads it.
@@ -52,8 +52,10 @@ HEADER_VERSION = 1
 MAX_BATCH_SIZE = 65_536
 MAX_MERKLE_DEPTH = 16
 MAX_BATCH_TTL = 7 * 86_400
-#: SLH-DSA-SHA2-128s. `0x02` stays reserved for leanSPHINCS and is rejected, like every other value.
+#: SLH-DSA-SHA2-128s. `0x02` stays reserved for leanSPHINCS and is rejected.
 SCHEME_SLH_DSA = 1
+SCHEME_P2SPX = 3
+ALLOWED_SCHEMES = frozenset({SCHEME_SLH_DSA, SCHEME_P2SPX})
 #: The daily module policy fixes one or two signers per operation.
 SIGNER_COUNTS = (1, 2)
 
@@ -65,7 +67,7 @@ PER_OP_HEAD_BYTES = 192
 PUBLIC_VALUES_BYTES = 352
 #: `SIG_PREFIX_LENGTH` for `Glaux7579Adapter`: validator (20), namespace (32), generation (8).
 SIG_PREFIX_LENGTH_7579 = 60
-#: The largest `SIG_PREFIX_LENGTH`: the constructor takes a `uint16`.
+#: Maximum account envelope length supported by this codec.
 MAX_SIG_PREFIX_LENGTH = 65_535
 
 HEADER_ABI_TYPE = "(uint32,uint64,address,address,uint64,bytes32,uint32,bytes32,uint48,bytes32,bytes32)"
@@ -169,8 +171,8 @@ def _bytes32_list(values: object, name: str) -> tuple[bytes, ...]:
 
 
 def _check_scheme(scheme_id: object) -> int:
-    if not _is_int(scheme_id) or scheme_id != SCHEME_SLH_DSA:
-        raise CodecError(f"schemeId must be {SCHEME_SLH_DSA} (SLH-DSA-SHA2-128s)")
+    if not _is_int(scheme_id) or scheme_id not in ALLOWED_SCHEMES:
+        raise CodecError("schemeId must be 1 (SLH-DSA-SHA2-128s) or 3 (P2SPX-C-GL8-128s)")
     return scheme_id
 
 
@@ -510,7 +512,7 @@ def decode_per_op_signature(raw: bytes, sig_prefix_length: int = 0) -> PerOpSign
 
     Rejects: a body shorter than its 192-byte head, a `keyIds` offset other than 192, a `path` offset
     other than `224 + 32 * keyCount`, any length other than the exact canonical size, trailing bytes,
-    and dirty high bits in the `uint32`, `uint8` and `uint48` words. Requires scheme ID 1, one or two
+    and dirty high bits in the `uint32`, `uint8` and `uint48` words. Requires scheme ID 1 or 3, one or two
     nonzero, strictly ascending key IDs and at most 16 path entries. The key-set check comes
     from `_verifyPerOp` and needs no batch record.
     """
@@ -563,22 +565,55 @@ def decode_aggregated_signature(raw: bytes) -> bytes:
     return _raw_bytes(raw, ABI_WORD, "aggregated signature")
 
 
-def check_per_op_signature(sig: PerOpSignature, op_count: int) -> None:
+def check_per_op_signature(sig: PerOpSignature, op_count: int, expected_scheme_id: int | None = None) -> None:
     """Semantic checks of the aggregator's `_verifyPerOp` that need no stored batch root.
 
-    Requires `schemeId == 1`, one or two strictly ascending `keyIds` with `keyIds[0] != 0`,
+    Requires a supported scheme, one or two strictly ascending `keyIds` with `keyIds[0] != 0`,
     `leafIndex < opCount` and a path of exactly `ceil(log2(opCount))` entries.
 
     These checks prove nothing about who owns the keys. The aggregator does not authenticate
     `keyIds` for `userOp.sender`; the account validator must compare them with its enrolled signers.
     """
     _check_scheme(sig.scheme_id)
+    if expected_scheme_id is not None and sig.scheme_id != _check_scheme(expected_scheme_id):
+        raise CodecError("schemeId does not match the pinned aggregator scheme")
     key_set_hash(sig.key_ids)
     depth = ceil_log2(op_count)
     if not _is_int(sig.leaf_index) or not 0 <= sig.leaf_index < op_count:
         raise CodecError(f"leafIndex {sig.leaf_index!r} must be below opCount {op_count}")
     if len(sig.path) != depth:
         raise CodecError(f"path must hold {depth} entries for opCount {op_count}, got {len(sig.path)}")
+
+
+def verify_per_op_signature(
+    sig: PerOpSignature,
+    *,
+    user_op_hash: bytes,
+    sender: bytes | str,
+    nonce: int,
+    expected_header_hash: bytes,
+    valid_until: int,
+    op_count: int,
+    merkle_batch_root: bytes,
+    expected_scheme_id: int | None = None,
+    expected_leaf_index: int | None = None,
+) -> bytes:
+    """Verify a decoded signature against a registered record and return its committed leaf.
+
+    Pass the aggregator's SCHEME_ID to enforce its pin. Without a pin either supported scheme is valid.
+    """
+    if sig.header_hash != _bytes32(expected_header_hash, "headerHash"):
+        raise CodecError("signature references a different headerHash")
+    _uint(valid_until, 48, "registered validUntil")
+    if valid_until == 0 or _uint(sig.valid_until, 48, "validUntil") != valid_until:
+        raise CodecError("validUntil must equal the registered header.validUntil")
+    check_per_op_signature(sig, op_count, expected_scheme_id)
+    if expected_leaf_index is not None and sig.leaf_index != _uint(expected_leaf_index, 32, "leafIndex"):
+        raise CodecError(f"leafIndex must equal its batch position {expected_leaf_index}")
+    leaf = op_leaf(user_op_hash, sender, nonce, sig.scheme_id, sig.key_ids)
+    if not verify_merkle_proof(leaf, sig.leaf_index, op_count, sig.path, merkle_batch_root):
+        raise CodecError("Merkle proof does not match header.merkleBatchRoot")
+    return leaf
 
 
 # --------------------------------------------------------------------------------------------------
@@ -617,6 +652,8 @@ def build_batch(
     _check_batch_seq(batch_seq)
     prefix = _prefix_length(sig_prefix_length)
     leaves = [op_leaf(op.user_op_hash, op.sender, op.nonce, op.scheme_id, op.key_ids) for op in ops]
+    if any(op.scheme_id != ops[0].scheme_id for op in ops):
+        raise CodecError("all operations must use the same schemeId")
     root, proofs = build_merkle_tree(leaves)
     header = BatchHeader(
         version=HEADER_VERSION,
@@ -705,7 +742,9 @@ def _json_uint(value: object, bits: int, name: str) -> int:
     return _uint(value, bits, name)
 
 
-def verify_batch_bundle(bundle: Mapping[str, Any], sig_prefix_length: int = 0) -> dict[str, Any]:
+def verify_batch_bundle(
+    bundle: Mapping[str, Any], sig_prefix_length: int = 0, expected_scheme_id: int | None = None
+) -> dict[str, Any]:
     """Verify a whole batch against the aggregator rules and return a summary; raise `CodecError` otherwise.
 
     Bundle fields: ``domain`` (expected ``chainId``, ``entryPoint``, ``aggregator``, ``programId``),
@@ -716,6 +755,8 @@ def verify_batch_bundle(bundle: Mapping[str, Any], sig_prefix_length: int = 0) -
     ``sig_prefix_length`` is the aggregator's ``SIG_PREFIX_LENGTH``: every ``signature`` starts with
     that many bytes of account envelope, skipped unread (0 for a bare signature, 60 for
     ``Glaux7579Adapter``).
+
+    If ``expected_scheme_id`` is omitted, the first operation sets the scheme for the whole bundle.
 
     The header rules are those of ``_checkHeader``: ``batchSeq >= 1`` and any ``prevHeaderHash``. No
     earlier batch is consulted, since the aggregator keeps no sequence state. Whether the header hash
@@ -778,19 +819,26 @@ def verify_batch_bundle(bundle: Mapping[str, Any], sig_prefix_length: int = 0) -
         sender = _hex_bytes(op["sender"], 20, f"{where}.sender")
         nonce = _json_uint(op["nonce"], 256, f"{where}.nonce")
         sig = decode_per_op_signature(_hex_bytes(op["signature"], None, f"{where}.signature"), prefix)
-        if sig.header_hash != digest:
-            raise CodecError(f"{where} references a different headerHash")
-        if sig.valid_until != header.valid_until:
-            raise CodecError(f"{where}.validUntil must equal the registered header.validUntil")
-        check_per_op_signature(sig, header.op_count)
-        if sig.leaf_index != index:
-            raise CodecError(f"{where}.leafIndex must equal its batch position {index}")
+        if expected_scheme_id is None:
+            expected_scheme_id = sig.scheme_id
         if (sender, nonce) in seen:
             raise CodecError(f"{where} repeats an earlier (sender, nonce) pair")
         seen.add((sender, nonce))
-        leaf = op_leaf(op_hash, sender, nonce, sig.scheme_id, sig.key_ids)
-        if not verify_merkle_proof(leaf, sig.leaf_index, header.op_count, sig.path, header.merkle_batch_root):
-            raise CodecError(f"{where} Merkle proof does not match header.merkleBatchRoot")
+        try:
+            leaf = verify_per_op_signature(
+                sig,
+                user_op_hash=op_hash,
+                sender=sender,
+                nonce=nonce,
+                expected_header_hash=digest,
+                valid_until=header.valid_until,
+                op_count=header.op_count,
+                merkle_batch_root=header.merkle_batch_root,
+                expected_scheme_id=expected_scheme_id,
+                expected_leaf_index=index,
+            )
+        except CodecError as exc:
+            raise CodecError(f"{where}: {exc}") from exc
         leaves.append(leaf)
 
     root, _ = build_merkle_tree(leaves)
@@ -959,6 +1007,12 @@ def _parser(as_json: bool) -> argparse.ArgumentParser:
     group.add_argument("--verify", type=Path, metavar="BUNDLE", help="verify a JSON batch bundle")
     parser.add_argument("--json", action="store_true", help="print a JSON result")
     parser.add_argument(
+        "--expected-scheme-id",
+        type=int,
+        choices=sorted(ALLOWED_SCHEMES),
+        help="with --verify: require the SCHEME_ID pinned by the aggregator",
+    )
+    parser.add_argument(
         "--sig-prefix-length",
         type=int,
         default=0,
@@ -989,7 +1043,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             passed = self_test()
             _emit({"ok": True, "checks": passed}, args.json, f"self-test passed: {len(passed)} checks")
         else:
-            result = verify_batch_bundle(load_bundle(args.verify), args.sig_prefix_length)
+            result = verify_batch_bundle(load_bundle(args.verify), args.sig_prefix_length, args.expected_scheme_id)
             summary = f"bundle verified: {result['opCount']} operations, headerHash {result['headerHash']}"
             _emit(result, args.json, summary)
     except BundleInputError as error:

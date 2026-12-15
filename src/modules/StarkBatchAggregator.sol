@@ -39,8 +39,11 @@ contract StarkBatchAggregator is IAggregator {
     uint32 private constant MAX_DEPTH = 16;
     uint32 public constant MAX_BATCH_SIZE = uint32(1) << MAX_DEPTH;
     uint256 public constant MAX_BATCH_TTL = 7 days;
-    /// @dev Pure SLH-DSA-SHA2-128s with an empty context. 0x02 stays reserved until its adoption gates pass.
-    uint8 public constant SCHEME_ID = 1;
+    /// @dev Pure SLH-DSA-SHA2-128s with an empty context.
+    uint8 public constant SCHEME_ID_SLH_DSA = 1;
+    /// @dev Experimental P2SPX-C-GL8-128s (glaux-eth/pq-stark-prover). 0x02 stays reserved for leanSPHINCS.
+    uint8 public constant SCHEME_ID_P2SPX = 3;
+    uint8 public immutable SCHEME_ID;
 
     /// @dev Static head of the canonical per-operation encoding: four value words and two array offsets.
     uint256 private constant HEAD = 192;
@@ -120,24 +123,27 @@ contract StarkBatchAggregator is IAggregator {
     error EmptyUserOps();
     error InvalidAggregatedSignature();
 
-    /// @param verifierHash Runtime code hash the deployer audited. A non-delegated contract keeps its code, so the
+    /// @param verifierHash_ Runtime code hash the deployer audited. A non-delegated contract keeps its code, so the
     /// pin holds for the life of this aggregator; a replacement verifier needs a new aggregator.
     constructor(
-        address entryPoint,
-        IStarkBatchVerifier verifier,
-        bytes32 verifierHash,
-        bytes32 programId,
-        uint16 sigPrefixLength
+        address entryPoint_,
+        IStarkBatchVerifier verifier_,
+        bytes32 verifierHash_,
+        bytes32 programId_,
+        uint256 sigPrefixLength_,
+        uint8 schemeId_
     ) {
         if (
-            entryPoint == address(0) || programId == bytes32(0)
-                || !GlauxState.admissible(address(verifier), verifierHash)
+            entryPoint_ == address(0) || programId_ == bytes32(0)
+                || !GlauxState.admissible(address(verifier_), verifierHash_)
         ) revert InvalidConfiguration();
-        ENTRY_POINT = entryPoint;
-        VERIFIER = verifier;
-        VERIFIER_HASH = verifierHash;
-        PROGRAM_ID = programId;
-        SIG_PREFIX_LENGTH = sigPrefixLength;
+        if (schemeId_ != SCHEME_ID_SLH_DSA && schemeId_ != SCHEME_ID_P2SPX) revert UnsupportedScheme(schemeId_);
+        SCHEME_ID = schemeId_;
+        ENTRY_POINT = entryPoint_;
+        VERIFIER = verifier_;
+        VERIFIER_HASH = verifierHash_;
+        PROGRAM_ID = programId_;
+        SIG_PREFIX_LENGTH = sigPrefixLength_;
     }
 
     /// @notice Registers each distinct header once. The proof commits to the sequence and predecessor
@@ -256,7 +262,7 @@ contract StarkBatchAggregator is IAggregator {
     /// @dev Skips the account envelope, then accepts only the canonical ABI encoding: fixed offsets, exact length
     /// and clean static words. Every bound is checked before `abi.decode`, which therefore cannot fail.
     function _decode(bytes calldata sig) internal view returns (PerOpSignature memory s) {
-        if (sig.length < SIG_PREFIX_LENGTH + HEAD) revert MalformedSignature(1);
+        if (sig.length < HEAD || sig.length - HEAD < SIG_PREFIX_LENGTH) revert MalformedSignature(1);
         sig = sig[SIG_PREFIX_LENGTH:];
         uint256 len = sig.length;
         if (uint256(bytes32(sig[128:160])) != HEAD) revert MalformedSignature(2);

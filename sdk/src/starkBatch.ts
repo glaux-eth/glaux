@@ -80,8 +80,10 @@ export const STARK_MAX_BATCH_SIZE = 65_536;
 export const STARK_MAX_TREE_DEPTH = 16;
 /** The longest registration window of a batch, in seconds: seven days. */
 export const STARK_MAX_BATCH_TTL = 604_800;
-/** `schemeId` of Pure SLH-DSA-SHA2-128s with an empty context, the only admitted witness scheme. */
+/** `schemeId` of Pure SLH-DSA-SHA2-128s with an empty context. */
 export const STARK_SCHEME_SLH_DSA_SHA2_128S = 1;
+/** Experimental P2SPX-C-GL8-128s. Scheme 2 stays reserved for leanSPHINCS. */
+export const STARK_SCHEME_P2SPX_C_GL8_128S = 3;
 /** The most signer keys of one operation. */
 export const STARK_MAX_SIGNERS = 2;
 /** Length of `publicValues = abi.encode(header)`. */
@@ -94,7 +96,7 @@ export const STARK_BATCH_HEADER_ABI = "(uint32,uint64,address,address,uint64,byt
 
 /** The length of the account envelope of `Glaux7579Adapter`: validator (20) || namespace (32) || generation (8). */
 export const STARK_SIG_PREFIX_LENGTH_7579 = 60;
-/** The largest `SIG_PREFIX_LENGTH`: the constructor takes a `uint16`. */
+/** Maximum account envelope length supported by the SDK. */
 export const STARK_MAX_SIG_PREFIX_LENGTH = 65_535;
 
 /** `submitBatch(BatchHeader,bytes)`. */
@@ -231,7 +233,7 @@ export interface StarkOpCommitment {
   readonly sender: string;
   /** The EntryPoint nonce of the operation: a `uint256`. */
   readonly nonce: UintLike;
-  /** `STARK_SCHEME_SLH_DSA_SHA2_128S`, the only admitted scheme. */
+  /** The scheme pinned by the aggregator (1 or 3). */
   readonly schemeId: UintLike;
   /** 1 or 2. */
   readonly signerCount: UintLike;
@@ -243,16 +245,21 @@ const OP_COMMITMENT_FIELDS: readonly string[] = ["userOpHash", "sender", "nonce"
 
 function requireScheme(value: unknown, name: string): number {
   const schemeId = requireSmallUint(value, 8, name);
-  if (schemeId !== STARK_SCHEME_SLH_DSA_SHA2_128S) {
-    throw new CommitmentError(`${name} must be ${STARK_SCHEME_SLH_DSA_SHA2_128S} (SLH-DSA-SHA2-128s), got ${schemeId} (UnsupportedScheme)`);
+  if (schemeId !== STARK_SCHEME_SLH_DSA_SHA2_128S && schemeId !== STARK_SCHEME_P2SPX_C_GL8_128S) {
+    throw new CommitmentError(`${name} must be 1 or 3, got ${schemeId} (UnsupportedScheme)`);
   }
   return schemeId;
+}
+
+/** Resolve the deployment pin for both aggregator and validator replay. */
+export function expectedStarkScheme(value: unknown): number {
+  return value === undefined ? STARK_SCHEME_SLH_DSA_SHA2_128S : requireScheme(value, "params.expectedSchemeId");
 }
 
 /**
  * `opLeaf = keccak256(abi.encode(OP_TAG, userOpHash, sender, nonce, schemeId, signerCount, keySetHash))`.
  *
- * `schemeId` must be 1 and `signerCount` 1 or 2.
+ * `schemeId` must be 1 or 3 and `signerCount` 1 or 2.
  */
 export function hashStarkOpLeaf(commitment: StarkOpCommitment): Hex32 {
   const record = readPlainObject(commitment, OP_COMMITMENT_FIELDS, "commitment", "an operation commitment");
@@ -746,7 +753,7 @@ export interface StarkPerOpSignatureParams {
   readonly headerHash: BytesLike;
   /** A `uint32`, below `2 ** path.length`. */
   readonly leafIndex: UintLike;
-  /** `STARK_SCHEME_SLH_DSA_SHA2_128S`. */
+  /** The scheme pinned by the aggregator (1 or 3). */
   readonly schemeId: UintLike;
   /** The registered `validUntil` of the batch: a `uint48`, not zero. */
   readonly validUntil: UintLike;
@@ -789,7 +796,7 @@ function checkSignatureRules(signature: StarkPerOpSignature, name: string): Star
 /**
  * The canonical form of a per-operation signature.
  *
- * Refuses a zero header hash, a scheme other than 1, a zero expiry, a key set that is empty, larger than two,
+ * Refuses a zero header hash, a scheme other than 1 or 3, a zero expiry, a key set that is empty, larger than two,
  * unsorted, duplicated or led by a zero key id, a path longer than 16 and a leaf index that no tree of the path's
  * depth can hold.
  */
@@ -968,6 +975,8 @@ export interface VerifyStarkPerOpParams {
   readonly record: StarkBatchRecordParams;
   /** When given, the signature's header hash must equal it, as under `validateSignatures`. */
   readonly expectedHeaderHash?: BytesLike;
+  /** Aggregator SCHEME_ID. Defaults to 1 for existing SLH-DSA deployments. */
+  readonly expectedSchemeId?: UintLike;
   /** `SIG_PREFIX_LENGTH` of the aggregator; 0 when omitted. */
   readonly sigPrefixLength?: UintLike;
 }
@@ -1008,7 +1017,7 @@ export type StarkPerOpVerification =
 export function verifyStarkPerOp(params: VerifyStarkPerOpParams): StarkPerOpVerification {
   const record = readPlainObject(
     params,
-    ["userOp", "chainId", "entryPoint", "record", "expectedHeaderHash", "sigPrefixLength"],
+    ["userOp", "chainId", "entryPoint", "record", "expectedHeaderHash", "expectedSchemeId", "sigPrefixLength"],
     "params",
     "verifyStarkPerOp",
   );
@@ -1019,6 +1028,7 @@ export function verifyStarkPerOp(params: VerifyStarkPerOpParams): StarkPerOpVeri
   }
   const entryPoint = record["entryPoint"] === undefined ? ENTRYPOINT : requireAddress(record["entryPoint"], "params.entryPoint");
   const stored = readBatchRecord(record["record"], "params.record");
+  const expectedSchemeId = expectedStarkScheme(record["expectedSchemeId"]);
   const expected = record["expectedHeaderHash"] === undefined ? undefined : requireWord(record["expectedHeaderHash"], "params.expectedHeaderHash");
   const prefix = record["sigPrefixLength"] === undefined ? 0 : requireSmallUint(record["sigPrefixLength"], 16, "params.sigPrefixLength");
 
@@ -1030,7 +1040,7 @@ export function verifyStarkPerOp(params: VerifyStarkPerOpParams): StarkPerOpVeri
   if (stored.opCount === 0) return { ok: false, error: "UnknownBatch" };
   if (s.validUntil !== stored.validUntil) return { ok: false, error: "ValidUntilMismatch" };
   if (s.leafIndex >= stored.opCount) return { ok: false, error: "LeafIndexOutOfRange" };
-  if (s.schemeId !== STARK_SCHEME_SLH_DSA_SHA2_128S) return { ok: false, error: "UnsupportedScheme" };
+  if (s.schemeId !== expectedSchemeId) return { ok: false, error: "UnsupportedScheme" };
   if (s.keyIds[0] === ZERO_WORD || (keyCount === 2 && (s.keyIds[0] as Hex32) >= (s.keyIds[1] as Hex32))) {
     return { ok: false, error: "InvalidKeySet" };
   }
@@ -1043,6 +1053,8 @@ export function verifyStarkPerOp(params: VerifyStarkPerOpParams): StarkPerOpVeri
   }
   return { ok: true, signature: s, userOpHash, opLeaf, replacementSignature: userOp.signature };
 }
+
+export { verifyStarkPerOp as verifyStarkPerOpSignature };
 
 /** A stored record: all zero for an unknown header; a registered one always has `opCount` and `validUntil` set. */
 function readBatchRecord(value: unknown, name: string): StarkBatchRecord {
@@ -1088,6 +1100,9 @@ function checkGroup(ops: readonly PackedUserOperation[], prefix: number): Hex32 
     first ??= signature;
     if (signature.headerHash !== first.headerHash) {
       throw new CommitmentError(`userOps[${index}] references another header than userOps[0] (HeaderHashMismatch)`);
+    }
+    if (signature.schemeId !== first.schemeId) {
+      throw new CommitmentError(`userOps[${index}] has a different scheme (UnsupportedScheme)`);
     }
     if (signature.validUntil !== first.validUntil) {
       throw new CommitmentError(`userOps[${index}] has a different expiry (ValidUntilMismatch)`);

@@ -198,7 +198,9 @@ contract GlauxSizeTest is Test {
     function test_EIP170_EIP3860_starkBatchAggregator() public {
         _deployModule(
             "StarkBatchAggregator.sol:StarkBatchAggregator",
-            abi.encode(address(0x4337), address(this), address(this).codehash, keccak256("program"), uint16(60))
+            abi.encode(
+                address(0x4337), address(this), address(this).codehash, keccak256("program"), uint256(60), uint8(1)
+            )
         );
     }
 
@@ -257,7 +259,9 @@ contract GlauxSizeTest is Test {
     function test_EIP170_EIP3860_starkDailyValidator() public {
         address agg = _deployModule(
             "StarkBatchAggregator.sol:StarkBatchAggregator",
-            abi.encode(address(0x4337), address(this), address(this).codehash, keccak256("program"), uint16(60))
+            abi.encode(
+                address(0x4337), address(this), address(this).codehash, keccak256("program"), uint256(60), uint8(1)
+            )
         );
         _deployModule("GlauxStarkDailyValidator.sol:GlauxStarkDailyValidator", abi.encode(agg, agg.codehash));
     }

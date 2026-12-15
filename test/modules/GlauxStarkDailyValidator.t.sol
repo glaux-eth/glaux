@@ -145,7 +145,7 @@ abstract contract StarkDailyFixture is CoreTestBase {
         account = GlauxAccount(payable(_birth()));
         adapter = Glaux7579Adapter(payable(deployCode("Glaux7579Adapter.sol:Glaux7579Adapter", abi.encode(C))));
         verifier = deployCode(string.concat(SELF_FILE, "StarkDailyVerifierMock"));
-        agg = StarkBatchAggregator(_deployAggregator(ENVELOPE));
+        agg = StarkBatchAggregator(_deployAggregator(ENVELOPE, _schemeId()));
         daily = GlauxStarkDailyValidator(
             deployCode(
                 "GlauxStarkDailyValidator.sol:GlauxStarkDailyValidator", abi.encode(address(agg), address(agg).codehash)
@@ -156,10 +156,14 @@ abstract contract StarkDailyFixture is CoreTestBase {
         _setAdapter(POLICY);
     }
 
-    function _deployAggregator(uint16 prefix) internal returns (address) {
+    function _schemeId() internal pure virtual returns (uint8) {
+        return 1;
+    }
+
+    function _deployAggregator(uint256 prefix, uint8 schemeId) internal returns (address) {
         return deployCode(
             "StarkBatchAggregator.sol:StarkBatchAggregator",
-            abi.encode(G.ENTRYPOINT, verifier, verifier.codehash, PROGRAM_ID, prefix)
+            abi.encode(G.ENTRYPOINT, verifier, verifier.codehash, PROGRAM_ID, prefix, schemeId)
         );
     }
 
@@ -437,7 +441,7 @@ abstract contract StarkDailyFixture is CoreTestBase {
         h = agg.submitBatch(header, abi.encodePacked(keccak256(abi.encode(PROGRAM_ID, keccak256(abi.encode(header))))));
         for (uint256 i; i < ops.length; ++i) {
             ops[i].signature =
-                bytes.concat(_envelope(ops[i]), abi.encode(h, uint32(i), uint8(1), VALID_UNTIL, keys, paths[i]));
+                bytes.concat(_envelope(ops[i]), abi.encode(h, uint32(i), _schemeId(), VALID_UNTIL, keys, paths[i]));
         }
     }
 
@@ -464,7 +468,7 @@ abstract contract StarkDailyFixture is CoreTestBase {
                 _refUserOpHash(op),
                 op.sender,
                 op.nonce,
-                uint8(1),
+                _schemeId(),
                 uint8(keys.length),
                 keccak256(abi.encode(keys))
             )
@@ -731,6 +735,7 @@ contract StarkDailyEncodingTest is StarkDailyFixture {
         bytes32[] memory keys = _keys(2);
         _expectRejected(_encode(0, VALID_UNTIL, keys, 0));
         _expectRejected(_encode(2, VALID_UNTIL, keys, 0));
+        _expectRejected(_encode(3, VALID_UNTIL, keys, 0));
         _expectRejected(_encode(255, VALID_UNTIL, keys, 0));
         _expectRejected(_encode(1, 0, keys, 0));
 
@@ -1091,7 +1096,31 @@ contract StarkDailyAggregatorPinTest is StarkDailyFixture {
     }
 }
 
+contract StarkDailyP2spxTest is StarkDailyFixture {
+    function _schemeId() internal pure override returns (uint8) {
+        return 3;
+    }
+
+    function test_p2spxPinnedForAccountAndAggregatedExecution() public {
+        assertEq(daily.SCHEME_ID(), 3);
+        bytes32[] memory keys = _keys(2);
+        _enroll(keys, 2);
+        assertEq(_validate(_signed(0, _encode(1, VALID_UNTIL, keys, 0))), 1);
+        assertEq(_validate(_signed(0, _encode(3, VALID_UNTIL, keys, 0))), _aggregated());
+        _runBatch(keys, 0);
+    }
+}
+
 contract StarkDailyConstructorTest is StarkDailyFixture {
+    function test_constructorRejectsUnsupportedSchemes() public {
+        uint8[3] memory invalid = [uint8(0), 2, 4];
+        for (uint256 i; i < invalid.length; ++i) {
+            vm.mockCall(address(agg), abi.encodeWithSignature("SCHEME_ID()"), abi.encode(invalid[i]));
+            vm.expectRevert(GlauxStarkDailyValidator.InvalidConfiguration.selector);
+            new GlauxStarkDailyValidator(address(agg), address(agg).codehash);
+        }
+    }
+
     /// @dev Uses `new` so that constructor reverts surface as custom errors.
     function test_constructorPinsTheAggregatorCodeAndEnvelope() public {
         bytes32 hash = address(agg).codehash;
@@ -1110,7 +1139,7 @@ contract StarkDailyConstructorTest is StarkDailyFixture {
         new GlauxStarkDailyValidator(delegated, delegated.codehash);
 
         // An aggregator that skips another prefix would decode other bytes than the validator checks.
-        address unprefixed = _deployAggregator(0);
+        address unprefixed = _deployAggregator(0, 1);
         vm.expectRevert(bad);
         new GlauxStarkDailyValidator(unprefixed, unprefixed.codehash);
 

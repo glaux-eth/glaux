@@ -335,6 +335,20 @@ CATALOG: tuple[Mutant, ...] = (
     ),
     # ------------------------------------------------------------------------------ StarkBatchAggregator
     Mutant(
+        mutant_id="stark-constructor-scheme",
+        path=STARK,
+        original=_i(
+            8,
+            "if (schemeId_ != SCHEME_ID_SLH_DSA && schemeId_ != SCHEME_ID_P2SPX)"
+            " revert UnsupportedScheme(schemeId_);",
+        ),
+        replacement="",
+        guard="the aggregator only accepts supported signature schemes",
+        test_path=STARK_TESTS,
+        test_contracts=("StarkProdConstructorTest",),
+        test_names=("test_constructorPinsSupportedSchemesOnly",),
+    ),
+    Mutant(
         mutant_id="stark-duplicate-batch",
         path=STARK,
         original=_i(8, "if (batches[headerHash].opCount != 0) revert BatchAlreadySubmitted(headerHash);"),
@@ -566,6 +580,20 @@ CATALOG: tuple[Mutant, ...] = (
         test_names=("test_staleAndRollbackEpochsRevert",),
     ),
     # ------------------------------------------------------------------------- GlauxStarkDailyValidator
+    Mutant(
+        mutant_id="stark-validator-constructor-scheme",
+        path=STARK_VALIDATOR,
+        original=_i(
+            8,
+            "if (schemeId != SCHEME_ID_SLH_DSA && schemeId != SCHEME_ID_P2SPX)"
+            " revert InvalidConfiguration();",
+        ),
+        replacement="",
+        guard="the validator rejects an aggregator with an unsupported scheme",
+        test_path=STARK_VALIDATOR_TESTS,
+        test_contracts=("StarkDailyConstructorTest",),
+        test_names=("test_constructorRejectsUnsupportedSchemes",),
+    ),
     Mutant(
         mutant_id="stark-validator-strict-order",
         path=STARK_VALIDATOR,

@@ -167,7 +167,7 @@ These are local test-bench results. Each figure applies to the scope named.
 |---|---|---|
 | Lock entries with identical Prague and Osaka bytecode | 28/28 | 34/34 (adds `Poseidon2DeepFriBatchVerifier` and the five EOA migration entries) |
 | LCOV branch coverage of executable `src/` files | 854/854 (100%) across 22 files, 4,022 coverage tests | Not yet recorded for the whole tree. The three EOA migration sources record 100% |
-| Targeted mutation catalog | 43 cases across 11 module sources | 63 cases across 15 module sources. Four remove the out-of-domain, grinding, DEEP fold and Merkle root checks of the Poseidon2 verifier. Sixteen target the EOA migration set, all killed |
+| Targeted mutation catalog | 43 cases across 11 module sources | 65 cases across 15 module sources. Two remove the scheme checks in the constructors of `StarkBatchAggregator` and `GlauxStarkDailyValidator`. Four remove the out-of-domain, grinding, DEEP fold and Merkle root checks of the Poseidon2 verifier. Sixteen target the EOA migration set, all killed |
 | Strict Osaka size suite (`GlauxSize`) | 31/31 | Includes the Poseidon2 verifier's `11,761 B` initcode and the EOA migration set (`127 B` shell runtime) |
 
 See [evidence](docs/evidence.md) for the full matrix and the open qualification work.

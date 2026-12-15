@@ -17,9 +17,10 @@ interface IGlauxAccountState {
     function module() external view returns (address moduleAddress, uint32 moduleEpoch, bytes32 moduleCodeHash);
 }
 
-/// @dev The number of leading bytes the aggregator skips before the canonical per-operation signature.
+/// @dev Envelope length and signature scheme the validator must match.
 interface IStarkEnvelopeAggregator {
     function SIG_PREFIX_LENGTH() external view returns (uint256);
+    function SCHEME_ID() external view returns (uint8);
 }
 
 /// @notice ERC-7579 validator (module type 1) for daily post-quantum operations proven in a StarkBatchAggregator
@@ -59,8 +60,10 @@ contract GlauxStarkDailyValidator is IValidator, IGlauxNamespaceAware {
     uint256 private constant SIG_VALIDATION_FAILED = 1;
     /// @notice Length of the Glaux7579Adapter envelope. The pinned aggregator skips exactly this prefix.
     uint256 public constant ENVELOPE_LENGTH = 60;
-    /// @notice Pure SLH-DSA-SHA2-128s, the only scheme the aggregator accepts.
-    uint8 public constant SCHEME_ID = 1;
+    uint8 public constant SCHEME_ID_SLH_DSA = 1;
+    uint8 public constant SCHEME_ID_P2SPX = 3;
+    /// @notice Signature scheme pinned from the aggregator (`1` = SLH-DSA-SHA2-128s, `3` = P2SPX-C-GL8-128s).
+    uint8 public immutable SCHEME_ID;
     uint256 public constant MAX_ENROLLED_KEYS = 4;
     /// @notice The largest threshold, and the largest signer count of one aggregated operation.
     uint256 public constant MAX_SIGNERS = 2;
@@ -108,13 +111,16 @@ contract GlauxStarkDailyValidator is IValidator, IGlauxNamespaceAware {
     error Unauthorized();
 
     /// @param aggregatorHash Runtime code hash of the audited aggregator. Its immutables are part of that code, so
-    /// the envelope length checked here holds for as long as the pin does.
+    /// the envelope length and scheme checked here hold for as long as the pin does.
     constructor(address aggregator, bytes32 aggregatorHash) {
         // An aggregator that skipped another prefix would decode other bytes than this validator checks.
         if (
             !GlauxState.admissible(aggregator, aggregatorHash)
                 || IStarkEnvelopeAggregator(aggregator).SIG_PREFIX_LENGTH() != ENVELOPE_LENGTH
         ) revert InvalidConfiguration();
+        uint8 schemeId = IStarkEnvelopeAggregator(aggregator).SCHEME_ID();
+        if (schemeId != SCHEME_ID_SLH_DSA && schemeId != SCHEME_ID_P2SPX) revert InvalidConfiguration();
+        SCHEME_ID = schemeId;
         AGGREGATOR = aggregator;
         AGGREGATOR_HASH = aggregatorHash;
     }
@@ -253,7 +259,7 @@ contract GlauxStarkDailyValidator is IValidator, IGlauxNamespaceAware {
     /// length, clean static words, one or two keys and at most MAX_DEPTH path elements.
     /// @return keyCount The number of keys, which start at KEYS_AT.
     /// @return validUntil The signed expiry, or zero for a rejected signature. A zero expiry is itself rejected.
-    function _decode(bytes calldata sig) private pure returns (uint256 keyCount, uint256 validUntil) {
+    function _decode(bytes calldata sig) private view returns (uint256 keyCount, uint256 validUntil) {
         uint256 len = sig.length;
         if (len < MIN_LENGTH) return (0, 0);
         keyCount = _word(sig, HEAD);

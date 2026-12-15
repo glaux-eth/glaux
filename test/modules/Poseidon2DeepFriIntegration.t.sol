@@ -80,7 +80,7 @@ contract DeepFriBatchFixture is Test {
         bytes32 program = Poseidon2DeepFriBatchVerifier(verifier).PROGRAM_ID();
         deployCodeTo(
             "StarkBatchAggregator.sol:StarkBatchAggregator",
-            abi.encode(entryPoint, verifier, verifier.codehash, program, uint16(60)),
+            abi.encode(entryPoint, verifier, verifier.codehash, program, uint256(60), uint8(1)),
             address(0xa667)
         );
         agg = StarkBatchAggregator(address(0xa667));

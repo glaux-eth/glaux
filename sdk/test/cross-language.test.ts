@@ -26,6 +26,7 @@ import {
   encodeStarkUserOpSignature,
   hashStarkBatchHeader,
   hashStarkKeySet,
+  verifyStarkPerOpSignature,
   hashStarkPublicInputs,
   utf8ToBytes,
   type Hex,
@@ -329,6 +330,49 @@ describe("post-quantum module parity", () => {
       assert.equal(hash, expected);
     });
   }
+
+  it("matches Python P2SPX commitments, encoding and scheme isolation", () => {
+    const script = `
+import json
+from scripts.tools import pq_stark_batch_codec as c
+packed = c.PackedUserOperation(b"b"*20, 7, b"", b"", c.ZERO32, 50000, c.ZERO32, b"")
+digest = c.user_op_hash(c.packed_user_op_hash(packed), b"e"*20, 1)
+op = c.BatchOp(digest, packed.sender, packed.nonce, (b"k"*32,), c.SCHEME_P2SPX)
+header, signatures = c.build_batch([op], chain_id=1, entry_point=b"e"*20, aggregator=b"g"*20,
+                                    program_id=b"p"*32, batch_seq=1, valid_until=1800000000)
+sig = c.decode_per_op_signature(signatures[0])
+args = dict(user_op_hash=op.user_op_hash, sender=op.sender, nonce=op.nonce,
+            expected_header_hash=c.header_hash(header), valid_until=header.valid_until,
+            op_count=1, merkle_batch_root=header.merkle_batch_root)
+leaf = c.verify_per_op_signature(sig, expected_scheme_id=3, **args)
+try:
+    c.verify_per_op_signature(sig, expected_scheme_id=1, **args)
+except c.CodecError as error:
+    assert "schemeId" in str(error)
+else:
+    raise AssertionError("wrong scheme accepted")
+print(json.dumps(["0x" + x.hex() for x in (leaf, header.merkle_batch_root, signatures[0])]))
+`;
+    const result = spawnSync(findPython(), ["-c", script], { cwd: REPO_ROOT, encoding: "utf8" });
+    assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+    const [leaf, root, bare] = JSON.parse(result.stdout) as [Hex32, Hex32, Hex];
+    const sig = decodeStarkPerOpSignature(bare);
+    assert.equal(sig.schemeId, 3);
+    assert.equal(encodeStarkPerOpSignature(sig), bare);
+    const params = {
+      userOp: {
+        sender: `0x${"62".repeat(20)}`, nonce: 7n, initCode: "0x", callData: "0x", accountGasLimits: ZERO_WORD,
+        preVerificationGas: 50_000n, gasFees: ZERO_WORD, paymasterAndData: "0x", signature: bare,
+      },
+      chainId: 1, entryPoint: `0x${"65".repeat(20)}`,
+      record: { merkleBatchRoot: root, opCount: 1, validUntil: 1_800_000_000n },
+    } as const;
+    const verified = verifyStarkPerOpSignature({ ...params, expectedSchemeId: 3 });
+    assert.ok(verified.ok);
+    assert.equal(verified.opLeaf, leaf);
+    assert.deepEqual(verifyStarkPerOpSignature({ ...params, expectedSchemeId: 1 }), { ok: false, error: "UnsupportedScheme" });
+    assert.equal(buildStarkMerkleTree([leaf]).root, root);
+  });
 
   it("matches every Python path, header, public input and bare or wrapped signature", () => {
     const counts = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 50];

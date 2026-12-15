@@ -801,7 +801,7 @@ export {
   STARK_ERROR_SELECTORS, STARK_ERROR_SIGNATURES, STARK_HASH_HEADER_SELECTOR, STARK_HEADER_TAG, STARK_HEADER_VERSION,
   STARK_INVALID_HEADER_FIELDS, STARK_MAX_BATCH_SIZE,
   STARK_MAX_BATCH_TTL, STARK_MAX_SIGNERS, STARK_MAX_SIG_PREFIX_LENGTH, STARK_MAX_TREE_DEPTH, STARK_OP_TAG,
-  STARK_PUBLIC_INPUTS_HASH_SELECTOR, STARK_PUBLIC_VALUES_LENGTH, STARK_SCHEME_SLH_DSA_SHA2_128S,
+  STARK_PUBLIC_INPUTS_HASH_SELECTOR, STARK_PUBLIC_VALUES_LENGTH, STARK_SCHEME_P2SPX_C_GL8_128S, STARK_SCHEME_SLH_DSA_SHA2_128S,
   STARK_SIGNATURE_HEAD_LENGTH, STARK_SIG_PREFIX_LENGTH_7579, STARK_SIG_PREFIX_LENGTH_SELECTOR, STARK_SIG_TAG,
   STARK_SUBMIT_BATCH_SELECTOR, STARK_USER_OP_HASH_SELECTOR, STARK_VALIDATE_SIGNATURES_SELECTOR,
   STARK_VALIDATE_USER_OP_SIGNATURE_SELECTOR, STARK_VERIFY_PROOF_SELECTOR,
@@ -813,7 +813,7 @@ export {
   encodeStarkValidateUserOpSignatureCalldata, encodeStarkVerifyProofCalldata, hashStarkBatchHeader, hashStarkKeyId,
   hashStarkKeySet, hashStarkOpDigest, hashStarkOpLeaf, hashStarkPublicInputs, isStarkVerifierAcceptance,
   starkHeaderRejection, starkInnerNode, starkLeafNode, starkTreeDepth, validateStarkBatchHeader,
-  validateStarkPerOpSignature, verifyStarkMerkleProof, verifyStarkPerOp,
+  validateStarkPerOpSignature, verifyStarkMerkleProof, verifyStarkPerOp, verifyStarkPerOpSignature,
 } from "./starkBatch.js";
 export {
   type BuildPqPolicyOperationParams, type CheckPqPolicyOperationParams, type EvaluatePqPolicyUserOpFeeParams,
