@@ -2261,8 +2261,8 @@ export function verifyL1KeystoreProofWithHeader(params: VerifyL1KeystoreProofWit
 }
 
 /**
- * Replay `GlauxL2KeystoreAdapter.applyL1CheckpointProof` off chain, in its exact order: `_requireForward` against
- * the given mirror (`StaleCheckpoint`, `StaleL1Block`, `ModeDowngrade`), the head word of the opening, a nonzero
+ * Replay `GlauxL2KeystoreAdapter.applyL1CheckpointProof` off chain, in its exact order: the head word of the
+ * opening, `_requireForward` against the given mirror (`StaleCheckpoint`, `StaleL1Block`, `ModeDowngrade`), a nonzero
  * state root (`UnknownL1StateRoot`), the account proof of the pinned anchor, the storage proof of
  * `checkpointSlot(account)`, and the proven word against the head (`CheckpointMismatch`).
  *
@@ -2294,20 +2294,28 @@ export function verifyL1KeystoreProof(params: VerifyL1KeystoreProofParams): L1Ke
   const opening = readOpening(record["opening"], "params.opening");
   const accountProof = readProofNodes(record["accountProof"], "params.accountProof");
   const storageProof = readProofNodes(record["storageProof"], "params.storageProof");
+  const opened = openHead(profile, account, opening);
   const mirror = record["mirror"] === undefined ? undefined : readMirror(record["mirror"], "params.mirror");
 
+  let isRefresh = false;
   if (mirror !== undefined && mirror.checkpointHash !== ZERO_WORD) {
-    if (opening.revocationEpoch <= mirror.revocationEpoch) {
-      return failure("StaleCheckpoint", `revocation epoch ${opening.revocationEpoch} is not above ${mirror.revocationEpoch}`);
+    if (opening.revocationEpoch < mirror.revocationEpoch) {
+      return failure("StaleCheckpoint", `revocation epoch ${opening.revocationEpoch} is below ${mirror.revocationEpoch}`);
     }
-    if (l1BlockNumber <= mirror.l1BlockNumber) {
-      return failure("StaleL1Block", `L1 block ${l1BlockNumber} is not above ${mirror.l1BlockNumber}`);
-    }
-    if (mirror.modePq && !opening.modePq) {
-      return failure("ModeDowngrade", "the mirror has latched PQ mode");
+    if (opening.revocationEpoch === mirror.revocationEpoch) {
+      if (opened.commitment !== mirror.checkpointHash || l1BlockNumber <= mirror.l1BlockNumber) {
+        return failure("StaleCheckpoint", "the same epoch requires the mirrored checkpoint at a later L1 block");
+      }
+      isRefresh = true;
+    } else {
+      if (l1BlockNumber <= mirror.l1BlockNumber) {
+        return failure("StaleL1Block", `L1 block ${l1BlockNumber} is not above ${mirror.l1BlockNumber}`);
+      }
+      if (mirror.modePq && !opening.modePq) {
+        return failure("ModeDowngrade", "the mirror has latched PQ mode");
+      }
     }
   }
-  const opened = openHead(profile, account, opening);
   if (stateRoot === ZERO_WORD) {
     return failure("UnknownL1StateRoot", "the oracle has no state root for this block");
   }
@@ -2328,15 +2336,17 @@ export function verifyL1KeystoreProof(params: VerifyL1KeystoreProofParams): L1Ke
       storageRoot: fields.storageRoot,
       nonce: fields.nonce,
       balance: fields.balance,
-      mirror: Object.freeze({
-        pqRoot: opening.pqRoot,
-        checkpointHash: opened.commitment,
-        revocationEpoch: opening.revocationEpoch,
-        updatedAt: opening.updatedAt,
-        l1BlockNumber,
-        pqEpoch: opening.pqEpoch,
-        modePq: opening.modePq,
-      }),
+      mirror: isRefresh && mirror !== undefined
+        ? Object.freeze({ ...mirror, l1BlockNumber })
+        : Object.freeze({
+          pqRoot: opening.pqRoot,
+          checkpointHash: opened.commitment,
+          revocationEpoch: opening.revocationEpoch,
+          updatedAt: opening.updatedAt,
+          l1BlockNumber,
+          pqEpoch: opening.pqEpoch,
+          modePq: opening.modePq,
+        }),
     };
   });
 }

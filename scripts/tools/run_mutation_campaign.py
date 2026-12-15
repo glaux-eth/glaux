@@ -598,7 +598,7 @@ CATALOG: tuple[Mutant, ...] = (
     Mutant(
         mutant_id="l2-keystore-monotonic-epoch",
         path=L2_KEYSTORE,
-        original=_i(8, "if (opening.revocationEpoch <= m.revocationEpoch) revert StaleCheckpoint();"),
+        original=_i(8, "if (opening.revocationEpoch < m.revocationEpoch) revert StaleCheckpoint();"),
         replacement="",
         guard="L2 mirror sync rejects stale or rollback revocation epochs",
         test_path=KEYSTORE_TESTS,

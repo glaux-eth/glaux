@@ -1613,14 +1613,20 @@ describe("Merkle Patricia proofs", () => {
     assert.equal(errorOf(verifyAccountProof({ stateRoot: rich.stateRoot, address: ANCHOR, proof: rich.accountProof, expectedCodeHash: SIBLING })), "AnchorCodeHashMismatch");
   });
 
-  it("the mirror only moves forward: a higher epoch from a later block that keeps PQ mode", () => {
+  it("the mirror refreshes the same checkpoint or advances the epoch from a later block", () => {
     const pq1 = syntheticOpening(1, true);
     const first = verifyL1KeystoreProof(applyParams(GHOST, pq1, world(GHOST, headValue(GHOST, pq1))));
     assert.ok(first.ok, errorOf(first));
     const mirror = first.mirror;
-    const at = (opening: Opening, block: bigint) =>
-      errorOf(verifyL1KeystoreProof({ ...applyParams(GHOST, opening, world(GHOST, headValue(GHOST, opening)), block), mirror }));
-    assert.equal(at(pq1, L1_BLOCK + 1n), "StaleCheckpoint");
+    const verifyAt = (opening: Opening, block: bigint) =>
+      verifyL1KeystoreProof({ ...applyParams(GHOST, opening, world(GHOST, headValue(GHOST, opening)), block), mirror });
+    const at = (opening: Opening, block: bigint) => errorOf(verifyAt(opening, block));
+    assert.equal(at(pq1, L1_BLOCK), "StaleCheckpoint");
+    const refresh = verifyAt({ ...pq1, updatedAt: pq1.updatedAt + 1n }, L1_BLOCK + 1n);
+    assert.ok(refresh.ok, errorOf(refresh));
+    assert.deepEqual(refresh.mirror, { ...mirror, l1BlockNumber: L1_BLOCK + 1n });
+    assert.equal(at({ ...pq1, pqRoot: SIBLING }, L1_BLOCK + 1n), "StaleCheckpoint");
+    assert.equal(at(syntheticOpening(0, true), L1_BLOCK + 1n), "StaleCheckpoint");
     assert.equal(at(syntheticOpening(2, true), L1_BLOCK), "StaleL1Block");
     assert.equal(at(syntheticOpening(2, true), L1_BLOCK - 1n), "StaleL1Block");
     assert.equal(at(syntheticOpening(2, false), L1_BLOCK + 1n), "ModeDowngrade");

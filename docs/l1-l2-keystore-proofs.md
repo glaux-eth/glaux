@@ -103,7 +103,7 @@ remain on direct delivery pending a separately verified bootstrap for those upda
 
 The implemented anchor verifies the birth-derived address and two birth-reserve
 votes. When the L1 address has code, it also compares the runtime to
-`CLONE_RUNTIME_HASH` and reads the live `isPqMode()` and `pqRoot()` from the clone.
+`CLONE_RUNTIME_HASH` and reads the live `state()` and `pqRoot()` from the clone.
 Enrollment requires both to match the birth opening. This rejects live copies that
 have rotated their reserve or migrated since birth. An undeployed L1 copy can enroll
 with the same birth proof and quorum. Its enrollment alone gives no assurance about
