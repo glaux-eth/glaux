@@ -32,9 +32,9 @@ struct CheckpointOpening {
 /// Patricia inclusion proofs as `eth_getProof` returns them, decoded with a strict canonical RLP reader. Anything
 /// malformed, absent, unused or oversized reverts.
 ///
-/// The mirror moves forward only: the revocation epoch and the L1 block number strictly increase and PQ mode never
-/// clears. It records the proven tip, so intermediate checkpoints need no replay: the pinned anchor verified every
-/// step it committed to. A proof authenticates a point in history and cannot show that no newer checkpoint exists.
+/// The L1 block number strictly increases, the revocation epoch never decreases and PQ mode never clears.
+/// A later proof of the same checkpoint refreshes only the L1 block number. The pinned anchor verifies every
+/// step, so intermediate checkpoints need no replay. A proof authenticates the head at one point in history.
 ///
 /// Short trie nodes are embedded in their parent. A storage word with enough leading zero bytes can have a short
 /// leaf, because its RLP integer omits those bytes.
@@ -154,8 +154,8 @@ contract GlauxL2KeystoreAdapter {
         bytes[] calldata accountProof,
         bytes[] calldata storageProof
     ) external {
-        _requireForward(account, l1BlockNumber, opening);
         (bytes32 commitment, bytes32 head) = _open(account, opening);
+        _requireForward(account, l1BlockNumber, opening, commitment);
         bytes32 storageRoot = _anchorStorageRoot(_l1StateRoot(l1BlockNumber), accountProof);
         bytes memory value = _mptValue(storageRoot, keccak256(abi.encodePacked(checkpointSlot(account))), storageProof);
         if (_storageWord(value) != head) revert CheckpointMismatch();
@@ -204,11 +204,20 @@ contract GlauxL2KeystoreAdapter {
 
     // ------------------------------------------------------------------------------------------ mirror
 
-    /// @dev Once a checkpoint is mirrored, only a higher epoch from a later L1 block that keeps PQ mode is accepted.
-    function _requireForward(address account, uint64 l1BlockNumber, CheckpointOpening calldata opening) private view {
+    /// @dev A later block can advance the epoch or prove the existing commitment again.
+    function _requireForward(
+        address account,
+        uint64 l1BlockNumber,
+        CheckpointOpening calldata opening,
+        bytes32 commitment
+    ) private view {
         Mirror storage m = mirrors[account];
         if (m.checkpointHash == bytes32(0)) return;
-        if (opening.revocationEpoch <= m.revocationEpoch) revert StaleCheckpoint();
+        if (opening.revocationEpoch < m.revocationEpoch) revert StaleCheckpoint();
+        if (opening.revocationEpoch == m.revocationEpoch) {
+            if (commitment != m.checkpointHash || l1BlockNumber <= m.l1BlockNumber) revert StaleCheckpoint();
+            return;
+        }
         if (l1BlockNumber <= m.l1BlockNumber) revert StaleL1Block();
         if (m.modePq && !opening.modePq) revert ModeDowngrade();
     }
@@ -237,6 +246,10 @@ contract GlauxL2KeystoreAdapter {
         private
     {
         Mirror storage m = mirrors[account];
+        if (m.checkpointHash != bytes32(0) && opening.revocationEpoch == m.revocationEpoch) {
+            m.l1BlockNumber = l1BlockNumber;
+            return;
+        }
         m.pqRoot = opening.pqRoot;
         m.checkpointHash = commitment;
         m.revocationEpoch = opening.revocationEpoch;

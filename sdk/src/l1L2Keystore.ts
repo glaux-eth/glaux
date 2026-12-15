@@ -195,7 +195,6 @@ const ANCHOR_ERROR_NAMES = [
   "NotEnrolled",
   "InvalidBirth",
   "AccountMismatch",
-  "AccountCodeHashMismatch",
   "AccountStateMismatch",
   "InvalidReserve",
   "StaleCheckpoint",
@@ -276,7 +275,7 @@ export const L1_ORACLE_SELECTORS = Object.freeze({
   cacheL1Origin: selectorOf("cacheL1Origin(bytes)"),
   cacheL1Header: selectorOf("cacheL1Header(bytes)"),
   receiveL1BlockHash: selectorOf("receiveL1BlockHash(uint256,bytes32)"),
-  pushL1BlockHash: selectorOf("pushL1BlockHash(address,uint256,uint256,uint256,uint256)"),
+  pushL1BlockHash: selectorOf("pushL1BlockHash(address,address,uint256,uint256,uint256,uint256)"),
 });
 export const L1_ORACLE_TOPICS = Object.freeze({
   l1StateRootCached: hashText("L1StateRootCached(uint64,bytes32,bytes32,uint64)"),
@@ -1506,6 +1505,7 @@ export function encodeReceiveL1BlockHashCalldata(l1BlockNumber: UintLike, blockH
 /** Encode the pusher call. Set the retryable payment as the L1 transaction value. */
 export function encodePushL1BlockHashCalldata(
   l2Oracle: string,
+  refundTo: string,
   l1BlockNumber: UintLike,
   maxSubmissionCost: UintLike,
   gasLimit: UintLike,
@@ -1514,6 +1514,7 @@ export function encodePushL1BlockHashCalldata(
   return bytesToHex(concatBytes(
     hexToBytes(L1_ORACLE_SELECTORS.pushL1BlockHash),
     addressWord(requireAddress(l2Oracle, "l2Oracle")),
+    addressWord(requireAddress(refundTo, "refundTo")),
     uintWord(toUint(l1BlockNumber, 256, "l1BlockNumber")),
     uintWord(toUint(maxSubmissionCost, 256, "maxSubmissionCost")),
     uintWord(toUint(gasLimit, 256, "gasLimit")),

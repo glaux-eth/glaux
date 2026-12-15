@@ -47,7 +47,7 @@ def generate(url: str, out: Path) -> dict:
     profile_hash = vp.keccak(b"glaux.l1-l2.anvil.profile")
     anchor_args = encode(
         ["address", "bytes32", "address", "bytes32"],
-        [unhex(verifier), verifier_hash, implementation, profile_hash],
+        [verifier, verifier_hash, sender, profile_hash],
     )
     anchor_init = creation(out, "GlauxKeystoreAnchor.sol", "GlauxKeystoreAnchor")
     anchor_address = send(url, sender, anchor_init + anchor_args)["contractAddress"]
@@ -67,8 +67,9 @@ def generate(url: str, out: Path) -> dict:
     birth_type = "(uint8,bytes32[4],address,bytes32,bytes32,bytes32[4])"
     vote_type = "(uint8,bytes32,bytes)[2]"
     selector = vp.keccak(f"enroll(address,{birth_type},{vote_type})".encode())[:4]
-    packet = (0, [vp.ZERO32] * 4, *vp.ZERO_POLICY, key_ids)
-    enrollment = selector + encode(["address", birth_type, vote_type], [account, packet, consent])
+    module, module_code_hash, init_policy_hash = vp.ZERO_POLICY
+    packet = (0, [vp.ZERO32] * 4, vp.hx(module), module_code_hash, init_policy_hash, key_ids)
+    enrollment = selector + encode(["address", birth_type, vote_type], [vp.hx(account), packet, consent])
     enrolled = send(url, sender, enrollment, anchor_address)
 
     height = enrolled["blockNumber"]

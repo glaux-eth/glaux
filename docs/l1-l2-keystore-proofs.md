@@ -159,6 +159,20 @@ transaction, including the clone, must supply the same PQ evidence. The anchor
 checks it independently against its stored head. No caller-supplied mode or root,
 ERC-1271 result, event or module assertion can substitute for that check.
 
+`enroll` accepts an undeployed address or a bare clone deployed through `NICK`.
+For any deployed account, the anchor checks the pinned clone runtime and reads
+`state()` and `pqRoot()` with static calls that must each return exactly 32
+bytes. Zero state and zero root identify a bare clone and preserve
+counterfactual enrollment. An initialized clone must match the birth mode and
+reserve root.
+
+`publishCheckpoint` applies the same runtime and getter checks to a deployed
+account. For an initialized clone, the live PQ mode and root must match either
+the stored predecessor or the proposed successor. This allows the anchor to
+catch up after a matching native L1 change. If a native rotation leaves the
+live state outside those two endpoints, the old reserve cannot advance the
+anchor along the divergent step.
+
 ### Commitments and votes
 
 Use fixed, distinct type tags and canonical `abi.encode` for every hash below.
@@ -237,6 +251,7 @@ Measure access costs separately from zero-to-nonzero and replacement writes.
 
 ### Atomic L1 handover
 
+The following handover rules apply to a qualified replacement core.
 Classify the L1 address **at execution** on enrollment, handover and every write.
 For an address with code, check the exact clone runtime, implementation code
 and `initHash()` before trusting the immutable views `state()`, `pqRoot()` and
@@ -285,13 +300,14 @@ base clone has no anchor hook. Until linked it can act locally and may diverge.
 
 ## 4. Destination acceptance and reconciliation
 
-The implemented mirror accepts a newer checkpoint epoch from a strictly higher L1
-block and keeps PQ mode latched. Consumers can call
+The mirror accepts a newer checkpoint epoch from a strictly higher L1 block and
+keeps PQ mode latched. A proof of the same checkpoint hash at the same epoch
+from a strictly higher L1 block refreshes only `l1BlockNumber`. A proof at the
+same epoch with a different hash or a block height at or below the stored height
+reverts with `StaleCheckpoint`. Consumers can call
 `effectiveStateWithBlock(account)` to read the state and the L1 block that proves it
 in one call. An all-zero result means the mirror has no proof. Compare that L1
 height with a trusted reference height to enforce a maximum mirror age.
-The mirror rejects a proof at the same checkpoint epoch even from a later L1
-block, so an unchanged checkpoint eventually exceeds any finite age limit.
 `updatedAt` is the checkpoint's write time. Read the mirror at a finalized
 destination block when using its state for an irreversible decision.
 
@@ -380,6 +396,11 @@ The oracle checks its Keccak-256 hash against `L1Block.hash()` at
 the predeploy's `number()` and `timestamp()`, then caches its state root
 (field 3). The constructor checks that the predeploy serves a nonzero hash.
 [OP Stack predeploys](https://specs.optimism.io/protocol/predeploys.html)
+
+Qualify the destination's configured parent chain before using this path for
+Ethereum proofs. On an OP Stack L3 whose `L1Block` reports an L2 parent, the
+origin authenticates that parent's state. An Ethereum proof would need a separate
+authenticated path from Ethereum through the L2 parent.
 
 If the origin advances before the transaction executes, use the new origin and
 regenerate the proof at that block. Successful cache entries are write-once and
@@ -544,10 +565,20 @@ oracle address and pin the resulting runtime hash. Verify the pusher code, its
 Inbox and the destination parameters as part of deployment qualification.
 [Nitro ArbSys implementation](https://github.com/OffchainLabs/nitro/blob/master/precompiles/ArbSys.go)
 
-1. Call `pushL1BlockHash` with the L2 oracle, an L1 block within Ethereum's
+For Ethereum proofs, qualify that the destination's direct parent is Ethereum
+and that the pinned Inbox lives there. For an Arbitrum L3 with an L2 parent,
+the native retryable route authenticates messages from that L2. An Ethereum
+proof would need a separate authenticated Ethereum-to-parent hop.
+[Parent-to-child messaging](https://docs.arbitrum.io/arbitrum-essentials/bridging/cross-chain-messaging)
+
+1. Call `pushL1BlockHash` with the L2 oracle, `refundTo`, an L1 block within Ethereum's
    256-block `BLOCKHASH` window and the retryable gas parameters and payment.
    The pusher derives the hash and submits it to the Inbox. The caller supplies
-   no root or hash.
+   no root or hash. Both addresses must be nonzero. The pusher passes `refundTo`
+   to `createRetryableTicket` for both refund addresses. The Inbox aliases
+   parent-chain contract addresses to their child-chain aliases, so choose a
+   `refundTo` whose resulting child-chain beneficiary you can control.
+   [Inbox refund aliasing](https://docs.arbitrum.io/build-decentralized-apps/troubleshooting-building)
 2. The retryable calls `receiveL1BlockHash` from the pusher's L1-to-L2 alias.
    The oracle pins that alias and records the hash once per height. A repeated
    identical delivery succeeds without changing it.

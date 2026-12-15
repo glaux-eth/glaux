@@ -119,19 +119,21 @@ contract GlauxArbitrumL1BlockHashPusher {
 
     function pushL1BlockHash(
         address l2Oracle,
+        address refundTo,
         uint256 l1BlockNumber,
         uint256 maxSubmissionCost,
         uint256 gasLimit,
         uint256 maxFeePerGas
     ) external payable returns (uint256 ticketId) {
+        if (l2Oracle == address(0) || refundTo == address(0)) revert InvalidConfig();
         bytes32 blockHash = blockhash(l1BlockNumber);
         if (blockHash == 0) revert UnavailableBlockHash();
         ticketId = INBOX.createRetryableTicket{value: msg.value}(
             l2Oracle,
             0,
             maxSubmissionCost,
-            msg.sender,
-            msg.sender,
+            refundTo,
+            refundTo,
             gasLimit,
             maxFeePerGas,
             abi.encodeCall(IL1BlockHashReceiver.receiveL1BlockHash, (l1BlockNumber, blockHash))

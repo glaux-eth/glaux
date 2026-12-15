@@ -141,8 +141,10 @@ describe("execution headers and rollup oracle ABI", () => {
     assert.equal(encodeCacheL1HeaderCalldata(header), `${selector("cacheL1Header(bytes)")}${headerArgs}`);
     assert.equal(encodeReceiveL1BlockHashCalldata(42, SIBLING),
       `${selector("receiveL1BlockHash(uint256,bytes32)")}${bytesToHex(concatBytes(word(42n), w32(SIBLING))).slice(2)}`);
-    assert.equal(encodePushL1BlockHashCalldata(GHOST, 42, 3, 4, 5),
-      `${selector("pushL1BlockHash(address,uint256,uint256,uint256,uint256)")}${bytesToHex(concatBytes(addr(GHOST), word(42n), word(3n), word(4n), word(5n))).slice(2)}`);
+    const pushSelector = selector("pushL1BlockHash(address,address,uint256,uint256,uint256,uint256)");
+    const pushArgs = bytesToHex(concatBytes(addr(GHOST), addr(ANCHOR), word(42n), word(3n), word(4n), word(5n)));
+    assert.equal(encodePushL1BlockHashCalldata(GHOST, ANCHOR, 42, 3, 4, 5), `${pushSelector}${pushArgs.slice(2)}`);
+    assert.throws(() => encodePushL1BlockHashCalldata(GHOST, "0x1234", 42, 3, 4, 5), /refundTo/);
     assert.equal(L1_ORACLE_SELECTORS.cacheL1Origin, selector("cacheL1Origin(bytes)"));
     assert.equal(L1_ORACLE_ERROR_SELECTORS.HashConflict, selector("HashConflict()"));
     assert.equal(L1_ORACLE_TOPICS.l1StateRootCached, text("L1StateRootCached(uint64,bytes32,bytes32,uint64)"));
@@ -697,7 +699,7 @@ describe("source parity", () => {
   it("error tables list every custom error of both contracts, in declaration order, with their selectors", () => {
     const anchorErrors = errorNames(ANCHOR_SOURCE);
     const adapterErrors = errorNames(ADAPTER_SOURCE);
-    assert.equal(anchorErrors.length, 19);
+    assert.equal(anchorErrors.length, 18);
     assert.equal(adapterErrors.length, 17);
     assert.deepEqual(Object.keys(KEYSTORE_ANCHOR_ERROR_SIGNATURES), anchorErrors);
     assert.deepEqual(Object.keys(KEYSTORE_ADAPTER_ERROR_SIGNATURES), adapterErrors);

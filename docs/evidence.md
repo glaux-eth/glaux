@@ -80,14 +80,14 @@ sizes below include constructor arguments.
 
 | Component | Runtime (B) | Initcode (B) | LCOV branches |
 |---|---:|---:|---:|
-| `GlauxKeystoreAnchor` | 9,388 | 10,135 | 34/34 |
-| `GlauxL2KeystoreAdapter` | 9,795 | 10,577 | 48/48 |
+| `GlauxKeystoreAnchor` | 9,534 | 10,281 | 39/39 |
+| `GlauxL2KeystoreAdapter` | 10,100 | 10,882 | 51/51 |
 | `GlauxL1Header` library | 44 | 94 | 16/16 |
 | `GlauxOpStackL1StateRootOracle` | 2,537 | 2,692 | 6/6 |
-| `GlauxArbitrumL1StateRootOracle` | 2,767 | 3,127 | 12/12 for oracle and pusher |
-| `GlauxArbitrumL1BlockHashPusher` | 1,000 | 1,204 | Included with oracle |
+| `GlauxArbitrumL1StateRootOracle` | 2,767 | 3,127 | 13/13 for oracle and pusher |
+| `GlauxArbitrumL1BlockHashPusher` | 1,145 | 1,350 | Included with oracle |
 
-The isolated Forge LCOV run covered 950/950 branches across 29 production Solidity
+The isolated Forge LCOV run covered 959/959 branches across 29 production Solidity
 files. Local Prague measurements use `forge test --offline --gas-report --isolate
 --match-path test/modules/GlauxL1StateRootOracles.t.sol`. These are maxima among
 tested calls with mocked rollup dependencies. They exclude live L1 data fees and
@@ -98,8 +98,8 @@ the costs of executing the real Arbitrum Inbox and redeeming a ticket.
 | OP `cacheL1Origin` | 80,004 |
 | Arbitrum `receiveL1BlockHash` | 45,941 |
 | Arbitrum `cacheL1Header` | 70,723 |
-| Ethereum `pushL1BlockHash` | 34,383 |
-| `applyL1CheckpointProof` with either oracle | 336,960 |
+| Ethereum `pushL1BlockHash` | 34,731 |
+| `applyL1CheckpointProof` with either oracle | 337,129 |
 
 Forge, Python and the SDK check the same recorded headers. They cover mainnet
 block 20,953,745 (Cancun), mainnet block 26,543,450 (Osaka) and Sepolia block

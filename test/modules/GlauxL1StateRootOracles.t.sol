@@ -203,6 +203,8 @@ contract GlauxL1HeaderTest is L1OracleFixture {
         f[8] = KeystoreRlp.integer(NUMBER);
         f[11] = hex"820080";
         _reject(ExecutionHeaderFixture.header(f));
+        f[11] = hex"00";
+        _reject(ExecutionHeaderFixture.header(f));
     }
 
     function _accept(bytes memory header, uint64 number, uint64 timestamp, bytes32 root) private {
@@ -305,9 +307,19 @@ contract GlauxArbitrumPusherTest is L1OracleFixture {
         GlauxArbitrumL1BlockHashPusher pusher = new GlauxArbitrumL1BlockHashPusher(IArbitrumInbox(address(this)));
         vm.roll(1_000);
         vm.expectRevert(GlauxArbitrumL1BlockHashPusher.UnavailableBlockHash.selector);
-        pusher.pushL1BlockHash(address(1), 1_000, 1, 1, 1);
+        pusher.pushL1BlockHash(address(1), address(2), 1_000, 1, 1, 1);
         vm.expectRevert(GlauxArbitrumL1BlockHashPusher.UnavailableBlockHash.selector);
-        pusher.pushL1BlockHash(address(1), 743, 1, 1, 1);
+        pusher.pushL1BlockHash(address(1), address(2), 743, 1, 1, 1);
+    }
+
+    function test_pusherRejectsZeroDestinationOrRefundAddress() public {
+        GlauxArbitrumL1BlockHashPusher pusher = new GlauxArbitrumL1BlockHashPusher(IArbitrumInbox(address(this)));
+        vm.roll(1_000);
+        vm.setBlockhash(999, keccak256("recent block"));
+        vm.expectRevert(GlauxArbitrumL1BlockHashPusher.InvalidConfig.selector);
+        pusher.pushL1BlockHash(address(0), address(2), 999, 1, 1, 1);
+        vm.expectRevert(GlauxArbitrumL1BlockHashPusher.InvalidConfig.selector);
+        pusher.pushL1BlockHash(address(1), address(0), 999, 1, 1, 1);
     }
 
     function test_pusherComputesPayloadAndForwardsValueAndRefunds() public {
@@ -315,20 +327,30 @@ contract GlauxArbitrumPusherTest is L1OracleFixture {
         GlauxArbitrumL1BlockHashPusher pusher = new GlauxArbitrumL1BlockHashPusher(inbox);
         address l2Oracle = address(0x222);
         address sender = address(0x333);
+        address refundTo = address(0x444);
         bytes32 hash = keccak256("recent block");
         vm.roll(1_000);
         vm.setBlockhash(999, hash);
         vm.deal(sender, 1 ether);
         bytes memory call = abi.encodeCall(
             IArbitrumInbox.createRetryableTicket,
-            (l2Oracle, 0, 7, sender, sender, 8, 9, abi.encodeCall(IL1BlockHashReceiver.receiveL1BlockHash, (999, hash)))
+            (
+                l2Oracle,
+                0,
+                7,
+                refundTo,
+                refundTo,
+                8,
+                9,
+                abi.encodeCall(IL1BlockHashReceiver.receiveL1BlockHash, (999, hash))
+            )
         );
         vm.expectCall(address(inbox), 1 ether, call, 1);
         vm.mockCall(address(inbox), 1 ether, call, abi.encode(uint256(77)));
         vm.expectEmit(true, true, false, true, address(pusher));
         emit L1BlockHashPushed(l2Oracle, 999, hash, 77);
         vm.prank(sender);
-        assertEq(pusher.pushL1BlockHash{value: 1 ether}(l2Oracle, 999, 7, 8, 9), 77);
+        assertEq(pusher.pushL1BlockHash{value: 1 ether}(l2Oracle, refundTo, 999, 7, 8, 9), 77);
     }
 }
 

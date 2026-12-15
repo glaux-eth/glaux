@@ -4,7 +4,7 @@ pragma solidity =0.8.28;
 import "../lib/GlauxConstants.sol" as G;
 import {GlauxCommit} from "../lib/GlauxCommit.sol";
 import {GlauxState} from "../lib/GlauxState.sol";
-import {IGlauxAccountPqViews} from "./GlauxPqAccountFactsLens.sol";
+import {GlauxAccount} from "../GlauxAccount.sol";
 
 /// @notice The only external function of the pinned SLH-DSA-SHA2-128s verifier (FIPS 205 Algorithm 24).
 interface ISlhVerifier {
@@ -165,8 +165,8 @@ library GlauxKeystoreHash {
 /// a digest that binds the chain, this anchor, the account, the predecessor checkpoint and the exact successor.
 ///
 /// A record is installed once, from the birth opening that derives the account address through the deterministic
-/// deployment proxy. If the account exists on L1, enrollment requires the pinned clone runtime and a live mode
-/// and reserve root that match the birth opening. Consumers opt in explicitly.
+/// deployment proxy. A deployed account must have the pinned clone runtime. An initialized clone must match the
+/// birth opening at enrollment and one endpoint of the step at publication. Consumers opt in explicitly.
 ///
 /// Storage: `anchors` is at slot zero. For an account, `checkpointSlot(account)` holds the head word W, a
 /// full-width commitment to the checkpoint and its write time, which a destination proves with one storage proof
@@ -223,7 +223,6 @@ contract GlauxKeystoreAnchor {
     error NotEnrolled();
     error InvalidBirth();
     error AccountMismatch();
-    error AccountCodeHashMismatch();
     error AccountStateMismatch();
     error InvalidReserve();
     error StaleCheckpoint();
@@ -279,9 +278,26 @@ contract GlauxKeystoreAnchor {
     }
 
     function _requireLiveState(address account, KeystoreState memory s) private view {
-        if (account.codehash != CLONE_RUNTIME_HASH) revert AccountCodeHashMismatch();
-        IGlauxAccountPqViews live = IGlauxAccountPqViews(account);
-        if (live.isPqMode() != s.modePq || live.pqRoot() != s.pqRoot) revert AccountStateMismatch();
+        (uint256 liveState, bytes32 liveRoot) = _liveState(account);
+        if (liveState == 0 && liveRoot == bytes32(0)) return;
+        if (((liveState & G.MODE_PQ) != 0) != s.modePq || liveRoot != s.pqRoot) revert AccountStateMismatch();
+    }
+
+    function _liveState(address account) private view returns (uint256 liveState, bytes32 liveRoot) {
+        if (account.codehash != CLONE_RUNTIME_HASH) revert AccountStateMismatch();
+        liveState = _readWord(account, GlauxAccount.state.selector);
+        liveRoot = bytes32(_readWord(account, GlauxAccount.pqRoot.selector));
+    }
+
+    function _readWord(address target, bytes4 selector) private view returns (uint256 word) {
+        bool ok;
+        assembly ("memory-safe") {
+            mstore(0, selector)
+            ok := staticcall(gas(), target, 0, 4, 0, 32)
+            ok := and(ok, eq(returndatasize(), 32))
+            word := mload(0)
+        }
+        if (!ok) revert AccountStateMismatch();
     }
 
     /// @notice Advance the checkpoint of an enrolled account by exactly one revocation epoch.
@@ -300,6 +316,15 @@ contract GlauxKeystoreAnchor {
         KeystoreState memory prev = KeystoreState(r.modePq, r.pqEpoch, r.pqRoot);
         if (GlauxCommit.pqRoot(prev.pqEpoch, update.prevKeyIds) != prev.pqRoot) revert InvalidOpening();
         KeystoreState memory next = _successor(prev, update);
+        if (account.code.length != 0) {
+            (uint256 liveState, bytes32 liveRoot) = _liveState(account);
+            if (liveState != 0 || liveRoot != bytes32(0)) {
+                bool liveModePq = (liveState & G.MODE_PQ) != 0;
+                bool matchesPrev = liveModePq == prev.modePq && liveRoot == prev.pqRoot;
+                bool matchesNext = liveModePq == next.modePq && liveRoot == next.pqRoot;
+                if (!matchesPrev && !matchesNext) revert AccountStateMismatch();
+            }
+        }
         bytes32 d = _domain(account, r.birthCommitment);
         bytes32 commitment = GlauxKeystoreHash.stepCommitment(d, update.newEpoch, update.prevCheckpointHash, prev, next);
         _requirePair(update.prevKeyIds, quorum, GlauxKeystoreHash.voteDigest(d, commitment));
