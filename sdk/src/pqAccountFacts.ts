@@ -30,6 +30,9 @@ import { type Address, type BytesLike, type Hex, type Hex32, type UintLike, WORD
 import { cloneRuntime } from "./commitment.js";
 import { CodecError } from "./errors.js";
 import {
+  type DelegationPrefix, DELEGATION_DESIGNATOR_LENGTH, EIP7702_DELEGATION_PREFIX, parseDelegationDesignator,
+} from "./preflightGuards.js";
+import {
   AbiReader,
   addressWord,
   bytes32Word,
@@ -61,9 +64,9 @@ export const PQ_ACCOUNT_PROBE_GAS = 100_000;
 /** `PROBE_GAS_FLOOR`: below this gas left before a read, the lens and the shim revert with `ProbeGasTooLow()`. */
 export const PQ_ACCOUNT_PROBE_GAS_FLOOR = 110_000;
 /** `EIP7702_PREFIX`: the first three bytes of an EIP-7702 delegation designator. */
-export const PQ_ACCOUNT_EIP7702_PREFIX: Hex = "0xef0100";
+export const PQ_ACCOUNT_EIP7702_PREFIX: Hex = EIP7702_DELEGATION_PREFIX;
 /** The length of an EIP-7702 delegation designator: the prefix and an address. */
-export const PQ_ACCOUNT_EIP7702_CODE_LENGTH = 23;
+export const PQ_ACCOUNT_EIP7702_CODE_LENGTH = DELEGATION_DESIGNATOR_LENGTH;
 
 /** The ABI tuple of `GlauxPqAccountFactsLens.PqAccountFacts`. */
 export const PQ_ACCOUNT_FACTS_TUPLE_ABI = "(string,bytes32,uint256,address[],address[],address[])";
@@ -245,8 +248,9 @@ export type PqAccountFactsCall =
  */
 export type PqAccountMode = "post-quantum-only" | "classical-with-reserve" | "classical-only" | "unrecognized";
 
-/** The kind of the code at an address, as the lens reads it. */
-export type PqAccountCodeKind = "no-code" | "eip7702-delegation" | "glaux-clone" | "foreign-glaux-clone" | "other";
+/** The kind of raw code at an address. EIP-7851 classification describes the draft format. */
+export type PqAccountCodeKind =
+  | "no-code" | "eip7702-delegation" | "eip7851-delegation" | "glaux-clone" | "foreign-glaux-clone" | "other";
 
 /**
  * What the lens does with code of that kind: `classical` for a delegation designator, `not-stated` for anything that
@@ -261,8 +265,13 @@ export interface PqAccountCodeSummary {
   readonly implementation: Address;
   /** The implementation a Glaux clone delegates to, or `null` for code that is not a Glaux clone. */
   readonly cloneImplementation: Address | null;
-  /** The delegate of an EIP-7702 designator, or `null`. */
+  /** The delegate of a valid EIP-7702 or EIP-7851 designator, or `null`. */
   readonly delegate: Address | null;
+  readonly delegationPrefix: DelegationPrefix;
+  /** The protocol-level ECDSA root described by a valid designator. `null` makes no claim for other code. */
+  readonly hasActiveEcdsaRoot: boolean | null;
+  /** The network must activate draft EIP-7851 for the designator to have effect. */
+  readonly requiresEip7851Activation: boolean;
   /**
    * The code is exactly the clone runtime of the pinned implementation, so its code hash is the `CLONE_CODE_HASH` of
    * a lens or shim pinned to that implementation. The lens also requires that the implementation code be unchanged
@@ -870,21 +879,21 @@ export function glauxCloneRuntimeCode(implementation: string): Hex {
 }
 
 /**
- * Classify the code at an address as `_readAccount` of the lens does, against the pinned `implementation`: an EIP-7702
- * designator first, then the exact clone runtime of the implementation.
+ * Classify raw account code against the pinned `implementation`. `lensOutcome` describes the frozen base lens.
  */
 export function classifyPqAccountCode(code: BytesLike, implementation: string): PqAccountCodeSummary {
   const hex = bytesToHex(requireBytes(code, "code"));
   const pinned = requireAddress(implementation, "implementation");
   const length = (hex.length - 2) / 2;
+  const delegation = parseDelegationDesignator(hex);
   let kind: PqAccountCodeKind = "other";
-  let delegate: Address | null = null;
   let cloneImplementation: Address | null = null;
   if (length === 0) {
     kind = "no-code";
-  } else if (length === PQ_ACCOUNT_EIP7702_CODE_LENGTH && hex.startsWith(PQ_ACCOUNT_EIP7702_PREFIX)) {
+  } else if (delegation.kind === "eip7702") {
     kind = "eip7702-delegation";
-    delegate = `0x${hex.slice(PQ_ACCOUNT_EIP7702_PREFIX.length)}`;
+  } else if (delegation.kind === "eip7851") {
+    kind = "eip7851-delegation";
   } else if (
     length === CLONE_TEMPLATE.length &&
     hex.slice(2, 2 + CLONE_HEAD.length) === CLONE_HEAD &&
@@ -899,7 +908,10 @@ export function classifyPqAccountCode(code: BytesLike, implementation: string): 
     kind,
     implementation: pinned,
     cloneImplementation,
-    delegate,
+    delegate: delegation.delegate,
+    delegationPrefix: delegation.kind,
+    hasActiveEcdsaRoot: delegation.delegate === null ? null : delegation.kind === "eip7702",
+    requiresEip7851Activation: delegation.kind === "eip7851",
     matchesPinnedImplementation: kind === "glaux-clone",
     lensOutcome,
   });

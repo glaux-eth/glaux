@@ -40,6 +40,7 @@ import {
   bytesToUint,
   toUint,
 } from "./bytes.js";
+import { hasDelegationPrefix } from "./commitment.js";
 import { CodecError, CommitmentError } from "./errors.js";
 import {
   AbiReader,
@@ -75,8 +76,12 @@ const MAX_LOG_TOPICS = 4;
 /** Largest number of ERC-20 expectations in one post-sweep check. */
 const MAX_TOKEN_EXPECTATIONS = 256;
 
-/** Length in bytes of an EIP-7702 delegation designator: `0xef0100 || address`. */
-const DESIGNATOR_LENGTH = 3 + ADDRESS_LENGTH;
+/** EIP-7702 delegation retains the original ECDSA root. */
+export const EIP7702_DELEGATION_PREFIX = "0xef0100";
+/** Draft EIP-7851 delegation retires the original ECDSA root when activated. */
+export const EIP7851_DELEGATION_PREFIX = "0xef0101";
+/** Either designator is a three-byte prefix followed by an address. */
+export const DELEGATION_DESIGNATOR_LENGTH = 3 + ADDRESS_LENGTH;
 
 const TRANSFER_TOPIC = hashText("Transfer(address,address,uint256)");
 const TRANSFER_SINGLE_TOPIC = hashText("TransferSingle(address,address,address,uint256,uint256)");
@@ -131,8 +136,8 @@ function readAddressList(value: unknown, name: string): Address[] {
 
 /** What is wrong with `code` as an EIP-7702 delegation designator, as a verb phrase, or `undefined`. */
 function designatorFault(code: Uint8Array): string | undefined {
-  if (code.length !== DESIGNATOR_LENGTH) {
-    return `is ${code.length} bytes, not ${DESIGNATOR_LENGTH}`;
+  if (code.length !== DELEGATION_DESIGNATOR_LENGTH) {
+    return `is ${code.length} bytes, not ${DELEGATION_DESIGNATOR_LENGTH}`;
   }
   if (code[0] !== 0xef || code[1] !== 0x01 || code[2] !== 0x00) {
     return "does not start with 0xef0100";
@@ -141,14 +146,6 @@ function designatorFault(code: Uint8Array): string | undefined {
     return "delegates to the zero address";
   }
   return undefined;
-}
-
-/**
- * True when code starts like a designator under the rule of the account: the three leading bytes, zero-padded for
- * shorter code, are `0xef0100`. The two-byte code `0xef01` counts; empty code does not.
- */
-function startsLikeDesignator(code: Uint8Array): boolean {
-  return code[0] === 0xef && (code[1] ?? 0) === 0x01 && (code[2] ?? 0) === 0x00;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -357,7 +354,9 @@ function evaluateDestination(params: unknown): { readonly destination: Address; 
     reasons.push(`destination ${destination} is the L1-to-L2 alias of the known L1 contract ${l1Source}`);
   }
 
-  if (code !== undefined && code.length > 0 && code[0] === 0xef) {
+  if (code?.[0] === 0xef && code[2] === 0x01 && parseDelegationDesignator(code).kind === "eip7851") {
+    reasons.push("destination is a draft EIP-7851 delegation (0xef0101) and requires dedicated verification");
+  } else if (code?.[0] === 0xef) {
     const fault = designatorFault(code);
     if (fault !== undefined) {
       reasons.push(`destination code starts with 0xef but is not a valid EIP-7702 delegation designator: it ${fault}`);
@@ -389,6 +388,29 @@ function evaluateDestination(params: unknown): { readonly destination: Address; 
 // ---------------------------------------------------------------------------------------------------------------
 // Guard 3: the pinned EIP-7702 delegate and the post-sweep state.
 // ---------------------------------------------------------------------------------------------------------------
+
+export type DelegationPrefix = "none" | "eip7702" | "eip7851" | "malformed";
+export type DelegationDesignator =
+  | { readonly kind: "none" | "malformed"; readonly delegate: null }
+  | { readonly kind: "eip7702" | "eip7851"; readonly delegate: Address };
+
+/** Classify raw account code and extract the nonzero delegate of an exact 23-byte designator. */
+export function parseDelegationDesignator(code: BytesLike): DelegationDesignator {
+  const bytes = requireBytes(code, "code");
+  if (bytes[0] !== 0xef) return Object.freeze({ kind: "none", delegate: null });
+  if (!hasDelegationPrefix(bytes) || bytes.length !== DELEGATION_DESIGNATOR_LENGTH ||
+      (bytes[2] !== 0x00 && bytes[2] !== 0x01)) {
+    return Object.freeze({ kind: "malformed", delegate: null });
+  }
+  const delegate = bytesToHex(bytes.subarray(3));
+  if (delegate === ZERO_ADDRESS) return Object.freeze({ kind: "malformed", delegate: null });
+  return Object.freeze({ kind: bytes[2] === 0x00 ? "eip7702" : "eip7851", delegate });
+}
+
+/** Recognize EIP-7702 and draft EIP-7851 without assuming activation on the network. */
+export function classifyDelegationPrefix(code: BytesLike): DelegationPrefix {
+  return parseDelegationDesignator(code).kind;
+}
 
 /**
  * The delegate named by an EIP-7702 delegation designator.
@@ -456,8 +478,8 @@ export function verifyEip7702DelegatePin(params: Eip7702DelegatePinParams): Eip7
   if (delegateCode.length === 0) {
     throw new CommitmentError(`delegate ${delegate} has no code`);
   }
-  if (startsLikeDesignator(delegateCode)) {
-    throw new CommitmentError(`delegate ${delegate} is itself an EIP-7702 delegated account: chained delegation is refused`);
+  if (hasDelegationPrefix(delegateCode)) {
+    throw new CommitmentError(`delegate ${delegate} has a delegation prefix (0xef01): chained delegation is refused`);
   }
   const delegateCodeHash = bytesToHex(keccak_256(delegateCode));
   if (delegateCodeHash !== pin) {

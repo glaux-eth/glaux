@@ -815,6 +815,9 @@ test("code classification follows _readAccount: designator first, then the exact
     implementation: IMPL,
     cloneImplementation: IMPL,
     delegate: null,
+    delegationPrefix: "none",
+    hasActiveEcdsaRoot: null,
+    requiresEip7851Activation: false,
     matchesPinnedImplementation: true,
     lensOutcome: "reads-getters",
   });
@@ -829,6 +832,9 @@ test("code classification follows _readAccount: designator first, then the exact
   const delegated = classifyPqAccountCode(`0xef0100${IMPL.slice(2)}`, IMPL);
   assert.equal(delegated.kind, "eip7702-delegation");
   assert.equal(delegated.delegate, IMPL);
+  assert.equal(delegated.delegationPrefix, "eip7702");
+  assert.equal(delegated.hasActiveEcdsaRoot, true);
+  assert.equal(delegated.requiresEip7851Activation, false);
   assert.equal(delegated.lensOutcome, "classical");
   assert.equal(delegated.matchesPinnedImplementation, false);
 
@@ -859,6 +865,30 @@ test("code classification follows _readAccount: designator first, then the exact
   assertDeepFrozen(summary);
   codec(() => classifyPqAccountFacts({ account: ACC, facts: RESERVE, code: "0x" }), /together/);
   codec(() => classifyPqAccountFacts({ account: ACC, facts: RESERVE, implementation: IMPL }), /together/);
+});
+
+test("draft EIP-7851 account code reports retired protocol authority without attesting to PQ facts", () => {
+  const code: Hex = `0xef0101${IMPL.slice(2)}`;
+  const result = classifyPqAccountFacts({ account: ACC, facts: RESERVE, code, implementation: IMPL });
+  assert.deepEqual(result.code, {
+    kind: "eip7851-delegation",
+    implementation: IMPL,
+    cloneImplementation: null,
+    delegate: IMPL,
+    delegationPrefix: "eip7851",
+    hasActiveEcdsaRoot: false,
+    requiresEip7851Activation: true,
+    matchesPinnedImplementation: false,
+    lensOutcome: "not-stated",
+  });
+  assert.equal(result.mode, "classical-with-reserve");
+  for (const malformed of ["0xef0101", code.slice(0, -2), `${code}00`, `0xef0101${"00".repeat(20)}`] as Hex[]) {
+    const classification = classifyPqAccountCode(malformed, IMPL);
+    assert.equal(classification.delegationPrefix, "malformed");
+    assert.equal(classification.kind, "other");
+    assert.equal(classification.delegate, null);
+    assert.equal(classification.hasActiveEcdsaRoot, null);
+  }
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -998,7 +1028,7 @@ test("the module imports only SDK modules, credits ERCs PR 2327 and Sirius, and 
   assert.match(MODULE_SOURCE, /ERCs PR 2327/);
   assert.match(MODULE_SOURCE, /Sirius \(@siriusthemaster\)/);
   const imports = [...MODULE_SOURCE.matchAll(/^import [^;]* from "([^"]+)";$/gm)].map((match) => match[1] ?? "");
-  assert.deepEqual(sorted(imports), ["./bytes.js", "./commitment.js", "./errors.js", "./strict.js"]);
+  assert.deepEqual(sorted(imports), ["./bytes.js", "./commitment.js", "./errors.js", "./preflightGuards.js", "./strict.js"]);
   assert.doesNotMatch(MODULE_SOURCE, /\bimport\(|\brequire\(/);
   assert.doesNotMatch(MODULE_SOURCE, /(?:\/Users\/|\/home\/|\b[A-Za-z]:\\)/);
 });

@@ -39,7 +39,7 @@ import {
   encodeConfigCalldata,
   encodeInitializeCalldata,
 } from "../codec/index.js";
-import { cloneRuntime, create2Address, decodeStateWord } from "../commitment.js";
+import { cloneRuntime, create2Address, decodeStateWord, hasDelegationPrefix } from "../commitment.js";
 import {
   ABI_MODULE,
   ABI_PQ_ROOT,
@@ -274,14 +274,6 @@ function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
   return left.length === right.length && left.every((byte, index) => byte === right[index]);
 }
 
-/**
- * Code that is, or starts like, an EIP-7702 delegation designator `0xef0100 || address`. A prefix of two bytes is
- * enough: no contract code starts with `0xef` (EIP-3541), so it never passes for a clone.
- */
-function isDelegation(code: Uint8Array): boolean {
-  return code.length >= 2 && code[0] === 0xef && code[1] === 0x01 && (code.length === 2 || code[2] === 0x00);
-}
-
 function parseQuantity(value: unknown, name: string): bigint {
   if (typeof value !== "string" || !QUANTITY_PATTERN.test(value)) {
     throw new CodecError(`${name} is not an RPC quantity`);
@@ -349,7 +341,7 @@ export async function readModuleRouting(provider: Eip1193Provider, account: Addr
     }
     if (hash === ZERO_WORD || hash === EMPTY_CODE_HASH) throw new CommitmentError("nonzero module requires a runtime code hash");
     const code = await readData(provider, "eth_getCode", [address, blockTag], "module code");
-    if (isDelegation(code)) throw new CommitmentError("the module code is an EIP-7702 delegation");
+    if (hasDelegationPrefix(code)) throw new CommitmentError("the module code has a delegation prefix (0xef01)");
     return code.length > 0 && toHex(keccak_256(code), "module code hash") === hash;
   }
   const moduleAvailable = await available(moduleAddress, moduleCodeHash);
@@ -384,15 +376,15 @@ export async function verifyCloneAtBlock(
   const codeOf = (address: Address, name: string): Promise<Uint8Array> =>
     readData(provider, "eth_getCode", [address, blockTag], name);
   const code = await codeOf(account, "account code");
-  if (isDelegation(code)) {
-    throw new CommitmentError("the account code is an EIP-7702 delegation, not a clone");
+  if (hasDelegationPrefix(code)) {
+    throw new CommitmentError("clone verification refuses the 0xef01 delegation prefix");
   }
   const runtime = toBytes(cloneRuntime(deployment.implementation), "clone runtime");
   if (runtime.length !== CLONE_RUNTIME_LENGTH || !sameBytes(code, runtime)) {
     throw new CommitmentError("the account code is not the clone runtime of the implementation");
   }
   const implementationCode = await codeOf(deployment.implementation, "implementation code");
-  if (implementationCode.length === 0 || isDelegation(implementationCode)) {
+  if (implementationCode.length === 0 || hasDelegationPrefix(implementationCode)) {
     throw new CommitmentError("the implementation has no contract code at this block");
   }
   if (trustedManifest !== undefined) {

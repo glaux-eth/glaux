@@ -1339,7 +1339,7 @@ describe("refusals", () => {
   const wordA = `0x${"11".repeat(32)}` as Hex32;
   const wordB = `0x${"22".repeat(32)}` as Hex32;
 
-  it("refuses module code that is empty or an EIP-7702 delegation designator", () => {
+  it("refuses empty module code and delegation prefixes", () => {
     const designator = `0xef0100${"ab".repeat(20)}` as Hex;
     const refused = (error: unknown): boolean => error instanceof CommitmentError && error.code === "COMMITMENT";
     assert.throws(() => checkModuleCode(designator), refused);
@@ -1348,7 +1348,7 @@ describe("refusals", () => {
     assert.throws(() => checkModuleCode(`0xef0100${"00".repeat(64)}`), refused);
     assert.throws(() => checkModuleCode("0x"), refused);
     assert.throws(() => checkModuleCode(new Uint8Array(0)), refused);
-    assert.equal(checkModuleCode("0xef0101"), keccak(raw("0xef0101")));
+    assert.throws(() => checkModuleCode("0xef0101"), refused);
     assert.throws(() => checkModuleCode("0xef01"), refused);
     assert.equal(checkModuleCode("0xef"), keccak(raw("0xef")));
     assert.equal(checkModuleCode("0x6000"), keccak(raw("0x6000")));
