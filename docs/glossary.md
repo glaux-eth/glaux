@@ -54,7 +54,7 @@ The hash of a contract's deployed code, used to check that a contract is exactly
 
 ### CompactModule v2
 
-An optional external Falcon-512 singleton for day-to-day post-quantum spending through ERC-4337 v0.7, published in the separate experimental [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module) repository (off by default). A holder can commit it at native PQ birth or authorize it through `MIGRA` or `SEL_PQ_MODULE`. See the [architecture overview](overview.md#components).
+An optional external Falcon-512 singleton for day-to-day post-quantum spending through ERC-4337 v0.7, published in the separate experimental [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module) repository (archived read-only benchmark reference, off by default). A holder can commit it at native PQ birth or authorize it through `MIGRA` or `SEL_PQ_MODULE`. See the [architecture overview](overview.md#components).
 
 ### Configuration
 
