@@ -32,7 +32,7 @@ import { type Address, type BytesLike, type Hex, type Hex32, type UintLike, WORD
 import { PACKED_USER_OPERATION_ABI, ZERO_ADDRESS, ZERO_WORD } from "./constants.js";
 import type { PackedUserOperation } from "./erc4337.js";
 import { CodecError, CommitmentError } from "./errors.js";
-import { type StarkPerOpSignatureParams, encodeStarkPerOpSignature } from "./starkBatch.js";
+import { type StarkPerOpSignatureParams, STARK_SCHEME_SLH_DSA_SHA2_128S, encodeStarkPerOpSignature, expectedStarkScheme } from "./starkBatch.js";
 import {
   type Snapshot,
   AbiReader,
@@ -66,8 +66,8 @@ export const STARK_DAILY_ENVELOPE_VALIDATOR_LENGTH = 20;
 export const STARK_DAILY_ENVELOPE_NAMESPACE_LENGTH = 32;
 /** Length of the big-endian `uint64` installation generation that closes the envelope. */
 export const STARK_DAILY_ENVELOPE_GENERATION_LENGTH = 8;
-/** `SCHEME_ID`: Pure SLH-DSA-SHA2-128s, the only scheme of the aggregator. */
-export const STARK_DAILY_SCHEME_ID = 1;
+/** Default SCHEME_ID for existing Pure SLH-DSA-SHA2-128s deployments. */
+export const STARK_DAILY_SCHEME_ID = STARK_SCHEME_SLH_DSA_SHA2_128S;
 /** `MAX_ENROLLED_KEYS`. */
 export const STARK_DAILY_MAX_ENROLLED_KEYS = 4;
 /** `MAX_SIGNERS`: the largest threshold and the largest signer count of one operation. */
@@ -128,6 +128,8 @@ const FUNCTION_ENTRIES = [
   ["installedNamespace", "installedNamespace(address)"],
   ["ENVELOPE_LENGTH", "ENVELOPE_LENGTH()"],
   ["SCHEME_ID", "SCHEME_ID()"],
+  ["SCHEME_ID_SLH_DSA", "SCHEME_ID_SLH_DSA()"],
+  ["SCHEME_ID_P2SPX", "SCHEME_ID_P2SPX()"],
   ["MAX_ENROLLED_KEYS", "MAX_ENROLLED_KEYS()"],
   ["MAX_SIGNERS", "MAX_SIGNERS()"],
   ["AGGREGATOR", "AGGREGATOR()"],
@@ -800,6 +802,8 @@ export type StarkDailyNoArgView =
   | "supportsGlauxNamespace"
   | "ENVELOPE_LENGTH"
   | "SCHEME_ID"
+  | "SCHEME_ID_SLH_DSA"
+  | "SCHEME_ID_P2SPX"
   | "MAX_ENROLLED_KEYS"
   | "MAX_SIGNERS"
   | "AGGREGATOR"
@@ -809,6 +813,8 @@ const NO_ARG_VIEWS: readonly string[] = [
   "supportsGlauxNamespace",
   "ENVELOPE_LENGTH",
   "SCHEME_ID",
+  "SCHEME_ID_SLH_DSA",
+  "SCHEME_ID_P2SPX",
   "MAX_ENROLLED_KEYS",
   "MAX_SIGNERS",
   "AGGREGATOR",
@@ -943,7 +949,7 @@ function word(sig: Uint8Array, offset: number): bigint {
  * `_decode`, `_enrolled` and the final checks of `validateUserOp`, in their order. Returns the signed expiry, or
  * zero for a rejected signature: a zero expiry is itself rejected.
  */
-function replayValidation(sig: Uint8Array, set: StarkDailySignerSet | undefined): bigint {
+function replayValidation(sig: Uint8Array, set: StarkDailySignerSet | undefined, expectedSchemeId: number): bigint {
   if (set === undefined) return 0n;
   const length = sig.length;
   if (length < STARK_DAILY_MIN_SIGNATURE_LENGTH) return 0n;
@@ -957,7 +963,7 @@ function replayValidation(sig: Uint8Array, set: StarkDailySignerSet | undefined)
     pathCount > BigInt(STARK_DAILY_MAX_DEPTH) ||
     BigInt(length) !== BigInt(pathOffset + WORD) + pathCount * BigInt(WORD) ||
     word(sig, 32) > UINT32_MAX ||
-    word(sig, 64) !== BigInt(STARK_DAILY_SCHEME_ID)
+    word(sig, 64) !== BigInt(expectedSchemeId)
   ) {
     return 0n;
   }
@@ -981,6 +987,8 @@ function replayValidation(sig: Uint8Array, set: StarkDailySignerSet | undefined)
 
 /** The inputs of `starkDailyValidationData`. */
 export interface StarkDailyValidationParams {
+  /** Validator SCHEME_ID. Defaults to 1 for existing SLH-DSA deployments. */
+  readonly expectedSchemeId?: UintLike;
   /** `AGGREGATOR` of the validator. */
   readonly aggregator: string;
   /** The account's record in its live namespace, or `null` when nothing is installed there. */
@@ -992,18 +1000,18 @@ export interface StarkDailyValidationParams {
 /**
  * Replay `validateUserOp` off chain: `1`, or `uint160(aggregator) | validUntil << 160`.
  *
- * The signature must be canonical as `StarkBatchAggregator` decodes it with a scheme of 1, one or two keys and at
+ * The signature must be canonical as `StarkBatchAggregator` decodes it with the pinned scheme, one or two keys and at
  * most 16 path elements; its expiry nonzero and within `uint48`; its keys nonzero, strictly ascending, at least
  * `threshold` of them, and every one enrolled. The checks that read chain state (the caller is the sender, the
  * adapter context is live, the aggregator code still matches its pin) are the caller's to make.
  */
 export function starkDailyValidationData(params: StarkDailyValidationParams): bigint {
-  const record = readPlainObject(params, ["aggregator", "enrollment", "signature"], "params", "starkDailyValidationData");
+  const record = readPlainObject(params, ["aggregator", "enrollment", "signature", "expectedSchemeId"], "params", "starkDailyValidationData");
   const aggregator = requireAddress(record["aggregator"], "params.aggregator");
   checkAggregator(aggregator);
   const enrollment = record["enrollment"] === null ? undefined : readSignerSet(record["enrollment"], "params.enrollment");
   const signature = requireBytes(record["signature"], "params.signature");
-  const validUntil = replayValidation(signature, enrollment);
+  const validUntil = replayValidation(signature, enrollment, expectedStarkScheme(record["expectedSchemeId"]));
   return validUntil === 0n ? STARK_DAILY_SIG_VALIDATION_FAILED : BigInt(aggregator) | (validUntil << 160n);
 }
 
@@ -1095,6 +1103,8 @@ function requireNonceBinding(nonce: bigint, validator: Address, name: string): v
 
 /** The inputs of `buildStarkDailyUserOpSignature`. */
 export interface BuildStarkDailyUserOpSignatureParams extends StarkDailyEnvelopeParams {
+  /** Validator SCHEME_ID. Defaults to 1 for existing SLH-DSA deployments. */
+  readonly expectedSchemeId?: UintLike;
   /** The per-operation signature of the `StarkBatchAggregator` batch. */
   readonly signature: StarkPerOpSignatureParams;
   /** When given, the operation's nonce, which must carry the validator in its high 160 bits. */
@@ -1113,7 +1123,7 @@ export interface BuildStarkDailyUserOpSignatureParams extends StarkDailyEnvelope
 export function buildStarkDailyUserOpSignature(params: BuildStarkDailyUserOpSignatureParams): Hex {
   const record = readPlainObject(
     params,
-    ["validator", "namespace", "generation", "signature", "nonce", "enrollment"],
+    ["validator", "namespace", "generation", "signature", "nonce", "enrollment", "expectedSchemeId"],
     "params",
     "buildStarkDailyUserOpSignature",
   );
@@ -1122,13 +1132,17 @@ export function buildStarkDailyUserOpSignature(params: BuildStarkDailyUserOpSign
     requireNonceBinding(toUint(record["nonce"], 256, "params.nonce"), envelope.validator, "params.nonce");
   }
   const inner = requireBytes(encodeStarkPerOpSignature(record["signature"] as StarkPerOpSignatureParams), "signature");
+  const expectedSchemeId = expectedStarkScheme(record["expectedSchemeId"]);
+  if (word(inner, 64) !== BigInt(expectedSchemeId)) {
+    throw new CommitmentError("params.signature.schemeId must match params.expectedSchemeId (UnsupportedScheme)");
+  }
   // The aggregator enforces strict ordering. The validator also requires the first key to be above zero.
   if (word(inner, STARK_DAILY_KEYS_AT) === 0n) {
     throw new CommitmentError("params.signature.keyIds[0] must not be zero");
   }
   if (record["enrollment"] !== undefined) {
     const enrollment = readSignerSet(record["enrollment"], "params.enrollment");
-    if (replayValidation(inner, enrollment) === 0n) {
+    if (replayValidation(inner, enrollment, expectedSchemeId) === 0n) {
       throw new CommitmentError(
         "params.signature does not satisfy params.enrollment: every key must be enrolled and at least threshold keys must sign",
       );

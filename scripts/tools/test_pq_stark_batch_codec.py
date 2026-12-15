@@ -169,6 +169,8 @@ class TestConstants(unittest.TestCase):
         self.assertEqual(codec.MAX_MERKLE_DEPTH, 16)
         self.assertEqual(codec.MAX_BATCH_TTL, 604_800)
         self.assertEqual(codec.SCHEME_SLH_DSA, 1)
+        self.assertEqual(codec.SCHEME_P2SPX, 3)
+        self.assertEqual(codec.ALLOWED_SCHEMES, {1, 3})
 
     def test_tag_preimages(self):
         self.assertEqual(codec.OP_TAG, keccak(b"glaux.stark.op.v1"))
@@ -302,7 +304,7 @@ class TestCommitments(unittest.TestCase):
 
     def test_op_leaf_rejects_other_schemes_and_bad_fields(self):
         ids = golden_ids()
-        for scheme in (0, 2, 3, 255, True, "1", None):
+        for scheme in (0, 2, 4, 255, 256, True, "1", None):
             with self.subTest(scheme=scheme), self.assertRaisesRegex(codec.CodecError, "schemeId"):
                 codec.op_leaf(b"\xaa" * 32, SENDER, 7, scheme, ids)
         bad_calls = [
@@ -770,10 +772,10 @@ class TestPerOpSignature(unittest.TestCase):
     def test_codec_rejects_unsupported_schemes(self):
         base = sample_signature(2, 2)
         raw = codec.encode_per_op_signature(base)
-        for scheme in (0, 2, 3, 255):
+        for scheme in (0, 2, 4, 255, 256):
             with self.subTest(scheme=scheme), self.assertRaisesRegex(codec.CodecError, "schemeId"):
                 codec.decode_per_op_signature(with_word(raw, 2, scheme))
-        for scheme in (0, 2, 3, 255, True, 1.0):
+        for scheme in (0, 2, 4, 255, 256, True, 1.0):
             with self.subTest(scheme=scheme, kind=type(scheme)), self.assertRaisesRegex(codec.CodecError, "schemeId"):
                 codec.encode_per_op_signature(dataclasses.replace(base, scheme_id=scheme))
 
@@ -946,8 +948,8 @@ class TestPerOpChecks(unittest.TestCase):
         codec.check_per_op_signature(sample_signature(2, 3), 8)
         codec.check_per_op_signature(dataclasses.replace(sample_signature(1, 0), leaf_index=0), 1)
 
-    def test_rejects_scheme_other_than_slh_dsa(self):
-        for scheme in (0, 2, 3, 255):
+    def test_rejects_unsupported_scheme(self):
+        for scheme in (0, 2, 4, 255, 256):
             with self.subTest(scheme=scheme), self.assertRaisesRegex(codec.CodecError, "schemeId"):
                 codec.check_per_op_signature(dataclasses.replace(sample_signature(2, 3), scheme_id=scheme), 8)
 
@@ -1002,6 +1004,37 @@ class TestAggregatedSignature(unittest.TestCase):
 
 
 class TestBundleVerification(unittest.TestCase):
+    def test_p2spx_round_trip_and_scheme_binding(self):
+        ops = [dataclasses.replace(op, scheme_id=codec.SCHEME_P2SPX) for op in make_ops(3)]
+        header, _, signatures, bundle = make_batch(ops=ops)
+        self.assertTrue(codec.verify_batch_bundle(bundle)["ok"])
+        self.assertTrue(codec.verify_batch_bundle(bundle, expected_scheme_id=3)["ok"])
+        for op, raw in zip(ops, signatures, strict=True):
+            sig = codec.decode_per_op_signature(raw)
+            self.assertEqual(sig.scheme_id, 3)
+            self.assertEqual(codec.encode_per_op_signature(sig), raw)
+            args = dict(
+                user_op_hash=op.user_op_hash, sender=op.sender, nonce=op.nonce,
+                expected_header_hash=codec.header_hash(header), valid_until=header.valid_until,
+                op_count=header.op_count, merkle_batch_root=header.merkle_batch_root,
+            )
+            leaf = codec.op_leaf(op.user_op_hash, op.sender, op.nonce, 3, op.key_ids)
+            self.assertNotEqual(leaf, codec.op_leaf(op.user_op_hash, op.sender, op.nonce, 1, op.key_ids))
+            self.assertEqual(codec.verify_per_op_signature(sig, **args), leaf)
+            self.assertEqual(codec.verify_per_op_signature(sig, expected_scheme_id=3, **args), leaf)
+            with self.assertRaisesRegex(codec.CodecError, "schemeId"):
+                codec.verify_per_op_signature(sig, expected_scheme_id=1, **args)
+        with self.assertRaisesRegex(codec.CodecError, "schemeId"):
+            codec.verify_batch_bundle(bundle, expected_scheme_id=1)
+        slh = make_batch(2)[3]
+        for scheme in (3, 0, 2, 4, 255, 256, True, False, 1.0):
+            with self.subTest(scheme=scheme), self.assertRaisesRegex(codec.CodecError, "schemeId"):
+                codec.verify_batch_bundle(slh, expected_scheme_id=scheme)
+        with self.assertRaisesRegex(codec.CodecError, "schemeId"):
+            make_batch(ops=[ops[0], dataclasses.replace(ops[1], scheme_id=1)])
+        with self.assertRaisesRegex(codec.CodecError, "schemeId"):
+            codec.verify_batch_bundle(mutated(bundle, 1, scheme_id=1))
+
     def test_valid_bundles_of_many_shapes(self):
         for count in (1, 2, 3, 5, 8, 17):
             for signers in (1, 2):
@@ -1197,9 +1230,9 @@ class TestBundleVerification(unittest.TestCase):
         with self.assertRaisesRegex(codec.CodecError, "repeats"):
             codec.verify_batch_bundle(bundle)
 
-    def test_rejects_scheme_other_than_one(self):
+    def test_rejects_unsupported_scheme(self):
         _, _, signatures, bundle = make_batch(3)
-        for scheme in (0, 2, 3, 255):
+        for scheme in (0, 2, 4, 255, 256):
             bundle["ops"][1]["signature"] = "0x" + with_word(signatures[1], 2, scheme).hex()
             with self.subTest(scheme=scheme), self.assertRaisesRegex(codec.CodecError, "schemeId"):
                 codec.verify_batch_bundle(bundle)
@@ -1389,6 +1422,16 @@ class TestCli(unittest.TestCase):
             code, out, _ = run_cli(["--verify", path, "--json"])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out), codec.verify_batch_bundle(bundle))
+
+    def test_verify_with_expected_scheme_id(self):
+        ops = [dataclasses.replace(op, scheme_id=3) for op in make_ops(2)]
+        _, _, _, bundle = make_batch(ops=ops)
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write(directory, "bundle.json", json.dumps(bundle))
+            for scheme, expected in ((3, 0), (1, 1), (2, 2)):
+                code, out, _ = run_cli(["--verify", path, "--expected-scheme-id", str(scheme), "--json"])
+                self.assertEqual(code, expected)
+                self.assertEqual(json.loads(out)["ok"], expected == 0)
 
     def test_verify_with_sig_prefix_length(self):
         _, _, _, bundle = make_batch(3, sig_prefix_length=60)

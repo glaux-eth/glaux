@@ -25,6 +25,7 @@ import {
   STARK_MAX_SIGNERS,
   STARK_MAX_TREE_DEPTH,
   STARK_SCHEME_SLH_DSA_SHA2_128S,
+  STARK_SCHEME_P2SPX_C_GL8_128S,
   STARK_SIGNATURE_HEAD_LENGTH,
   STARK_SIG_PREFIX_LENGTH_7579,
   STARK_SIG_PREFIX_LENGTH_SELECTOR,
@@ -360,7 +361,8 @@ describe("GlauxStarkDailyValidator: Solidity parity", () => {
     const constants = integerConstants(CONTRACT_BODY);
     assert.equal(constants.get("SIG_VALIDATION_FAILED"), STARK_DAILY_SIG_VALIDATION_FAILED);
     assert.equal(constants.get("ENVELOPE_LENGTH"), BigInt(STARK_DAILY_ENVELOPE_LENGTH));
-    assert.equal(constants.get("SCHEME_ID"), BigInt(STARK_DAILY_SCHEME_ID));
+    assert.equal(constants.get("SCHEME_ID_SLH_DSA"), BigInt(STARK_DAILY_SCHEME_ID));
+    assert.equal(constants.get("SCHEME_ID_P2SPX"), BigInt(STARK_SCHEME_P2SPX_C_GL8_128S));
     assert.equal(constants.get("MAX_ENROLLED_KEYS"), BigInt(STARK_DAILY_MAX_ENROLLED_KEYS));
     assert.equal(constants.get("MAX_SIGNERS"), BigInt(STARK_DAILY_MAX_SIGNERS));
     assert.equal(constants.get("HEAD"), BigInt(STARK_DAILY_SIGNATURE_HEAD));
@@ -369,7 +371,7 @@ describe("GlauxStarkDailyValidator: Solidity parity", () => {
     assert.equal(constants.get("MAX_DEPTH"), BigInt(STARK_DAILY_MAX_DEPTH));
     assert.equal(STARK_DAILY_KEYS_AT, 224);
     assert.equal(STARK_DAILY_MIN_SIGNATURE_LENGTH, 288);
-    assert.equal(constants.size, 9);
+    assert.equal(constants.size, 10);
   });
 
   it("matches the pure answers, the lock bit and the module type", () => {
@@ -685,7 +687,7 @@ describe("GlauxStarkDailyValidator: views", () => {
     assert.equal(encodeStarkDailySignerSetCalldata(ACCOUNT, NS), X(D(sel("signerSet(address,bytes32)")) + A(ACCOUNT) + D(NS)));
     assert.equal(encodeStarkDailyInstalledNamespaceCalldata(ACCOUNT), X(D(sel("installedNamespace(address)")) + A(ACCOUNT)));
     assert.equal(encodeStarkDailyIsModuleTypeCalldata(1), X(D(sel("isModuleType(uint256)")) + W(1)));
-    for (const name of ["supportsGlauxNamespace", "ENVELOPE_LENGTH", "SCHEME_ID", "MAX_ENROLLED_KEYS", "MAX_SIGNERS", "AGGREGATOR", "AGGREGATOR_HASH"] as const) {
+    for (const name of ["supportsGlauxNamespace", "ENVELOPE_LENGTH", "SCHEME_ID", "SCHEME_ID_SLH_DSA", "SCHEME_ID_P2SPX", "MAX_ENROLLED_KEYS", "MAX_SIGNERS", "AGGREGATOR", "AGGREGATOR_HASH"] as const) {
       assert.equal(encodeStarkDailyViewCalldata(name), sel(`${name}()`));
     }
     for (const bad of ["onInstall", "signerSet", "__proto__", "constructor", "toString", 1]) {
@@ -905,6 +907,19 @@ describe("GlauxStarkDailyValidator: Glaux7579Adapter envelope and StarkBatchAggr
     assert.throws(() => encodeStarkDailyEnvelope({ ...envelope, namespace: ZERO32 }), isCommitment(/namespace/));
     assert.throws(() => encodeStarkDailyEnvelope({ ...envelope, validator: X("00".repeat(20)) }), isCommitment(/validator/));
     assert.throws(() => decodeStarkDailyEnvelope(X(D(VALIDATOR) + D(NS) + "00".repeat(8))), isCommitment(/generation/));
+  });
+
+  it("checks the validator scheme during envelope construction and replay", () => {
+    const enrollment = { keyIds: keys(2), threshold: 1 };
+    const signature = { headerHash: ONE32, leafIndex: 0, schemeId: 3, validUntil: VALID_UNTIL, keyIds: keys(2), path: [] };
+    const wrapped = buildStarkDailyUserOpSignature({ ...envelope, signature, enrollment, expectedSchemeId: 3 });
+    const params = { aggregator: AGG, enrollment, signature: decodeStarkDailyEnvelope(wrapped).innerSignature };
+    assert.equal(starkDailyValidationData({ ...params, expectedSchemeId: 3 }), AGGREGATED);
+    assert.equal(starkDailyValidationData(params), STARK_DAILY_SIG_VALIDATION_FAILED);
+    assert.equal(starkDailyValidationData({ ...params, expectedSchemeId: 1 }), STARK_DAILY_SIG_VALIDATION_FAILED);
+    assert.equal(starkDailyValidationData({ ...params, signature: X(canonical(keys(2))), expectedSchemeId: 3 }), STARK_DAILY_SIG_VALIDATION_FAILED);
+    assert.throws(() => buildStarkDailyUserOpSignature({ ...envelope, signature, expectedSchemeId: 1 }), /UnsupportedScheme/);
+    assert.throws(() => starkDailyValidationData({ ...params, expectedSchemeId: 2 }), /UnsupportedScheme/);
   });
 
   it("binds the ERC-4337 nonce key to the validator", () => {

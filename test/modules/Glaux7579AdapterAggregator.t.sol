@@ -176,7 +176,7 @@ abstract contract AdapterAggregatorFixture is Test {
         agg = StarkBatchAggregator(
             deployCode(
                 "StarkBatchAggregator.sol:StarkBatchAggregator",
-                abi.encode(G.ENTRYPOINT, verifier, verifier.codehash, PROGRAM_ID, ENVELOPE)
+                abi.encode(G.ENTRYPOINT, verifier, verifier.codehash, PROGRAM_ID, ENVELOPE, uint8(1))
             )
         );
         daily = StarkDailyValidatorMock(

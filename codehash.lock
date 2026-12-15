@@ -203,8 +203,8 @@
     },
     {
       "name": "GlauxStarkDailyValidator",
-      "runtime_keccak": "0x4e02ba120c0b39fed96aa683e61b84a555979624c3c2070f5357d516e70d6578",
-      "initcode_keccak": "0x58621c2bba5da3205aa5928f52a81a95323eccb3755e24596f0311614ca822c7",
+      "runtime_keccak": "0xb07fae17302e34c0c368c0957b08653104f26ba603d575cd8546ae97a3e42487",
+      "initcode_keccak": "0x8db610c655b990013aeb0a12fd01d6221708c3d912cb863a6dc3ad28385673c2",
       "solc": "0.8.28+commit.7893614a",
       "via_ir": false,
       "canonical": false
@@ -259,8 +259,8 @@
     },
     {
       "name": "StarkBatchAggregator",
-      "runtime_keccak": "0x0fce0b3c9f01f0cd83f9d6011104101f9d55ede8809296f33e0908f9ab1a3c7a",
-      "initcode_keccak": "0x52433efb009bae11f6fe276069399b9c6b1a2d0b48bd50a5faea586e2bed5027",
+      "runtime_keccak": "0x65c4fef5334145f30375d8e0022af0e9d6aa9130789751d359e50869833ef23b",
+      "initcode_keccak": "0x520dd41a6baa2add9e8d32b9f782d29222691ddab29546946a60b6febc62bcd8",
       "solc": "0.8.28+commit.7893614a",
       "via_ir": false,
       "canonical": false

@@ -29,6 +29,7 @@ import {
   STARK_PUBLIC_INPUTS_HASH_SELECTOR,
   STARK_PUBLIC_VALUES_LENGTH,
   STARK_SCHEME_SLH_DSA_SHA2_128S,
+  STARK_SCHEME_P2SPX_C_GL8_128S,
   STARK_SIGNATURE_HEAD_LENGTH,
   STARK_SIG_PREFIX_LENGTH_7579,
   STARK_SIG_PREFIX_LENGTH_SELECTOR,
@@ -79,6 +80,7 @@ import {
   validateStarkPerOpSignature,
   verifyStarkMerkleProof,
   verifyStarkPerOp,
+  verifyStarkPerOpSignature,
   type Address,
   type Hex,
   type PackedUserOperation,
@@ -198,10 +200,10 @@ function registerBatch(n: number, salt = 0, header: Partial<StarkBatchHeaderPara
   return batchFor(ops, header);
 }
 
-function batchFor(ops: readonly PackedUserOperation[], header: Partial<StarkBatchHeaderParams> = {}) {
+function batchFor(ops: readonly PackedUserOperation[], header: Partial<StarkBatchHeaderParams> = {}, schemeId = 1) {
   const n = ops.length;
   const keySets: Hex[][] = ops.map((_, i) => (i % 2 === 0 ? [SIGNER_ID_0] : [SIGNER_ID_0, SIGNER_ID_1]));
-  const leaves = ops.map((o, i) => buildStarkOpLeaf({ userOp: o, chainId: 1, keyIds: keySets[i]! }));
+  const leaves = ops.map((o, i) => buildStarkOpLeaf({ userOp: o, chainId: 1, keyIds: keySets[i]!, schemeId }));
   const tree = buildStarkMerkleTree(leaves.map((leaf) => leaf.opLeaf));
   const fullHeader: StarkBatchHeaderParams = { ...golden, opCount: n, merkleBatchRoot: tree.root, ...header };
   const headerHash = hashStarkBatchHeader(fullHeader);
@@ -210,7 +212,7 @@ function batchFor(ops: readonly PackedUserOperation[], header: Partial<StarkBatc
     signature: encodeStarkPerOpSignature({
       headerHash,
       leafIndex: i,
-      schemeId: 1,
+      schemeId,
       validUntil: fullHeader.validUntil,
       keyIds: keySets[i]!,
       path: tree.paths[i]!,
@@ -239,6 +241,7 @@ test("the constants mirror the aggregator", () => {
   assert.equal(STARK_MAX_TREE_DEPTH, 16);
   assert.equal(STARK_MAX_BATCH_TTL, 7 * 24 * 3600);
   assert.equal(STARK_SCHEME_SLH_DSA_SHA2_128S, 1);
+  assert.equal(STARK_SCHEME_P2SPX_C_GL8_128S, 3);
   assert.equal(STARK_MAX_SIGNERS, 2);
   assert.equal(STARK_PUBLIC_VALUES_LENGTH, 352);
   assert.equal(STARK_SIGNATURE_HEAD_LENGTH, 192);
@@ -985,6 +988,31 @@ for (const [n, depth] of [
     assert.equal(buildStarkAggregatedSignature(batch.ops), batch.headerHash);
   });
 }
+
+test("P2SPX binds leaves, signatures and execution groups to the pinned scheme", () => {
+  const ops = [op(G_SENDER, 7n), op(G_SENDER, 8n)];
+  const slh = batchFor(ops);
+  const spx = batchFor(ops, {}, STARK_SCHEME_P2SPX_C_GL8_128S);
+  assert.notEqual(spx.leaves[0]!.opLeaf, slh.leaves[0]!.opLeaf);
+  assert.equal(buildStarkAggregatedSignature(spx.ops), spx.headerHash);
+  const mismatch = { ok: false, error: "UnsupportedScheme" };
+  for (const userOp of spx.ops) {
+    const sig = decodeStarkPerOpSignature(userOp.signature);
+    assert.equal(sig.schemeId, 3);
+    assert.equal(encodeStarkPerOpSignature(sig), userOp.signature);
+    const params = { userOp, chainId: 1, record: spx.record };
+    assert.equal(verifyStarkPerOpSignature({ ...params, expectedSchemeId: 3n }).ok, true);
+    assert.deepEqual(verifyStarkPerOp(params), mismatch);
+    assert.deepEqual(verifyStarkPerOp({ ...params, expectedSchemeId: 1 }), mismatch);
+    for (const schemeId of [0, 2, 4, 255, 256]) {
+      assert.throws(() => verifyStarkPerOp({ ...params, expectedSchemeId: schemeId }));
+      assert.throws(() => encodeStarkPerOpSignature({ ...sig, schemeId }));
+    }
+  }
+  assert.deepEqual(verifyStarkPerOp({ userOp: slh.ops[0]!, chainId: 1, record: slh.record, expectedSchemeId: 3 }), mismatch);
+  const mixed = { ...spx.ops[1]!, signature: withByte(spx.ops[1]!.signature, 95, 1) };
+  assert.throws(() => buildStarkAggregatedSignature([spx.ops[0]!, mixed]), /UnsupportedScheme/);
+});
 
 test("verifyStarkPerOp reports the aggregator's errors in its order", () => {
   const batch = registerBatch(3);

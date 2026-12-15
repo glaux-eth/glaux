@@ -247,7 +247,7 @@ contract TransparentFriBatchVerifierTest is Test {
     function test_submitBatchAndValidateSignatures() public {
         deployCodeTo(
             "StarkBatchAggregator.sol:StarkBatchAggregator",
-            abi.encode(ENTRY, FRI, VERIFIER.codehash, PROGRAM, uint16(0)),
+            abi.encode(ENTRY, FRI, VERIFIER.codehash, PROGRAM, uint256(0), uint8(1)),
             AGGREGATOR
         );
         StarkBatchAggregator aggregator = StarkBatchAggregator(AGGREGATOR);
