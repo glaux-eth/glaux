@@ -68,6 +68,14 @@ contract GlauxSizeTest is Test {
     // Components (spec §5.1, lines 916-920)
     // ---------------------------------------------------------------------------------------------------------------
 
+    function test_EIP170_EIP3860_coreReplacementV2() public view {
+        string memory artifact = "GlauxCoreReplacementV2.sol:GlauxCoreReplacementV2";
+        uint256 size = vm.getDeployedCode(artifact).length;
+        assertGt(size, 0);
+        assertLt(size, 18_000);
+        assertLe(vm.getCode(artifact).length + 96, MAX_INITCODE);
+    }
+
     /// @notice The account runtime fits EIP-170 (spec §5.1, line 916: born by CREATE2 via Nick).
     function test_EIP170_accountRuntime_withinLimit() public view {
         uint256 runtime = vm.getDeployedCode(ACCOUNT_ARTIFACT).length;
