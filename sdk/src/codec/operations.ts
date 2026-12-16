@@ -377,7 +377,11 @@ export interface GlauxEntryCalldata {
   readonly accountCallData: Hex;
 }
 
-/** Encode the calldata of the entry contract. Without `birth`, `birthLen` is zero. */
+/**
+ * Encode the calldata of the entry contract. Without `birth`, `birthLen` is zero.
+ * Never route a module call in its deployment transaction. Before supplying such accountCallData,
+ * use `assertModuleCodeStable` to confirm that the deployment block has passed (EIP-6780).
+ */
 export function encodeGlauxEntryCalldata(entry: Encodable<GlauxEntryCalldata>): Uint8Array {
   requireObject(entry, "entry");
   const segment = entry.birth;

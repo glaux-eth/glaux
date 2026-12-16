@@ -197,9 +197,11 @@ export {
 } from "./deployments.js";
 
 export {
+  type CheckModuleCodeOptions,
   type StateWord,
   CLONE_INIT_CODE_LENGTH,
   CLONE_RUNTIME_LENGTH,
+  assertModuleCodeStable,
   checkModuleCode,
   checkPqVector,
   cloneInitCode,
@@ -752,6 +754,7 @@ export {
   mergeRecoveryDescriptors,
   parseChangeCertificate,
   parseRecoveryDescriptor,
+  readModuleRouting,
   reconstructChainState,
   reconstructWithDescriptor,
   resolvePinnedBlock,

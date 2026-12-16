@@ -22,6 +22,7 @@ import {
   type UintLike,
   ADDRESS_LENGTH,
   WORD_LENGTH,
+  assertHex,
   bytesToHex,
   bytesToUint,
   concatBytes,
@@ -58,7 +59,7 @@ import {
   ZERO_ADDRESS,
   ZERO_WORD,
 } from "./constants.js";
-import { CommitmentError } from "./errors.js";
+import { CodecError, CommitmentError } from "./errors.js";
 
 const CLONE_CREATION = hexToBytes("0x3d603480600a3d3981f3");
 const CLONE_RUNTIME_HEAD = hexToBytes("0x3615603257363d3d373d3d3d363d73");
@@ -303,14 +304,132 @@ export function hasDelegationPrefix(code: Uint8Array): boolean {
   return code[0] === 0xef && code[1] === 0x01;
 }
 
-/** Return the module runtime code hash. The SDK refuses empty code and the 0xef01 delegation prefix. */
-export function checkModuleCode(code: BytesLike): Hex32 {
+export interface CheckModuleCodeOptions {
+  /** Permit only a nearby PUSH20 of an explicitly listed address. Off by default. */
+  readonly allowPinnedDelegatecall?: boolean;
+  readonly pinnedDelegatecallTargets?: readonly Address[];
+  /** Supply both blocks to enforce the EIP-6780 deployment guard. */
+  readonly deployedAtBlock?: bigint;
+  readonly currentBlock?: bigint;
+}
+
+/**
+ * Never route a call in the transaction that deploys its module. EIP-6780 still allows code deletion
+ * in that transaction. Wait for a later block before checking the runtime and calling the module.
+ */
+export function assertModuleCodeStable(deployedAtBlock: bigint, currentBlock: bigint): void {
+  if (typeof deployedAtBlock !== "bigint" || typeof currentBlock !== "bigint" ||
+      deployedAtBlock < 0n || currentBlock < 0n) {
+    throw new CodecError("deployedAtBlock and currentBlock must both be nonnegative bigints");
+  }
+  if (currentBlock <= deployedAtBlock) {
+    throw new CommitmentError("module cannot be called in its deployment block (EIP-6780)");
+  }
+}
+
+const MODULE_OPTIONS = new Set<PropertyKey>([
+  "deployedAtBlock", "currentBlock", "allowPinnedDelegatecall", "pinnedDelegatecallTargets",
+]);
+
+function moduleOptions(options: CheckModuleCodeOptions = {}) {
+  if (typeof options !== "object" || options === null || Array.isArray(options)) {
+    throw new CodecError("options must be a plain object");
+  }
+  const prototype = Object.getPrototypeOf(options);
+  if (prototype !== Object.prototype && prototype !== null) throw new CodecError("options must be a plain object");
+  for (const key of Reflect.ownKeys(options)) {
+    if (!MODULE_OPTIONS.has(key)) throw new CodecError(`Unknown module option ${String(key)}`);
+  }
+  const own = <K extends keyof CheckModuleCodeOptions>(key: K) => Object.hasOwn(options, key) ? options[key] : undefined;
+  return {
+    deployedAtBlock: own("deployedAtBlock"), currentBlock: own("currentBlock"),
+    allowPinnedDelegatecall: own("allowPinnedDelegatecall"), pinnedDelegatecallTargets: own("pinnedDelegatecallTargets"),
+  };
+}
+
+/** Locate a candidate length-delimited CBOR map. Its bytes may still be executable. */
+function moduleScanEnd(runtime: Uint8Array): number {
+  const end = runtime.length;
+  if (end < 4) return end;
+  const length = runtime[end - 2]! * 256 + runtime[end - 1]!;
+  const start = end - 2 - length;
+  return start > 0 && length > 0 && (runtime[start]! & 0xe0) === 0xa0 ? start : end;
+}
+
+const TERMINATORS = new Set([0x00, 0x56, 0xf3, 0xfd, 0xfe]);
+
+// Bit zero represents the stack top. Each set bit tracks a copy of the allowlisted PUSH20 literal.
+// Only stack preparation can preserve a pin. Loads and control flow always invalidate it.
+function movePin(positions: number, op: number): number {
+  if (op === 0x5a || (op >= 0x5f && op <= 0x7f)) return positions << 1; // GAS, PUSH0..32
+  if (op === 0x50) return positions >>> 1; // POP
+  if (op >= 0x80 && op <= 0x8f) { // DUP1..16
+    const duplicate = (positions >>> (op - 0x80)) & 1;
+    return (positions << 1) | duplicate;
+  }
+  if (op >= 0x90 && op <= 0x9f) { // SWAP1..16
+    const depth = op - 0x8f;
+    const different = (positions ^ (positions >>> depth)) & 1;
+    return different ? positions ^ (1 | (1 << depth)) : positions;
+  }
+  return 0;
+}
+
+/** Scan executable opcodes and hash the full runtime, including any Solidity metadata. */
+export function checkModuleCode(code: BytesLike, options?: CheckModuleCodeOptions): Hex32 {
   const runtime = toBytes(code, "code");
   if (runtime.length === 0) {
     throw new CommitmentError("module code is empty");
   }
   if (hasDelegationPrefix(runtime)) {
     throw new CommitmentError("module code has a delegation prefix (0xef01)");
+  }
+  if (runtime[0] === 0xef && runtime[1] === 0x00) {
+    throw new CommitmentError("module code has EOF magic (0xef00)");
+  }
+  const { deployedAtBlock, currentBlock, allowPinnedDelegatecall, pinnedDelegatecallTargets = [] } = moduleOptions(options);
+  if (deployedAtBlock !== undefined || currentBlock !== undefined) {
+    if (deployedAtBlock === undefined || currentBlock === undefined) {
+      throw new CodecError("deployedAtBlock and currentBlock must be supplied together");
+    }
+    assertModuleCodeStable(deployedAtBlock, currentBlock);
+  }
+  if (allowPinnedDelegatecall !== undefined && typeof allowPinnedDelegatecall !== "boolean") {
+    throw new CodecError("allowPinnedDelegatecall must be a boolean");
+  }
+  if (!Array.isArray(pinnedDelegatecallTargets)) throw new CodecError("pinnedDelegatecallTargets must be an array");
+  const pins = new Set(pinnedDelegatecallTargets.map(address => assertHex(address, "pinnedDelegatecallTargets", 20)));
+  const trailer = moduleScanEnd(runtime);
+  let prevOp = -1;
+  let entered = false;
+  let dead = false;
+  let positions = 0;
+  let prep = 0;
+  for (let pc = 0; pc < runtime.length;) {
+    const at = pc;
+    const op = runtime[pc++]!;
+    if (at >= trailer && !entered) {
+      entered = true;
+      dead = at === trailer && TERMINATORS.has(prevOp);
+    }
+    // The EVM recognizes JUMPDEST throughout the runtime, including within metadata.
+    if (dead && op === 0x5b) dead = false;
+    if (!dead) {
+      if (op === 0xff) throw new CommitmentError("module bytecode contains SELFDESTRUCT (0xff)");
+      if (op === 0xf2) throw new CommitmentError("module bytecode contains CALLCODE (0xf2)");
+      // DELEGATECALL pops gas first. Its target must be pinned in the second stack slot.
+      if (op === 0xf4 && (!allowPinnedDelegatecall || !(positions & 2))) {
+        throw new CommitmentError("module bytecode contains unpinned DELEGATECALL (0xf4)");
+      }
+      if (op === 0x73) {
+        positions = allowPinnedDelegatecall && pins.has(bytesToHex(runtime.subarray(pc, pc + ADDRESS_LENGTH))) ? 1 : 0;
+        prep = 0;
+      } else if (positions) {
+        positions = ++prep <= 8 ? movePin(positions, op) : 0;
+      }
+    }
+    prevOp = op;
+    if (op >= 0x60 && op <= 0x7f) pc += op - 0x5f;
   }
   return hashHex(runtime);
 }
