@@ -71,6 +71,10 @@ test("announcements validate compressed points and the exact hybrid ciphertext l
   const ciphertext = "ab".repeat(1088);
   const hybrid: Hex = `${SPENDING}${ciphertext}`;
   assert.throws(() => announce(1n, secp256k1.Point.BASE.toBytes(false)), CodecError);
+  assert.throws(() => announce(1n, `0x00${SPENDING.slice(4)}`), CodecError);
+  assert.throws(() => announce(1n, `0x01${SPENDING.slice(4)}`), CodecError);
+  assert.throws(() => announce(1n, new Uint8Array(33)), CodecError);
+  assert.throws(() => announce(1n, hexToBytes(SPENDING).subarray(0, 32)), CodecError);
   assert.throws(() => announce(1n, offCurve), CodecError);
   assert.throws(() => announce(3n, hexToBytes(hybrid).subarray(0, -1)), CodecError);
   assert.throws(() => announce(3n, `${hybrid}00`), CodecError);

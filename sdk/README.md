@@ -127,20 +127,22 @@ The CLI now reserves updates in `$XDG_STATE_HOME/glaux/sign-journals/<account>.j
 
 Before switching, reconcile all previous signing histories, including copies of `<descriptor stem>.sign-journal.json`. If that file exists beside the input descriptor, the CLI stops. Keep using its path with `--journal` on every run or migrate the verified history to the account path while writers are stopped. Never overwrite an existing account journal. An explicit `--journal` selects a single recovery journal and bypasses the account default.
 
-Keep the two formats in separate files. Use `sign-update --sdk-journal ./private/signing.json` alongside the usual signing arguments to check an existing `glaux-file-journal/v1` snapshot before reserving in the recovery journal. Passing the SDK file to `--journal` is refused. For an update, the SDK stores one `payloadHash`. The CLI accepts the same configuration digest or the same full recovery identity at that account and nonce. A digest alone cannot establish the base commitment, PQ root or old salt.
+Keep the two formats in separate files. Use `sign-update --sdk-journal ./private/signing.json` alongside the usual signing arguments to check an existing `glaux-file-journal/v1` snapshot after reserving in the recovery journal and before signing. Passing the SDK file to `--journal` is refused. For an update, the SDK stores one `payloadHash`. The CLI accepts the same configuration digest or the same full recovery identity at that account and nonce. A digest alone cannot establish the base commitment, PQ root or old salt.
 
-From Node, check the existing `glaux-recovery-sign-journal/v1` file before reserving the same update in the SDK store.
+From Node, check the existing `glaux-recovery-sign-journal/v1` file inside the signing callback, after the SDK reserves the update.
 
 ```ts
 import { assertNoRecoveryJournalConflict } from "@glaux-eth/sdk/node";
 
-assertNoRecoveryJournalConflict(recoveryPath, { account, updateNonce, configDigest: digest });
-await guardBeforeSign(journal, { kind: "update", account, updateNonce, payloadHash: digest }, sign);
+await guardBeforeSign(journal, { kind: "update", account, updateNonce, payloadHash: digest }, () => {
+  assertNoRecoveryJournalConflict(recoveryPath, { account, updateNonce, configDigest: digest });
+  return sign();
+});
 ```
 
-Supply `updateIdentity` alongside `configDigest` to compare the full recovery identity too. Both cross-checks are read-only and fail if the requested file is missing or invalid. **Serialize signing across tools and devices.** A check and a reservation in different files are separate operations.
+Supply `updateIdentity` alongside `configDigest` to compare the full recovery identity too. Both cross-checks are read-only and fail if the requested file is missing or invalid. A failed check leaves the local reservation in place. **Serialize signing across tools and devices.** A check and a reservation in different files are separate operations.
 
-With `sign-update --rpc <url>`, the CLI checks a deployed account's live `state()` and refuses a target nonce at or below its current `updateNonce`. For `SET_MODULE`, it also requires nonempty runtime code matching `--module-code-hash` and rejects every `0xef01` prefix. Clearing the module skips the module code read. These checks use one block and recheck its hash before reserving. Without `--rpc`, signing remains offline.
+With `sign-update --rpc <url>`, the CLI checks a deployed account's live `state()` and refuses a target nonce at or below its current `updateNonce`. For `SET_MODULE`, it also requires nonempty runtime code matching `--module-code-hash` and rejects both `0xef01` and `0xef00` prefixes. Clearing the module skips the module code read. These checks use one block and recheck its hash before reserving. Without `--rpc`, signing remains offline and setting a nonzero module warns that its code was not checked on-chain.
 
 ## Quickstart
 

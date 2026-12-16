@@ -282,7 +282,7 @@ def _write_descriptor_file(out_path: Path, desc: descriptor.RecoveryDescriptor) 
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp_path, out_path)
-            journal._fsync_directory(out_path.parent)
+            journal.fsync_directory(out_path.parent, label="descriptor directory")
         finally:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
@@ -494,6 +494,8 @@ def _check_live_update(
             raise signers.SignerError(f"empty module runtime at block {block}")
         if code.startswith(b"\xef\x01"):
             raise signers.SignerError("refusing delegated module code with prefix 0xef01")
+        if code.startswith(b"\xef\x00"):
+            raise signers.SignerError("refusing EOF module code with prefix 0xef00")
         if crypto.keccak(code) != config.module_code_hash:
             raise signers.SignerError(f"module runtime does not match --module-code-hash at block {block}")
     chain._verify_pinned_block(rpc, block, block_hash)
@@ -547,12 +549,14 @@ def _cmd_sign_update(args: argparse.Namespace, rpc_factory: RpcFactory) -> int:
     def _journal_before_sign(intent: signers.UpdateIntent) -> None:
         if args.rpc is not None:
             _check_live_update(rpc_factory(args.rpc), desc, release, intent, module_config)
-        if sdk_path is not None:
-            journal.check_cross_journal_conflicts(sdk_path, intent)
+        elif module_config is not None and module_config.module != crypto.ZERO_ADDRESS:
+            _warn("SET_MODULE without --rpc: module code was not checked on-chain")
         if args.journal is None:
             journal_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         # Durable before the first signature: a conflicting intent is refused here and nothing gets signed.
         journal_status.append(journal.record_intent(journal_path, intent))
+        if sdk_path is not None:
+            journal.check_cross_journal_conflicts(sdk_path, intent)
         # A newly created journal can reveal a filesystem alias that had no inode at preflight.
         _require_separate_output(out_path, journal_path)
 

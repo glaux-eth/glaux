@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -149,8 +150,18 @@ def _check_record(raw: object, position: int) -> dict[str, object]:
     return record
 
 
+def _check_journal_path(path: Path) -> None:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise JournalError(f"sign journal {path} must be a regular file with a single link")
+
+
 def _read_document(path: Path, *, recovery: bool = False) -> dict[str, object]:
     try:
+        _check_journal_path(path)
         doc = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_keys)
     except JournalError:
         raise
@@ -251,12 +262,11 @@ def check_cross_journal_conflicts(sdk_journal_path: Path, intent: signers.Update
     entries = doc.get("entries")
     if type(entries) is not list:
         raise JournalError("SDK journal entries must be a list")
-    if "checksum" in doc:
-        # Snapshot.encode hashes compact JSON in insertion order, excluding the checksum itself.
-        data = {k: v for k, v in doc.items() if k != "checksum"}
-        raw = json.dumps(data, separators=(",", ":")).encode()
-        if doc["checksum"] != hashlib.sha256(raw).hexdigest():
-            raise JournalError(f"invalid SDK journal checksum at {sdk_journal_path}")
+    # Snapshot.encode hashes compact JSON in insertion order, excluding the checksum itself.
+    data = {k: v for k, v in doc.items() if k != "checksum"}
+    raw = json.dumps(data, separators=(",", ":")).encode()
+    if doc.get("checksum") != hashlib.sha256(raw).hexdigest():
+        raise JournalError(f"missing or invalid SDK journal checksum at {sdk_journal_path}")
 
     seen: set[tuple[object, ...]] = set()
     checkpoints: dict[str, _UpgradeCheckpoint] = {}
@@ -309,6 +319,7 @@ def write_journal_atomic(path: Path, records: list[dict[str, object]]) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
+        _check_journal_path(path)
         os.replace(tmp_path, path)
         tmp_path = None
     except OSError as exc:
@@ -316,20 +327,20 @@ def write_journal_atomic(path: Path, records: list[dict[str, object]]) -> None:
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
-    _fsync_directory(path.parent)
+    fsync_directory(path.parent, label="sign journal directory")
 
 
-def _fsync_directory(directory: Path) -> None:
+def fsync_directory(path: Path, *, label: str = "directory") -> None:
     """Persist the directory entry changed by `os.replace` if directory sync is supported."""
     try:
-        fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
     except OSError as exc:
         if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EBADF):
-            raise JournalError(f"failed syncing sign journal directory {directory}: {exc}") from exc
+            raise JournalError(f"failed syncing {label} {path}: {exc}") from exc
 
 
 @contextmanager
@@ -360,8 +371,7 @@ def record_intent(path: Path, intent: signers.UpdateIntent) -> str:
     key = _slot_key(record)
     # The SDK treats the mere presence of its .lock file as a busy writer. Detect a mistaken
     # --journal before creating our persistent flock file, then reload under lock as usual.
-    if path.exists():
-        _read_document(path, recovery=True)
+    _read_document(path, recovery=True)
     with _locked(path):
         records = load_journal(path)
         for existing in records:
@@ -369,7 +379,7 @@ def record_intent(path: Path, intent: signers.UpdateIntent) -> str:
                 continue
             if existing == record:
                 # A previous replace can be visible even when syncing the directory failed.
-                _fsync_directory(path.parent)
+                fsync_directory(path.parent, label="sign journal directory")
                 return STATUS_ALREADY_RECORDED
             differing = [name for name in _RECORD_FIELDS if existing[name] != record[name]]
             raise EquivocationError(

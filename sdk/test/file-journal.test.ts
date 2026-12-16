@@ -11,7 +11,7 @@ import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import { CodecError, EquivocationError, configDigest, guardBeforeSign, type Hex, type JournalEntryRecord } from "../src/index.js";
-import { assertNoRecoveryJournalConflict, FileJournalStore } from "../src/node/index.js";
+import { assertNoRecoveryJournalConflict, FileJournalStore } from "../src/node/fileJournal.js";
 
 const account = `0x${"11".repeat(20)}` as Hex;
 const target = `0x${"22".repeat(20)}` as Hex;

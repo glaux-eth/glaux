@@ -433,10 +433,10 @@ def test_directory_sync_only_ignores_unsupported_errors(
     with monkeypatch.context() as patch:
         patch.setattr(journal.os, operation, fail)
         if error_number == errno.EINVAL:
-            journal._fsync_directory(tmp_path)
+            journal.fsync_directory(tmp_path)
         else:
-            with pytest.raises(journal.JournalError, match="failed syncing sign journal directory") as exc:
-                journal._fsync_directory(tmp_path)
+            with pytest.raises(journal.JournalError, match="failed syncing directory") as exc:
+                journal.fsync_directory(tmp_path)
             assert isinstance(exc.value.__cause__, OSError)
             assert exc.value.__cause__.errno == errno.EIO
 
@@ -676,13 +676,30 @@ def test_descriptor_syncs_directory_after_replace(birth_descriptor, tmp_path, mo
     out = tmp_path / "signed"
     synced = []
 
-    def sync(directory):
+    def sync(directory, *, label):
+        assert label == "descriptor directory"
         assert out.read_bytes() == desc.read_bytes()
         synced.append(directory)
 
-    monkeypatch.setattr(journal, "_fsync_directory", sync)
+    monkeypatch.setattr(journal, "fsync_directory", sync)
     cli._write_descriptor_file(out, descriptor.load_descriptor_json(desc.read_text()))
     assert synced == [out.parent]
+
+
+@pytest.mark.parametrize("link", ["symlink", "hardlink"])
+def test_journal_refuses_linked_files(tmp_path, link):
+    target = tmp_path / "original"
+    journal.write_journal_atomic(target, [])
+    alias = tmp_path / "alias"
+    if link == "symlink":
+        alias.symlink_to(target)
+    else:
+        alias.hardlink_to(target)
+    with pytest.raises(journal.JournalError, match="regular file with a single link"):
+        journal.load_journal(alias)
+    with pytest.raises(journal.JournalError, match="regular file with a single link"):
+        journal.write_journal_atomic(alias, [])
+    assert alias.samefile(target)
 
 
 def _sdk_doc(entries):
@@ -700,15 +717,16 @@ def test_sdk_cross_check_before_sign(birth_descriptor, tmp_path, monkeypatch, ca
     (saved,) = _entries(reference)
     entry = {"kind": "update", "account": saved["account"], "updateNonce": 1, "payloadHash": saved[field]}
     data = _sdk_doc([entry, dict(entry, updateNonce=2, payloadHash=saved["new_salt"])])
-    if field == "update_identity":
-        del data["checksum"]
     sdk.write_text(json.dumps(data))
     before = sdk.read_bytes()
     calls = _count_signatures(monkeypatch)
     assert _sign(desc, tmp_path / "bad", journal_path=sdk) == 2
     assert "--sdk-journal" in capsys.readouterr().err
     assert not sdk.with_name("sdk.json.lock").exists()
-    assert _sign(desc, tmp_path / "bad", salt=SALT_2, sdk_path=sdk) == 2
+    conflict = tmp_path / "conflict.json"
+    assert _sign(desc, tmp_path / "bad", salt=SALT_2, journal_path=conflict, sdk_path=sdk) == 2
+    (reserved,) = _entries(conflict)
+    assert reserved["new_salt"] == "0x" + SALT_2.hex()
     assert "refusing to sign" in capsys.readouterr().err
     assert _sign(desc, sdk, sdk_path=sdk) == 2
     assert not calls and not _default_journal(desc).exists()
@@ -723,6 +741,7 @@ def test_sdk_invalid_journal_never_allows_signing(birth_descriptor, tmp_path, mo
     assert _sign(desc, tmp_path / "bad", sdk_path=sdk) == 2
     other = {"kind": "update", "account": "0x" + "12" * 20, "updateNonce": 2, "payloadHash": "0x" + "34" * 32}
     for data in (
+        {"schema": journal.SDK_SCHEMA, "entries": [], "latestUpgrades": {}},
         dict(_sdk_doc([]), checksum="0" * 64),
         dict(_sdk_doc([]), schema="other"),
         _sdk_doc([other, other]),
@@ -732,7 +751,8 @@ def test_sdk_invalid_journal_never_allows_signing(birth_descriptor, tmp_path, mo
     ):
         sdk.write_text(json.dumps(data))
         assert _sign(desc, tmp_path / "bad", sdk_path=sdk) == 2
-    assert not calls and not _default_journal(desc).exists()
+    assert not calls
+    assert len(_entries(_default_journal(desc))) == 1
 
 
 def _live_rpc(account, nonce):
@@ -764,7 +784,11 @@ def test_rpc_refuses_spent_nonce(birth_descriptor, tmp_path, nonce, monkeypatch,
 
 @pytest.mark.parametrize(
     ("code", "reason"),
-    [("ef01", "0xef01"), ("ef0100", "0xef01"), ("ef0101", "0xef01"), ("", "empty"), ("6001", "hash")],
+    [
+        ("ef00", "0xef00"), ("ef0001", "0xef00"),
+        ("ef01", "0xef01"), ("ef0100", "0xef01"), ("ef0101", "0xef01"),
+        ("", "empty"), ("6001", "hash"),
+    ],
 )
 def test_rpc_refuses_invalid_module(birth_descriptor, tmp_path, code, reason, monkeypatch, capsys):
     desc, account = birth_descriptor
@@ -776,6 +800,14 @@ def test_rpc_refuses_invalid_module(birth_descriptor, tmp_path, code, reason, mo
     assert _sign(desc, tmp_path / "bad", rpc=rpc, module=module, index=0) == 2
     assert reason in capsys.readouterr().err
     assert not calls and not _default_journal(desc).exists()
+
+
+@pytest.mark.parametrize("clear", [False, True])
+def test_offline_module_warning(birth_descriptor, tmp_path, capsys, clear):
+    desc, _ = birth_descriptor
+    module = crypto.ModuleConfig() if clear else crypto.ModuleConfig(b"M" * 20, SALT_2)
+    assert _sign(desc, tmp_path / "ok", module=module, index=0) == 0
+    assert ("module code was not checked on-chain" in capsys.readouterr().err) == (not clear)
 
 
 @pytest.mark.parametrize("clear", [False, True])
