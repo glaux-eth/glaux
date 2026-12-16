@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.11.0] - 2026-12-16
 
-The six-contract core and candidate manifest remain frozen at `v0.6.0` (`d7dfcb46`, `canonical: false`). The [opt-in contracts](README.md#opt-in-contracts-experimental-rd-off-by-default) are experimental and outside the core audit scope.
+**Unaudited, unbroadcast reference release for testing.** The six-contract core and candidate manifest remain frozen at `v0.6.0` (`d7dfcb46`, `canonical: false`). All core contracts, opt-in modules, `GlauxCoreReplacementV2`, and the companion `v0.3.0` Mainnet demo are unaudited; the opt-in contracts are experimental R&D and ship off by default. Do not use this release to hold real funds. [Release status](README.md#status)
 
 ### Added
 
@@ -24,7 +24,7 @@ The six-contract core and candidate manifest remain frozen at `v0.6.0` (`d7dfcb4
 - `TransparentFriBatchVerifier.verifyExperimentalProximityProof` and `Poseidon2DeepFriBatchVerifier.verifyExperimentalPreimageProof` use selectors distinct from `IStarkBatchVerifier.verifyProof` (`0x48203b07`). Repeating a valid registered header in `StarkBatchAggregator.submitBatch` returns its hash without a second proof check or event.
 - `GlauxClassicalPolicyModule` (`16,774 B`) separates guardian and operator cancellation fee rings. `GlauxPqPolicyModule` (`14,003 B`) keeps cancellation fees separate from spending fees. In both modules, `emergencyFreeze` takes effect during validation and bypasses all fee rings.
 - `Glaux7851AccountFactsLens` probes `state()` and `module()` on `0xef0101` accounts and returns `NotStated` for upgraded, unanchored or untrusted-module shells.
-- [`glaux-eth/pq-stark-prover v0.3.0`](https://github.com/glaux-eth/pq-stark-prover/releases/tag/v0.3.0) demonstrated verification of 128 FIPS 205 `SLH-DSA-SHA2-128s` signatures in one recursive STARK at Ethereum Mainnet block `26640928`. The [transaction](docs/post-quantum.md#transparent-stark-prover-and-verifier) used `4,899,342` gas (`38,277` per signature), including `3,097,972` for `verifyProof`, and measured `105,842 B` RLP. Etherscan verified `SlhRecursiveBatchVerifier` at [`0xF54f7a39d4851849eb87039f0E59B0539dC6C7b9`](https://etherscan.io/address/0xF54f7a39d4851849eb87039f0E59B0539dC6C7b9#code).
+- [`glaux-eth/pq-stark-prover v0.3.0`](https://github.com/glaux-eth/pq-stark-prover/releases/tag/v0.3.0) ran an unaudited, verification-only demo of 128 FIPS 205 `SLH-DSA-SHA2-128s` signatures in one recursive STARK at Ethereum Mainnet block `26640928`. The [transaction](docs/post-quantum.md#transparent-stark-prover-and-verifier) used `4,899,342` gas (`38,277` per signature), including `3,097,972` for `verifyProof`, and measured `105,842 B` RLP. Etherscan verified `SlhRecursiveBatchVerifier` at [`0xF54f7a39d4851849eb87039f0E59B0539dC6C7b9`](https://etherscan.io/address/0xF54f7a39d4851849eb87039f0E59B0539dC6C7b9#code).
 
 ### Verification
 

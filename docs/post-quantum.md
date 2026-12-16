@@ -263,7 +263,7 @@ Daily keys never replace the reserve. The reserve quorum keeps built-in `pqSpend
 
 ### Transparent STARK prover and verifier
 
-On 2026-12-16, [`glaux-eth/pq-stark-prover v0.3.0`](https://github.com/glaux-eth/pq-stark-prover/releases/tag/v0.3.0) verified 128 FIPS 205 `SLH-DSA-SHA2-128s` signatures in one recursive STARK proof on Ethereum Mainnet. The demo used synthetic operation hashes. It exercised proof verification only. The glaux candidate remains unbroadcast and [qualification before activation](pq-stark-aggregator-spec.md#7-qualification-before-activation) remains open.
+On 2026-12-16, [`glaux-eth/pq-stark-prover v0.3.0`](https://github.com/glaux-eth/pq-stark-prover/releases/tag/v0.3.0) verified 128 FIPS 205 `SLH-DSA-SHA2-128s` signatures in one recursive STARK proof on Ethereum Mainnet in an unaudited demo. The demo used synthetic operation hashes. It exercised proof verification only. The glaux candidate remains unbroadcast and [qualification before activation](pq-stark-aggregator-spec.md#7-qualification-before-activation) remains open.
 
 | Ethereum Mainnet demo | Result |
 |---|---|
