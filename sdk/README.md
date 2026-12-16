@@ -121,6 +121,27 @@ await guardBeforeSign(journal, record, sign);
 
 Create a private directory first. All signers must share one path on a local filesystem supporting exclusive creation, atomic rename and directory sync. The store refuses corrupt files and busy locks. If a crash leaves a `.lock` file, stop all writers and verify the journal before removing only the stale lock. Deleting the journal or restoring an older copy can allow conflicting signatures.
 
+### Signing updates with both Node and the Python recovery CLI
+
+The CLI now reserves updates in `$XDG_STATE_HOME/glaux/sign-journals/<account>.json`. The filename uses the lowercase address including `0x`. An unset, empty or relative state home defaults to `.local/state` under the user's home directory. Copies and renames of a descriptor share that account journal. The CLI reports the path as `journal` and the scope as `account` or `explicit`.
+
+Before switching, reconcile all previous signing histories, including copies of `<descriptor stem>.sign-journal.json`. If that file exists beside the input descriptor, the CLI stops. Keep using its path with `--journal` on every run or migrate the verified history to the account path while writers are stopped. Never overwrite an existing account journal. An explicit `--journal` selects a single recovery journal and bypasses the account default.
+
+Keep the two formats in separate files. Use `sign-update --sdk-journal ./private/signing.json` alongside the usual signing arguments to check an existing `glaux-file-journal/v1` snapshot before reserving in the recovery journal. Passing the SDK file to `--journal` is refused. For an update, the SDK stores one `payloadHash`. The CLI accepts the same configuration digest or the same full recovery identity at that account and nonce. A digest alone cannot establish the base commitment, PQ root or old salt.
+
+From Node, check the existing `glaux-recovery-sign-journal/v1` file before reserving the same update in the SDK store.
+
+```ts
+import { assertNoRecoveryJournalConflict } from "@glaux-eth/sdk/node";
+
+assertNoRecoveryJournalConflict(recoveryPath, { account, updateNonce, configDigest: digest });
+await guardBeforeSign(journal, { kind: "update", account, updateNonce, payloadHash: digest }, sign);
+```
+
+Supply `updateIdentity` alongside `configDigest` to compare the full recovery identity too. Both cross-checks are read-only and fail if the requested file is missing or invalid. **Serialize signing across tools and devices.** A check and a reservation in different files are separate operations.
+
+With `sign-update --rpc <url>`, the CLI checks a deployed account's live `state()` and refuses a target nonce at or below its current `updateNonce`. For `SET_MODULE`, it also requires nonempty runtime code matching `--module-code-hash` and rejects every `0xef01` prefix. Clearing the module skips the module code read. These checks use one block and recheck its hash before reserving. Without `--rpc`, signing remains offline.
+
 ## Quickstart
 
 This offline software-signing demonstration uses `WebAuthnP256Signer` with a local P-256 key. For browser passkeys use `BrowserWebAuthnSigner` with `navigator.credentials.get`.

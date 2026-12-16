@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import errno
+import hashlib
 import json
 import os
 import stat
@@ -13,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from scripts.recovery import cli, codec, crypto, descriptor, journal, signers
-from scripts.recovery.tests.test_chain import _deployment
+from scripts.recovery.tests.test_chain import FakeRpcClient, _deployment, _pack_state_word
 
 P256_SK_A = int.from_bytes(bytes.fromhex("11" * 32), "big")
 P256_SK_B = int.from_bytes(bytes.fromhex("22" * 32), "big")
@@ -68,6 +69,9 @@ def _sign(
     salt: bytes = SALT_1,
     new_env: str = ENV_F,
     journal_path: Path | None = None,
+    sdk_path: Path | None = None,
+    rpc: FakeRpcClient | None = None,
+    module: crypto.ModuleConfig | None = None,
 ) -> int:
     argv = [
         "sign-update",
@@ -76,7 +80,7 @@ def _sign(
         "--out",
         str(out_path),
         "--op",
-        "REPLACE",
+        "REPLACE" if module is None else "SET_MODULE",
         "--index",
         str(index),
         "--new-salt",
@@ -93,18 +97,27 @@ def _sign(
         "4",
         "--voter1-env",
         ENV_V1,
-        "--new-kind",
-        "1",
-        "--new-key-env",
-        new_env,
     ]
+    if module is None:
+        argv += ["--new-kind", "1", "--new-key-env", new_env]
+    else:
+        argv += [
+            "--module", "0x" + module.module.hex(),
+            "--module-code-hash", "0x" + module.module_code_hash.hex(),
+            "--init-policy-hash", "0x" + module.init_policy_hash.hex(),
+        ]
+    if sdk_path is not None:
+        argv += ["--sdk-journal", str(sdk_path)]
+    if rpc is not None:
+        argv += ["--rpc", "mock"]
     if journal_path is not None:
         argv += ["--journal", str(journal_path)]
-    return cli.main(argv)
+    return cli.main(argv, rpc_factory=lambda _: rpc) if rpc is not None else cli.main(argv)
 
 
 def _default_journal(desc_path: Path) -> Path:
-    return desc_path.with_name("desc.sign-journal.json")
+    account = json.loads(desc_path.read_text())["account"]
+    return desc_path.parent / "state" / "glaux" / "sign-journals" / f"{account}.json"
 
 
 def _entries(path: Path) -> list[dict[str, object]]:
@@ -150,6 +163,7 @@ def test_fresh_sign_writes_journal_entry_before_the_first_signature(
     assert _sign(desc_path, out_path) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["journal"] == str(journal_path)
+    assert result["journal_scope"] == "account"
     assert result["journal_entry"] == journal.STATUS_RECORDED
     assert out_path.exists()
 
@@ -187,7 +201,7 @@ def test_descriptor_output_cannot_alias_the_sign_journal(
     signatures = _count_signatures(monkeypatch)
     out = journal_path
     if alias == "relative":
-        monkeypatch.chdir(tmp_path)
+        monkeypatch.chdir(journal_path.parent)
         out = Path(journal_path.name)
     elif alias == "symlink":
         out = tmp_path / "alias"
@@ -290,7 +304,6 @@ def test_conflict_is_caught_through_a_shared_explicit_journal(
     desc_path, _ = birth_descriptor
     shared = tmp_path / "shared" / "account.journal.json"
     shared.parent.mkdir()
-    # A copy of the descriptor elsewhere would get its own default journal: the shared one still catches it.
     copy_dir = tmp_path / "copy"
     copy_dir.mkdir()
     copy_path = copy_dir / "desc.json"
@@ -351,6 +364,7 @@ def test_unreadable_or_malformed_journal_fails_closed(
     desc_path, _ = birth_descriptor
     journal_path = _default_journal(desc_path)
     signatures = _count_signatures(monkeypatch)
+    journal_path.parent.mkdir(parents=True)
     for text in (
         "not json",
         "[]",
@@ -621,3 +635,158 @@ def test_build_update_block_calls_before_sign_with_the_digest_and_aborts_on_erro
             new_signer=new_signer,
             before_sign=refuse,
         )
+
+
+@pytest.mark.parametrize("state", [None, "", "relative"])
+def test_account_journal_falls_back_to_home(birth_descriptor, tmp_path, monkeypatch, state):
+    desc, account = birth_descriptor
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    if state is None:
+        monkeypatch.delenv("XDG_STATE_HOME")
+    else:
+        monkeypatch.setenv("XDG_STATE_HOME", state)
+    assert _sign(desc, tmp_path / "signed") == 0
+    path = tmp_path / ".local" / "state" / "glaux" / "sign-journals" / f"0x{account.hex()}.json"
+    assert _entries(path)[0]["update_nonce"] == 1
+
+
+def test_account_journal_follows_copies_and_renames(birth_descriptor, tmp_path, monkeypatch):
+    desc, _ = birth_descriptor
+    copy = tmp_path / "elsewhere" / "renamed.json"
+    copy.parent.mkdir()
+    copy.write_bytes(desc.read_bytes())
+    assert _sign(desc, tmp_path / "one") == 0
+    calls = _count_signatures(monkeypatch)
+    assert _sign(copy, tmp_path / "two", salt=SALT_2) == 2
+    assert not calls
+    assert _default_journal(desc).exists()
+
+
+def test_legacy_journal_requires_explicit_migration(birth_descriptor, tmp_path, capsys):
+    desc, _ = birth_descriptor
+    legacy = desc.with_name("desc.sign-journal.json")
+    assert _sign(desc, tmp_path / "one", journal_path=legacy) == 0
+    assert _sign(desc, tmp_path / "two", salt=SALT_2) == 2
+    assert "--journal" in capsys.readouterr().err
+    assert not _default_journal(desc).exists()
+
+
+def test_descriptor_syncs_directory_after_replace(birth_descriptor, tmp_path, monkeypatch):
+    desc, _ = birth_descriptor
+    out = tmp_path / "signed"
+    synced = []
+
+    def sync(directory):
+        assert out.read_bytes() == desc.read_bytes()
+        synced.append(directory)
+
+    monkeypatch.setattr(journal, "_fsync_directory", sync)
+    cli._write_descriptor_file(out, descriptor.load_descriptor_json(desc.read_text()))
+    assert synced == [out.parent]
+
+
+def _sdk_doc(entries):
+    data = {"schema": "glaux-file-journal/v1", "entries": entries, "latestUpgrades": {}}
+    raw = json.dumps(data, separators=(",", ":")).encode()
+    return {**data, "checksum": hashlib.sha256(raw).hexdigest()}
+
+
+@pytest.mark.parametrize("field", ["config_digest", "update_identity"])
+def test_sdk_cross_check_before_sign(birth_descriptor, tmp_path, monkeypatch, capsys, field):
+    desc, _ = birth_descriptor
+    sdk = tmp_path / "sdk.json"
+    reference = tmp_path / "reference.json"
+    assert _sign(desc, tmp_path / "reference", journal_path=reference) == 0
+    (saved,) = _entries(reference)
+    entry = {"kind": "update", "account": saved["account"], "updateNonce": 1, "payloadHash": saved[field]}
+    data = _sdk_doc([entry, dict(entry, updateNonce=2, payloadHash=saved["new_salt"])])
+    if field == "update_identity":
+        del data["checksum"]
+    sdk.write_text(json.dumps(data))
+    before = sdk.read_bytes()
+    calls = _count_signatures(monkeypatch)
+    assert _sign(desc, tmp_path / "bad", journal_path=sdk) == 2
+    assert "--sdk-journal" in capsys.readouterr().err
+    assert not sdk.with_name("sdk.json.lock").exists()
+    assert _sign(desc, tmp_path / "bad", salt=SALT_2, sdk_path=sdk) == 2
+    assert "refusing to sign" in capsys.readouterr().err
+    assert _sign(desc, sdk, sdk_path=sdk) == 2
+    assert not calls and not _default_journal(desc).exists()
+    assert _sign(desc, tmp_path / "ok", sdk_path=sdk) == 0
+    assert sdk.read_bytes() == before
+
+
+def test_sdk_invalid_journal_never_allows_signing(birth_descriptor, tmp_path, monkeypatch):
+    desc, _ = birth_descriptor
+    sdk = tmp_path / "sdk.json"
+    calls = _count_signatures(monkeypatch)
+    assert _sign(desc, tmp_path / "bad", sdk_path=sdk) == 2
+    other = {"kind": "update", "account": "0x" + "12" * 20, "updateNonce": 2, "payloadHash": "0x" + "34" * 32}
+    for data in (
+        dict(_sdk_doc([]), checksum="0" * 64),
+        dict(_sdk_doc([]), schema="other"),
+        _sdk_doc([other, other]),
+        _sdk_doc([dict(other, updateNonce=True)]),
+        _sdk_doc([dict(other, payloadHash="0x00")]),
+        _sdk_doc([dict(other, kind="unknown")]),
+    ):
+        sdk.write_text(json.dumps(data))
+        assert _sign(desc, tmp_path / "bad", sdk_path=sdk) == 2
+    assert not calls and not _default_journal(desc).exists()
+
+
+def _live_rpc(account, nonce):
+    rpc = FakeRpcClient(head_block=42)
+    rpc.codes[account] = crypto.clone_runtime(_deployment().implementation)
+    rpc.calls[account, crypto.ABI_STATE] = _pack_state_word(crypto.ZERO_WORD, update_nonce=nonce).to_bytes(32, "big")
+    rpc.calls[account, crypto.ABI_PQ_ROOT] = crypto.ZERO_WORD
+    return rpc
+
+
+def test_rpc_reorg_prevents_reservation(birth_descriptor, tmp_path, monkeypatch, capsys):
+    desc, account = birth_descriptor
+    rpc = _live_rpc(account, 0)
+    monkeypatch.setattr(rpc, "get_block", lambda block: (block, b"R" * 32))
+    calls = _count_signatures(monkeypatch)
+    assert _sign(desc, tmp_path / "bad", rpc=rpc) == 2
+    assert "reorganized" in capsys.readouterr().err
+    assert not calls and not _default_journal(desc).exists()
+
+
+@pytest.mark.parametrize("nonce", [1, 2])
+def test_rpc_refuses_spent_nonce(birth_descriptor, tmp_path, nonce, monkeypatch, capsys):
+    desc, account = birth_descriptor
+    calls = _count_signatures(monkeypatch)
+    assert _sign(desc, tmp_path / "bad", rpc=_live_rpc(account, nonce)) == 2
+    assert "updateNonce" in capsys.readouterr().err
+    assert not calls and not _default_journal(desc).exists()
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [("ef01", "0xef01"), ("ef0100", "0xef01"), ("ef0101", "0xef01"), ("", "empty"), ("6001", "hash")],
+)
+def test_rpc_refuses_invalid_module(birth_descriptor, tmp_path, code, reason, monkeypatch, capsys):
+    desc, account = birth_descriptor
+    rpc = _live_rpc(account, 0)
+    runtime = bytes.fromhex(code)
+    module = crypto.ModuleConfig(b"M" * 20, crypto.keccak(runtime) if code.startswith("ef") else SALT_2)
+    rpc.codes[module.module] = runtime
+    calls = _count_signatures(monkeypatch)
+    assert _sign(desc, tmp_path / "bad", rpc=rpc, module=module, index=0) == 2
+    assert reason in capsys.readouterr().err
+    assert not calls and not _default_journal(desc).exists()
+
+
+@pytest.mark.parametrize("clear", [False, True])
+def test_rpc_module_checks_pin_one_block(birth_descriptor, tmp_path, clear):
+    desc, account = birth_descriptor
+    rpc = _live_rpc(account, 0)
+    code = bytes.fromhex("6000")
+    module = crypto.ModuleConfig() if clear else crypto.ModuleConfig(b"M" * 20, crypto.keccak(code))
+    if not clear:
+        rpc.codes[module.module] = code
+    assert _sign(desc, tmp_path / "ok", rpc=rpc, module=module, index=0) == 0
+    assert rpc.recorded_code_blocks == ([42] if clear else [42, 42])
+    assert rpc.recorded_call_blocks == [42, 42]
+    assert rpc.recorded_block_reads == [42]

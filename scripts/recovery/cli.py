@@ -282,6 +282,7 @@ def _write_descriptor_file(out_path: Path, desc: descriptor.RecoveryDescriptor) 
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp_path, out_path)
+            journal._fsync_directory(out_path.parent)
         finally:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
@@ -471,7 +472,34 @@ def _cmd_plan_exit(args: argparse.Namespace, rpc_factory: RpcFactory) -> int:
     return 0
 
 
-def _cmd_sign_update(args: argparse.Namespace) -> int:
+def _check_live_update(
+    rpc: chain.RpcClient,
+    desc: descriptor.RecoveryDescriptor,
+    release: descriptor.ReleaseManifest | None,
+    intent: signers.UpdateIntent,
+    config: crypto.ModuleConfig | None,
+) -> None:
+    block, block_hash = rpc.latest_block()
+    if release is not None:
+        chain.verify_release_code(rpc, release, block_number=block)
+    _, live = chain.read_live_state(rpc, intent.account, desc.deployment, block_number=block)
+    if live is not None and live.update_nonce >= intent.update_nonce:
+        raise signers.SignerError(
+            f"refusing to sign update_nonce {intent.update_nonce}: "
+            f"live updateNonce={live.update_nonce} at block {block}"
+        )
+    if config is not None and config.module != crypto.ZERO_ADDRESS:
+        code = rpc.get_code(config.module, block_number=block)
+        if not code:
+            raise signers.SignerError(f"empty module runtime at block {block}")
+        if code.startswith(b"\xef\x01"):
+            raise signers.SignerError("refusing delegated module code with prefix 0xef01")
+        if crypto.keccak(code) != config.module_code_hash:
+            raise signers.SignerError(f"module runtime does not match --module-code-hash at block {block}")
+    chain._verify_pinned_block(rpc, block, block_hash)
+
+
+def _cmd_sign_update(args: argparse.Namespace, rpc_factory: RpcFactory) -> int:
     release = _release_from_args(args)
     desc = _load_descriptor_file(Path(args.descriptor))
     _pin_deployment(desc.deployment, release)
@@ -496,9 +524,15 @@ def _cmd_sign_update(args: argparse.Namespace) -> int:
     elif any(value is not None for value in module_args):
         raise signers.SignerError("only SET_MODULE takes module fields")
 
-    journal_path = _sign_journal_path(args)
+    journal_path = _sign_journal_path(args, desc.account)
     out_path = Path(args.out)
     _require_separate_output(out_path, journal_path)
+    sdk_path = None
+    if args.sdk_journal is not None:
+        if not args.sdk_journal.strip():
+            raise journal.JournalError("--sdk-journal was given an empty path")
+        sdk_path = Path(args.sdk_journal)
+        _require_separate_output(out_path, sdk_path)
 
     v0 = _signer_from_env(args.voter0_kind, args.voter0_env, rp_id=args.rp_id)
     v1 = _signer_from_env(args.voter1_kind, args.voter1_env, rp_id=args.rp_id)
@@ -511,6 +545,12 @@ def _cmd_sign_update(args: argparse.Namespace) -> int:
     journal_status: list[str] = []
 
     def _journal_before_sign(intent: signers.UpdateIntent) -> None:
+        if args.rpc is not None:
+            _check_live_update(rpc_factory(args.rpc), desc, release, intent, module_config)
+        if sdk_path is not None:
+            journal.check_cross_journal_conflicts(sdk_path, intent)
+        if args.journal is None:
+            journal_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         # Durable before the first signature: a conflicting intent is refused here and nothing gets signed.
         journal_status.append(journal.record_intent(journal_path, intent))
         # A newly created journal can reveal a filesystem alias that had no inode at preflight.
@@ -547,6 +587,7 @@ def _cmd_sign_update(args: argparse.Namespace) -> int:
             "commitment": "0x" + next_state.commitment.hex(),
             "calldata_bytes": len(codec.encode_config_calldata(block)),
             "journal": str(journal_path),
+            "journal_scope": "account" if args.journal is None else "explicit",
             "journal_entry": journal_status[0],
             **_release_report(release),
         }
@@ -564,26 +605,31 @@ def _require_separate_output(out_path: Path, journal_path: Path) -> None:
     raise journal.JournalError("--out and the sign journal must refer to different files")
 
 
-def _sign_journal_path(args: argparse.Namespace) -> Path:
-    """Return the sign journal of `sign-update`: `--journal`, or `<descriptor stem>.sign-journal.json` beside it.
-
-    The default sits beside the input descriptor rather than `--out`, so two runs from the same descriptor share one
-    journal whatever output path each one writes.
-    """
+def _sign_journal_path(args: argparse.Namespace, account: bytes) -> Path:
+    """Keep the default journal stable across copies and renames of the account descriptor."""
     if args.journal is not None:
         if not args.journal.strip():
             raise journal.JournalError("--journal was given an empty path")
         return Path(args.journal)
+    state = os.environ.get("XDG_STATE_HOME")
+    root = Path(state) if state and Path(state).is_absolute() else Path.home() / ".local" / "state"
+    path = root / "glaux" / "sign-journals" / f"0x{account.hex()}.json"
     desc_path = Path(args.descriptor)
-    return desc_path.with_name(desc_path.stem + ".sign-journal.json")
+    legacy = desc_path.with_name(desc_path.stem + ".sign-journal.json")
+    if legacy.exists() or legacy.is_symlink():
+        raise journal.JournalError(
+            f"found legacy sign journal {legacy}. Use --journal {legacy} or reconcile its history with {path} "
+            "before switching to the account default"
+        )
+    return path
 
 
 _SIGN_JOURNAL_HELP = (
     "Anti-equivocation journal, written durably before any key signs. It holds one entry per (account, "
     "update_nonce): re-signing the identical update is allowed, a different update at a journaled nonce is refused. "
     "A signed update carries no chain id, so one entry covers every chain. Default: "
-    "<descriptor stem>.sign-journal.json beside --descriptor. Point every signing run for an account at the same "
-    "journal."
+    "$XDG_STATE_HOME/glaux/sign-journals/<0x-account>.json (state home defaults to ~/.local/state). "
+    "Use the same recovery journal on every run. Use --sdk-journal to check a separate SDK file."
 )
 
 _RELEASE_MANIFEST_HELP = (
@@ -661,6 +707,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_sign.add_argument("--descriptor", required=True)
     p_sign.add_argument("--out", required=True)
     p_sign.add_argument("--journal", default=None, help=_SIGN_JOURNAL_HELP)
+    p_sign.add_argument("--sdk-journal", help="Also check an existing SDK file journal read-only before signing.")
+    p_sign.add_argument("--rpc", help="Check the live update nonce and any new module runtime at one pinned block.")
     p_sign.add_argument("--release-manifest", default=None, help=_RELEASE_MANIFEST_HELP)
     p_sign.add_argument("--op", required=True, choices=("REPLACE", "ADD", "REMOVE", "SET_MODULE"))
     p_sign.add_argument("--module")
@@ -698,7 +746,7 @@ def main(argv: Sequence[str] | None = None, *, rpc_factory: RpcFactory | None = 
         if args.command == "plan-exit":
             return _cmd_plan_exit(args, factory)
         if args.command == "sign-update":
-            return _cmd_sign_update(args)
+            return _cmd_sign_update(args, factory)
     except (
         descriptor.DescriptorError,
         chain.ChainError,

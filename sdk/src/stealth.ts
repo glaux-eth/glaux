@@ -22,6 +22,7 @@ export const ERC5564_ANNOUNCE_SELECTOR = selectorOf("announce(uint256,address,by
 
 const META_ADDRESS_PREFIX = "st:eth:";
 const SECP256K1_KEY_LENGTH = 33;
+const ML_KEM_768_CIPHERTEXT_LENGTH = 1088;
 const ERC5564_META_ADDRESS_LENGTH = 2 * SECP256K1_KEY_LENGTH;
 const ERC8441_META_ADDRESS_LENGTH = ERC5564_META_ADDRESS_LENGTH + 1184;
 
@@ -97,6 +98,17 @@ export function encodeErc5564AnnounceCall(
   const key = requireBytes(ephemeralPubKey, "ephemeralPubKey");
   const meta = requireBytes(metadata, "metadata");
   if (key.length === 0) throw new CodecError("ephemeralPubKey must not be empty");
+  if (scheme === 1n || scheme === 3n) {
+    const expected = SECP256K1_KEY_LENGTH + (scheme === 3n ? ML_KEM_768_CIPHERTEXT_LENGTH : 0);
+    if (key.length !== expected) {
+      throw new CodecError(`ephemeralPubKey for scheme ${scheme} must be ${expected} bytes`);
+    }
+    try {
+      secp256k1.Point.fromBytes(key.subarray(0, SECP256K1_KEY_LENGTH));
+    } catch (cause) {
+      throw new CodecError("ephemeralPubKey must start with a valid compressed secp256k1 public key", { cause });
+    }
+  }
   if (meta.length === 0) throw new CodecError("metadata must include a view tag");
   const keyTail = bytesTail(key);
   const offset = 4 * WORD_LENGTH;
