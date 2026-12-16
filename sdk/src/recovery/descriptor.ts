@@ -321,7 +321,8 @@ const COMPONENT_ROLES: readonly (readonly [(typeof DEPLOYMENT_ADDRESS_KEYS)[numb
 
 type JsonRecord = Readonly<Record<string, unknown>>;
 
-function deepFreeze<T>(value: T): T {
+/** @internal Freeze recovery data and all nested records and arrays. */
+export function deepFreeze<T>(value: T): T {
   if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
     for (const item of Object.values(value)) {
       deepFreeze(item);
@@ -1840,9 +1841,10 @@ export function decodeDescriptorMigration(version: string, payload: Hex) {
 }
 
 /** A preserved migration can start at any signed reserve in the history. Check its certificate prefix and tail. */
-function checkMigrations(descriptor: RecoveryDescriptor, history: StateHistory, signatures: boolean): void {
+function checkMigrations(descriptor: RecoveryDescriptor, history: StateHistory, signatures: boolean, extra?: Hex): void {
   const payloads = new Set<Hex>();
   if (descriptor.migra !== undefined) payloads.add(descriptor.migra);
+  if (extra !== undefined) payloads.add(extra);
   for (const snapshot of descriptor.snapshots) {
     if (snapshot.migra !== undefined) payloads.add(snapshot.migra);
   }
@@ -1937,6 +1939,7 @@ function replayDescriptor(
   descriptor: RecoveryDescriptor,
   options: CheckedOptions,
   visit?: (state: DerivedHistoryState, record: UpdateRecord | PqChangeRecord | null) => void,
+  extraMigration?: Hex,
 ): DerivedHistoryState {
   checkDeployment(descriptor.deployment, options.trustedManifest, options.pinned);
   const changes = descriptor.pq_changes;
@@ -1996,16 +1999,18 @@ function replayDescriptor(
   });
 
   checkSnapshots(descriptor.snapshots, history, state);
-  checkMigrations(descriptor, history, options.verifySignatures);
+  checkMigrations(descriptor, history, options.verifySignatures, extraMigration);
   return state;
 }
 
 /** @internal Collect each signed transition and its resulting state in replay order for fan-out. */
-export function validatedRecoveryTimeline(descriptor: RecoveryDescriptor, trustedManifest?: DeploymentManifest) {
+export function validatedRecoveryTimeline(
+  descriptor: RecoveryDescriptor, trustedManifest?: DeploymentManifest, extraMigration?: Hex,
+) {
   const checked = readRecoveryDescriptor(descriptor, "descriptor");
   const timeline: { state: DerivedHistoryState; record: UpdateRecord | PqChangeRecord | null }[] = [];
   replayDescriptor(checked, { trustedManifest, pinned: trustedManifest !== undefined, verifySignatures: true },
-    (state, record) => timeline.push({ state, record }));
+    (state, record) => timeline.push({ state, record }), extraMigration);
   return { descriptor: checked, timeline };
 }
 
