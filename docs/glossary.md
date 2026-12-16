@@ -24,7 +24,7 @@ The complete creation data of an account: the creation opening plus one creation
 
 ### Built-in post-quantum spend
 
-The spend with two SLH-DSA signatures that is always available in `MODE_PQ`: after MIGRA on a hybrid account, or from birth on a native `n = 0` account ([Specification §6.5](spec/spec-part-02.md#65-spending-after-migra), [Specification §7.8](spec/spec-part-03.md#78-migra-spending-and-module-replacement)).
+The spend with two SLH-DSA signatures that is available in `MODE_PQ` while `UPGRADED` is clear: after MIGRA on a hybrid account, or from birth on a native `n = 0` account ([Specification §6.5](spec/spec-part-02.md#65-spending-after-migra), [Specification §7.8](spec/spec-part-03.md#78-migra-spending-and-module-replacement)).
 
 ## C
 

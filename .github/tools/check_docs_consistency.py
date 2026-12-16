@@ -154,7 +154,7 @@ SOLIDITY_TOKEN_RE = re.compile(
     r"(?P<comment>//[^\n]*|/\*.*?\*/)|(?P<string>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')",
     re.DOTALL,
 )
-FINALIZED_L1_ROOT_RE = re.compile(r"\bfinali[sz]ed\s+L1\s+(?:state\s+)?root\b", re.IGNORECASE)
+FINALIZED_L1_ROOT_RE = re.compile(r"\bfinali[sz]ed\s+L1\s+(?:state\s+)?roots?\b", re.IGNORECASE)
 DESTINATION_FINALITY_RE = re.compile(
     r"\bdestination[ -]+L2\b.*?\bfinal(?:ity|i[sz]ed)?\b"
     r"|\bfinal(?:ity|i[sz]ed)?\b.*?\bdestination[ -]+L2\b",
@@ -163,13 +163,25 @@ DESTINATION_FINALITY_RE = re.compile(
 MODULE_PREFLIGHT_RE = re.compile(r"\b(?:refus|reject)\w*\b.*?\b0xef0100\b", re.IGNORECASE)
 DELEGATION_PREFIX_RE = re.compile(r"\b0xef01\b", re.IGNORECASE)
 MODULE_PREFLIGHT_DOCS = frozenset({"docs/client-guidance.md", "docs/primitives.md"})
-FANOUT_MIGRATION_RE = re.compile(r"\bnever\s+schedules\s+a\s+migration\b", re.IGNORECASE)
-ERC1271_VOUCH_RE = re.compile(r"\bERC-1271\s+vouch\b", re.IGNORECASE)
+FANOUT_MIGRATION_RE = re.compile(r"\bnever\s+schedules\s+(?:a\s+)?migrations?\b", re.IGNORECASE)
+ERC1271_VOUCH_RE = re.compile(r"\bERC-1271\s+vouch(?:es|ing)?\b", re.IGNORECASE)
+# GlauxAccount._pqSpend requires UPGRADED clear. Once set, the replacement core serves SEL_PQ_SPEND.
+_BUILTIN_PQSPEND = (
+    r"\bbuilt-in\s+(?:[\w-]+\s+){0,3}?"
+    r"(?:(?:glaux\.)?pqSpend|(?:post-quantum|PQ|SLH-DSA)\s+spend(?:ing|s)?)\b"
+)
+PQSPEND_FALLBACK_RE = re.compile(
+    rf"{_BUILTIN_PQSPEND}.*?\bavailable\b|\bavailable\b.*?{_BUILTIN_PQSPEND}"
+    rf"|\bfall\s+back\s+to\s+(?:the\s+)?{_BUILTIN_PQSPEND}",
+    re.IGNORECASE,
+)
+PQSPEND_SCOPE_RE = re.compile(r"\bUPGRADED\b|(?i:\bbase\s+(?:core|copy)\b)")
 STALE_SENTENCE_QUALIFIERS = {
     FANOUT_MIGRATION_RE: None,
     FINALIZED_L1_ROOT_RE: DESTINATION_FINALITY_RE,
     ERC1271_VOUCH_RE: None,
     MODULE_PREFLIGHT_RE: DELEGATION_PREFIX_RE,
+    PQSPEND_FALLBACK_RE: PQSPEND_SCOPE_RE,
 }
 
 _OLD_CHECKS_INITCODE = r"`?18,(?:403|428)\s*(?:B|bytes?)\b`?"
@@ -245,6 +257,11 @@ STALE_CLAIMS: tuple[tuple[str, re.Pattern[str], frozenset[str]], ...] = (
         "client preflight must cover the entire 0xef01 delegation prefix",
         MODULE_PREFLIGHT_RE,
         frozenset(),
+    ),
+    (
+        "built-in pqSpend is available only while UPGRADED is clear (state the scope or name the base core)",
+        PQSPEND_FALLBACK_RE,
+        frozenset({"CHANGELOG.md"}),
     ),
 )
 

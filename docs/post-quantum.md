@@ -234,7 +234,7 @@ A delegated post-quantum module can access account storage and move account fund
 
 ### Post-MIGRA certificates and state recovery
 
-Post-quantum certificates can rotate reserve keys after MIGRA and on accounts born in PQ mode. They use `PqOpening` and update only the post-quantum root slot. Copies of a hybrid account can be in different modes until MIGRA reaches each one. Built-in `pqSpend` is available on each copy in `MODE_PQ` even with no daily module. [Specification §5.5](spec/spec-part-02.md#55-write-invariants), [§7.7](spec/spec-part-03.md#77-post-quantum-certificate-and-conservative-addition)
+Post-quantum certificates can rotate reserve keys after MIGRA and on accounts born in PQ mode. They use `PqOpening` and update only the post-quantum root slot. Copies of a hybrid account can be in different modes until MIGRA reaches each one. Built-in `pqSpend` is available on each copy in `MODE_PQ` while `UPGRADED` is clear, even with no daily module. [Specification §5.5](spec/spec-part-02.md#55-write-invariants), [§7.7](spec/spec-part-03.md#77-post-quantum-certificate-and-conservative-addition)
 
 Once a certificate is applied inside MIGRA or in post-quantum mode, the classical configuration commitment is no longer maintained and `publishConfig` reverts with `BadConfig` ([Specification §5.4](spec/spec-part-02.md#54-state-word), [§7.9](spec/spec-part-03.md#79-recovery)). To recover the current post-quantum reserve from the chain without a project server, a client reads `pqRoot()` at a fixed block, replays the account's initial `Configured` event and every `PqChanged` event up to that block in chain order, binds each one to the signed birth or certificate in its transaction calldata, recomputes the root, and verifies that it matches `pqRoot()`. Logs alone are not trusted, because an installed module can emit them from the account address ([Specification §7.9](spec/spec-part-03.md#79-recovery)).
 
@@ -257,7 +257,7 @@ Release `v0.10.0` adds [`Poseidon2DeepFriBatchVerifier`](poseidon2-deep-fri.md) 
 
 In `v0.11.0`, the experimental proximity and preimage verifiers expose separate entry points. Neither implements `IStarkBatchVerifier.verifyProof`. The aggregator returns the existing hash when a caller resubmits a registered valid header.
 
-Daily keys never replace the reserve. The reserve quorum keeps built-in `pqSpend`, certificates, and `SEL_PQ_MODULE` revocation whether or not a daily module, prover, or aggregator is available.
+Daily keys never replace the reserve. While `UPGRADED` is clear, the reserve quorum keeps built-in `pqSpend`, certificates, and `SEL_PQ_MODULE` revocation whether or not a daily module, prover, or aggregator is available.
 
 **[`CompactModule v2`](https://github.com/glaux-eth/pq-compact-module)** is an experimental Falcon-512 singleton (off by default) for daily post-quantum spending via ERC-4337 v0.7, with optional paymasters, published in the separate [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module) repository (archived read-only benchmark reference). This repository’s local tests exercise the module interface with mocks and fixtures. The core accepts only SLH-DSA-SHA2-128s for reserve keys. The module interface can support other signature schemes at the same address as implementations become available. [Specification §6.5](spec/spec-part-02.md#65-spending-after-migra), [Milestones](milestones.md#next-steps-after-v0110)
 

@@ -16,7 +16,8 @@ Vendored software
   test dependency carries an Unlicense notice.
 
 Test data and specifications
-  NIST ACVP FIPS 205 sigVer vectors are used to test the SLH-DSA verifier.
+  NIST ACVP FIPS 205 keyGen, sigGen and sigVer vectors are used to test
+  SLH-DSA-SHA2-128s.
   The ERC-4337 specification is published under CC0.
 
 Adapted third-party designs and interfaces

@@ -81,5 +81,6 @@ unmodified.
 - `lib/forge-std` is available under MIT or Apache-2.0 and is used by tests.
 - `lib/p256-verifier` is MIT. Its Solidity sources are compiled with `solc 0.8.21`
   for tests and optional deployment as `P256SoftVerifier`.
-- `lib/openzeppelin-contracts` is MIT and is used only through
-  `account-abstraction` in tests.
+- `lib/openzeppelin-contracts` is MIT and is used only in tests, through
+  `account-abstraction` and the direct imports in `SafeEoaAnnualMatrix.t.sol`
+  and `PqSpendUsdMatrix.t.sol`.

@@ -1347,6 +1347,37 @@ class ReleaseCoherenceTests(unittest.TestCase):
         self.write("docs/sdk.md", "The core rejects forwarding to `0xef0100`.\n")
         self.assertEqual(self.findings("STALE_CLAIM"), [])
 
+    def test_stale_sentence_claims_cover_inflections_and_pqspend_scope(self) -> None:
+        variants = (
+            ("docs/sdk.md", "The planner never schedules\nmigrations.", "The planner schedules migrations."),
+            ("docs/l1-l2-keystore-proofs.md", "Mirrors consume finalized L1\nstate roots.",
+             "Mirrors consume finalized L1 state roots after destination L2 finality."),
+            ("docs/glossary.md", "The module serves `ERC-1271` vouches.", "The module serves ecRecover vouches."),
+            ("docs/post-quantum.md", "Built-in `pqSpend` is always available as a fallback.",
+             "Built-in `pqSpend` is available as a fallback while `UPGRADED` is clear."),
+            ("docs/concepts.md", "- **Built-in post-quantum spend.** Always available as a fallback.",
+             "- **Built-in post-quantum spend.** Available as a fallback on the base core."),
+            ("docs/primitives.md", "On an upgraded copy the built-in\nPQ spend remains available.",
+             "While `UPGRADED` is clear the built-in PQ spend remains available."),
+            ("docs/client-guidance.md", "Without a module, fall back to the built-in `glaux.pqSpend`.",
+             "Without a module, fall back to the built-in `glaux.pqSpend` on the base copy."),
+            ("docs/faq.md", "The available path is the built-in two-signature SLH-DSA spend.",
+             "On the base core the available path is the built-in two-signature SLH-DSA spend."),
+        )
+        for rel, stale, valid in variants:
+            with self.subTest(stale=stale):
+                self.write(rel, f"## Example\n\n{stale}\n")
+                self.assertEqual([(f.path, f.line) for f in self.findings("STALE_CLAIM")], [(rel, 3)])
+                self.write(rel, valid + "\n")
+                self.assertEqual(self.findings("STALE_CLAIM"), [])
+        # Architecture and unavailability wording are not availability claims. Release notes stay historical.
+        self.write("docs/whitepaper.md", (
+            "It executes the built-in post-quantum spend directly so that the emergency fallback avoids a hop.\n\n"
+            "On an upgraded copy the built-in PQ spend is unavailable.\n"
+        ))
+        _append_release_notes(self.root / "CHANGELOG.md", "Built-in `pqSpend` is always available.\n")
+        self.assertEqual(self.findings("STALE_CLAIM"), [])
+
     def test_vendor_inventory_and_nested_test_readmes_are_checked(self) -> None:
         for rel in ("lib/VENDORED.md", "test/folder/deeper/README.md"):
             with self.subTest(rel=rel):
