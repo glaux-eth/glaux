@@ -307,15 +307,14 @@ contract GlauxCoreReplacementV2 is GlauxChecksBridge {
     {
         if (_direct() || msg.sender != G.ENTRYPOINT) return 1;
         uint256 st = GlauxState.loadState();
-        if (st & (READY | G.LOCK) != READY) return 1;
-        validationData = 1;
-        if (st & G.MODE_PQ == 0 && op.callData.length >= 4 && bytes4(op.callData) == G.SEL_EXEC4337) {
-            uint40 expiry = _classical(st, op.signature, userOpHash, op.callData);
-            if (expiry != 0) validationData = uint256(expiry) << 160;
-        }
+        if (st & (READY | G.LOCK | G.MODE_PQ) != READY) return 1;
+        bytes calldata execution = op.callData;
+        if (execution.length < 4 || bytes4(execution) != G.SEL_EXEC4337) return 1;
+        validationData = uint256(_classical(st, op.signature, userOpHash, execution)) << 160;
+        if (validationData == 0) validationData = 1;
         if (missingAccountFunds != 0) {
-            address ep = G.ENTRYPOINT;
-            assembly ("memory-safe") { pop(call(gas(), ep, missingAccountFunds, 0, 0, 0, 0)) }
+            // The caller is the EntryPoint by the guard above.
+            assembly ("memory-safe") { pop(call(gas(), caller(), missingAccountFunds, 0, 0, 0, 0)) }
         }
     }
 
@@ -798,6 +797,7 @@ contract GlauxCoreReplacementV2 is GlauxChecksBridge {
             bytes32 boundPqRoot
         )
     {
+        if (_direct()) _BadState();
         Extension memory e = _extension();
         return (_active(e), e.verifier, e.codeHash, e.scheme, e.epoch, e.threshold, e.keys, e.bound);
     }

@@ -123,8 +123,8 @@
     },
     {
       "name": "GlauxCoreReplacementV2",
-      "runtime_keccak": "0x21eb23a19f93b1562cae7689f0a66ba9efbfd3b9d7b5b7673cca0988394cad98",
-      "initcode_keccak": "0xb5c429e48528bc94e1eb80a307e6385c054205097c9fc722ad4bd373022965d4",
+      "runtime_keccak": "0x34dc0c443b740280360731f1b994a7fd63ab1949936c6d455ed3b49b709fd251",
+      "initcode_keccak": "0xef76eb4b520ffe46a1983cf58a5defe29846844cf7c1ee156cbdebf0930a3fb0",
       "solc": "0.8.28+commit.7893614a",
       "via_ir": false,
       "canonical": false

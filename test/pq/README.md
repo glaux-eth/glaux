@@ -41,12 +41,11 @@ reads the closed list in `test/tools/glaux_expected_reds.txt` (65 keys,
 including 2 `# over the limit` marks). Of those, 52 keys belong to
 `test/parity/`, `test/pqa/`, and `test/replay/`.
 
-The gate is a local bench check, not a CI step. Its input is the log of an
-unfiltered default-profile `forge test` run without `-v`, taken after the
-corpus and the reader parity cases above are prepared. The gate requires the
-failing tests of that log to equal the 65 listed keys, so the log must cover
-every listed red. The CI runs exclude listed reds with `--no-match-*` filters,
-so their logs are not valid input. See the
+For the local gas-margin check, prepare the corpus and reader parity cases,
+then run the default profile without `-v`. Exclude only
+`GlauxCoreReplacementV2TraceTest`, which is outside the 65-key baseline.
+The failing tests must match all 65 listed keys exactly. CI excludes some of
+those tests, so its logs cannot be used for this check. See the
 [build instructions](../../BUILDING.md#run-the-tests) for the command.
 
 The remaining 13 keys are trace tests: 11 tests in
@@ -59,11 +58,12 @@ with `-vvv` to verify them. Under `-vvv`, `test_matrix_isValidSignature`
 reports a Foundry tracer artifact on a reverted callvalue check and is verified
 by the default non-`-vvv` run.
 
-Run the trace tests with `-vvv` as a required verification step. All 11
-`ModLockOrderTrace` tests and both `test_returnGuard_*` tests pass with these
-commands. CI runs the two `test_returnGuard_*` commands, under the default
-(Prague) profile and the Osaka profile. The `ModLockOrderTrace` command needs
-the untracked corpus, so it runs only on a local bench.
+CI runs both return-guard tests and `GlauxCoreReplacementV2TraceTest` with
+`-vvv` under Prague and Osaka. The V2 test rejects `TIMESTAMP` and requires
+exactly two `DELEGATECALL` hops through the account implementation and
+replacement core. It fails without the tracer. The ordinary runs still check
+prefunding and the validation return word. `ModLockOrderTrace` needs the
+untracked corpus and runs only on a local bench.
 
 ```sh
 forge test --offline -vvv --match-path test/pqb-modlock/ModLockOrderTrace.t.sol
@@ -71,11 +71,16 @@ forge test --offline -vvv \
   --match-path 'test/account/UpgradedDispatchMatrix.t.sol' \
   --match-contract '^UpgradedDispatchMatrixTest$' \
   --match-test '^test_returnGuard_(precedesCopyInCore|traceWitnessOnModel)\('
+forge test --offline -vvv \
+  --match-contract '^GlauxCoreReplacementV2TraceTest$'
 FOUNDRY_CONFIG=foundry.osaka.toml forge test --offline -vvv \
   --out out-osaka --cache-path cache/osaka --code-size-limit 300000 \
   --match-path 'test/account/UpgradedDispatchMatrix.t.sol' \
   --match-contract '^UpgradedDispatchMatrixTest$' \
   --match-test '^test_returnGuard_(precedesCopyInCore|traceWitnessOnModel)\('
+FOUNDRY_CONFIG=foundry.osaka.toml forge test --offline -vvv \
+  --out out-osaka --cache-path cache/osaka \
+  --match-contract '^GlauxCoreReplacementV2TraceTest$'
 ```
 
 ## Local PQB directory sweeps

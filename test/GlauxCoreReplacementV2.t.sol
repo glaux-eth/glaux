@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 pragma solidity =0.8.28;
 
-import {Vm} from "forge-std/Vm.sol";
 import {CoreTestBase} from "./GlauxV060Core.t.sol";
 import {GlauxAccount} from "../src/GlauxAccount.sol";
 import {GlauxChecks} from "../src/GlauxChecks.sol";
@@ -151,6 +150,11 @@ contract GlauxCoreReplacementV2Test is ReplacementFixture {
         assertEq(deployed, address(0));
     }
 
+    function testDirectPqExtensionReverts() public {
+        vm.expectRevert(G.BadState.selector);
+        U.GlauxCoreReplacementV2(payable(core)).v2PqExtension();
+    }
+
     function testRuntimeIdentity() public view {
         bytes memory code = core.code;
         assertLt(code.length, 18000);
@@ -235,6 +239,14 @@ abstract contract CurveFixture is ReplacementFixture {
         return abi.encodePacked(G.SEL_EXEC4337, config, uint16(0), calls);
     }
 
+    function prefundOperation() internal returns (PackedUserOperation memory op) {
+        op.sender = a;
+        op.callData = execution(one(address(0xabba), ""));
+        op.signature = sig(true);
+        vm.warp(UNTIL + 1);
+        vm.deal(a, 2 ether);
+    }
+
     function spend(bytes memory calls, bytes32 callsHash, bytes32 salt) internal view returns (bytes memory) {
         bytes32 d = wrap(keccak256(abi.encode(G.SPEND_TYPEHASH, block.chainid, uint64(7), UNTIL, callsHash)));
         return abi.encodePacked(UNTIL, curve(d, 3, salt), calls);
@@ -252,38 +264,44 @@ contract GlauxCoreReplacementV2ValidationTest is CurveFixture {
         return GlauxAccount(payable(a)).validateUserOp(op, HASH, 0);
     }
 
-    function testPrefundAndOpcodeTrace() public {
-        PackedUserOperation memory op;
-        op.sender = a;
-        op.callData = execution(one(address(0xabba), ""));
-        op.signature = sig(true);
-        vm.warp(UNTIL + 1);
-        vm.deal(a, 2 ether);
+    function testPrefundAndValidationData() public {
+        PackedUserOperation memory op = prefundOperation();
         uint256 beforeBalance = G.ENTRYPOINT.balance;
-        // Forge only initializes its opcode tracer at -vvv and above.
-        bool tracing;
-        try vm.startDebugTraceRecording() {
-            tracing = true;
-        } catch {}
         vm.expectCall(core, abi.encodeCall(GlauxAccount.validateUserOp, (op, HASH, 1 ether)), 1);
         vm.prank(G.ENTRYPOINT);
         uint256 data = GlauxAccount(payable(a)).validateUserOp(op, HASH, 1 ether);
-        if (tracing) {
-            Vm.DebugStep[] memory steps = vm.stopAndReturnDebugTraceRecording();
-            uint256 hops;
-            for (uint256 i; i < steps.length; ++i) {
-                require(steps[i].opcode != 0x42, "timestamp");
-                if (steps[i].opcode == 0xf4) {
-                    address dst = address(uint160(steps[i].stack[1]));
-                    assertEq(dst, hops++ == 0 ? IMPL : core);
-                }
-            }
-            assertEq(hops, 2);
-        }
         assertEq(data, uint256(UNTIL) << 160);
         assertEq(G.ENTRYPOINT.balance, beforeBalance + 1 ether);
         assertEq(a.balance, 1 ether);
         guarded(op.callData);
+    }
+
+    function assertNoPrefund(bytes memory callData) private {
+        PackedUserOperation memory op;
+        op.sender = a;
+        op.callData = callData;
+        op.signature = sig(true);
+        vm.deal(a, 2 ether);
+        uint256 beforeBalance = G.ENTRYPOINT.balance;
+        vm.expectCall(core, abi.encodeCall(GlauxAccount.validateUserOp, (op, HASH, 1 ether)), 1);
+        vm.prank(G.ENTRYPOINT);
+        assertEq(GlauxAccount(payable(a)).validateUserOp(op, HASH, 1 ether), 1);
+        assertEq(a.balance, 2 ether);
+        assertEq(G.ENTRYPOINT.balance, beforeBalance);
+    }
+
+    function testNoPrefundInPqMode() public {
+        guarded(migration(address(0)));
+        assertEq(state() & G.MODE_PQ, G.MODE_PQ);
+        assertNoPrefund(execution(hex"00"));
+    }
+
+    function testNoPrefundForWrongSelector() public {
+        assertNoPrefund(hex"12345678");
+    }
+
+    function testNoPrefundForShortCalldata() public {
+        assertNoPrefund(hex"123456");
     }
 
     function testInvalidOperation() public {
