@@ -27,6 +27,8 @@ interpolates the 688-byte coefficient table embedded in
 
 ## Test-only material and exceptions
 
+**EIP-7851 detector vectors.** The Solidity and SDK tests share an unmodified copy of [`detector-cases.json`](../test/vectors/eip7851/detector-cases.json) from [ethereum/EIPs#12921](https://github.com/ethereum/EIPs/pull/12921), commit [`52f7497d`](https://github.com/ethereum/EIPs/commit/52f7497d), under `CC0-1.0`.
+
 Two test-only items are recorded as exceptions outside the default dependency licence set:
 
 - **NIST ACVP test vectors.** FIPS 205 `sigVer` vectors used only to test the SLH-DSA verifier (`GlauxSlhVerifier`, SLH-DSA-SHA2-128s, [Specification §11.3-bis](spec/spec-part-04.md#113-bis-reserve-and-wrapper-qualification)).

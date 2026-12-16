@@ -1,6 +1,6 @@
 {
   "name": "@glaux-eth/sdk",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "TypeScript SDK for Glaux accounts: constants, commitments, signing digests, compact calldata codec, and deployment manifests.",
   "license": "MIT",
   "homepage": "https://github.com/glaux-eth/glaux/tree/main/sdk#readme",

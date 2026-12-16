@@ -1,6 +1,6 @@
 # Post-quantum design
 
-The frozen `v0.6.0` core in `v0.10.0` supports **native PQ-only birth (`n = 0`)** and **hybrid accounts with a dormant post-quantum reserve**. Native accounts start in `MODE_PQ` with zero classical keys and two to four `SLH-DSA-SHA2-128s` fingerprints. Two current SLH-DSA keys authorize native spending from creation. On a hybrid account, two usable reserve keys can authorize `MIGRA` immediately and keep the account address. Classical signatures remain valid on each hybrid copy until `MIGRA` executes there. [Specification §5.8](spec/spec-part-02.md#58-atomic-creation-with-full-proofs), [§6.1](spec/spec-part-02.md#61-reserve-at-creation), [§6.4](spec/spec-part-02.md#64-migra)
+The frozen `v0.6.0` core in `v0.11.0` supports **native PQ-only birth (`n = 0`)** and **hybrid accounts with a dormant post-quantum reserve**. Native accounts start in `MODE_PQ` with zero classical keys and two to four `SLH-DSA-SHA2-128s` fingerprints. Two current SLH-DSA keys authorize native spending from creation. On a hybrid account, two usable reserve keys can authorize `MIGRA` immediately and keep the account address. Classical signatures remain valid on each hybrid copy until `MIGRA` executes there. [Specification §5.8](spec/spec-part-02.md#58-atomic-creation-with-full-proofs), [§6.1](spec/spec-part-02.md#61-reserve-at-creation), [§6.4](spec/spec-part-02.md#64-migra)
 
 The release includes the SLH-DSA verifier, reserve handling, atomic account creation with post-quantum fingerprints, MIGRA, built-in post-quantum spending, integrated release verification, and independent client fixtures. All of it runs on existing EVM precompiles, with no post-quantum precompile or hard fork. Formal proofs, including quantum random oracle model (QROM) analysis, remain open. See [milestones](milestones.md#open-items-after-v010) and [evidence](evidence.md).
 
@@ -255,23 +255,30 @@ Release `v0.9.0` adds [`GlauxStarkDailyValidator`](glossary.md#glauxstarkdailyva
 
 Release `v0.10.0` adds [`Poseidon2DeepFriBatchVerifier`](poseidon2-deep-fri.md) for a Poseidon2 preimage proof. `StarkBatchAggregator` and `GlauxStarkDailyValidator` share a scheme ID fixed at deployment. The Poseidon2 integration fixture uses `0x01`, the SLH-DSA-SHA2-128s identifier. The separate `P2SPX-C-GL8-128s` daily scheme uses `SCHEME_ID = 0x03`. [STARK scheme selection](pq-stark-aggregator-spec.md#experimental-daily-scheme)
 
+In `v0.11.0`, the experimental proximity and preimage verifiers expose separate entry points. Neither implements `IStarkBatchVerifier.verifyProof`. The aggregator returns the existing hash when a caller resubmits a registered valid header.
+
 Daily keys never replace the reserve. The reserve quorum keeps built-in `pqSpend`, certificates, and `SEL_PQ_MODULE` revocation whether or not a daily module, prover, or aggregator is available.
 
-**[`CompactModule v2`](https://github.com/glaux-eth/pq-compact-module)** is an experimental Falcon-512 singleton (off by default) for daily post-quantum spending via ERC-4337 v0.7, with optional paymasters, published in the separate [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module) repository (archived read-only benchmark reference). This repository’s local tests exercise the module interface with mocks and fixtures. The core accepts only SLH-DSA-SHA2-128s for reserve keys. The module interface can support other signature schemes at the same address as implementations become available. [Specification §6.5](spec/spec-part-02.md#65-spending-after-migra), [Milestones](milestones.md#next-steps-after-v0100)
+**[`CompactModule v2`](https://github.com/glaux-eth/pq-compact-module)** is an experimental Falcon-512 singleton (off by default) for daily post-quantum spending via ERC-4337 v0.7, with optional paymasters, published in the separate [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module) repository (archived read-only benchmark reference). This repository’s local tests exercise the module interface with mocks and fixtures. The core accepts only SLH-DSA-SHA2-128s for reserve keys. The module interface can support other signature schemes at the same address as implementations become available. [Specification §6.5](spec/spec-part-02.md#65-spending-after-migra), [Milestones](milestones.md#next-steps-after-v0110)
 
 ### Transparent STARK prover and verifier
 
-[`glaux-eth/pq-stark-prover`](https://github.com/glaux-eth/pq-stark-prover) is a separate repository with a transparent STARK prover in Rust and its Solidity verifier. The pair runs end to end on chain in local tests:
+On 2026-12-16, [`glaux-eth/pq-stark-prover v0.3.0`](https://github.com/glaux-eth/pq-stark-prover/releases/tag/v0.3.0) verified 128 FIPS 205 `SLH-DSA-SHA2-128s` signatures in one recursive STARK proof on Ethereum Mainnet in an unaudited demo. The demo used synthetic operation hashes. It exercised proof verification only. The glaux candidate remains unbroadcast and [qualification before activation](pq-stark-aggregator-spec.md#7-qualification-before-activation) remains open.
 
-- `P2SpxBatchVerifier` (`14,264 B`) and `P2SpxAirEval` (`9,482 B`) compile byte-identical on Prague and Osaka.
-- A direct `verifyProof` call costs `6.22M` to `6.90M` gas. A full ERC-4337 v0.7 flow costs `6.37M` to `7.25M` gas for one to four operations and signers.
-- Native verification takes `675` to `749 µs`. All `70/70` tests pass.
+| Ethereum Mainnet demo | Result |
+|---|---|
+| Finalized transaction at block `26640928` | [`0x7cd002451fa8a1f11860d078981096d83e86a76acc7f07d5939ed9c300690a32`](https://etherscan.io/tx/0x7cd002451fa8a1f11860d078981096d83e86a76acc7f07d5939ed9c300690a32) |
+| `StarkBatchAggregatorSlh` | [`0xDecCafba613998cD227E9B9b01bad181ad19a7D5`](https://etherscan.io/address/0xDecCafba613998cD227E9B9b01bad181ad19a7D5#code) |
+| `SlhRecursiveBatchVerifier` | [`0xF54f7a39d4851849eb87039f0E59B0539dC6C7b9`](https://etherscan.io/address/0xF54f7a39d4851849eb87039f0E59B0539dC6C7b9#code), Etherscan verified, `24,153 B` runtime |
+| `submitBatch` | `4,899,342` gas including calldata and base gas, or `38,277` gas per signature rounded up |
+| `verifyProof` within that transaction | `3,097,972` gas |
+| Signed transaction (RLP) | `105,842 B` |
 
-The `V1` parameter set gives about 62 bits of proven soundness (Johnson bound) and about 100 bits under the conjectured FRI query bound. No account in this repository pins the verifier, and [qualification before activation](pq-stark-aggregator-spec.md#7-qualification-before-activation) still applies. The repository's [evidence](https://github.com/glaux-eth/pq-stark-prover/blob/main/docs/evidence.md) and [wire format](https://github.com/glaux-eth/pq-stark-prover/blob/main/docs/wire-format.md) pages record the statement, proof layout and measurements.
+At capacity 128 the [companion analysis](https://github.com/glaux-eth/pq-stark-prover/blob/v0.3.0/docs/evidence-v3.md) reports about `101.42` bits of proven soundness under the classical Johnson union bound. The estimate excludes hash attacks and quantum reductions.
 
 ### Core upgrade channel
 
-Two distinct current SLH-DSA reserve keys authorize each core replacement at the same account address. The signed digest binds the destination, exact runtime hash, increasing epoch, expiry, full PQ root, and account. The destination must return the expected layout sentinel. [Specification §8](spec/spec-part-03.md#8-code-upgrades)
+Two distinct current SLH-DSA reserve keys authorize each core replacement at the same account address. The signed digest binds the destination, exact runtime hash, increasing epoch, expiry, full PQ root, and account. The destination must return the expected layout sentinel. [`GlauxCoreReplacementV2`](../src/upgrades/GlauxCoreReplacementV2.sol) is an opt-in target that can enroll an external `IPqCoreVerifier` for spending and message verification. [Specification §8](spec/spec-part-03.md#8-code-upgrades)
 
 ## Costs
 

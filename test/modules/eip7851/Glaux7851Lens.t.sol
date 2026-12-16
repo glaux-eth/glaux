@@ -25,6 +25,17 @@ contract ShadowLens is Lens {
     }
 }
 
+// Foundry rejects non-7702 versions and truncated 0xef01 code at etch time.
+// Escape that prefix without changing the length checked by the production lens.
+contract DetectorLens is Lens {
+    constructor(Base base, bytes32 pin) Lens(base, pin) {}
+
+    function _indicator(address account) internal view override returns (bytes memory code) {
+        code = super._indicator(account);
+        if (bytes2(code) == 0xee01) code[0] = 0xef;
+    }
+}
+
 contract CustomShell {
     function install(Eip7851VmHarness host, address anchor, address module, bytes32 root) external {
         GlauxState.storeState(G.ANCHORED | G.MODE_PQ);
@@ -112,6 +123,28 @@ contract Glaux7851LensTest is MigrationFixture {
         vm.prank(A);
         invoke(address(host), abi.encode(target));
         host.endTransaction(A);
+    }
+
+    function test_eip7851DetectorCases() public {
+        string memory json = vm.readFile("test/vectors/eip7851/detector-cases.json");
+        string[] memory cases = vm.parseJsonKeys(json, ".cases");
+        assertEq(cases.length, 9);
+        lens = Lens(vm.deployCode("Glaux7851Lens.t.sol:DetectorLens", abi.encode(base, VOUCH.codehash)));
+        for (uint256 i; i < cases.length; ++i) {
+            string memory path = string.concat(".cases.", cases[i]);
+            bytes memory code = vm.parseJsonBytes(json, string.concat(path, ".code"));
+            address account = address(uint160(0x785100 + i));
+            // Keep the live 7702 designator visible to the base lens.
+            if (bytes2(code) == 0xef01 && (code.length != 23 || bytes3(code) != 0xef0100)) code[0] = 0xee;
+            vm.etch(account, code);
+            bool disabled = vm.parseJsonBool(json, string.concat(path, ".expected.ecdsaDisabled"));
+            assertEq(lens.isEcdsaDisabled(account), disabled, cases[i]);
+            // Neither disabled delegate in the fixture is a pinned Glaux clone.
+            bool delegated = vm.parseJsonBool(json, string.concat(path, ".expected.callsExecuteDelegate"));
+            Base.PqAccountLabel label =
+                delegated && !disabled ? Base.PqAccountLabel.Classical : Base.PqAccountLabel.NotStated;
+            assertEq(uint8(lens.labelOf(account)), uint8(label), cases[i]);
+        }
     }
 
     function test_rawIndicators() public {

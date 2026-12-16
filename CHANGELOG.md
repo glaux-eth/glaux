@@ -6,14 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-16
+
+**Unaudited, unbroadcast reference release for testing.** The six-contract core and candidate manifest remain frozen at `v0.6.0` (`d7dfcb46`, `canonical: false`). All core contracts, opt-in modules, `GlauxCoreReplacementV2`, and the companion `v0.3.0` Mainnet demo are unaudited; the opt-in contracts are experimental R&D and ship off by default. Do not use this release to hold real funds. [Release status](README.md#status)
+
 ### Added
 
-- **L1 keystore roots on OP Stack and Arbitrum.** Base and other eligible OP Stack chains authenticate the current L1 origin. Arbitrum One and Nova authenticate an Ethereum block hash through a canonical retryable from the pinned L1 pusher. Both use the same execution header and keystore proof format. Consumers rely on finalized destination blocks. [Keystore proofs](docs/l1-l2-keystore-proofs.md#5-what-proves-ethereum-finality)
-- **Mirror freshness.** `effectiveStateWithBlock(account)` returns the mirrored checkpoint and its proven L1 block number.
+- `GlauxClassicalPolicyValidator` serves as both ERC-7579 validator and hook inside `Glaux7579Adapter`. Validation uses neither `TIMESTAMP` nor `TSTORE`. Its runtime is `24,466 B` on Prague and Osaka.
+- `GlauxCoreReplacementV2` provides an opt-in `SEL_UPGRADE` target with a pluggable `IPqCoreVerifier`. Its runtime is `17,989 B` on both profiles. CI checks the validation opcode trace at `-vvv`.
+- `Glaux8151VouchModule` adds relayable EIP-8151 vouches (`vouch`, `isVouched`, `vouchAuthorizationHash`) alongside call-scoped `vouchAndCall`. `supportsInterface` advertises `IRelayableVouches`. Solidity and SDK tests consume all nine [EIP-7851 detector cases](test/vectors/eip7851/detector-cases.json).
+- `GlauxOpStackL1StateRootOracle` and `GlauxArbitrumL1StateRootOracle` authenticate L1 roots through `GlauxL1Header`. Enrollment checks the live L1 clone, PQ mode and reserve root when the account exists. `effectiveStateWithBlock` exposes the mirror checkpoint’s L1 block number. [Keystore proofs](docs/l1-l2-keystore-proofs.md#5-what-proves-ethereum-finality)
+- `@glaux-eth/sdk` `0.11.0` adds stealth-receive calldata and sweep planning for ERC-5564, ERC-6538 and ERC-8441, validates ephemeral keys and distinguishes `0xef0100` from `0xef0101`. The multichain planner supports eager `migra` and `upgrade` delivery.
+- The SDK and recovery CLI guard against conflicting signatures across journal formats. They reserve before cross-checking, use account-scoped defaults and check for single-link files with `lstat`. With `--rpc`, the CLI rejects `SET_MODULE` code starting with `0xef01` or `0xef00`, and descriptor writes sync the parent directory with `fsync`. SDK `checkModuleCode` also rejects `SELFDESTRUCT` and unpinned `DELEGATECALL`.
 
 ### Changed
 
-- **Live L1 enrollment.** When the account already exists on Ethereum, enrollment requires the pinned clone runtime and a live PQ mode and reserve root matching the birth opening.
+- `TransparentFriBatchVerifier.verifyExperimentalProximityProof` and `Poseidon2DeepFriBatchVerifier.verifyExperimentalPreimageProof` use selectors distinct from `IStarkBatchVerifier.verifyProof` (`0x48203b07`). Repeating a valid registered header in `StarkBatchAggregator.submitBatch` returns its hash without a second proof check or event.
+- `GlauxClassicalPolicyModule` (`16,774 B`) separates guardian and operator cancellation fee rings. `GlauxPqPolicyModule` (`14,003 B`) keeps cancellation fees separate from spending fees. In both modules, `emergencyFreeze` takes effect during validation and bypasses all fee rings.
+- `Glaux7851AccountFactsLens` probes `state()` and `module()` on `0xef0101` accounts and returns `NotStated` for upgraded, unanchored or untrusted-module shells.
+- [`glaux-eth/pq-stark-prover v0.3.0`](https://github.com/glaux-eth/pq-stark-prover/releases/tag/v0.3.0) ran an unaudited, verification-only demo of 128 FIPS 205 `SLH-DSA-SHA2-128s` signatures in one recursive STARK at Ethereum Mainnet block `26640928`. The [transaction](docs/post-quantum.md#transparent-stark-prover-and-verifier) used `4,899,342` gas (`38,277` per signature), including `3,097,972` for `verifyProof`, and measured `105,842 B` RLP. Etherscan verified `SlhRecursiveBatchVerifier` at [`0xF54f7a39d4851849eb87039f0E59B0539dC6C7b9`](https://etherscan.io/address/0xF54f7a39d4851849eb87039f0E59B0539dC6C7b9#code).
+
+### Verification
+
+- Prague LCOV covered 1,217/1,217 branches (100.00%) across all 31 executable `src/` files. All 4,185 coverage tests passed. Prague and Osaka bytecode matched for 41/41 lock entries. Strict Osaka `GlauxSize` passed 39/39. The mutation catalog contains 83 mutants across 19 module sources. [Release evidence](docs/evidence.md#v0110-module-and-client-evidence)
+- SDK typechecking and builds passed, with 1,098 tests passing across 71 suites. [SDK verification](docs/sdk.md#development)
 
 ## [0.10.0] - 2026-12-15
 
@@ -333,7 +349,8 @@ First pre-release of the glaux reference implementation. **Unaudited; runs in th
 - Specific device compatibility, runtime ERC-4337 bundler acceptance of P-256 validation, and end-to-end ERC-6492 checks are not yet verified.
 - Formal post-quantum proofs and quorum-independence proof obligations for correlated or third-party keys remain declared work in [docs/milestones.md](docs/milestones.md).
 
-[Unreleased]: https://github.com/glaux-eth/glaux/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/glaux-eth/glaux/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/glaux-eth/glaux/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/glaux-eth/glaux/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/glaux-eth/glaux/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/glaux-eth/glaux/compare/v0.7.0...v0.8.0

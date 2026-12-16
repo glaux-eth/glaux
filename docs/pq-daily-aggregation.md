@@ -1,6 +1,6 @@
 # Stateless post-quantum daily authorization
 
-**Opt-in modules in `v0.9.0`.**
+**Opt-in modules in `v0.11.0`.**
 [`GlauxPqDailyModule`](../src/modules/GlauxPqDailyModule.sol),
 [`GlauxPqPolicyModule`](../src/modules/GlauxPqPolicyModule.sol),
 [`StarkBatchAggregator`](../src/modules/StarkBatchAggregator.sol) and
@@ -24,11 +24,17 @@ its separate two-key SLH-DSA authority. See [PQ recovery](post-quantum.md).
 
 The [STARK batch protocol](pq-stark-aggregator-spec.md#daily-module-integration)
 uses a different signed digest and requires a Merkle witness in each operation.
-Its aggregator cannot directly serve the one-byte daily route in `v0.9.0`.
+Its aggregator cannot directly serve the one-byte daily route in `v0.11.0`.
 [`GlauxStarkDailyValidator`](../src/modules/GlauxStarkDailyValidator.sol) uses
 the separate ERC-7579 adapter route and checks the account’s enrolled keys and threshold.
 STARK registration accepts independent headers with `batchSeq >= 1` and
 any `prevHeaderHash`. Repeating a valid header returns its registered hash without another event or proof check.
+
+### Cost of a recursive signature batch
+
+The separate, unaudited [`glaux-eth/pq-stark-prover v0.3.0`](https://github.com/glaux-eth/pq-stark-prover/releases/tag/v0.3.0) demo verified 128 FIPS 205 `SLH-DSA-SHA2-128s` signatures in one recursive STARK at Ethereum Mainnet block `26640928`. The [signed transaction](https://etherscan.io/tx/0x7cd002451fa8a1f11860d078981096d83e86a76acc7f07d5939ed9c300690a32) (`105,842 B` RLP) used `4,899,342` gas, including `3,097,972` for `verifyProof`. The rounded-up `38,277` gas per signature covers batch submission only. It excludes execution of the individual operations through EntryPoint.
+
+The demo aggregator [`StarkBatchAggregatorSlh`](https://etherscan.io/address/0xDecCafba613998cD227E9B9b01bad181ad19a7D5#code) called the Etherscan-verified [`SlhRecursiveBatchVerifier`](https://etherscan.io/address/0xF54f7a39d4851849eb87039f0E59B0539dC6C7b9#code) (`24,153 B` runtime). The [companion measurements](post-quantum.md#transparent-stark-prover-and-verifier) give about `101.42` bits of proven soundness under the classical Johnson union bound for this batch size, excluding hash attacks and quantum reductions.
 
 ### Frozen forwarding path
 
