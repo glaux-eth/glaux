@@ -2,6 +2,14 @@
   "version": 1,
   "contracts": [
     {
+      "name": "ClassicalPolicySentinel",
+      "runtime_keccak": "0x43be0b2449beee248ad3cfb6ffcc039e10a439611a5dc2c37d70f162e5181b25",
+      "initcode_keccak": "0x0692e86e3bf5a994c71cfe21a8de2003026c25acd1fdcec549e842064d949a91",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
       "name": "FalconSessionValidator",
       "runtime_keccak": "0xcc2ba8365ec9b6989d7cedfd014b0a3dafae25f64dd818490277c8e65d5b0056",
       "initcode_keccak": "0x0db9529a3cd6bacca46164811db0719ebb0cfe3069410b790346caa66d0792de",
@@ -93,6 +101,14 @@
       "name": "GlauxClassicalPolicyModule",
       "runtime_keccak": "0x144c70d0654d9fa365e0a48b99d00c0e9312e45ce1633e49ad3730300a8156f4",
       "initcode_keccak": "0xf9231f6f276bfce1b1a07369e1c17c02798cfea0a8783c0c005738cbd3b9c21f",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
+      "name": "GlauxClassicalPolicyValidator",
+      "runtime_keccak": "0x5bc0e4cb0b919aa3c071121019e03e78f895173e1808736e1576486d93c8325b",
+      "initcode_keccak": "0xbf28d13a12cef1ee029c5bc80396f37f87cca1a37294f4f151b3f937b1e791a6",
       "solc": "0.8.28+commit.7893614a",
       "via_ir": false,
       "canonical": false
