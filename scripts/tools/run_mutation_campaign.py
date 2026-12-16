@@ -107,6 +107,7 @@ STARK = "src/modules/StarkBatchAggregator.sol"
 FALCON = "src/modules/FalconSessionValidator.sol"
 ADAPTER = "src/modules/Glaux7579Adapter.sol"
 CLASSICAL_POLICY = "src/modules/GlauxClassicalPolicyModule.sol"
+CLASSICAL_VALIDATOR = "src/modules/GlauxClassicalPolicyValidator.sol"
 KEYSTORE_ANCHOR = "src/modules/GlauxKeystoreAnchor.sol"
 L2_KEYSTORE = "src/modules/GlauxL2KeystoreAdapter.sol"
 L1_HEADER = "src/modules/GlauxL1Header.sol"
@@ -125,6 +126,8 @@ STARK_TESTS = "test/modules/StarkBatchAggregatorProd.t.sol"
 ADAPTER_TESTS = "test/modules/Glaux7579Adapter.t.sol"
 ADAPTER_AGGREGATOR_TESTS = "test/modules/Glaux7579AdapterAggregator.t.sol"
 CLASSICAL_POLICY_TESTS = "test/modules/GlauxClassicalPolicyModule.t.sol"
+CLASSICAL_VALIDATOR_TESTS = "test/GlauxClassicalPolicyValidator.t.sol"
+CLASSICAL_VALIDATOR_SECURITY_TESTS = "test/GlauxClassicalPolicyValidatorSecurity.t.sol"
 KEYSTORE_TESTS = "test/modules/GlauxKeystoreL1L2.t.sol"
 ORACLE_TESTS = "test/modules/GlauxL1StateRootOracles.t.sol"
 STARK_VALIDATOR_TESTS = "test/modules/GlauxStarkDailyValidator.t.sol"
@@ -560,6 +563,57 @@ CATALOG: tuple[Mutant, ...] = (
         test_path=CLASSICAL_POLICY_TESTS,
         test_contracts=("ClassicalPolicyQueueTest",),
         test_names=("test_freezeAfterValidationBlocksProposalExecution",),
+    ),
+    # -------------------------------------------------------------------- GlauxClassicalPolicyValidator
+    Mutant(
+        mutant_id="classical-validator-root-lock",
+        path=CLASSICAL_VALIDATOR,
+        original=_i(8, "if (_accountState(msg.sender) & G.LOCK == 0) _fail(uint32(Unauthorized.selector));"),
+        replacement=_i(8, "_accountState(msg.sender);"),
+        guard="policy administration requires the account's root lock",
+        test_path=CLASSICAL_VALIDATOR_TESTS,
+        test_contracts=("GlauxClassicalPolicyValidatorGuardTest",),
+        test_names=("test_targetScreenAndRootLock",),
+    ),
+    Mutant(
+        mutant_id="classical-validator-install-generation",
+        path=CLASSICAL_VALIDATOR,
+        original=_i(8, "if (gen == 0 || (st & G.LOCK == 0 && !_installed(msg.sender, tag))) {"),
+        replacement=_i(8, "if (st & G.LOCK == 0 && !_installed(msg.sender, tag)) {"),
+        guard="validator and hook installation require a nonzero adapter generation",
+        test_path=CLASSICAL_VALIDATOR_TESTS,
+        test_contracts=("GlauxClassicalPolicyValidatorTest",),
+        test_names=("test_installContextAndUpgradedRefusal",),
+    ),
+    Mutant(
+        mutant_id="classical-validator-emergency-fee",
+        path=CLASSICAL_VALIDATOR,
+        original=_i(12, "uint256 spent = fw.spentWei;"),
+        replacement=_i(12, "uint256 spent = fw.spentWei + (emergency ? vs.opFee.spentWei : 0);"),
+        guard="operator fees cannot consume the guardian's emergency fee budget",
+        test_path=CLASSICAL_VALIDATOR_SECURITY_TESTS,
+        test_contracts=("GlauxClassicalPolicyValidatorEntryPointTest",),
+        test_names=("test_guardianAfterRevertingOperatorExecution",),
+    ),
+    Mutant(
+        mutant_id="classical-validator-defense-replay",
+        path=CLASSICAL_VALIDATOR,
+        original=_i(8, "usedDefenses[hash] = true;"),
+        replacement="",
+        guard="a direct guardian freeze or cancellation signature can be used only once",
+        test_path=CLASSICAL_VALIDATOR_SECURITY_TESTS,
+        test_contracts=("GlauxClassicalPolicyValidatorDefenseTest",),
+        test_names=("test_directFreezeReplayAfterUnfreeze", "test_directCancelReplayAfterRequeue"),
+    ),
+    Mutant(
+        mutant_id="classical-validator-erc1271",
+        path=CLASSICAL_VALIDATOR,
+        original=_i(8, "return 0xffffffff;"),
+        replacement=_i(8, "return 0x1626ba7e;"),
+        guard="the policy validator rejects ERC-1271 signatures",
+        test_path=CLASSICAL_VALIDATOR_TESTS,
+        test_contracts=("GlauxClassicalPolicyValidatorTest",),
+        test_names=("test_metadataAndTags",),
     ),
     # ------------------------------------------------------------------------------ GlauxKeystoreAnchor
     Mutant(
