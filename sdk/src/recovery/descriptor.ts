@@ -1416,7 +1416,8 @@ function verifyUpdateSignatures(
   }
 }
 
-function usesLegacyProtocol(descriptor: RecoveryDescriptor): boolean {
+/** @internal The pre-v0.4.0 deployment predates the policy word regardless of its version label. */
+export function usesLegacyProtocol(descriptor: RecoveryDescriptor): boolean {
   return descriptor.deployment.init_hash === PRE_V040_CANDIDATE_INIT_HASH || isLegacyProtocol(descriptor.protocol_version);
 }
 
@@ -1836,8 +1837,8 @@ function checkSnapshotPair(left: NetworkSnapshot, right: NetworkSnapshot): void 
 type StateHistory = Map<number, Map<number, DerivedHistoryState>>;
 
 /** @internal Decode the module and reserve signed by a preserved migration in this protocol family. */
-export function decodeDescriptorMigration(version: string, payload: Hex) {
-  return isLegacyProtocol(version) ? decodeLegacyMigra(payload) : decodeMigraCalldata(payload);
+export function decodeDescriptorMigration(descriptor: RecoveryDescriptor, payload: Hex) {
+  return usesLegacyProtocol(descriptor) ? decodeLegacyMigra(payload) : decodeMigraCalldata(payload);
 }
 
 /** A preserved migration can start at any signed reserve in the history. Check its certificate prefix and tail. */
@@ -1854,9 +1855,9 @@ function checkMigrations(descriptor: RecoveryDescriptor, history: StateHistory, 
   for (const states of history.values()) {
     for (const [epoch, state] of states) reserves.set(epoch, state);
   }
-  const legacy = isLegacyProtocol(descriptor.protocol_version);
+  const legacy = usesLegacyProtocol(descriptor);
   for (const payload of payloads) {
-    const migration = decodeDescriptorMigration(descriptor.protocol_version, payload);
+    const migration = decodeDescriptorMigration(descriptor, payload);
     let epoch = migration.opening.pqEpoch - migration.certificates.length;
     for (const certificate of migration.certificates) {
       const current = reserves.get(epoch);

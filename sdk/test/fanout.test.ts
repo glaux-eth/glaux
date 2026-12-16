@@ -14,6 +14,7 @@ import {
   moduleConfigBallot, planMultichainFanout,
   pqRoot, pqcertDigest, pqreservekeyDigest, readModuleRouting, reserveConfigBallot, slhKeygen, upgradeDigestFor,
 } from "../src/index.js";
+import { PRE_V040_CANDIDATE_INIT_HASH } from "../src/deployments.js";
 import { legacyMigraDigest } from "../src/digests.js";
 import { classicalBirth } from "./fixtures/classical-birth.js";
 
@@ -26,6 +27,10 @@ const deployment = deploymentFor(TESTNET_CANDIDATE_MANIFESTS[DEFAULT_PROTOCOL_VE
 const fresh: MultichainCopyStatus = { chainId: 1n, anchored: false, updateNonce: 0, pqEpoch: 0, modePq: false };
 const target = "0x1111111111111111111111111111111111111111";
 const codeHash = checkModuleCode("0x6000");
+const upgradedCore = {
+  upgraded: true, coreEpoch: 1, coreTarget: target, coreCodeHash: codeHash,
+  schemeAddress: ZERO_ADDRESS, schemeEpoch: 0, schemeCodeHash: ZERO_WORD,
+} as const;
 const expiry = 123456n;
 const wire = (upgrade: Upgrade) => bytesToHex(encodeUpgradeCalldata(upgrade));
 
@@ -197,23 +202,51 @@ test("migrated copies use the signed migration module and increment the previous
   assert.deepEqual(explicit.targets.map(t => t.status), ["catch_up", "diverged"]);
 });
 
-test("legacy signed migrations remain readable but cannot be re-encoded for fan-out", async () => {
-  const deployment = deploymentFor(TESTNET_CANDIDATE_MANIFESTS["0.5.0"]);
+test("migrated copies cannot be behind the signed migration reserve", async () => {
+  const { descriptor, migra, copy, second } = await fixture;
+  const behind = { ...copy(3), modePq: true };
+  const { targets } = planMultichainFanout({ ...descriptor, migra }, [
+    behind, { ...behind, ...upgradedCore }, { ...copy(4), modePq: true },
+  ], { upgradeCalldata: wire(second) });
+  for (const plan of targets.slice(0, 2)) {
+    assert.deepEqual(plan, { chainId: 1n, status: "diverged", actions: [],
+      reason: "Migrated copy PQ epoch is behind the signed migration reserve" });
+  }
+  assert.equal(targets[2]!.status, "catch_up");
+});
+
+async function signedLegacyMigration(deployment: RecoveryDescriptor["deployment"], protocol_version: string) {
   const { account, commitment, birthSegment, block, keyIds, root, pair } = await signedReserve(deployment);
   const opening = bytesToHex(encodePqOpening({ pqEpoch: 1, keyIds }));
   const proofs = bytesToHex(encodePqPair(await pair(legacyMigraDigest(account, root(1), ZERO_ADDRESS, ZERO_WORD))));
   // The legacy pair immediately follows the address and code hash.
   const migra: Hex = `${SEL_MIGRA}00${opening.slice(2)}${ZERO_ADDRESS.slice(2)}${ZERO_WORD.slice(2)}${proofs.slice(2)}`;
-  const descriptor: RecoveryDescriptor = {
-    schema: DESCRIPTOR_SCHEMA, protocol_version: "0.5.0", deployment, account, migra,
+  return {
+    schema: DESCRIPTOR_SCHEMA, protocol_version, deployment, account, migra,
     birth: { commitment, segment_bytes: birthSegment, anchor: null }, snapshots: [], pq_changes: [],
     updates: [{ update_nonce: 1, op: "INIT_RESERVE", block_bytes: bytesToHex(block), published_on: [] }],
-  };
+  } satisfies RecoveryDescriptor;
+}
+
+test("legacy signed migrations remain readable but cannot be re-encoded for fan-out", async () => {
+  const descriptor = await signedLegacyMigration(deploymentFor(TESTNET_CANDIDATE_MANIFESTS["0.5.0"]), "0.5.0");
+  const { migra } = descriptor;
   assert.equal(planMultichainFanout(descriptor, [fresh]).targets[0]!.status, "catch_up");
   for (const options of [{ eagerMigra: true }, { migraCalldata: migra }]) {
     assert.throws(() => planMultichainFanout(descriptor, [fresh], options),
       { name: "CommitmentError", message: /legacy protocol/ });
   }
+});
+
+test("the pre-v0.4.0 candidate uses legacy MIGRA even with a modern protocol label", async () => {
+  const descriptor = await signedLegacyMigration({
+    ...deployment, implementation: "0x1a999ba7d65eb904f8ff6769dbab16c02bcb27b7",
+    init_hash: PRE_V040_CANDIDATE_INIT_HASH,
+  }, DEFAULT_PROTOCOL_VERSION);
+  const migrated = { ...fresh, anchored: true, updateNonce: 1, pqEpoch: 1, modePq: true };
+  assert.equal(planMultichainFanout(descriptor, [migrated]).targets[0]!.status, "synced");
+  assert.throws(() => planMultichainFanout(descriptor, [fresh], { eagerMigra: true }),
+    { name: "CommitmentError", message: /Cannot encode MIGRA for a legacy protocol/ });
 });
 
 test("upgrade flushes certificates at the signed reserve", async () => {
@@ -240,6 +273,27 @@ test("fan-out refuses MIGRA after upgrade and permits migration at or before the
     assert.deepEqual(calls.map(a => a.kind), auth.opening.pqEpoch === 4 ?
       ["migra", "upgrade", "pq_cert"] : ["migra", "pq_cert", "upgrade"]);
     assert.equal(decodeMigraCalldata(calls[0]!.calldata).certificates.length, 1);
+  }
+});
+
+test("an already upgraded classical copy refuses a requested MIGRA", async () => {
+  const { descriptor, copy, first, migra } = await fixture;
+  const upgraded = { ...copy(3), ...upgradedCore };
+  const { targets } = planMultichainFanout(descriptor, [upgraded], {
+    upgradeCalldata: wire(first), migraCalldata: migra,
+  });
+  assert.deepEqual(targets[0], { chainId: 1n, status: "diverged", actions: [],
+    reason: "Cannot emit MIGRA on an upgraded classical copy" });
+});
+
+test("classical config cannot follow a planned or already activated core upgrade", async () => {
+  const { withLaterConfig, copy, first } = await fixture;
+  const { targets } = planMultichainFanout(withLaterConfig, [fresh, { ...copy(3), ...upgradedCore }], {
+    upgradeCalldata: wire(first),
+  });
+  for (const plan of targets) {
+    assert.deepEqual(plan, { chainId: 1n, status: "diverged", actions: [],
+      reason: "Cannot emit classical config updates on an upgraded core" });
   }
 });
 

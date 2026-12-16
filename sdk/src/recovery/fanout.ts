@@ -9,14 +9,14 @@ import {
 import { rebuildUpdateBlockTransport } from "../codec/transport.js";
 import { commitC, commitX } from "../commitment.js";
 import { COMMITMENT_SHIFT, EMPTY_CODE_HASH, OP_INIT_RESERVE, ZERO_ADDRESS, ZERO_WORD } from "../constants.js";
-import { type DeploymentManifest, isLegacyProtocol, loadDeploymentManifest } from "../deployments.js";
+import { type DeploymentManifest, loadDeploymentManifest } from "../deployments.js";
 import { upgradeDigestFor } from "../digests.js";
 import { CodecError, CommitmentError } from "../errors.js";
 import { verifyPqPair } from "../signers/index.js";
 import { optionalRecord, requireChainId, requireKnownFields, requireRecord } from "../support.js";
 import {
   type DerivedHistoryState, type RecoveryDescriptor, decodeDescriptorMigration, deepFreeze,
-  parseChangeCertificate, validatedRecoveryTimeline,
+  parseChangeCertificate, usesLegacyProtocol, validatedRecoveryTimeline,
 } from "./descriptor.js";
 import type { OnChainState } from "./events.js";
 
@@ -199,13 +199,13 @@ interface MigrationPlan {
 
 /** validatedRecoveryTimeline already verified the full bundle and final pair against these reserves. */
 function prepareMigration({ descriptor, timeline }: History, explicit?: Hex): MigrationPlan {
-  if (isLegacyProtocol(descriptor.protocol_version)) {
+  if (usesLegacyProtocol(descriptor)) {
     throw new CommitmentError("Cannot encode MIGRA for a legacy protocol without the initial policy word");
   }
   const payload = explicit ?? descriptor.migra;
   if (timeline[0]!.state.n === 0) throw new CommitmentError("a native PQ birth cannot migrate");
   if (payload === undefined) throw new CommitmentError("eagerMigra requires signed migration calldata");
-  const migra = decodeDescriptorMigration(descriptor.protocol_version, payload);
+  const migra = decodeDescriptorMigration(descriptor, payload);
   const epoch = migra.opening.pqEpoch;
   const state = timeline.find(item => item.state.pqEpoch === epoch)!.state;
   return { migra, explicit: explicit !== undefined, startEpoch: epoch - migra.certificates.length, state };
@@ -295,13 +295,16 @@ function planCopy(
     classical = configAtNonce.state;
     reserve = reserveAtEpoch.state;
     let migrated: Migra | undefined;
-    if (!target.upgraded && target.modePq && !birthIsPq) {
+    if (target.modePq && !birthIsPq) {
       if (migration?.explicit) {
         migrated = migration.migra;
       } else {
         const payload = descriptor.snapshots.find(s => s.chain_id === chainId && s.migra)?.migra ?? descriptor.migra;
-        if (payload !== undefined) migrated = decodeDescriptorMigration(descriptor.protocol_version, payload);
+        if (payload !== undefined) migrated = decodeDescriptorMigration(descriptor, payload);
       }
+    }
+    if (migrated && target.pqEpoch < migrated.opening.pqEpoch) {
+      return diverged("Migrated copy PQ epoch is behind the signed migration reserve");
     }
     if (!target.upgraded && !matchesModule(target, classical, migrated)) {
       if (migrated) return diverged("Module observations disagree with the signed migration or its module epoch");
@@ -332,12 +335,15 @@ function planCopy(
     return diverged("An unanchored copy must have zero counters, an empty reserve, a zero commitment and classical mode");
   }
 
-  if (migration && coreEpoch === 0 && !effectiveModePq) {
+  if (migration && !effectiveModePq) {
+    if (coreEpoch !== 0) {
+      return diverged("Cannot emit MIGRA on an upgraded classical copy");
+    }
     if (upgrade && coreEpoch < upgrade.epoch && upgrade.opening.pqEpoch < migration.state.pqEpoch) {
       return diverged("Cannot emit MIGRA after a core upgrade targeting an earlier PQ epoch");
     }
     if (reserve.pqEpoch > migration.state.pqEpoch) {
-      return diverged("Copy PQ epoch is ahead of the reserve signed by the migration authorization");
+      return diverged("Copy PQ epoch is ahead of the signed migration reserve");
     }
   }
   const actions: MultichainFanoutAction[] = [];
@@ -379,6 +385,9 @@ function planCopy(
     if (record === null) continue;
     if ("block_bytes" in record) {
       if (effectiveModePq || record.update_nonce <= classical.updateNonce) continue;
+      if (coreEpoch !== 0) {
+        return diverged("Cannot emit classical config updates on an upgraded core");
+      }
       flush();
       const signed = decodeUpdateBlock(record.block_bytes);
       // Rebuild only unsigned transport when the copy received certificates in a different order.
