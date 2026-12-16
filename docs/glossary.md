@@ -344,7 +344,7 @@ An operation signed by two keys that executes a batch of calls ([Specification Â
 
 ### StarkBatchAggregator
 
-An opt-in, permissionless ERC-7766 signature aggregator for ERC-4337 EntryPoint v0.7 in `src/modules/`. It records STARK batch headers and lets each user operation prove membership in a verified batch. It is an external contract, not an occupant of the account's module slot. No transparent STARK verifier is qualified. The local tests cover both mock verifier suites and the experimental [`TransparentFriBatchVerifier`](#transparentfribatchverifier) integration fixture (`test/modules/TransparentFriBatchVerifier.t.sol`), which does not authenticate `SLH-DSA` signatures ([STARK aggregator specification](pq-stark-aggregator-spec.md)).
+An opt-in, permissionless ERC-7766 signature aggregator for ERC-4337 EntryPoint v0.7 in `src/modules/`. It records STARK batch headers and lets each user operation prove membership in a verified batch. It is an external contract, not an occupant of the account's module slot. No transparent STARK verifier is qualified. The local tests cover both mock verifier suites and a test-only bridge to the experimental [`TransparentFriBatchVerifier`](#transparentfribatchverifier) integration fixture (`test/modules/TransparentFriBatchVerifier.t.sol`), which does not authenticate `SLH-DSA` signatures ([STARK aggregator specification](pq-stark-aggregator-spec.md)).
 
 ### State word
 

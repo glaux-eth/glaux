@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: MIT
 pragma solidity =0.8.28;
 
-import {IStarkBatchVerifier} from "./StarkBatchAggregator.sol";
-
 /// @notice Experimental, non-zero-knowledge Poseidon2 preimage STARK verifier.
 /// @dev Openings can reveal the witness. This does not verify SLH-DSA signatures.
 /// Never use this proof alone for authorization. See docs/poseidon2-deep-fri.md.
 /// Arithmetic words encode re + im*u as re | (im << 64), with u^2 = 7.
 /// Wire elements instead put the real limb first, both limbs big-endian.
-contract Poseidon2DeepFriBatchVerifier is IStarkBatchVerifier {
+contract Poseidon2DeepFriBatchVerifier {
     uint256 public constant P = 0xffffffff00000001;
     uint256 private constant G = 13797081185216407910;
     uint256 private constant OMEGA = 70368744161280; // G^8
@@ -80,7 +78,11 @@ contract Poseidon2DeepFriBatchVerifier is IStarkBatchVerifier {
         GRINDING_BITS = grindingBits;
     }
 
-    function verifyProof(bytes32 publicInputsHash, bytes calldata proof) external view override returns (bool) {
+    function verifyExperimentalPreimageProof(bytes32 publicInputsHash, bytes calldata proof)
+        external
+        view
+        returns (bool)
+    {
         if (proof.length < HEADER) return false;
         uint256 start;
         assembly ("memory-safe") {

@@ -16,8 +16,8 @@ The envelope is 0 bytes for a bare signature and 60 bytes for ``Glaux7579Adapter
 (``validator[20] || namespace[32] || generation[8]``). The aggregator never reads it.
 
 The aggregator keeps no global batch sequence. A header is admissible with any ``batchSeq >= 1`` and
-any 32-byte ``prevHeaderHash`` that the prover commits; a header hash that is already registered is
-refused on chain with ``BatchAlreadySubmitted``. The proof binds
+any 32-byte ``prevHeaderHash`` that the prover commits. Registration of a valid header
+is idempotent. The proof binds
 ``publicInputsHash(header) = keccak256(abi.encode(PROGRAM_ID, keccak256(abi.encode(header))))``.
 
 Usage::
@@ -759,8 +759,7 @@ def verify_batch_bundle(
     If ``expected_scheme_id`` is omitted, the first operation sets the scheme for the whole bundle.
 
     The header rules are those of ``_checkHeader``: ``batchSeq >= 1`` and any ``prevHeaderHash``. No
-    earlier batch is consulted, since the aggregator keeps no sequence state. Whether the header hash
-    is already registered (``BatchAlreadySubmitted``) is chain state and is not checked here.
+    earlier batch is consulted, since the aggregator keeps no sequence state.
     """
     prefix = _prefix_length(sig_prefix_length)
     top = _object(bundle, "bundle", _BUNDLE_KEYS, _BUNDLE_OPTIONAL_KEYS)

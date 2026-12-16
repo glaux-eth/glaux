@@ -31,7 +31,7 @@ The new code lives in `src/modules/` and adds five opt-in entries to [`codehash.
 | `Glaux7851Shell` | EIP-7702 bootstrap target, `127 B` of runtime. The last instruction is `0xA7`. Library `Glaux7851ShellCode` builds the bytecode. |
 | `Glaux7851Migration` | Migration logic. The shell reaches it by `DELEGATECALL`, so it runs in the EOA's storage. |
 | Anchor clone | An ordinary 52-byte glaux clone of the pinned `GlauxAccount`. It becomes the permanent delegate. |
-| `Glaux8151VouchModule` | Optional post-quantum module that vouches for one exact `ecRecover` input during a signed call. |
+| `Glaux8151VouchModule` | Optional module for call-scoped and relayable post-quantum vouches. |
 | `Glaux7851AccountFactsLens` | Reader that extends the frozen `GlauxPqAccountFactsLens` to `0xef0101 \|\| ANCHOR` accounts. |
 
 [`test/size/GlauxSize.t.sol`](../test/size/GlauxSize.t.sol) deploys the set under the strict Osaka limits and asserts the `127 B` shell and the `52 B` anchor runtime.
@@ -40,7 +40,7 @@ The new code lives in `src/modules/` and adds five opt-in entries to [`codehash.
 
 Per chain, deploy once and share across holders:
 
-1. The anchor clone, the vouch module and the migration logic. `Glaux7851Migration(account, checks, anchor, vouch, shell)` takes the predicted `CREATE` address of the shell. Its constructor reverts if `account` has no code, if `shell` is zero, or if any pin fails: `account` and `checks` must keep their code hashes, `anchor` must carry the clone runtime of `account`, and `vouch` must carry the `Glaux8151VouchModule` runtime.
+1. The anchor clone, the vouch module and the migration logic. `Glaux7851Migration(account, checks, anchor, vouch, shell)` takes the predicted `CREATE` address of the shell. Its constructor reverts if `account` has no code, if `shell` is zero, or if any pin fails: `account` and `checks` must keep their code hashes, `anchor` must carry the clone runtime of `account`, and the migration pins the supplied vouch runtime. Deploy `Glaux8151VouchModule(verifier, verifierHash)` with the SLH backend of the pinned checks contract. The migration verifies both backend pins. The deployer must independently check the vouch runtime before supplying its address.
 2. `Glaux7851Shell(logic, anchor)`, which embeds both addresses in its runtime.
 
 ### The migration transaction
@@ -82,18 +82,22 @@ function vouchAndCall(
 
 - The caller must be the account itself, which means a call item of a built-in `pqSpend`. The state word must have `ANCHORED`, `MODE_PQ` and `LOCK` set and `UPGRADED` clear, so the module only acts while the core holds the spend lock.
 - `target` cannot be the account or zero, and `v` must be `27` or `28`.
-- The module computes `slot = keccak256(keccak256("EIP-8151 vouch") ‖ hash ‖ uint256(v) ‖ r ‖ s)`, the exact 128-byte precompile input under a domain prefix. It runs `TSTORE(slot, 1)`, `CALL`s the target, runs `TSTORE(slot, 0)` and bubbles any revert.
+- The module computes `slot = keccak256(keccak256("EIP-8151 vouch") ‖ hash ‖ uint256(v) ‖ r ‖ s)`, the exact 128-byte precompile input under a domain prefix. It runs `TSTORE(slot, 1)`, `CALL`s the target, restores the previous slot value and bubbles any revert.
 - The target and its subcalls can recover that one input as the account until the target returns. The high-`s` twin and `v + 256` are different inputs and stay refused.
 - `isValidSignature` returns `0xffffffff`. The module does not serve ERC-1271.
 
-The module can be committed in the birth segment or installed later with `pqSetModule`. The ECDSA signature still comes from the old key. The vouch adds no authority outside a call that two reserve keys signed for that exact input.
+The module can be committed in the birth segment or installed later with `pqSetModule`. The ECDSA signature still comes from the old key. The call-scoped path restores any pre-existing relay grant for the same tuple.
+
+The [relayable vouches draft](https://github.com/mortezashojaei/relayable-vouches) adds `vouch(Vouch[],uint256,bytes)`. Any caller, including the account itself, must supply the compact PQ opening and ordered signature pair over the exact EIP-712 digest from `vouchAuthorizationHash`. The account must be anchored in PQ mode, unlocked and unupgraded. An empty list still requires authorization. The domain binds the chain and the account. Each entry binds the exact hash, recovery ID, r and s.
+
+A relay grant remains visible through `isVouched` until transaction or EIP-8141 frame end. Any caller can resubmit the authorization through its inclusive deadline while the reserve remains current. Applications must enforce their own replay protection. The module advertises `IRelayableVouches` via ERC-165. The frozen account handles `supportsInterface` itself and reports only its built-in interfaces.
 
 ### `Glaux7851AccountFactsLens`
 
 The lens extends the frozen [`GlauxPqAccountFactsLens`](../src/modules/GlauxPqAccountFactsLens.sol), which reports facts for the proposed [`IPostQuantumAccount` interface](https://github.com/ethereum/ERCs/pull/2327).
 
 - `isEcdsaDisabled(address)` returns true when the account code is exactly 23 bytes and starts with `0xef0101`.
-- For such an account, `getPqAccountFacts`, `labelOf` and `factsOf` require the delegate to carry the clone runtime of the base lens's implementation and that implementation to keep its code hash. The lens then probes `isPqMode()` and `pqRoot()` on the account with 100,000 gas each (`ProbeGasTooLow` below 110,000 gas left). A migrated account reports `PostQuantumOnly`, scheme `SLH-DSA-SHA2-128s`, its root as the key commitment, itself as the upgrade authority and no classical authority.
+- For such an account, `getPqAccountFacts`, `labelOf` and `factsOf` require the delegate to carry the clone runtime of the base lens's implementation and that implementation to keep its code hash. The lens constructor takes the base lens and the trusted vouch runtime hash. It requires anchored, unupgraded state and either an empty module address or a module whose recorded and live hashes match that pin. It probes `state()`, `module()`, `isPqMode()` and `pqRoot()` on the account with 100,000 gas each (`ProbeGasTooLow` below 110,000 gas left). A migrated account reports `PostQuantumOnly`, scheme `SLH-DSA-SHA2-128s`, its root as the key commitment, itself as the upgrade authority and no classical authority.
 - Any other account goes to the base lens. EIP-7702 `0xef0100` accounts get a label without facts. An unrecognized `0xef0101` delegate is `NotStated`.
 
 ## SDK classification and stealth receive
@@ -144,7 +148,7 @@ These points came up while building and testing the reference contracts.
 4. **Undefined opcode before activation.** A bootstrap that ends in `0xA7` fails closed on clients without the draft. That makes it safe to publish and test before activation, at the cost of the burned gas described above.
 5. **Restricted output shape.** Returning empty output matches a failed recovery. Legacy callers see `address(0)` or a decode failure, the same as an invalid signature, so no new error path appears.
 6. **Vouch slot encoding.** Hash the exact 128-byte precompile input with `v` as a full 32-byte word under a domain prefix. With `v` packed into one byte, `v` and `v + 256` share a slot (mutant `eip8151-word`). The draft also needs the precompile to read the transient storage of the recovered address, which is a cross-account read.
-7. **Vouch lifetime.** Transient storage clears only at the end of the transaction. Without the explicit `TSTORE(slot, 0)`, later call items in the same transaction would still see the vouch (mutant `eip8151-clear`). A call-scoped primitive in the draft would make that convention unnecessary.
+7. **Vouch lifetime.** Transient storage clears only at the end of the transaction. Without restoring the previous slot value in `vouchAndCall`, later call items in the same transaction would still see the vouch (mutant `eip8151-clear`). A call-scoped primitive in the draft would make that convention unnecessary.
 8. **Indicator checks in existing code.** Wallets, lenses and admissibility checks that match `0xef0100` exactly miss `0xef0101`. Matching the two-byte `0xef01` prefix with a 23-byte length covers both.
 9. **Delegate choice.** Delegating to a minimal proxy that answers empty calldata before any `DELEGATECALL` keeps 2,300-gas transfers working and makes the migrated EOA dispatch like any other clone of the same implementation.
 

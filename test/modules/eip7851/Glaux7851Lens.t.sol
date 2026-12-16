@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity =0.8.28;
 
+import "../../../src/lib/GlauxConstants.sol" as G;
+import {GlauxState} from "../../../src/lib/GlauxState.sol";
+import {GlauxAccount} from "../../../src/GlauxAccount.sol";
 import {MigrationFixture, Eip7851VmHarness} from "./Eip7851VmHarness.sol";
 import {Glaux7851AccountFactsLens as Lens} from "../../../src/modules/Glaux7851AccountFactsLens.sol";
 import {
@@ -13,12 +16,23 @@ import {
 contract ShadowLens is Lens {
     Eip7851VmHarness private immutable HOST;
 
-    constructor(Base base, Eip7851VmHarness host) Lens(base) {
+    constructor(Base base, Eip7851VmHarness host, bytes32 pin) Lens(base, pin) {
         HOST = host;
     }
 
     function _indicator(address account) internal view override returns (bytes memory) {
         return HOST.raw(account);
+    }
+}
+
+contract CustomShell {
+    function install(Eip7851VmHarness host, address anchor, address module, bytes32 root) external {
+        GlauxState.storeState(G.ANCHORED | G.MODE_PQ);
+        GlauxState.storePqRoot(root);
+        GlauxState.storeModule(module, 1, module.codehash);
+        // Model the terminal SETSELFDELEGATE (0xa7) with the harness journal.
+        (bool ok,) = address(host).call(abi.encode(anchor));
+        require(ok);
     }
 }
 
@@ -29,17 +43,58 @@ contract Glaux7851LensTest is MigrationFixture {
     function setUp() public override {
         super.setUp();
         base = Base(vm.deployCode("GlauxPqAccountFactsLens.sol:GlauxPqAccountFactsLens", abi.encode(IMPL)));
-        lens = Lens(vm.deployCode("Glaux7851AccountFactsLens.sol:Glaux7851AccountFactsLens", abi.encode(base)));
+        lens = Lens(
+            vm.deployCode("Glaux7851AccountFactsLens.sol:Glaux7851AccountFactsLens", abi.encode(base, VOUCH.codehash))
+        );
+    }
+
+    function test_preWrittenModule() public {
+        lens = Lens(vm.deployCode("Glaux7851Lens.t.sol:ShadowLens", abi.encode(base, host, VOUCH.codehash)));
+        vm.etch(SHELL, type(CustomShell).runtimeCode);
+        CustomShell(A).install(host, anchor, SHELL, bytes32(_vector("root")));
+        host.endTransaction(A);
+        assertTrue(lens.isEcdsaDisabled(A));
+        assertTrue(GlauxAccount(payable(A)).isPqMode());
+        _unsupported();
+        vm.store(A, bytes32(G.MODULE_HASH_SLOT), VOUCH.codehash);
+        _unsupported();
+    }
+
+    function _unsupported() private {
+        assertEq(uint8(lens.labelOf(A)), uint8(Base.PqAccountLabel.NotStated));
+        vm.expectRevert(UnsupportedAccount.selector);
+        lens.factsOf(A);
+    }
+
+    function test_pinnedModuleAndProbes() public {
+        lens = Lens(vm.deployCode("Glaux7851Lens.t.sol:ShadowLens", abi.encode(base, host, VOUCH.codehash)));
+        _migrate(_moduleVector("moduleBirth"));
+        assertEq(uint8(lens.labelOf(A)), uint8(Base.PqAccountLabel.PostQuantumOnly));
+        vm.mockCall(A, abi.encodeCall(GlauxAccount.module, ()), abi.encode(VOUCH));
+        _unsupported();
+        vm.clearMockedCalls();
+        vm.store(A, bytes32(G.STATE_SLOT), bytes32(G.ANCHORED | G.MODE_PQ | G.UPGRADED));
+        _unsupported();
+        vm.store(A, bytes32(G.STATE_SLOT), bytes32(G.MODE_PQ));
+        _unsupported();
+    }
+
+    function test_zeroPin() public {
+        vm.expectRevert(G.BadConfig.selector);
+        new Lens(base, 0);
     }
 
     function test_liveShadowAndBase() public {
-        Lens shadow = Lens(vm.deployCode("Glaux7851Lens.t.sol:ShadowLens", abi.encode(base, host)));
+        Lens shadow = Lens(vm.deployCode("Glaux7851Lens.t.sol:ShadowLens", abi.encode(base, host, VOUCH.codehash)));
         assertFalse(lens.isEcdsaDisabled(A));
         assertEq(uint8(lens.labelOf(anchor)), uint8(Base.PqAccountLabel.Classical));
         assertEq(keccak256(abi.encode(lens.factsOf(anchor))), keccak256(abi.encode(base.factsOf(anchor))));
         assertEq(uint8(lens.labelOf(address(0))), uint8(Base.PqAccountLabel.NotStated));
         _migrate(_vector("birth"));
         assertTrue(shadow.isEcdsaDisabled(A));
+        (Base.PqAccountLabel label, Base.PqAccountFacts memory direct) = shadow.getPqAccountFacts(A);
+        assertEq(uint8(label), uint8(Base.PqAccountLabel.PostQuantumOnly));
+        assertEq(direct.pqKeyCommitment, bytes32(_vector("root")));
         assertEq(uint8(shadow.labelOf(A)), uint8(Base.PqAccountLabel.PostQuantumOnly));
         Base.PqAccountFacts memory facts = shadow.factsOf(A);
         assertEq(facts.pqKeyCommitment, bytes32(_vector("root")));
@@ -62,12 +117,13 @@ contract Glaux7851LensTest is MigrationFixture {
     function test_rawIndicators() public {
         vm.etch(address(77), abi.encodePacked(hex"ef0201", anchor, hex"00"));
         assertFalse(lens.isEcdsaDisabled(address(77)));
-        lens = Lens(vm.deployCode("Glaux7851Lens.t.sol:ShadowLens", abi.encode(base, host)));
+        lens = Lens(vm.deployCode("Glaux7851Lens.t.sol:ShadowLens", abi.encode(base, host, VOUCH.codehash)));
         _flip(VOUCH);
         assertTrue(lens.isEcdsaDisabled(A));
         assertEq(uint8(lens.labelOf(A)), uint8(Base.PqAccountLabel.NotStated));
         _flip(anchor);
         assertTrue(lens.isEcdsaDisabled(A));
+        vm.store(A, bytes32(G.STATE_SLOT), bytes32(G.ANCHORED));
         bytes memory mode = abi.encodeCall(Views.isPqMode, ());
         bytes memory root = abi.encodeCall(Views.pqRoot, ());
         vm.mockCall(A, mode, hex"01");

@@ -591,6 +591,46 @@ abstract contract StarkDailyFixture is CoreTestBase {
 
 /// @dev GlauxAccount clone -> Glaux7579Adapter -> GlauxStarkDailyValidator -> StarkBatchAggregator ->
 /// EntryPoint.handleAggregatedOps, for every supported signer-set shape.
+contract StarkFrontRunTest is StarkDailyFixture {
+    function test_frontRunPreservesAtomicBundle() public {
+        bytes32[] memory keys = _keys(2);
+        _enroll(keys, 2);
+        PackedUserOperation[] memory ops = new PackedUserOperation[](1);
+        ops[0] = _op(address(daily), 0, _payload(1), false);
+        StarkBatchAggregator.BatchHeader memory header = _nextHeader(1, _leafNode(ops[0], keys));
+        bytes memory proof = abi.encode(agg.publicInputsHash(header));
+        vm.recordLogs();
+        vm.prank(address(0xface));
+        bytes32 h = agg.submitBatch(header, proof);
+        ops[0].signature =
+            bytes.concat(_envelope(ops[0]), abi.encode(h, uint32(0), _schemeId(), VALID_UNTIL, keys, new bytes32[](0)));
+        this.bundle(header, proof, ops, h);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        uint256 events;
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].emitter == address(agg) && logs[i].topics[0] == StarkBatchAggregator.BatchSubmitted.selector) {
+                ++events;
+            }
+        }
+        assertEq(events, 1);
+        (bytes32 root, uint32 count, uint48 expiry) = agg.batches(h);
+        assertEq(root, header.merkleBatchRoot);
+        assertEq(count, 1);
+        assertEq(expiry, VALID_UNTIL);
+        assertEq(target.calls(), 1);
+    }
+
+    function bundle(
+        StarkBatchAggregator.BatchHeader calldata header,
+        bytes calldata proof,
+        PackedUserOperation[] calldata ops,
+        bytes32 h
+    ) external {
+        assertEq(agg.submitBatch(header, proof), h);
+        _handleAggregated(ops, abi.encode(h));
+    }
+}
+
 contract StarkDailyEndToEndTest is StarkDailyFixture {
     function test_oneOfOneExecutesAnAggregatedBatch() public {
         bytes32[] memory keys = _keys(1);

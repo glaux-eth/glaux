@@ -3,7 +3,10 @@ pragma solidity =0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {Vm} from "forge-std/Vm.sol";
-import {Glaux8151VouchModule as Module} from "../../../src/modules/Glaux8151VouchModule.sol";
+import {
+    Glaux8151VouchModule as Module,
+    IRelayableVouches as Relay
+} from "../../../src/modules/Glaux8151VouchModule.sol";
 import {MigrationFixture, Eip7851VmHarness, TransientReader} from "./Eip7851VmHarness.sol";
 import "../../../src/lib/GlauxConstants.sol" as G;
 
@@ -69,12 +72,32 @@ contract LegacyApplications {
     }
 }
 
+function _items() pure returns (Relay.Vouch[] memory items) {
+    items = new Relay.Vouch[](2);
+    items[0] = Relay.Vouch(0, 27, bytes32(uint256(2)), bytes32(uint256(3)));
+    items[1] = Relay.Vouch(bytes32(uint256(1)), 28, bytes32(uint256(2)), bytes32(uint256(3)));
+}
+
 contract Glaux8151VouchTest is MigrationFixture {
     LegacyApplications private constant APP = LegacyApplications(address(0x81510001));
 
     function setUp() public override {
         super.setUp();
         deployCodeTo("Glaux8151Vouch.t.sol:LegacyApplications", abi.encode(host, A), address(APP));
+    }
+
+    function test_relayAndEmptyArray() public {
+        _migrate(_moduleVector("moduleBirth"));
+        assertTrue(Module(VOUCH).supportsInterface(type(Relay).interfaceId));
+        assertTrue(Module(VOUCH).supportsInterface(0x01ffc9a7));
+        assertFalse(Module(VOUCH).supportsInterface(0xffffffff));
+        Relay.Vouch[] memory items = _items();
+        assertEq(Relay(A).vouchAuthorizationHash(items, 100), bytes32(_vector("relayHash")));
+        assertNotEq(Module(VOUCH).vouchAuthorizationHash(items, 100), bytes32(_vector("relayHash")));
+        new RelayConsumer().relay(Relay(A), items, _vector("relay"));
+        items = new Relay.Vouch[](0);
+        assertEq(Relay(A).vouchAuthorizationHash(items, 100), bytes32(_vector("emptyHash")));
+        Relay(A).vouch(items, 100, _vector("empty"));
     }
 
     function test_permitBeforeAndAfter() public {
@@ -107,6 +130,99 @@ contract Glaux8151VouchTest is MigrationFixture {
     }
 }
 
+/// @dev A single external call keeps the transient checks in one transaction under --isolate.
+contract RelayConsumer {
+    function relay(Relay account, Relay.Vouch[] calldata items, bytes calldata auth) external {
+        account.vouch(items, 100, auth);
+        for (uint256 i; i < items.length; ++i) {
+            Relay.Vouch calldata x = items[i];
+            require(account.isVouched(x.hash, x.v, x.r, x.s));
+            require(!account.isVouched(x.hash, x.v, x.s, x.r));
+        }
+    }
+}
+
+contract RelayVouchTest is MigrationFixture {
+    Relay private constant ACCOUNT = Relay(A);
+
+    // Keep guard tests independent of the signed module runtime hash, including in mutation runs.
+    function setUp() public override {
+        super.setUp();
+        vm.etch(A, anchor.code);
+        vm.store(A, bytes32(G.STATE_SLOT), bytes32(G.ANCHORED | G.MODE_PQ));
+        vm.store(A, bytes32(G.PQ_ROOT_SLOT), bytes32(_vector("root")));
+        vm.store(A, bytes32(G.MODULE_SLOT), bytes32(uint256(uint160(VOUCH)) | (1 << 160)));
+        vm.store(A, bytes32(G.MODULE_HASH_SLOT), VOUCH.codehash);
+    }
+
+    function test_relayExpiryAndSelfAuth() public {
+        bytes memory auth = _vector("relay");
+        vm.warp(101);
+        vm.expectRevert(abi.encodeWithSelector(Module.VouchAuthorizationExpired.selector, 100));
+        vm.prank(A);
+        ACCOUNT.vouch(_items(), 100, auth);
+        vm.warp(100);
+        vm.expectRevert(Module.InvalidVouchAuthorization.selector);
+        vm.prank(A);
+        ACCOUNT.vouch(_items(), 101, auth);
+    }
+
+    function test_relayInvalidV() public {
+        Relay.Vouch[] memory items = _items();
+        items[1].v = 29;
+        bytes memory auth = _vector("invalidV");
+        vm.expectRevert(abi.encodeWithSelector(Module.InvalidVouchV.selector, uint8(29)));
+        ACCOUNT.vouch(items, 100, auth);
+    }
+
+    function test_relayRequiresBothSignatures() public {
+        bytes memory auth = _vector("relay");
+        auth[auth.length - 1] ^= 0x01;
+        vm.expectRevert(Module.InvalidVouchAuthorization.selector);
+        ACCOUNT.vouch(_items(), 100, auth);
+        auth = _vector("relay");
+        auth[G.PQ_OPENING_LEN + 33] ^= 0x01;
+        vm.expectRevert(Module.InvalidVouchAuthorization.selector);
+        ACCOUNT.vouch(_items(), 100, auth);
+    }
+
+    function test_relayOpeningAndPair() public {
+        bytes memory auth = _vector("relay");
+        vm.expectRevert(G.BadEncoding.selector);
+        ACCOUNT.vouch(_items(), 100, bytes.concat(auth, hex"00"));
+        auth[G.PQ_OPENING_LEN] = 0x01;
+        vm.expectRevert(Module.InvalidVouchAuthorization.selector);
+        ACCOUNT.vouch(_items(), 100, auth);
+        auth[G.PQ_OPENING_LEN] = 0;
+        auth[G.PQ_OPENING_LEN + 1] ^= 0x01;
+        vm.expectRevert(Module.InvalidVouchAuthorization.selector);
+        ACCOUNT.vouch(_items(), 100, auth);
+        vm.store(A, bytes32(G.PQ_ROOT_SLOT), bytes32("rotated"));
+        vm.expectRevert(Module.InvalidVouchAuthorization.selector);
+        ACCOUNT.vouch(_items(), 100, _vector("relay"));
+    }
+
+    function test_relayStateAndVerifier() public {
+        vm.expectRevert(G.BadConfig.selector);
+        new Module(V, 0);
+        vm.expectRevert(G.BadAuth.selector);
+        Module(VOUCH).vouch(_items(), 100, "");
+        vm.store(A, bytes32(G.STATE_SLOT), bytes32(G.ANCHORED | G.MODE_PQ | G.LOCK));
+        vm.expectRevert(G.BadState.selector);
+        vm.prank(A);
+        ACCOUNT.vouch(_items(), 100, "");
+        vm.store(A, bytes32(G.STATE_SLOT), bytes32(G.ANCHORED | G.MODE_PQ));
+        bytes memory auth = _vector("relay");
+        vm.mockCall(V, bytes(""), abi.encode(uint256(2)));
+        vm.expectRevert(G.BadState.selector);
+        ACCOUNT.vouch(_items(), 100, auth);
+        vm.clearMockedCalls();
+        vm.etch(V, hex"00");
+        vm.expectRevert(G.BadState.selector);
+        ACCOUNT.vouch(_items(), 100, auth);
+    }
+}
+
 contract VouchProbe {
     function fail() external pure {
         revert("legacy failure");
@@ -119,6 +235,8 @@ contract VouchProbe {
 
 /// @dev Isolate the module guards, independently of any signed module hash in the migration fixtures.
 contract VouchFrame is Module {
+    constructor(address verifier) Module(verifier, verifier.codehash) {}
+
     function readTransient(bytes32 slot) external view returns (uint256 value) {
         assembly ("memory-safe") { value := tload(slot) }
     }
@@ -138,7 +256,7 @@ contract VouchGuardsTest is Test {
     uint256 private constant ACTIVE = G.ANCHORED | G.MODE_PQ | G.LOCK;
 
     function setUp() public {
-        frame = new VouchFrame();
+        frame = new VouchFrame(address(this));
         probe = new VouchProbe();
         _state(ACTIVE);
     }

@@ -27,6 +27,11 @@ header to the verifier address and a fixed target. The proof reveals trace
 openings that can expose the preimage. It checks no SLH-DSA signatures.
 **Never use it alone for authorization.**
 
+The experiments expose `verifyExperimentalProximityProof` and
+`verifyExperimentalPreimageProof` respectively. Neither implements
+`IStarkBatchVerifier.verifyProof(bytes32,bytes)` (`0x48203b07`).
+Only the integration tests use mock bridges to exercise batch registration.
+
 ### Contract constants and deployment settings
 
 | Constant | Value | Meaning |
@@ -234,8 +239,8 @@ There is no global sequence or predecessor check. Concurrent submissions
 can use the same sequence number without blocking one another. The root must be nonzero,
 `1 <= opCount <= MAX_BATCH_SIZE` and
 `block.timestamp < validUntil <= block.timestamp + MAX_BATCH_TTL`.
-An already registered hash raises `BatchAlreadySubmitted(headerHash)`
-before proof verification. The aggregator checks the verifier's code pin and calls
+For an already registered header the aggregator returns its hash immediately,
+without verifying the proof, writing storage or emitting another event. Otherwise it checks the verifier's code pin and calls
 `IStarkBatchVerifier.verifyProof(publicInputsHash(header), proof)` by static call.
 Only a successful call returning exactly the 32-byte ABI encoding of `true` qualifies.
 The aggregator records the root, operation count and expiry under `headerHash`,

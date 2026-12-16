@@ -20,10 +20,10 @@
  * `ClassicalPolicyOperation`, which binds the chain, the account, the module, the module epoch, the authority
  * generation, the nonce, the call data, the packed gas fields, the signed interval and the paymaster data.
  *
- * A self-funded operation is bounded by `MAX_FEE_WEI`. Freezes and cancellations share an emergency fee ring.
+ * A self-funded operation is bounded by `MAX_FEE_WEI`. Each role has a cancellation ring. Freezes bypass all rings.
  * Spends, proposals and queued executions share the regular fee ring. Each has 16 slots and its own rolling
  * 24-hour budget of `MAX_PERIOD_FEE_WEI`. A non-zero paymaster in at least 52 bytes of `paymasterAndData`
- * sponsors the operation. Sponsored and zero-price operations debit neither ring.
+ * sponsors the operation. Sponsored and zero-price operations debit no ring.
  *
  * The core of the account (a classical spend that calls the account itself) installs the keys with `setPolicyKeys`,
  * edits the rows with `setAssetRule` and `setRecipientAllowlist`, freezes, lifts a freeze with `unfreeze` and cancels.
@@ -1850,12 +1850,12 @@ export function evaluateClassicalPolicyFee(params: EvaluateClassicalPolicyFeePar
   return deepFreeze(feeOf(readUserOperation(record["userOp"], "params.userOp"), toUint(record["maxFeeWei"], 256, "params.maxFeeWei")));
 }
 
-/** @deprecated No action is exempt by kind. Check `maxOperationFeeWei` for a specific operation. */
+/** Whether the action skips rolling fees. The per-operation fee ceiling always applies. */
 export function isClassicalPolicyFeeExempt(action: ClassicalPolicyAction): boolean {
   if (typeof action !== "string" || !Object.hasOwn(CLASSICAL_POLICY_ACTION_KINDS, action)) {
     throw new CodecError("action must be an action of the policy");
   }
-  return false;
+  return action === "emergencyFreeze";
 }
 
 function isLive(entry: bigint, liveAt: bigint): boolean {
@@ -2028,7 +2028,7 @@ export interface CheckClassicalPolicyOperationParams {
   readonly expiry?: UintLike;
   /** Supply both budgets under the same per-ring cap. An omitted ring starts empty. Omit the object to skip replay. */
   readonly feeRing?: ClassicalPolicyFeeRingParams & {
-    /** The 16 words for freezes and cancellations. The inherited `ring` holds regular fees. */
+    /** The signing role's 16 cancellation entries. The inherited `ring` holds regular fees. */
     readonly emergencyRing?: readonly (UintLike | BytesLike)[];
   };
   /** The live frame. When given, the proof is verified against the digest and the ticket slot is derived. */
@@ -2062,13 +2062,13 @@ export type ClassicalPolicyValidation =
       readonly signature: "verified" | "unchecked";
       /** The freeze flag after validation: a freeze takes effect here. */
       readonly frozen: boolean;
-      /** True if the account's maximum fee is zero, so neither ring is charged. */
+      /** True if validation skips the rolling fee debit. */
       readonly feeExempt: boolean;
       /** The id of a cancellation, which takes effect here. */
       readonly cancelled?: bigint;
       /** Updated regular ring, present only for a replayed regular debit. */
       readonly feeRing?: readonly bigint[];
-      /** Updated emergency ring, present only for a replayed freeze or cancellation debit. */
+      /** Updated emergency ring, present only for a replayed cancellation debit. */
       readonly emergencyFeeRing?: readonly bigint[];
       /** Index written in the returned ring. */
       readonly feeSlot?: number;
@@ -2120,7 +2120,7 @@ function actionKind(inner: Uint8Array, name: string): ClassicalPolicyAction {
  *    when `context` is given, the proof must verify. A failure answers `ok: false` with validation data 1.
  * 3. The effects: a freeze sets the flag; a cancellation needs a queued spend (`UnknownSpend`); an execution
  *    intersects the interval with `[eta, eta + EXPIRY]` (`UnknownSpend`, `NotExecutable`). A nonzero fee debits
- *    the emergency ring for a freeze or cancellation and the regular ring otherwise. Both use `validAfter` to
+ *    the signer's ring for a cancellation and the regular ring for other actions except freeze. Both use `validAfter` to
  *    determine expiry and stamp the new entry with `validUntil` (`FeeCapExceeded`, `WindowFull`).
  * 4. A requested prefund must not exceed `maxOperationFeeWei` (`FeeCapExceeded`): a sponsored operation pays none.
  *
@@ -2243,8 +2243,8 @@ export function checkClassicalPolicyOperation(params: CheckClassicalPolicyOperat
       refuse("params.userOp: the signed interval does not meet the queue window", "NotExecutable");
     }
   }
-  if (fee.maxOperationFeeWei !== 0n && feeState !== undefined) {
-    const emergency = kind <= CANCEL;
+  if (kind !== FREEZE && fee.maxOperationFeeWei !== 0n && feeState !== undefined) {
+    const emergency = kind === CANCEL;
     const ring = emergency ? feeState.emergencyRing : feeState.ring;
     const outcome = debitRing(ring, feeState.cap, fee.maxOperationFeeWei, validUntil, validAfter);
     if (!outcome.ok) {
@@ -2268,7 +2268,7 @@ export function checkClassicalPolicyOperation(params: CheckClassicalPolicyOperat
     validationData: (validAfter << 208n) | (validUntil << 160n),
     signature: verified === undefined ? "unchecked" : "verified",
     frozen: frozenAfter,
-    feeExempt: fee.maxOperationFeeWei === 0n,
+    feeExempt: kind === FREEZE || fee.maxOperationFeeWei === 0n,
     ...(cancelled === undefined ? {} : { cancelled }),
     ...debit,
     ...(verified === undefined ? {} : { digest: verified.digest, ticketSlot: verified.ticketSlot }),
@@ -2458,7 +2458,7 @@ export function classicalPolicyFrozenSlot(params: ClassicalPolicyFrameParams): H
 
 /** The slots of one fee ring of an epoch. */
 export interface ClassicalPolicyFeeRingSlots {
-  /** `_slot(tag, epoch, 0, 0)` for the selected fee namespace. */
+  /** `_slot(tag, epoch, role, 0)` with role zero for regular fees. */
   readonly base: Hex32;
   /** `_recordSlot(base, 0..15)`: one packed entry each. */
   readonly entries: readonly Hex32[];
@@ -2473,9 +2473,12 @@ export function classicalPolicyFeeRingSlots(params: ClassicalPolicyFrameParams):
   return feeRingSlots(simpleSlot(params, "FEE_RING_TAG"));
 }
 
-/** The fee slots for freezes and cancellations. */
-export function classicalPolicyEmergencyFeeRingSlots(params: ClassicalPolicyFrameParams): ClassicalPolicyFeeRingSlots {
-  return feeRingSlots(simpleSlot(params, "EMERGENCY_FEE_RING_TAG"));
+/** Cancellation fees for the signing role. Omitting role selects the operating key. */
+export function classicalPolicyEmergencyFeeRingSlots(params: ClassicalPolicyFrameParams & { readonly role?: UintLike }): ClassicalPolicyFeeRingSlots {
+  const record = readPlainObject(params, ["account", "moduleEpoch", "role"], "params", "a cancellation fee ring");
+  const { account, epoch } = frame(record, "params");
+  const role = record["role"] === undefined ? 0 : readRole(record["role"], "params.role");
+  return feeRingSlots(slotOf(CLASSICAL_POLICY_TAGS.EMERGENCY_FEE_RING_TAG, account, epoch, uintWord(role), uintWord(0)));
 }
 
 /** A row or a window: an asset and a counterparty, zero for the aggregate row of the asset. */

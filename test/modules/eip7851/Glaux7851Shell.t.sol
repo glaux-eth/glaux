@@ -45,7 +45,7 @@ contract Glaux7851ShellTest is Test {
         _walk(production, true);
         _walk(vm.getDeployedCode("Glaux7851Migration.sol:Glaux7851Migration"), false);
         _walk(vm.getDeployedCode("Glaux7851AccountFactsLens.sol:Glaux7851AccountFactsLens"), false);
-        _walk(type(Glaux8151VouchModule).runtimeCode, false);
+        _walk(vm.getDeployedCode("Glaux8151VouchModule.sol:Glaux8151VouchModule"), false);
     }
 
     function test_shellReplyChecks() public {

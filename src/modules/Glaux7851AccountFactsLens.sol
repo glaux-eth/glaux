@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity =0.8.28;
 
+import "../lib/GlauxConstants.sol" as G;
+import {GlauxAccount} from "../GlauxAccount.sol";
 import {Glaux7851ShellCode} from "./Glaux7851Migration.sol";
 import {
     GlauxPqAccountFactsLens as Base,
@@ -16,7 +18,11 @@ contract Glaux7851AccountFactsLens {
     address private immutable IMPLEMENTATION;
     bytes32 private immutable IMPLEMENTATION_HASH;
 
-    constructor(Base base) {
+    bytes32 public immutable VOUCH_MODULE_HASH;
+
+    constructor(Base base, bytes32 vouchModuleHash) {
+        if (vouchModuleHash == 0) revert G.BadConfig();
+        VOUCH_MODULE_HASH = vouchModuleHash;
         BASE_LENS = base;
         IMPLEMENTATION = base.GLAUX_IMPLEMENTATION();
         IMPLEMENTATION_HASH = IMPLEMENTATION.codehash;
@@ -64,7 +70,11 @@ contract Glaux7851AccountFactsLens {
         if (delegate.codehash != CLONE_CODE_HASH || IMPLEMENTATION.codehash != IMPLEMENTATION_HASH) {
             return (Base.PqAccountLabel.NotStated, facts);
         }
-        (bool ok, uint256 mode) = _probe(account, Views.isPqMode.selector);
+        (bool ok, uint256 st) = _probe(account, GlauxAccount.state.selector);
+        if (!ok || (st & (G.ANCHORED | G.UPGRADED)) != G.ANCHORED) return (Base.PqAccountLabel.NotStated, facts);
+        if (!_trustedModule(account)) return (Base.PqAccountLabel.NotStated, facts);
+        uint256 mode;
+        (ok, mode) = _probe(account, Views.isPqMode.selector);
         if (!ok || mode > 1) return (Base.PqAccountLabel.NotStated, facts);
         uint256 root;
         (ok, root) = _probe(account, Views.pqRoot.selector);
@@ -78,13 +88,39 @@ contract Glaux7851AccountFactsLens {
         label = BASE_LENS.labelFacts(account, facts);
     }
 
+    /// @dev The delegation indicator cannot attest to the storage left by a previous shell.
+    function _trustedModule(address account) private view returns (bool) {
+        bytes4 selector = GlauxAccount.module.selector;
+        bool ok;
+        uint256 moduleWord;
+        uint256 epoch;
+        bytes32 hash;
+        _requireProbeGas();
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, selector)
+            ok := staticcall(100000, account, ptr, 4, ptr, 96)
+            ok := and(ok, eq(returndatasize(), 96))
+            moduleWord := mload(ptr)
+            epoch := mload(add(ptr, 32))
+            hash := mload(add(ptr, 64))
+        }
+        if (!ok || moduleWord > type(uint160).max || epoch > type(uint32).max) return false;
+        address module = address(uint160(moduleWord));
+        return module == address(0) || (hash == VOUCH_MODULE_HASH && module.codehash == hash);
+    }
+
     function _only(address account) private pure returns (address[] memory list) {
         list = new address[](1);
         list[0] = account;
     }
 
-    function _probe(address account, bytes4 selector) private view returns (bool ok, uint256 word) {
+    function _requireProbeGas() private view {
         if (gasleft() < 110_000) revert ProbeGasTooLow();
+    }
+
+    function _probe(address account, bytes4 selector) private view returns (bool ok, uint256 word) {
+        _requireProbeGas();
         assembly ("memory-safe") {
             mstore(0, selector)
             ok := staticcall(100000, account, 0, 4, 0, 32)

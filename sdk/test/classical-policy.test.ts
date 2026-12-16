@@ -1319,7 +1319,7 @@ test("self-funded and sponsored fees follow _maxOpFee", () => {
   const zero = evaluateClassicalPolicyFee({ userOp: { ...op, paymasterAndData: `0x${"00".repeat(60)}` }, maxFeeWei: MAX_FEE });
   assert.equal(zero.reason, "InvalidOperation");
 
-  assert.equal(isClassicalPolicyFeeExempt("emergencyFreeze"), false);
+  assert.equal(isClassicalPolicyFeeExempt("emergencyFreeze"), true);
   assert.equal(isClassicalPolicyFeeExempt("cancelLargeSpend"), false);
   assert.equal(isClassicalPolicyFeeExempt("spend"), false);
   assert.equal(isClassicalPolicyFeeExempt("proposeLargeSpend"), false);
@@ -1473,16 +1473,15 @@ test("a sponsored operation pays no prefund and is never debited", () => {
   assert.throws(() => checkClassicalPolicyOperation({ ...checkBase(free), missingAccountFunds: 1n }), refusal("FeeCapExceeded"));
 });
 
-test("freeze and cancellation share the emergency budget even when the regular ring is full", () => {
+test("freeze bypasses both full rings and cancellation uses its own budget", () => {
   const full = { maxPeriodFeeWei: MAX_PERIOD, ring: fullRing(NOW, MAX_PERIOD / 16n) };
   const freeze = signedOp(actionOp(encodeClassicalPolicyEmergencyFreezeCalldata()), 1, GUARDIAN_SECRET, NOW, NOW + 10);
-  const frozen = okCheck(checkClassicalPolicyOperation({ ...checkBase(freeze), feeRing: full, context: CONTEXT, missingAccountFunds: MAX_OP_FEE }));
+  const frozen = okCheck(checkClassicalPolicyOperation({ ...checkBase(freeze), feeRing: { ...full, emergencyRing: full.ring }, context: CONTEXT, missingAccountFunds: MAX_OP_FEE }));
   assert.equal(frozen.frozen, true);
-  assert.equal(frozen.feeExempt, false);
+  assert.equal(frozen.feeExempt, true);
   assert.equal(frozen.feeRing, undefined);
-  assert.equal(frozen.feeSlot, 15);
-  assert.ok(frozen.emergencyFeeRing);
-  assert.equal(frozen.emergencyFeeRing[15], entry(NOW + 10, MAX_OP_FEE));
+  assert.equal(frozen.feeSlot, undefined);
+  assert.equal(frozen.emergencyFeeRing, undefined);
   assertDeepFrozen(frozen);
   assert.equal(frozen.role, CLASSICAL_POLICY_ROLE_GUARDIAN);
   // A repeated freeze fails validation; the per-operation cap still applies.
@@ -1496,17 +1495,15 @@ test("freeze and cancellation share the emergency budget even when the regular r
       ...checkBase(cancel),
       frozen: true,
       largeSpend: queued,
-      feeRing: { ...full, emergencyRing: frozen.emergencyFeeRing },
+      feeRing: full,
       context: CONTEXT,
     }),
   );
   assert.equal(cancelled.cancelled, 5n);
   assert.equal(cancelled.feeExempt, false);
   assert.equal(cancelled.feeRing, undefined);
-  assert.equal(cancelled.feeSlot, 14);
-  assert.equal(cancelled.emergencyFeeRing?.[14], entry(NOW + 20, MAX_OP_FEE));
-  assert.equal(cancelled.emergencyFeeRing?.[15], entry(NOW + 10, MAX_OP_FEE));
-  assert.equal(frozen.emergencyFeeRing[14], 0n);
+  assert.equal(cancelled.feeSlot, 15);
+  assert.equal(cancelled.emergencyFeeRing?.[15], entry(NOW + 20, MAX_OP_FEE));
   assert.equal(cancelled.frozen, true);
   assert.throws(() => checkClassicalPolicyOperation({ ...checkBase(cancel), largeSpend: { callsHash: ZERO32, eta: 0 } }), refusal("UnknownSpend"));
   assert.throws(() => checkClassicalPolicyOperation(checkBase(cancel)), CodecError);
@@ -1524,10 +1521,10 @@ test("freeze and cancellation share the emergency budget even when the regular r
   assert.equal(okCheck(checkClassicalPolicyOperation({ ...checkBase(operatingFreeze), context: CONTEXT })).frozen, true);
 });
 
-test("the emergency cap admits an exact fit and rejects one wei more for either defense action", () => {
+test("the emergency cap admits an exact fit and rejects one wei more for cancellation", () => {
   const largeSpend = { callsHash: word(1n), eta: NOW + DELAY };
-  for (const action of [encodeClassicalPolicyEmergencyFreezeCalldata(), encodeClassicalPolicyCancelLargeSpendCalldata(5)]) {
-    const op = signedOp(actionOp(action), 0, OPERATING_SECRET, NOW, NOW + 30);
+  for (const [role, signer] of [[0, OPERATING_SECRET], [1, GUARDIAN_SECRET]] as const) {
+    const op = signedOp(actionOp(encodeClassicalPolicyCancelLargeSpendCalldata(5)), role, signer, NOW, NOW + 30);
     const replay = (used: bigint) => checkClassicalPolicyOperation({
       ...checkBase(op),
       context: CONTEXT,
@@ -1568,9 +1565,9 @@ test("16 cancellations fill the emergency ring until exactly 24 hours after vali
 });
 
 test("emergency fee replay copies its input and returns only a completed debit", () => {
-  const op = signedOp(actionOp(encodeClassicalPolicyEmergencyFreezeCalldata()), 1, GUARDIAN_SECRET, NOW, NOW + 60);
+  const op = signedOp(actionOp(encodeClassicalPolicyCancelLargeSpendCalldata(5)), 1, GUARDIAN_SECRET, NOW, NOW + 60);
   const emergencyRing = ringOf(entry(NOW, 1n));
-  const params = { ...checkBase(op), context: CONTEXT, feeRing: { maxPeriodFeeWei: MAX_PERIOD, emergencyRing } };
+  const params = { ...checkBase(op), context: CONTEXT, largeSpend: { callsHash: word(1n), eta: NOW + DELAY }, feeRing: { maxPeriodFeeWei: MAX_PERIOD, emergencyRing } };
   assert.throws(() => checkClassicalPolicyOperation({ ...params, missingAccountFunds: MAX_OP_FEE + 1n }), refusal("FeeCapExceeded"));
   const result = okCheck(checkClassicalPolicyOperation(params));
   assert.deepEqual(emergencyRing, ringOf(entry(NOW, 1n)));
@@ -1935,6 +1932,9 @@ test("slots follow _slot(tag, epoch, a, b) and _recordSlot(base, index)", () => 
   const emergency = classicalPolicyEmergencyFeeRingSlots(frame);
   assert.notEqual(emergency.base, feeBase);
   assert.equal(emergency.base, emergencyBase);
+  const guardian = classicalPolicyEmergencyFeeRingSlots({ ...frame, role: 1 });
+  assert.equal(guardian.base, slot(CLASSICAL_POLICY_TAGS.EMERGENCY_FEE_RING_TAG, W(1), W(0)));
+  assert.notEqual(guardian.base, emergency.base);
   assert.deepEqual(emergency.entries, Array.from({ length: 16 }, (_, index) => record(emergencyBase, index)));
   assertDeepFrozen(emergency);
   assert.equal(classicalPolicyRuleSlot({ ...frame, asset: TOKEN, counterparty: PAYEE }), slot(CLASSICAL_POLICY_TAGS.RULE_TAG, A(TOKEN), A(PAYEE)));

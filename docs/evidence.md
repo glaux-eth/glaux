@@ -37,7 +37,7 @@ Every acceptance item below states a core protocol or ownership claim, the test 
 The [on-chain verifier](../src/modules/Poseidon2DeepFriBatchVerifier.sol) accounts for one of the 34 noncanonical [`codehash.lock`](../codehash.lock) entries. The
 [vector tests](../test/modules/Poseidon2DeepFriBatchVerifier.t.sol) check two
 headers against one target. The [EntryPoint integration](../test/modules/Poseidon2DeepFriIntegration.t.sol)
-covers rejected registration and two successful operations per batch.
+checks direct verifier rejection and uses a test-only bridge for two successful operations per batch.
 See [local size and gas measurements](poseidon2-deep-fri.md#local-measurements).
 The verifier added four cases to the [mutation catalog](../scripts/tools/run_mutation_campaign.py),
 which remove the OOD, grinding, DEEP fold and Merkle root checks individually.
@@ -69,7 +69,7 @@ entries to [`codehash.lock`](../codehash.lock), for 34 in total:
 | Strict Osaka sizes ([`GlauxSize`](../test/size/GlauxSize.t.sol)) | Shell `127 B`, anchor clone `52 B` |
 
 The [mutation catalog](../scripts/tools/run_mutation_campaign.py) contains
-65 cases across 15 module sources. Two remove the scheme checks in the constructors of `StarkBatchAggregator` and `GlauxStarkDailyValidator`.
+78 cases across 18 module sources. Two remove the scheme checks in the constructors of `StarkBatchAggregator` and `GlauxStarkDailyValidator`.
 
 ## L1→L2 keystore oracles
 

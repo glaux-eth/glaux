@@ -489,7 +489,7 @@ contract Glaux7851SizeTest is CoreTestBase {
         address anchor = clone(bytes32("anchor"));
         assertEq(anchor.code.length, 52);
         _bounded("Glaux7851Migration.sol:Glaux7851ShellCode", "");
-        address vouch = _bounded("Glaux8151VouchModule.sol:Glaux8151VouchModule", "");
+        address vouch = _bounded("Glaux8151VouchModule.sol:Glaux8151VouchModule", abi.encode(V, V.codehash));
         address predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
         address logic =
             _bounded("Glaux7851Migration.sol:Glaux7851Migration", abi.encode(IMPL, C, anchor, vouch, predicted));
@@ -497,6 +497,6 @@ contract Glaux7851SizeTest is CoreTestBase {
         assertEq(shell.code.length, 127);
         assertEq(shell, predicted);
         address base = vm.deployCode("GlauxPqAccountFactsLens.sol:GlauxPqAccountFactsLens", abi.encode(IMPL));
-        _bounded("Glaux7851AccountFactsLens.sol:Glaux7851AccountFactsLens", abi.encode(base));
+        _bounded("Glaux7851AccountFactsLens.sol:Glaux7851AccountFactsLens", abi.encode(base, vouch.codehash));
     }
 }

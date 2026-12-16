@@ -53,12 +53,12 @@ contract Poseidon2DeepFriBatchVerifierTest is Test {
         string memory data = _vectors();
         bytes32 inputs = vm.parseJsonBytes32(data, string.concat(path, ".publicInputsHash"));
         bytes memory proof = vm.parseJsonBytes(data, string.concat(path, ".proof"));
-        bool accepted = FRI.verifyProof(inputs, proof);
-        emit log_named_uint("verifyProof", vm.lastCallGas().gasTotalUsed);
+        bool accepted = FRI.verifyExperimentalPreimageProof(inputs, proof);
+        emit log_named_uint("verifyExperimentalPreimageProof", vm.lastCallGas().gasTotalUsed);
         assertTrue(accepted);
     }
 
-    function test_verifyProofGas16AndSecondHeader() public {
+    function test_verifyExperimentalPreimageProofGas16AndSecondHeader() public {
         assertEq(FRI.CONSTANTS_DIGEST(), vm.parseJsonBytes32(_vectors(), ".constantsDigest"));
         assertEq(FRI.PROGRAM_ID(), vm.parseJsonBytes32(_vectors(), ".programId"));
         assertEq(FRI.TARGET_COMMITMENT(), TARGET);
@@ -66,23 +66,23 @@ contract Poseidon2DeepFriBatchVerifierTest is Test {
         _valid(".valid[3]");
     }
 
-    function test_verifyProofGas16Grind8() public {
+    function test_verifyExperimentalPreimageProofGas16Grind8() public {
         _deploy(16, 8);
         _valid(".valid[1]");
     }
 
-    function test_verifyProofGas32Grind4() public {
+    function test_verifyExperimentalPreimageProofGas32Grind4() public {
         _deploy(32, 4);
         _valid(".valid[2]");
     }
 
     function test_statementBinding() public {
         bytes memory proof = _proof();
-        assertFalse(FRI.verifyProof(INPUTS ^ bytes32(uint256(1)), proof));
+        assertFalse(FRI.verifyExperimentalPreimageProof(INPUTS ^ bytes32(uint256(1)), proof));
         Verifier other = Verifier(deployCode(ARTIFACT, abi.encode(TARGET, 16, 0)));
-        assertFalse(other.verifyProof(INPUTS, proof));
+        assertFalse(other.verifyExperimentalPreimageProof(INPUTS, proof));
         deployCodeTo(ARTIFACT, abi.encode(TARGET ^ bytes32(uint256(1)), 16, 0), address(FRI));
-        assertFalse(FRI.verifyProof(INPUTS, proof));
+        assertFalse(FRI.verifyExperimentalPreimageProof(INPUTS, proof));
     }
 
     function test_authenticatedNegatives() public view {
@@ -91,7 +91,7 @@ contract Poseidon2DeepFriBatchVerifierTest is Test {
         assertEq(n, 6);
         for (uint256 i; i < n; ++i) {
             string memory path = string.concat(".authenticatedNegative[", vm.toString(i), "].proof");
-            assertFalse(FRI.verifyProof(INPUTS, vm.parseJsonBytes(data, path)), path);
+            assertFalse(FRI.verifyExperimentalPreimageProof(INPUTS, vm.parseJsonBytes(data, path)), path);
         }
     }
 
@@ -115,19 +115,19 @@ contract Poseidon2DeepFriBatchVerifierTest is Test {
                 mcopy(add(dst, at), add(insert, 32), mload(insert))
                 mcopy(add(add(dst, at), mload(insert)), add(add(src, at), remove), sub(sub(mload(proof), at), remove))
             }
-            assertFalse(FRI.verifyProof(INPUTS, changed), path);
+            assertFalse(FRI.verifyExperimentalPreimageProof(INPUTS, changed), path);
         }
     }
 
     function test_independentRejections() public {
         string memory data = vm.readFile("test/vectors/stark/stark-deep-fri-integration.json");
-        assertFalse(FRI.verifyProof(INPUTS, vm.parseJsonBytes(data, ".badOod")));
-        assertFalse(FRI.verifyProof(INPUTS, vm.parseJsonBytes(data, ".badDeep")));
+        assertFalse(FRI.verifyExperimentalPreimageProof(INPUTS, vm.parseJsonBytes(data, ".badOod")));
+        assertFalse(FRI.verifyExperimentalPreimageProof(INPUTS, vm.parseJsonBytes(data, ".badDeep")));
         bytes memory proof = _proof();
         proof[584 + 16 * 128] ^= 0x01;
-        assertFalse(FRI.verifyProof(INPUTS, proof));
+        assertFalse(FRI.verifyExperimentalPreimageProof(INPUTS, proof));
         _deploy(16, 8);
-        assertFalse(FRI.verifyProof(INPUTS, vm.parseJsonBytes(data, ".badWork")));
+        assertFalse(FRI.verifyExperimentalPreimageProof(INPUTS, vm.parseJsonBytes(data, ".badWork")));
     }
 
     function test_noncanonicalLimbs() public view {
@@ -143,7 +143,7 @@ contract Poseidon2DeepFriBatchVerifierTest is Test {
                     saved := mload(p)
                     mstore(p, or(shl(192, 0xffffffff00000001), shr(64, shl(64, saved))))
                 }
-                assertFalse(FRI.verifyProof(INPUTS, proof));
+                assertFalse(FRI.verifyExperimentalPreimageProof(INPUTS, proof));
                 assembly ("memory-safe") {
                     let p := add(add(proof, 32), at)
                     mstore(p, saved)
@@ -160,7 +160,7 @@ contract Poseidon2DeepFriBatchVerifierTest is Test {
             assembly ("memory-safe") {
                 mstore(proof, len)
             }
-            assertFalse(FRI.verifyProof(INPUTS, proof));
+            assertFalse(FRI.verifyExperimentalPreimageProof(INPUTS, proof));
         }
     }
 
@@ -169,12 +169,12 @@ contract Poseidon2DeepFriBatchVerifierTest is Test {
         uint256[6] memory roots = [uint256(0), 32, 432, 464, 496, 528];
         for (uint256 i; i < roots.length; ++i) {
             proof[roots[i]] ^= 0x01;
-            assertFalse(FRI.verifyProof(INPUTS, proof));
+            assertFalse(FRI.verifyExperimentalPreimageProof(INPUTS, proof));
             proof[roots[i]] ^= 0x01;
         }
         for (uint256 i = 584; i < 584 + 128; ++i) {
             (proof[i], proof[i + 128]) = (proof[i + 128], proof[i]);
         }
-        assertFalse(FRI.verifyProof(INPUTS, proof));
+        assertFalse(FRI.verifyExperimentalPreimageProof(INPUTS, proof));
     }
 }

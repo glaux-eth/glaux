@@ -21,8 +21,8 @@
  *
  * so a bundler cannot raise a gas limit or a fee of a signed operation. Validation caps the worst-case fee of one
  * operation's account gas fields by `MAX_FEE_WEI`. Self-funded operations debit a rolling 24-hour budget of
- * `MAX_PERIOD_FEE_WEI` over `RING` entries. Emergency freeze and cancellation debit a second ring of the same size,
- * so ordinary fees cannot exhaust it and the account pays at most `2 * MAX_PERIOD_FEE_WEI` in any 24 hours.
+ * `MAX_PERIOD_FEE_WEI` over `RING` entries. Cancellations debit a second ring of the same size.
+ * A freeze takes effect during validation and costs at most one `MAX_FEE_WEI` per unfreeze.
  * Sponsored and zero-price operations debit neither ring.
  *
  * Execution enforces, per module epoch:
@@ -1191,7 +1191,7 @@ export interface PqPolicyFeeEvaluation {
   readonly gasBudget?: bigint;
   /**
    * `gas * maxFeePerGas`: the account gas bound in wei. A self-funded operation with a nonzero fee debits it from
-   * a rolling budget: the emergency ring for a freeze or a cancellation, the regular ring otherwise.
+   * a rolling budget except on freeze. Only cancellations use the emergency ring.
    */
   readonly maxOperationFeeWei: bigint;
   readonly allowed: boolean;
@@ -1406,8 +1406,7 @@ export interface CheckPqPolicyOperationParams {
    */
   readonly period?: PqPolicyFeeRingParams;
   /**
-   * The emergency rolling fee budget (`pqPolicyEmergencyFeeRingSlots`), which `emergencyFreeze` and
-   * `cancelLargeSpend` debit. When given, the debit is replayed after the fee cap.
+   * The emergency rolling fee budget (`pqPolicyEmergencyFeeRingSlots`), which `cancelLargeSpend` debits. When given, the debit is replayed after the fee cap.
    */
   readonly emergencyPeriod?: PqPolicyFeeRingParams;
 }
@@ -1435,9 +1434,8 @@ export interface PqPolicyOperationCheck {
  *
  * The fee cap applies to every action (`FeeCapExceeded`). When `period` is given, a self-funded spend, proposal
  * or queued execution must also fit the regular rolling budget (`FeeCapExceeded`, `WindowFull`). When
- * `emergencyPeriod` is given, a self-funded freeze or cancellation must fit the emergency rolling budget in the same
- * way. The EntryPoint charges a validated operation even when its execution fails, so no self-funded action is
- * free of a budget. A sponsored or zero-price operation debits neither ring.
+ * `emergencyPeriod` is given, a self-funded cancellation must fit the emergency rolling budget in the same
+ * way. Freezes, sponsored operations and zero-price operations debit neither ring.
  *
  * Like validation, this reads only the action selector, and the id of a cancellation: the other arguments are decoded
  * at execution. The module debits the rolling budget only once the signature has verified.
@@ -1500,9 +1498,8 @@ export function checkPqPolicyOperation(params: CheckPqPolicyOperationParams): Pq
   if (!fee.allowed) {
     refuse("params.userOp may pay more than MAX_FEE_WEI", "FeeCapExceeded");
   }
-  // `_feeRing`: a freeze and a cancellation debit the emergency ring, every other action the regular ring.
-  const emergency = action === "emergencyFreeze" || action === "cancelLargeSpend";
-  const owed = sponsored ? 0n : fee.maxOperationFeeWei;
+  const emergency = action === "cancelLargeSpend";
+  const owed = sponsored || action === "emergencyFreeze" ? 0n : fee.maxOperationFeeWei;
   const replay = (budget: FeeRing | undefined, amount: bigint, label: string): readonly PqPolicyFeeEntry[] | undefined => {
     if (budget === undefined) return undefined;
     const debit = debitFeeRing(budget, amount);
@@ -1786,7 +1783,7 @@ export function pqPolicyFeeRingSlots(moduleEpoch: UintLike): PqPolicyFeeRingSlot
 }
 
 /**
- * The slots of the emergency rolling fee budget, which `emergencyFreeze` and `cancelLargeSpend` debit: the same layout
+ * The slots of the emergency rolling fee budget, which `cancelLargeSpend` debits: the same layout
  * as the regular ring, `2 * RING` words after it.
  */
 export function pqPolicyEmergencyFeeRingSlots(moduleEpoch: UintLike): PqPolicyFeeRingSlots {

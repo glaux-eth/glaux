@@ -22,18 +22,37 @@ def selector(name):
 
 
 def module_hash(out):
-    path = Path(out) / "Glaux8151VouchModule.sol/Glaux8151VouchModule.json"
-    return keccak(hexstr=json.loads(path.read_text())["deployedBytecode"]["object"])
+    def artifact(name):
+        return json.loads((Path(out) / f"{name}.sol/{name}.json").read_text())
+
+    module = artifact("Glaux8151VouchModule")
+    code = module["deployedBytecode"]
+    runtime = bytearray.fromhex(code["object"][2:])
+    pins = json.loads(Path(".github/tools/checks_hash_config.json").read_text())
+    values = {
+        "SELF": num(0x8151),
+        "SLH_VERIFIER": num(int(pins["addresses"]["pre_canonical"]["V"], 16)),
+        "SLH_VERIFIER_HASH": keccak(hexstr=artifact("GlauxSlhVerifier")["deployedBytecode"]["object"]),
+    }
+    contract = next(n for n in module["ast"]["nodes"] if n.get("name") == "Glaux8151VouchModule")
+    names = {str(n["id"]): n["name"] for n in contract["nodes"] if n.get("mutability") == "immutable"}
+    for key, refs in code["immutableReferences"].items():
+        for ref in refs:
+            assert ref["length"] == 32
+            runtime[ref["start"] : ref["start"] + 32] = values[names[key]]
+    return keccak(runtime)
 
 
 def generate():
     # Forge coverage disables the optimizer, so that deployment needs separate proofs.
+    build = [
+        "forge", "build", "--offline", "--ast",
+        "src/modules/Glaux8151VouchModule.sol", "src/GlauxSlhVerifier.sol",
+    ]
+    subprocess.run(build, check=True)
     subprocess.run(
         [
-            "forge",
-            "build",
-            "--offline",
-            "src/modules/Glaux8151VouchModule.sol",
+            *build,
             "--optimize",
             "false",
             "--optimizer-runs",
@@ -93,6 +112,19 @@ def generate():
         [digest, sig.v + 27, num(sig.r), num(sig.s), target, 7, selector("execute()")],
     )
     vectors["vouch"] = spend(1, [(account, 0, call), (target, 0, selector("checkCleared()"))])
+    # The relay digest is EIP-712 directly, without Glaux's compact-operation wrapper.
+    domain_type = keccak(text="EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)")
+    domain = keccak(domain_type + keccak(text="RelayableVouches") + keccak(text="1") + num(31337) + bytes(12) + account)
+    entry = "Vouch(bytes32 hash,uint8 v,bytes32 r,bytes32 s)"
+    auth_type = keccak(text="VouchAuthorization(Vouch[] vouches,uint256 deadline)" + entry)
+    for name, vs in (("relay", [27, 28]), ("invalidV", [27, 29]), ("empty", [])):
+        items = b"".join(keccak(keccak(text=entry) + num(i) + num(v) + num(2) + num(3)) for i, v in enumerate(vs))
+        message = keccak(b"\x19\x01" + domain + keccak(auth_type + keccak(items) + num(100)))
+        vectors[name + "Hash"] = message
+        vectors[name] = opening + b"".join(
+            num(i, 1) + pk + slh.sign(sk, message) for i, (sk, pk) in enumerate(pairs)
+        )
+
     for suffix, out in (("", "out"), ("Coverage", "cache/unoptv")):
         policy = num(0x8151, 20) + module_hash(out) + bytes(32)
         vectors["moduleBirth" + suffix] = birth(policy)

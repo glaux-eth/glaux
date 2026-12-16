@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity =0.8.28;
 
-import {MigrationFixture} from "./Eip7851VmHarness.sol";
+import {MigrationFixture, Glaux7851MigrationSim} from "./Eip7851VmHarness.sol";
 import {GlauxAccount} from "../../../src/GlauxAccount.sol";
 import {GlauxChecks} from "../../../src/GlauxChecks.sol";
 import {Glaux7851Migration, Glaux7851Shell} from "../../../src/modules/Glaux7851Migration.sol";
@@ -218,17 +218,26 @@ contract MigrationGuardsTest is MigrationFixture {
 
     function test_badDeployment() public {
         bytes memory code = vm.getCode("Glaux7851Migration.sol:Glaux7851Migration");
-        bytes[3] memory cases = [
+        address other = vm.deployCode("Glaux8151VouchModule.sol:Glaux8151VouchModule", abi.encode(C, C.codehash));
+        bytes[5] memory cases = [
+            abi.encode(IMPL, C, anchor, address(0), SHELL),
+            abi.encode(IMPL, C, anchor, other, SHELL),
             abi.encode(address(0), C, anchor, VOUCH, SHELL),
             abi.encode(IMPL, C, anchor, VOUCH, address(0)),
             abi.encode(IMPL, C, address(0xBEEF), VOUCH, SHELL)
         ];
-        for (uint256 i; i < 3; i++) {
+        for (uint256 i; i < cases.length; i++) {
             bytes memory init = bytes.concat(code, cases[i]);
             address deployed;
             assembly ("memory-safe") { deployed := create(0, add(init, 32), mload(init)) }
             assertEq(deployed, address(0));
         }
+    }
+
+    function test_productionShellPin() public {
+        address production = address(new Glaux7851Shell(logic, anchor));
+        assertEq(Glaux7851MigrationSim(logic).productionShellHash(), production.codehash);
+        assertNotEq(SHELL.codehash, production.codehash);
     }
 
     function test_productionPreforkRollback() public {

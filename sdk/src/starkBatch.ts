@@ -17,7 +17,7 @@
  *     userOp.signature = envelope (SIG_PREFIX_LENGTH bytes) ||
  *                        abi.encode(headerHash, leafIndex, schemeId, validUntil, keyIds, path)
  *
- * `submitBatch` checks the header, refuses a header hash that is already registered (`BatchAlreadySubmitted`), then
+ * `submitBatch` checks the header, returns an already registered hash immediately, and otherwise
  * calls `IStarkBatchVerifier.verifyProof(publicInputsHash, proof)` and accepts only an exact ABI `true`. The
  * aggregator keeps no global sequence: `batchSeq` must be at least 1 and `prevHeaderHash` is any 32-byte value that
  * the prover commits, so one submitter cannot block another.
@@ -117,7 +117,6 @@ export const STARK_BATCH_SUBMITTED_TOPIC: Hex32 = hashText(`BatchSubmitted(bytes
 /** The custom errors of `StarkBatchAggregator`. */
 export const STARK_ERROR_SIGNATURES = Object.freeze({
   InvalidConfiguration: "InvalidConfiguration()",
-  BatchAlreadySubmitted: "BatchAlreadySubmitted(bytes32)",
   InvalidHeader: "InvalidHeader(uint8)",
   VerifierUnavailable: "VerifierUnavailable()",
   InvalidBatchProof: "InvalidBatchProof()",
@@ -719,9 +718,7 @@ const CONTEXT_FIELDS: readonly string[] = ["chainId", "entryPoint", "aggregator"
  * or `undefined` when the header passes it. The registration window is
  * `now < validUntil <= now + STARK_MAX_BATCH_TTL`.
  *
- * Only widths and shape are checked before the rules, so every field number can be reported. A header that passes
- * can still be refused with `BatchAlreadySubmitted(headerHash)` when `batches(headerHash).opCount` is not zero: read
- * `batches(hashStarkBatchHeader(header))` to know.
+ * Only widths and shape are checked before the rules, so every field number can be reported.
  */
 export function starkHeaderRejection(header: StarkBatchHeaderParams, context: StarkRegistrationContext): StarkHeaderField | undefined {
   const h = parseHeader(header, "header");

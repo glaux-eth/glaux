@@ -80,7 +80,15 @@ contract Glaux7851Migration is GlauxChecksBridge {
         ANCHOR = anchor;
         CLONE_CODE_HASH = Glaux7851ShellCode.cloneHash(account);
         VOUCH_MODULE = vouch;
-        VOUCH_MODULE_HASH = keccak256(type(Glaux8151VouchModule).runtimeCode);
+        VOUCH_MODULE_HASH = vouch.codehash;
+        if (!GlauxState.admissible(vouch, VOUCH_MODULE_HASH)) revert G.BadConfig();
+        // Frozen GlauxChecks has no verifier getter. CHECKS_HASH binds its private immutable
+        // to the pre-canonical V address in checks_hash_config.json.
+        Glaux8151VouchModule module = Glaux8151VouchModule(vouch);
+        if (
+            module.SLH_VERIFIER() != 0x8E54Ce06A80620061bf0c54251F5F888b800CAf9
+                || module.SLH_VERIFIER_HASH() != G.SLH_VERIFIER_HASH
+        ) revert G.BadConfig();
         EXPECTED_SHELL = shell;
         SHELL_HASH = keccak256(Glaux7851ShellCode.runtime(address(this), anchor));
         if (account.code.length == 0 || shell == address(0)) revert G.BadConfig();

@@ -928,7 +928,7 @@ test("sponsorship and emergency actions bypass a full regular fee ring and keep 
   }
 });
 
-test("emergency actions debit their own capped fee ring, which sponsorship and regular actions leave alone", () => {
+test("only self-funded cancellations debit the emergency fee ring", () => {
   const full = Array.from({ length: 8 }, () => ({ amount: 1n, timestamp: BigInt(NOW) }));
   const fullPeriod = { ring: full, now: NOW, maxPeriodFeeWei: BigInt(fee.maxFeeWei) + 8n };
   const emergencyPeriod = { now: NOW, maxPeriodFeeWei: fee.maxFeeWei };
@@ -939,6 +939,12 @@ test("emergency actions debit their own capped fee ring, which sponsorship and r
     assert.deepEqual(checked.feeRing, full, "the regular ring is untouched");
     const { emergencyFeeRing } = checked;
     assert.ok(emergencyFeeRing);
+    if (checked.action === "emergencyFreeze") {
+      const frozen = checkPqPolicyOperation({ ...params, userOp: op, period: fullPeriod, emergencyPeriod: fullPeriod });
+      assert.deepEqual(frozen.emergencyFeeRing, full);
+      assert.deepEqual(frozen.feeRing, full);
+      continue;
+    }
     assert.deepEqual(emergencyFeeRing[7], { amount: BigInt(fee.maxFeeWei), timestamp: BigInt(NOW) });
     // A validated emergency operation is charged even when its execution fails, so a second one must fit too.
     const spent = { ...emergencyPeriod, ring: emergencyFeeRing };
