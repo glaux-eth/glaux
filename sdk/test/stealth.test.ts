@@ -65,6 +65,26 @@ test("ERC-5564 encodes announce with the correct selector and two independent dy
   assert.throws(() => encodeErc5564AnnounceCall(1, SOURCE, SPENDING, "0x"), /view tag/);
 });
 
+test("announcements validate compressed points and the exact hybrid ciphertext length", () => {
+  const announce = (scheme: bigint, key: Hex | Uint8Array) => encodeErc5564AnnounceCall(scheme, SOURCE, key, "0xaa");
+  const offCurve: Hex = `0x02${"00".repeat(32)}`;
+  const ciphertext = "ab".repeat(1088);
+  const hybrid: Hex = `${SPENDING}${ciphertext}`;
+  assert.throws(() => announce(1n, secp256k1.Point.BASE.toBytes(false)), CodecError);
+  assert.throws(() => announce(1n, `0x00${SPENDING.slice(4)}`), CodecError);
+  assert.throws(() => announce(1n, `0x01${SPENDING.slice(4)}`), CodecError);
+  assert.throws(() => announce(1n, new Uint8Array(33)), CodecError);
+  assert.throws(() => announce(1n, hexToBytes(SPENDING).subarray(0, 32)), CodecError);
+  assert.throws(() => announce(1n, offCurve), CodecError);
+  assert.throws(() => announce(3n, hexToBytes(hybrid).subarray(0, -1)), CodecError);
+  assert.throws(() => announce(3n, `${hybrid}00`), CodecError);
+  assert.throws(() => announce(3n, `0x04${hybrid.slice(4)}`), CodecError);
+  assert.throws(() => announce(3n, `${offCurve}${ciphertext}`), CodecError);
+  assert.throws(() => encodeErc5564AnnounceCall(3n, SOURCE, hybrid, "0x"), /view tag/);
+  assert.doesNotThrow(() => announce(42n, "0x01"));
+  assert.throws(() => announce(42n, "0x"), CodecError);
+});
+
 test("meta-address parser identifies the two-key ERC-5564 and hybrid ERC-8441 formats", () => {
   for (const input of [`st:eth:${META}`, hexToBytes(META), META] as const) {
     assert.deepEqual(parseStealthMetaAddress(input), { schemeId: 1n, stealthMetaAddress: META });
