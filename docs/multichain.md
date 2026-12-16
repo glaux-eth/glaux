@@ -209,9 +209,9 @@ Chain-based recovery requires readable chain history: RPC endpoints that prune l
 
 ## Network qualification and exclusions
 
-The glaux contracts are network independent: no constructor reads the chain ID ([Specification §5.1](spec/spec-part-02.md#51-components-and-addresses)). Account creation is planned on **Ethereum, Base, and Arbitrum**; the final set of supported networks depends on deployment and support.
+The six frozen core components are network independent and their constructors do not read the chain ID ([Specification §5.1](spec/spec-part-02.md#51-components-and-addresses)). The opt-in `GlauxArbitrumL1StateRootOracle` intentionally checks `block.chainid` against ArbSys during construction. Account creation is planned on **Ethereum, Base, and Arbitrum**; the final set of supported networks depends on deployment and support.
 
-The 2026-12-10 deployment records cover `v0.4.0` on Arbitrum Sepolia (`421614`), Base Sepolia (`84532`), and Ethereum Sepolia (`11155111`). The `v0.9.0` candidate with its frozen `v0.6.0` core is unbroadcast. No network is declared qualified. Per-network recovery and delivery tests, live bundler acceptance, and real-device tests remain open. See the [deployment record](evidence.md#public-testnet-candidate-deployment-canonical-false) and [milestones](milestones.md).
+The 2026-12-10 deployment records cover `v0.4.0` on Arbitrum Sepolia (`421614`), Base Sepolia (`84532`), and Ethereum Sepolia (`11155111`). The `v0.11.0` candidate with its frozen `v0.6.0` core is unbroadcast. No network is declared qualified. Per-network recovery and delivery tests, live bundler acceptance, and real-device tests remain open. See the [deployment record](evidence.md#public-testnet-candidate-deployment-canonical-false) and [milestones](milestones.md).
 
 ### Requirements to qualify a network
 

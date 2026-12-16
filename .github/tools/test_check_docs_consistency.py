@@ -940,7 +940,8 @@ class DocsConsistencyGateTests(unittest.TestCase):
                 + "### Historical v0.4.0 contract sizes\n\n"
                 + "| `GlauxChecks` | `18,121 B` | `18,428 B` |\n"
                 + "\n## Current CI scope and exclusions\n\n"
-                + "`GlauxChecks` initcode is `18,428 B`.\n",
+                + "`GlauxChecks` initcode is `18,428 B`.\n"
+                + "The filter excludes 540 from the main Prague step. Osaka filters 75 more methods (615 total).\n",
                 encoding="utf-8",
             )
             self.assertEqual(
@@ -1072,7 +1073,9 @@ class DocsConsistencyGateTests(unittest.TestCase):
                     self.assertEqual(gate.check_repo(root), [])
 
                     (root / "sdk").mkdir()
-                    (root / "sdk/package.json").write_text('{"name": "@glaux-eth/sdk"}\n', encoding="utf-8")
+                    (root / "sdk/package.json").write_text(
+                        '{"name": "@glaux-eth/sdk", "version": "0.1.1"}\n', encoding="utf-8"
+                    )
                     self.assertEqual(
                         [(f.code, f.path) for f in gate.check_repo(root)], [("STALE_CLAIM", "docs/milestones.md")]
                     )
@@ -1086,7 +1089,7 @@ class DocsConsistencyGateTests(unittest.TestCase):
                 encoding="utf-8",
             )
             (root / "sdk").mkdir()
-            (root / "sdk/package.json").write_text('{"name": "@glaux-eth/sdk"}\n', encoding="utf-8")
+            (root / "sdk/package.json").write_text('{"name": "@glaux-eth/sdk", "version": "0.1.1"}\n', encoding="utf-8")
             (root / "sdk/README.md").write_text(
                 "# SDK\n\nThe client kit sits in `sdk/`.\nNo public client SDK here.\n",
                 encoding="utf-8",
@@ -1101,7 +1104,7 @@ class DocsConsistencyGateTests(unittest.TestCase):
             root = Path(tmp)
             _write_clean_fixture(root)
             (root / "sdk").mkdir()
-            (root / "sdk/package.json").write_text('{"name": "@glaux-eth/sdk"}\n', encoding="utf-8")
+            (root / "sdk/package.json").write_text('{"name": "@glaux-eth/sdk", "version": "0.1.1"}\n', encoding="utf-8")
             page = root / "docs/milestones.md"
             page.write_text(
                 page.read_text(encoding="utf-8")
@@ -1136,16 +1139,241 @@ class DocsConsistencyGateTests(unittest.TestCase):
                 wp.read_text(encoding="utf-8") + "\nglaux does not implement EIP-7702 or ERC-7579.\n",
                 encoding="utf-8",
             )
+            (root / "sdk").mkdir()
+            (root / "sdk/package.json").write_text('{"version": "0.1.1"}', encoding="utf-8")
             sdk_doc = root / "docs/sdk.md"
             sdk_doc.write_text("# SDK\n\nVersion `0.1.0-alpha.0`.\n", encoding="utf-8")
             findings = {(f.code, f.path) for f in gate.check_repo(root)}
             self.assertIn(("STALE_CLAIM", "docs/whitepaper.md"), findings)
-            self.assertIn(("STALE_CLAIM", "docs/sdk.md"), findings)
+            self.assertIn(("SDK_VERSION_DRIFT", "docs/sdk.md"), findings)
 
     def test_live_repository_passes_document_content_checks(self) -> None:
         # Release reference integrity is tested with fixtures and enforced by the docs CLI in CI.
         findings = [f for f in gate.check_repo(REPO_ROOT) if f.code != "CHANGELOG_LINKS"]
         self.assertEqual(findings, [], "\n".join(f.format() for f in findings))
+
+
+
+class ReleaseCoherenceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        _write_clean_fixture(self.root)
+
+    def write(self, rel: str, content: str) -> None:
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    def append(self, rel: str, content: str) -> None:
+        path = self.root / rel
+        self.write(rel, path.read_text(encoding="utf-8") + "\n" + content + "\n")
+
+    def findings(self, code: str) -> list[gate.Finding]:
+        return [finding for finding in gate.check_repo(self.root) if finding.code == code]
+
+    def test_exclusion_counts_follow_evidence_for_each_profile(self) -> None:
+        def evidence(prague: int, osaka: int) -> None:
+            self.write("docs/evidence.md", (
+                "# Evidence\n\n## Current CI scope and exclusions\n\n"
+                f"The filter excludes {prague} from the main Prague step.\n\n"
+                f"Osaka filters 75 more methods (`{osaka}` total).\n"
+            ))
+
+        evidence(540, 615)
+        self.assertEqual(self.findings("CI_EXCLUSION_DRIFT"), [])
+
+        evidence(542, 617)
+        findings = self.findings("CI_EXCLUSION_DRIFT")
+        self.assertEqual([finding.path for finding in findings], ["README.md", "README.md"])
+        self.assertIn("Prague exclusion count 542", findings[0].message)
+        self.assertIn("Osaka exclusion count 617", findings[1].message)
+
+        readme = (self.root / "README.md").read_text(encoding="utf-8")
+        self.write(
+            "README.md", readme.replace("540 Prague and 615 Osaka", "`542` methods on Prague and `617` on Osaka")
+        )
+        self.append("README.md", "```text\n540 Prague and 615 Osaka\n```")
+        self.assertEqual(self.findings("CI_EXCLUSION_DRIFT"), [])
+
+        self.write("docs/evidence.md", "# Evidence\n\n## Current CI scope and exclusions\n\nCounts pending.\n")
+        self.assertEqual([f.path for f in self.findings("CI_EXCLUSION_DRIFT")], ["docs/evidence.md"] * 2)
+
+    def test_sdk_version_tracks_package_with_historical_exceptions(self) -> None:
+        package = "sdk/package.json"
+        current = "3.2.1"
+        self.write(package, json.dumps({"version": current}))
+        self.write(
+            "docs/sdk.md",
+            "# SDK\n\n"
+            "`@glaux-eth/sdk` shipped in `v0.4.0`.\n\n"
+            "`@glaux-eth/sdk` was introduced in `v0.4.0`.\n\n"
+            "Hooks have shipped with `@glaux-eth/sdk` since `0.8.0`.\n\n"
+            "Version `2.0.0` adds signing helpers.\n\n"
+            "`@glaux-eth/sdk` `2.1.0` shipped with additional planners.\n\n"
+            "EntryPoint version `0.7.0` is separate.\n\n"
+            "```text\nSDK version 2.0.0\n```\n",
+        )
+        self.append("SECURITY.md", "`@glaux-eth/sdk` `2.0.0` remains in the support table.")
+        _append_release_notes(self.root / "CHANGELOG.md", "`@glaux-eth/sdk` `2.0.0` is a historical release.\n")
+        self.write(
+            "docs/milestones.md",
+            "# Milestones\n\n## What v0.1.0 adds\n\n`@glaux-eth/sdk` `0.1.0` is included.\n",
+        )
+        self.append("docs/sdk.md", "The [`@glaux-eth/sdk`](../sdk/package.json)\n(`3.2.1`) is current.")
+        self.assertEqual(self.findings("SDK_VERSION_DRIFT"), [])
+
+        self.write(package, json.dumps({"version": "3.2.2-beta.1"}))
+        findings = self.findings("SDK_VERSION_DRIFT")
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].path, "docs/sdk.md")
+        self.assertIn("3.2.1", findings[0].message)
+        self.assertIn("3.2.2-beta.1", findings[0].message)
+
+        self.append("docs/sdk.md", "The SDK version is `3.2.2-beta.1`.")
+        self.append("docs/sdk.md", "`@glaux-eth/sdk` `0.9.0` is current (introduced in `v0.4.0`).")
+        findings = self.findings("SDK_VERSION_DRIFT")
+        self.assertEqual(len(findings), 2)
+        self.assertIn("0.9.0", findings[-1].message)
+
+    def test_current_release_wording_and_frozen_lineage(self) -> None:
+        variants = (
+            "Audit remains open for the `v{version}` release.",
+            "The `v{version}` candidate includes this feature.",
+            "The pre-canonical v{version} candidate remains available.",
+            "Specification (v{version} candidate, frozen v0.6.0 core).",
+            "Release `v{version}` includes these contracts.",
+            "Release `v{version}`\nincludes these contracts.",
+            "Bytecode is byte-identical through `v{version}`.",
+        )
+        for template in variants:
+            for version, should_fail in (("0.1.0", True), ("0.1.1", False)):
+                with self.subTest(template=template, version=version):
+                    self.write("docs/faq.md", template.format(version=version) + "\n")
+                    self.assertEqual(bool(self.findings("STATUS_VERSION_DRIFT")), should_fail)
+        self.write(
+            "docs/faq.md",
+            "The v0.6.0 candidate runtimes are documented as frozen sizes.\n\n"
+            "The frozen v0.6.0 core remains byte-identical.\n\n"
+            "## What v0.1.0 adds\n\nRelease v0.1.0 includes the prototype.\n\n"
+            "### Historical measurements\n\nThe v0.1.0 candidate was tested locally.\n",
+        )
+        self.assertEqual(self.findings("STATUS_VERSION_DRIFT"), [])
+        self.append("docs/faq.md", "## Current release\n\nRelease v0.1.0 includes the prototype.")
+        self.assertEqual(len(self.findings("STATUS_VERSION_DRIFT")), 1)
+
+    def test_release_counts_from_lock_size_suite_and_catalog(self) -> None:
+        self.write("codehash.lock", json.dumps({"contracts": [{"name": "Core"}, {"name": "Extra"}]}))
+        size = "\n".join(f'string constant ART{i} = "C{i}.sol:C{i}";' for i in range(7))
+        self.write(
+            "test/size/GlauxSize.t.sol",
+            size + '\nstring constant REUSED = "C0.sol:C0";\n'
+            '// "Ignored.sol:Ignored"\n'
+            'contract Size { function testSize() public view {}\n'
+            '/* function testIgnored() external {} */\n'
+            'function testFuzzMore(uint256 x) external {}\n'
+            'function testPrivateHelper() private {} }\n',
+        )
+        self.write(
+            "scripts/tools/run_mutation_campaign.py",
+            'SOURCE = "src/modules/A.sol"\n'
+            'OUTSIDE = Mutant(mutant_id="unregistered", path="src/modules/Unused.sol")\n'
+            'CATALOG: tuple = (\n'
+            '    Mutant(mutant_id="eip7851-one", path=SOURCE),\n'
+            '    Mutant(mutant_id="eip7851-two", path=SOURCE),\n'
+            '    Mutant(mutant_id="eip8151-one", path="src/modules/B.sol"),\n'
+            '    Mutant(mutant_id="other", path="src/modules/B.sol"),\n'
+            ')\n',
+        )
+        current = (
+            "2 locked entries, 2/2 strict Osaka size checks and 4 mutants across 2 module sources.\n"
+        )
+        self.write("docs/milestones.md", current)
+        self.write("CONTRIBUTING.md", "The suite checks 7 contracts across 2 tests, including 1 non-core entry.\n")
+        self.write(
+            "docs/eip7851-migration.md", "3 targets (2 `eip7851-*` and 1 `eip8151-*`). An older run killed 2/2.\n"
+        )
+        self.write(
+            "docs/evidence.md",
+            "## v0.1.0 module and client evidence\n\n"
+            "13 locked entries, 14/14 strict Osaka size checks and 15 mutants across 16 module sources.\n",
+        )
+        self.assertEqual(self.findings("RELEASE_COUNT_DRIFT"), [])
+
+        self.write(
+            "docs/milestones.md",
+            "9 locked entries, 2/8 strict Osaka size checks and 8 mutants across 3 module sources.\n",
+        )
+        self.write("CONTRIBUTING.md", "The suite checks 8 contracts across 9 tests, including 2 non-core entries.\n")
+        self.write("docs/eip7851-migration.md", "4 targets (1 `eip7851-*` and 2 `eip8151-*`).\n")
+        self.assertCountEqual(
+            [f.message for f in self.findings("RELEASE_COUNT_DRIFT")],
+            [
+                "lock entries: found 9, expected 2",
+                "size tests: found 8, expected 2",
+                "mutation targets: found 8, expected 4",
+                "mutation sources: found 3, expected 2",
+                "size contracts: found 8, expected 7",
+                "size tests: found 9, expected 2",
+                "non-core size entries: found 2, expected 1",
+                "migration and vouch targets: found 4, expected 3",
+                "EIP-7851 targets: found 1, expected 2",
+                "EIP-8151 targets: found 2, expected 1",
+            ],
+        )
+
+    def test_stale_claims_require_the_correct_scope(self) -> None:
+        variants = (
+            ("docs/sdk.md", "The planner never schedules\na migration.",
+             "The planner schedules a migration when given signed calldata."),
+            ("docs/overview.md", "The oracle supplies a finalized L1 root. Wait for destination L2 block finality.",
+             "A finalized L1 root alone is insufficient without destination L2 block finality."),
+            ("docs/glossary.md", "Use a finalized L1\nstate root to import the checkpoint.",
+             "Wait for destination L2 finality before relying on the import even with a finalized L1 state root."),
+            ("docs/overview.md", "The `ERC-1271` vouch module authenticates the signature.",
+             "The ecRecover vouch module returns `0xffffffff` from `isValidSignature`."),
+            ("docs/client-guidance.md", "Refuse any code starting with\n`0xef0100`. Also check `0xef01`.",
+             "Refuse both `0xef0100` and `0xef0101` using the\n`0xef01` prefix check."),
+            ("docs/primitives.md", "Reject the EIP-7702 prefix `0xef0100` only.",
+             "Reject `0xef01` (which includes `0xef0100`) and EOF magic `0xef00`."),
+        )
+        for rel, stale, valid in variants:
+            with self.subTest(stale=stale):
+                self.write(rel, f"## Example\n\n{stale}\n")
+                self.assertEqual([(f.path, f.line) for f in self.findings("STALE_CLAIM")], [(rel, 3)])
+                self.write(rel, valid + "\n")
+                self.assertEqual(self.findings("STALE_CLAIM"), [])
+        self.write("docs/sdk.md", "The core rejects forwarding to `0xef0100`.\n")
+        self.assertEqual(self.findings("STALE_CLAIM"), [])
+
+    def test_vendor_inventory_and_nested_test_readmes_are_checked(self) -> None:
+        for rel in ("lib/VENDORED.md", "test/folder/deeper/README.md"):
+            with self.subTest(rel=rel):
+                self.write(rel, "[Valid guide](" + ("../" if rel.startswith("lib/") else "../../../") + "README.md)\n")
+                self.assertEqual(gate.check_repo(self.root), [])
+                self.write(rel, "[Missing fixture](missing.md)\n")
+                self.assertEqual([(f.code, f.path) for f in gate.check_repo(self.root)], [("BROKEN_LINK", rel)])
+                self.write(rel, "Test inventory.\n")
+
+    def test_solidity_spec_refs_check_comments_and_ignore_strings(self) -> None:
+        self.write(
+            "docs/spec/README.md",
+            "## Section index\n\n- [`§1.2` Requirements](spec-part-01.md#12-requirements)\n",
+        )
+        sol = "src/upgrades/Replacement.sol"
+        self.write(sol, (
+            "/// @notice see §1.2\n"
+            'string constant EXAMPLE = "https://example.test/§553 and /* §123 */";\n'
+            "/* An ordinary comment can also refer to §1.2. */\n"
+        ))
+        self.assertEqual(self.findings("UNKNOWN_SPEC_REF"), [])
+
+        self.append(sol, "/*\n * Unindexed subsection §1.20.\n */\nuint256 x; // §553")
+        findings = self.findings("UNKNOWN_SPEC_REF")
+        self.assertEqual([(f.path, f.line) for f in findings], [(sol, 6), (sol, 8)])
+        self.assertIn("§1.20", findings[0].message)
+        self.assertIn("§553", findings[1].message)
 
 
 if __name__ == "__main__":

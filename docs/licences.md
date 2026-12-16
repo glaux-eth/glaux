@@ -22,16 +22,18 @@ interpolates the 688-byte coefficient table embedded in
 |---|---|---|---|---|
 | `p256-verifier` | Vendored | MIT | Tests and optional deployment | Compiled with `solc 0.8.21` for tests and for optional deployment as `P256SoftVerifier`, the deterministic software fallback where the P-256 precompile at `0x100` is unavailable ([Specification §5.1](spec/spec-part-02.md#51-components-and-addresses)). |
 | `forge-std` | Vendored | MIT or Apache-2.0 | Tests and scripts only | Standard library for tests and scripts. |
-| `openzeppelin-contracts` | `v5.0.2` | MIT | Tests only | Vendored for use only through `account-abstraction` in tests. The release copy omits the upstream `audits/` directory. See the [vendoring inventory](../lib/VENDORED.md#local-modification). |
+| `openzeppelin-contracts` | `v5.0.2` | MIT | Tests only | Test-only dependency through `account-abstraction` and direct imports in [`SafeEoaAnnualMatrix.t.sol`](../test/comparison/SafeEoaAnnualMatrix.t.sol) and [`PqSpendUsdMatrix.t.sol`](../test/gas/PqSpendUsdMatrix.t.sol). The release copy omits the upstream `audits/` directory. See the [vendoring inventory](../lib/VENDORED.md#local-modification). |
 | `account-abstraction` | `v0.7.0` | GPL-3.0 at package root; files used by the tests carry `GPL-3.0`, `GPL-3.0-only`, and `LGPL-3.0-only` identifiers | Tests only | Excluded from the committed release tree. CI fetches and verifies the pinned commit and Git tree for tests that exercise the ERC-4337 EntryPoint and paymaster. |
 
 ## Test-only material and exceptions
 
 **EIP-7851 detector vectors.** The Solidity and SDK tests share an unmodified copy of [`detector-cases.json`](../test/vectors/eip7851/detector-cases.json) from [ethereum/EIPs#12921](https://github.com/ethereum/EIPs/pull/12921), commit [`52f7497d`](https://github.com/ethereum/EIPs/commit/52f7497d), under `CC0-1.0`.
 
+**Ethereum execution headers.** The [header fixtures](../test/vectors/l1-headers/) are reconstructed from public Ethereum Mainnet and Sepolia block data and checked against the published block hashes. [Header provenance](evidence.md#l1l2-keystore-oracles)
+
 Two test-only items are recorded as exceptions outside the default dependency licence set:
 
-- **NIST ACVP test vectors.** FIPS 205 `sigVer` vectors used only to test the SLH-DSA verifier (`GlauxSlhVerifier`, SLH-DSA-SHA2-128s, [Specification §11.3-bis](spec/spec-part-04.md#113-bis-reserve-and-wrapper-qualification)).
+- **NIST ACVP test vectors.** The [fixture inventory](../test/vectors/acvp/README.md) records the NIST provenance and FIPS 205 modes (`keyGen`, `sigGen` and `sigVer`) used to test SLH-DSA-SHA2-128s. [Specification §11.3-bis](spec/spec-part-04.md#113-bis-reserve-and-wrapper-qualification)
 - **Unlicense file in `account-abstraction`.** A file carrying an Unlicense notice inside the pinned `account-abstraction` test dependency.
 
 In addition, `account-abstraction` itself (`GPL-3.0`, `GPL-3.0-only`, and `LGPL-3.0-only`) is restricted to test execution and does not enter deployed glaux contracts.

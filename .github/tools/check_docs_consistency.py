@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import sys
@@ -61,7 +62,17 @@ STATUS_SECTION_VERSION_RE = re.compile(
     rf"|\bcurrent\s+(?:pre-)?release(?:\s+tag)?\s+`?v({STATUS_VERSION})`?"
     rf"|\b(?:inactive|(?<![A-Za-z0-9-])off|not\s+(?:yet\s+)?implemented|reserved-zero)\s+(?:in|through)\s+`?v({STATUS_VERSION})`?"
     rf"|\babsent\s+from\s+`?v({STATUS_VERSION})`?"
-    rf"|\b(?:compact\s+selectors|implemented\s+ports)\s+in\s+`?v({STATUS_VERSION})`?",
+    rf"|\b(?:compact\s+selectors|implemented\s+ports)\s+in\s+`?v({STATUS_VERSION})`?"
+    rf"|\bopen\s+for\s+the\s+`?v({STATUS_VERSION})`?\s+release\b"
+    rf"|(?:\b(?:the|pre-canonical)\s+|\(\s*)`?v({STATUS_VERSION})`?\s+candidate\b"
+    rf"|\brelease\s+`?v({STATUS_VERSION})`?\s+includes\b"
+    rf"|\bbyte-identical\s+through\s+`?v({STATUS_VERSION})(?![\w+-]|\.\d)`?",
+    re.IGNORECASE,
+)
+HISTORICAL_RELEASE_HEADING_RE = re.compile(
+    rf"^(?:What\s+`?v({STATUS_VERSION})`?\s+adds\b|(?:Historical\s+)?Release\s+`?v({STATUS_VERSION})`?"
+    rf"\s+(?:local measurements|evidence)\b|`?v({STATUS_VERSION})`?\s+"
+    r"(?:candidate|(?:module and client|opt-in module) evidence)$)",
     re.IGNORECASE,
 )
 # Match release labels and predicates, including Markdown table cells.
@@ -138,6 +149,28 @@ UPGRADE_ACCOUNT_SCOPE_RE = re.compile(
 MARKDOWN_LIST_ITEM_RE = re.compile(r"^(?:[-+*]|\d{1,9}[.)])\s+")
 MARKDOWN_STANDALONE_LINE_RE = re.compile(r"^(?:#{1,6}(?:\s|$)|\||(?:[-*_]\s*){3,}$|[=-]+$)")
 MARKDOWN_EMPHASIS_RE = re.compile(r"(?<!\w)_+|_+(?!\w)|[`*]")
+SENTENCE_BREAK_RE = re.compile(r"[.!?](?=\s|$)|[ \t]*\|[ \t]*")
+SOLIDITY_TOKEN_RE = re.compile(
+    r"(?P<comment>//[^\n]*|/\*.*?\*/)|(?P<string>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')",
+    re.DOTALL,
+)
+FINALIZED_L1_ROOT_RE = re.compile(r"\bfinali[sz]ed\s+L1\s+(?:state\s+)?root\b", re.IGNORECASE)
+DESTINATION_FINALITY_RE = re.compile(
+    r"\bdestination[ -]+L2\b.*?\bfinal(?:ity|i[sz]ed)?\b"
+    r"|\bfinal(?:ity|i[sz]ed)?\b.*?\bdestination[ -]+L2\b",
+    re.IGNORECASE,
+)
+MODULE_PREFLIGHT_RE = re.compile(r"\b(?:refus|reject)\w*\b.*?\b0xef0100\b", re.IGNORECASE)
+DELEGATION_PREFIX_RE = re.compile(r"\b0xef01\b", re.IGNORECASE)
+MODULE_PREFLIGHT_DOCS = frozenset({"docs/client-guidance.md", "docs/primitives.md"})
+FANOUT_MIGRATION_RE = re.compile(r"\bnever\s+schedules\s+a\s+migration\b", re.IGNORECASE)
+ERC1271_VOUCH_RE = re.compile(r"\bERC-1271\s+vouch\b", re.IGNORECASE)
+STALE_SENTENCE_QUALIFIERS = {
+    FANOUT_MIGRATION_RE: None,
+    FINALIZED_L1_ROOT_RE: DESTINATION_FINALITY_RE,
+    ERC1271_VOUCH_RE: None,
+    MODULE_PREFLIGHT_RE: DELEGATION_PREFIX_RE,
+}
 
 _OLD_CHECKS_INITCODE = r"`?18,(?:403|428)\s*(?:B|bytes?)\b`?"
 GLAUX_CHECKS_INITCODE_STALE_RE = re.compile(
@@ -194,14 +227,46 @@ STALE_CLAIMS: tuple[tuple[str, re.Pattern[str], frozenset[str]], ...] = (
         frozenset({"CHANGELOG.md"}),
     ),
     (
-        "stale SDK version 0.1.0-alpha.0 outside CHANGELOG.md (current SDK version is in sdk/package.json)",
-        re.compile(r"\b0\.1\.0-alpha\.0\b"),
-        frozenset({"CHANGELOG.md"}),
+        "the fan-out planner can schedule a signed migration",
+        FANOUT_MIGRATION_RE,
+        frozenset(),
+    ),
+    (
+        "state the destination L2 finality requirement for the keystore import",
+        FINALIZED_L1_ROOT_RE,
+        frozenset(),
+    ),
+    (
+        "the EIP-8151 vouch module implements ecRecover vouches",
+        ERC1271_VOUCH_RE,
+        frozenset(),
+    ),
+    (
+        "client preflight must cover the entire 0xef01 delegation prefix",
+        MODULE_PREFLIGHT_RE,
+        frozenset(),
     ),
 )
 
 # Retired client-kit negations, enforced only once the TypeScript SDK package exists (sdk/package.json).
 SDK_PACKAGE_PATH = "sdk/package.json"
+SDK_VERSION_RE = re.compile(
+    rf"(?<![\w/])@glaux-eth/sdk[\s`*(),:–—-]*(?:package\s+)?"
+    rf"(?:(?:in\s+this\s+checkout\s+)?(?:is\s+)?(?:version\s+)?)"
+    rf"(?:(?:introduced\s+in|shipped\s+in|since)\s+)?[`*]*"
+    rf"v?(?P<version>{STATUS_VERSION})(?![\w+-]|\.\d)",
+    re.IGNORECASE,
+)
+SDK_NAMED_VERSION_RE = re.compile(
+    rf"(?:\bSDK(?:\s+(?:release|version))?(?:\s+is)?|^\**Version)"
+    rf"\s+`?v?(?P<version>{STATUS_VERSION})(?![\w+-]|\.\d)",
+    re.IGNORECASE,
+)
+SDK_HISTORY_BEFORE_RE = re.compile(r"\b(?:introduced\s+in|shipped\s+in|since)\s+[`*]*v?$", re.IGNORECASE)
+SDK_HISTORY_AFTER_RE = re.compile(
+    r"^[`*)\s]*(?:(?:release\s+)?shipped\b|(?:was\s+)?introduced\b|added\b)", re.IGNORECASE
+)
+SDK_RELEASE_NOTES_RE = re.compile(r"^[*]*Version\s+[^\s]+\s+adds?\b", re.IGNORECASE)
 SDK_PAST_RELEASE_RE = re.compile(r"\s+shipped\s+in\s+`?v(\d+\.\d+\.\d+)\b", re.IGNORECASE)
 SDK_STALE_CLAIMS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -223,8 +288,6 @@ SDK_STALE_CLAIMS: tuple[tuple[str, re.Pattern[str]], ...] = (
 README_REQUIRED_TOKENS: tuple[str, ...] = (
     "COLD_HASH",
     "CHECKS_HASH",
-    "540",
-    "615",
     "BUILDING.md",
     "CONTRIBUTING.md",
     "SECURITY.md",
@@ -387,9 +450,10 @@ def _markdown_files(repo_root: Path) -> list[Path]:
     docs_dir = repo_root / "docs"
     if docs_dir.is_dir():
         files.extend(sorted(p for p in docs_dir.rglob("*.md") if p.is_file()))
-    sdk_readme = repo_root / "sdk" / "README.md"
-    if sdk_readme.is_file():
-        files.append(sdk_readme)
+    for candidate in (repo_root / "sdk/README.md", repo_root / "lib/VENDORED.md"):
+        if candidate.is_file():
+            files.append(candidate)
+    files.extend(sorted(p for p in (repo_root / "test").rglob("README.md") if p.is_file()))
     return files
 
 
@@ -495,6 +559,26 @@ def _check_comparison_status_link(repo_root: Path) -> list[Finding]:
     return [Finding("COMPARISON_STATUS_LINK", rel, 1, f"comparison must link to {COMPARISON_STATUS_LINK}")]
 
 
+def _historical_release_lines(lines: list[tuple[int, str]], latest_version: str | None) -> set[int]:
+    """Track only explicitly named older release sections and their subsections."""
+    depth = 0
+    historical = set()
+    for line_no, line in lines:
+        heading = HEADING_RE.match(line)
+        if heading:
+            level = len(heading[1])
+            if level <= depth:
+                depth = 0
+            match = HISTORICAL_RELEASE_HEADING_RE.match(heading[2])
+            if not depth and match and latest_version is not None:
+                version = next(group for group in match.groups() if group is not None)
+                if tuple(map(int, re.findall(r"\d+", version)[:3])) < tuple(map(int, latest_version.split("."))):
+                    depth = level
+        if depth:
+            historical.add(line_no)
+    return historical
+
+
 def _check_status_blocks(
     repo_root: Path,
     md_files: list[Path],
@@ -521,8 +605,9 @@ def _check_status_blocks(
         rel = path.relative_to(repo_root).as_posix()
         if rel == "CHANGELOG.md":
             continue
-        lines = path.read_text(encoding="utf-8").splitlines()
-        for idx, line in _strip_fences(lines):
+        lines = _strip_fences(path.read_text(encoding="utf-8").splitlines())
+        historical = _historical_release_lines(lines, latest_version)
+        for idx, line in lines:
             if rel.startswith("docs/") and GUIDE_STATUS_BANNER_RE.match(line):
                 findings.append(
                     Finding(
@@ -532,17 +617,6 @@ def _check_status_blocks(
                         "release status belongs in README.md#status; keep only point-of-use technical limits here",
                     ),
                 )
-            for match in STATUS_SECTION_VERSION_RE.finditer(line):
-                found_version = next(group for group in match.groups() if group is not None)
-                if found_version != latest_version:
-                    findings.append(
-                        Finding(
-                            "STATUS_VERSION_DRIFT",
-                            rel,
-                            idx,
-                            f"stale v{found_version} status statement found (expected {version_tag})",
-                        ),
-                    )
             if unreleased_re.search(line):
                 findings.append(
                     Finding(
@@ -552,6 +626,19 @@ def _check_status_blocks(
                         f"latest release {version_tag} is described as unreleased",
                     ),
                 )
+
+        for start, block in _markdown_prose_blocks(lines):
+            for match in STATUS_SECTION_VERSION_RE.finditer(block):
+                found_version = next(group for group in match.groups() if group is not None)
+                line_no = start + block.count("\n", 0, match.start())
+                frozen_size = found_version == "0.6.0" and re.match(
+                    r"\s+(?:account\s+)?runtimes?\b", block[match.end():]
+                )
+                if found_version != latest_version and line_no not in historical and not frozen_size:
+                    findings.append(Finding(
+                        "STATUS_VERSION_DRIFT", rel, line_no,
+                        f"stale v{found_version} status statement found (expected {version_tag})",
+                    ))
 
     return findings
 
@@ -606,6 +693,33 @@ def _check_links_and_spec_refs(repo_root: Path, md_files: list[Path]) -> list[Fi
                         ),
                     )
 
+    return findings
+
+
+def _check_solidity_spec_refs(repo_root: Path) -> list[Finding]:
+    spec = repo_root / "docs/spec/README.md"
+    if not spec.is_file():
+        return []
+    valid_refs = {
+        ref[0]
+        for _, line in _strip_fences(spec.read_text(encoding="utf-8").splitlines())
+        for link in MARKDOWN_LINK_TEXT_RE.finditer(line)
+        if link[2].startswith("spec-part-") and "#" in link[2]
+        for ref in SPEC_REF_RE.finditer(link[1])
+    }
+    findings = []
+    for path in sorted((repo_root / "src").rglob("*.sol")):
+        source = path.read_text(encoding="utf-8")
+        for token in SOLIDITY_TOKEN_RE.finditer(source):
+            if token["comment"] is None:
+                continue
+            for ref in SPEC_REF_RE.finditer(token["comment"]):
+                if ref[0] not in valid_refs:
+                    line_no = source.count("\n", 0, token.start() + ref.start()) + 1
+                    findings.append(
+                        Finding("UNKNOWN_SPEC_REF", path.relative_to(repo_root).as_posix(), line_no,
+                                f"{ref[0]} is missing from docs/spec/README.md")
+                    )
     return findings
 
 
@@ -881,6 +995,59 @@ def _markdown_prose_blocks(lines: list[tuple[int, str]]) -> list[tuple[int, str]
     return blocks
 
 
+def _prose_sentences(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    sentences = []
+    for line_no, block in _markdown_prose_blocks(lines):
+        prose = MARKDOWN_LINK_TEXT_RE.sub(
+            lambda match: match[1] + "\n" * (match[0].count("\n") - match[1].count("\n")), block
+        )
+        start = 0
+        for boundary in (*SENTENCE_BREAK_RE.finditer(prose), None):
+            end = boundary.start() if boundary else len(prose)
+            raw = prose[start:end]
+            if raw.strip():
+                offset = start + len(raw) - len(raw.lstrip())
+                sentences.append((line_no + prose.count("\n", 0, offset), prose[offset:end]))
+            if boundary:
+                start = boundary.end()
+    return sentences
+
+
+def _check_sdk_versions(repo_root: Path, md_files: list[Path], latest_version: str | None) -> list[Finding]:
+    package = repo_root / SDK_PACKAGE_PATH
+    if not package.is_file():
+        return []
+    version = json.loads(package.read_text(encoding="utf-8")).get("version")
+    if not isinstance(version, str) or not re.fullmatch(STATUS_VERSION, version):
+        return [Finding("SDK_VERSION_DRIFT", SDK_PACKAGE_PATH, 1, "missing or invalid package version")]
+
+    findings = []
+    for path in md_files:
+        rel = path.relative_to(repo_root).as_posix()
+        if rel in {"CHANGELOG.md", "SECURITY.md"}:
+            continue
+        lines = _strip_fences(path.read_text(encoding="utf-8").splitlines())
+        historical = _historical_release_lines(lines, latest_version)
+        for line_no, sentence in _prose_sentences(lines):
+            if line_no in historical or SDK_RELEASE_NOTES_RE.match(sentence):
+                continue
+            matches = {m.span("version"): m for m in SDK_NAMED_VERSION_RE.finditer(sentence)}
+            matches.update({m.span("version"): m for m in SDK_VERSION_RE.finditer(sentence)})
+            for match in matches.values():
+                found = match["version"]
+                if found == version:
+                    continue
+                before = sentence[:match.start("version")]
+                after = sentence[match.end():]
+                if SDK_HISTORY_BEFORE_RE.search(before) or SDK_HISTORY_AFTER_RE.match(after):
+                    continue
+                findings.append(Finding(
+                    "SDK_VERSION_DRIFT", rel, line_no + before.count("\n"),
+                    f"SDK {found} is out of date (sdk/package.json: {version})",
+                ))
+    return findings
+
+
 def _stale_upgrade_lines(lines: list[tuple[int, str]], rel: str) -> set[int]:
     def link_label(link: re.Match[str]) -> str:
         label, target = link.groups()
@@ -915,6 +1082,20 @@ def _check_stale_claims(repo_root: Path, md_files: list[Path], latest_version: s
         rel = path.relative_to(repo_root).as_posix()
         lines = _strip_fences(path.read_text(encoding="utf-8").splitlines())
         active_claims = [(desc, pattern) for desc, pattern, exempt in STALE_CLAIMS if rel not in exempt]
+        sentences = [
+            (line_no, " ".join(MARKDOWN_EMPHASIS_RE.sub("", sentence).split()))
+            for line_no, sentence in _prose_sentences(lines)
+        ]
+        for desc, pattern in active_claims:
+            if pattern not in STALE_SENTENCE_QUALIFIERS:
+                continue
+            if pattern is MODULE_PREFLIGHT_RE and rel not in MODULE_PREFLIGHT_DOCS:
+                continue
+            qualifier = STALE_SENTENCE_QUALIFIERS[pattern]
+            for line_no, sentence in sentences:
+                if pattern.search(sentence) and (qualifier is None or not qualifier.search(sentence)):
+                    findings.append(Finding("STALE_CLAIM", rel, line_no, desc))
+        active_claims = [(desc, pattern) for desc, pattern in active_claims if pattern not in STALE_SENTENCE_QUALIFIERS]
         upgrade_lines = (
             _stale_upgrade_lines(lines, rel)
             if any(pattern is UPGRADE_STALE_RE for _, pattern in active_claims)
@@ -940,6 +1121,145 @@ def _check_stale_claims(repo_root: Path, md_files: list[Path], latest_version: s
                         continue
                     findings.append(Finding("STALE_CLAIM", rel, line_no, desc))
                     break
+    return findings
+
+
+def _check_ci_exclusion_counts(repo_root: Path) -> list[Finding]:
+    readme = repo_root / "README.md"
+    evidence = repo_root / "docs/evidence.md"
+    if not readme.is_file() or not evidence.is_file():
+        return []
+    section = _markdown_section(evidence.read_text(encoding="utf-8").splitlines(), "Current CI scope and exclusions")
+    if section is None:
+        return []
+
+    start, lines = section
+    prose = " ".join(MARKDOWN_EMPHASIS_RE.sub("", " ".join(lines)).split())
+    readme_lines = _strip_fences(readme.read_text(encoding="utf-8").splitlines())
+    readme_prose = MARKDOWN_EMPHASIS_RE.sub("", " ".join(line for _, line in readme_lines))
+    findings = []
+    for profile, evidence_pattern in (
+        ("Prague", r"\bexcludes?\s+(\d+)\s+from\s+the\s+main\s+Prague\s+step\b"),
+        ("Osaka", r"\bOsaka\s+filters?\s+\d+\s+more\s+methods\s+\((\d+)\s+total\)"),
+    ):
+        measured = re.search(evidence_pattern, prose, re.IGNORECASE)
+        if measured is None:
+            findings.append(Finding("CI_EXCLUSION_DRIFT", "docs/evidence.md", start, f"missing {profile} total"))
+            continue
+        readme_pattern = rf"\b(\d+)\s+(?:methods\s+)?(?:on\s+)?{profile}\b"
+        recorded = set(re.findall(readme_pattern, readme_prose, re.IGNORECASE))
+        if recorded != {measured[1]}:
+            findings.append(Finding(
+                "CI_EXCLUSION_DRIFT", "README.md", 1,
+                f"expected {profile} exclusion count {measured[1]} from docs/evidence.md",
+            ))
+    return findings
+
+
+def _mutation_counts(source: str) -> dict[str, int]:
+    """Read the literal catalog and its source constants without running the script."""
+    module = ast.parse(source)
+    constants = {}
+    catalog = None
+    for statement in module.body:
+        if isinstance(statement, ast.Assign):
+            names = [target.id for target in statement.targets if isinstance(target, ast.Name)]
+        elif isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name):
+            names = [statement.target.id]
+        else:
+            continue
+        for name in names:
+            if name == "CATALOG":
+                catalog = statement.value
+            elif isinstance(statement.value, ast.Constant):
+                constants[name] = statement.value.value
+    if not isinstance(catalog, (ast.List, ast.Tuple)) or not catalog.elts:
+        raise ValueError("CATALOG must list mutant definitions")
+    targets = {}
+    for entry in catalog.elts:
+        if not isinstance(entry, ast.Call) or not isinstance(entry.func, ast.Name) or entry.func.id != "Mutant":
+            raise ValueError("CATALOG entries must be Mutant calls")
+        fields = {keyword.arg: keyword.value for keyword in entry.keywords}
+        mutant_id = ast.literal_eval(fields["mutant_id"])
+        path = fields["path"]
+        source_path = constants[path.id] if isinstance(path, ast.Name) else ast.literal_eval(path)
+        if not isinstance(mutant_id, str) or not isinstance(source_path, str) or mutant_id in targets:
+            raise ValueError("CATALOG must use unique string IDs and string source paths")
+        targets[mutant_id] = source_path
+    migration = sum(key.startswith("eip7851-") for key in targets)
+    vouch = sum(key.startswith("eip8151-") for key in targets)
+    return {
+        "mutation targets": len(targets),
+        "mutation sources": len(set(targets.values())),
+        "EIP-7851 targets": migration,
+        "EIP-8151 targets": vouch,
+        "migration and vouch targets": migration + vouch,
+    }
+
+
+COUNT_CLAIMS = (
+    (("README.md", "docs/evidence.md", "docs/milestones.md"), "lock entries",
+     r"\b(\d+)(?:/(\d+))?\s+(?:locked entries|entries match on Prague and Osaka"
+     r"|(?:noncanonical )?entries in (?:\[)?codehash\.lock|noncanonical\s+\[?codehash\.lock.*?\s+entries)\b"),
+    (("README.md", "docs/evidence.md", "docs/milestones.md"), "size tests",
+     r"\b(\d+)/(\d+)\s+(?:strict Osaka size checks|tests\s*\|\s*$|passed\s+\(\d+\s+GlauxSizeTest)"
+     r"|size checks\s+\((\d+)/(\d+)\)|\b(\d+)-test strict Osaka size suite"),
+    (("CONTRIBUTING.md",), "size tests", r"\b(\d+)\s+tests\b"),
+    (("CONTRIBUTING.md",), "size contracts", r"(?<![-\w])([0-9]+)\s+contracts\b"),
+    (("CONTRIBUTING.md", "docs/evidence.md"), "non-core size entries",
+     r"\b(\d+)\s+(?:non-core|opt-in)\s+(?:\[?codehash\.lock\]?\s+)?(?:contracts?|entr(?:y|ies))\b"),
+    (("README.md", "docs/evidence.md", "docs/milestones.md", "docs/threat-model.md"), "mutation targets",
+     r"\b(\d+)\s+(?:targeted\s+)?(?:mutants|targets)\s+across\s+\d+\s+module sources\b"),
+    (("README.md", "docs/evidence.md", "docs/milestones.md", "docs/threat-model.md"), "mutation sources",
+     r"\b(?:mutants|targets)\s+across\s+(\d+)\s+module sources\b"),
+    (("docs/evidence.md", "docs/eip7851-migration.md"), "migration and vouch targets",
+     r"\b(\d+)\s+targets\s+\(\d+\s+eip7851-"),
+    (("docs/evidence.md", "docs/eip7851-migration.md"), "EIP-7851 targets", r"\b(\d+)\s+eip7851-"),
+    (("docs/evidence.md", "docs/eip7851-migration.md"), "EIP-8151 targets", r"\b(\d+)\s+eip8151-"),
+)
+
+
+def _check_release_counts(repo_root: Path, md_files: list[Path], latest_version: str | None) -> list[Finding]:
+    lock = repo_root / "codehash.lock"
+    size = repo_root / "test/size/GlauxSize.t.sol"
+    mutation = repo_root / "scripts/tools/run_mutation_campaign.py"
+    counts = {}
+    findings = []
+    if lock.is_file():
+        counts["lock entries"] = len(json.loads(lock.read_text(encoding="utf-8"))["contracts"])
+    if size.is_file():
+        source = SOLIDITY_TOKEN_RE.sub(
+            lambda match: " " if match["comment"] is not None else match[0],
+            size.read_text(encoding="utf-8"),
+        )
+        artifacts = set(re.findall(r'["\']([^"\'\s]+\.sol:\w+)["\']', source))
+        code = SOLIDITY_TOKEN_RE.sub(" ", source)
+        functions = re.findall(r"\bfunction\s+test\w*\s*\([^)]*\)[^{};]*\b(?:public|external)\b", code)
+        counts.update({"size tests": len(functions), "size contracts": len(artifacts),
+                       "non-core size entries": len(artifacts) - 6})
+    if mutation.is_file():
+        try:
+            counts.update(_mutation_counts(mutation.read_text(encoding="utf-8")))
+        except (KeyError, SyntaxError, ValueError) as exc:
+            findings.append(Finding("RELEASE_COUNT_DRIFT", mutation.relative_to(repo_root).as_posix(), 1, str(exc)))
+
+    for path in md_files:
+        rel = path.relative_to(repo_root).as_posix()
+        claims = [(label, pattern) for paths, label, pattern in COUNT_CLAIMS if rel in paths and label in counts]
+        if not claims:
+            continue
+        lines = _strip_fences(path.read_text(encoding="utf-8").splitlines())
+        historical = _historical_release_lines(lines, latest_version)
+        for line_no, block in _markdown_prose_blocks(lines):
+            if line_no in historical:
+                continue
+            prose = MARKDOWN_EMPHASIS_RE.sub("", block)
+            for label, pattern in claims:
+                for match in re.finditer(pattern, prose, re.IGNORECASE):
+                    for cited in filter(None, match.groups()):
+                        if int(cited) != counts[label]:
+                            findings.append(Finding("RELEASE_COUNT_DRIFT", rel, line_no,
+                                                    f"{label}: found {cited}, expected {counts[label]}"))
     return findings
 
 
@@ -1039,14 +1359,18 @@ def check_repo(repo_root: Path) -> list[Finding]:
     findings.extend(_check_status_blocks(root, md_files, latest_version, non_canonical))
     findings.extend(_check_glossary(root))
     findings.extend(_check_links_and_spec_refs(root, md_files))
+    findings.extend(_check_solidity_spec_refs(root))
     findings.extend(_check_changelog_links(root, latest_version))
     findings.extend(_check_code_paths(root, md_files))
     findings.extend(_check_ci_doc_sync(root))
+    findings.extend(_check_ci_exclusion_counts(root))
     findings.extend(_check_leaks(root, md_files))
     findings.extend(_check_competitor_names(root))
     findings.extend(_check_author_voice(root, md_files))
     findings.extend(_check_factual_regressions(root))
     findings.extend(_check_stale_claims(root, md_files, latest_version))
+    findings.extend(_check_sdk_versions(root, md_files, latest_version))
+    findings.extend(_check_release_counts(root, md_files, latest_version))
     return findings
 
 

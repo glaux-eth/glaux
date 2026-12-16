@@ -6,8 +6,9 @@ records checkpoints authorized by two reserve keys. The [L2 mirror](../src/modul
 checks account and storage proofs under a root from `IL1StateRootOracle`.
 The OP Stack and Arbitrum oracles authenticate Ethereum execution headers through
 native rollup data. Consumers wait for destination L2 finality before relying on
-an import. The modules are opt-in. The replacement core and enrollment across
-reference rollups remain proposals.
+an import. The modules are opt-in. `GlauxCoreReplacementV2` shipped in
+`v0.11.0`. The `syncFromL1` entry point and enrollment across reference rollups
+remain proposals.
 
 The `v0.8.0` [offline verifier](../scripts/tools/verify_l1_l2_proof.py) checks account identity,
 commitments, cursor reconciliation and state inclusion as described in sections 2 to 5.
@@ -28,11 +29,11 @@ inclusion and gas on each network. Until delivery, a lagging copy can still acce
 a compromised quorum. Even a finalized change on Ethereum cannot stop a spend that
 wins that race on another network.
 
-| Question | Direct delivery in `v0.6.0` | Proposed opt-in sync |
+| Question | Direct delivery in `v0.6.0` | Opt-in checkpoint mirror and proposed `syncFromL1` |
 |---|---|---|
 | Where does a submitter find the change? | Signed recovery history, published transactions and events | One canonical Ethereum checkpoint for an enrolled account, plus its openings and history |
 | Who authorizes and delivers it? | The required quorum signs once per change. Anyone can submit. | PQ enrollment and anchor-specific signatures cost extra. Anyone can submit proofs. |
-| What does each destination verify? | Local preconditions and signatures | Finalized L1 state, enrollment, ancestry and local preconditions |
+| What does each destination verify? | Local preconditions and signatures | Oracle-authenticated L1 state, enrollment, ancestry and local preconditions |
 | When can a consumer rely on it? | After local execution reaches the required finality | After successful proof import and destination L2 finality |
 | What costs remain? | Delivery, execution and data on each chain | L1 setup and writes, proof or message delivery and execution on each chain |
 
@@ -43,11 +44,14 @@ remains independent of this anchor and can be faster in an emergency.
 
 [`planMultichainFanout`](../sdk/src/recovery/fanout.ts) is an offline planner. Given
 a validated recovery descriptor with signed history and supplied copy states, it
-plans `initialize`, `config` and `pq_cert` actions or reports divergence. It makes no
-RPC calls, signs nothing and does no broadcasting. An external submitter obtains
-state, arranges clone deployment if needed, pays or sponsors gas and sends calls.
-For migration, use [`encodeMigraCalldata`](../sdk/src/codec/operations.ts) separately
-with zero to four ordered certificates, the final opening, module triple and signed pair.
+plans ordered `initialize`, `config` and `pq_cert` actions as needed. Set
+`eagerMigra: true` to replay the descriptor migration, or pass signed
+`migraCalldata` explicitly. Supply a matching signed tag-0 `upgradeCalldata`
+to plan an upgraded copy, which otherwise reports `diverged`. Pass `now` in
+Unix seconds to check the upgrade expiry. When both calls share a reserve,
+`migra` precedes `upgrade`. An external submitter obtains state, arranges any
+required deployment, rechecks expiry, pays or sponsors gas and sends calls.
+[Planner options and ordering](sdk.md#multichain-catch-up)
 See [multichain delivery](multichain.md) and [PQ recovery](post-quantum.md).
 
 ### Authority in scope
@@ -104,10 +108,11 @@ remain on direct delivery pending a separately verified bootstrap for those upda
 The implemented anchor verifies the birth-derived address and two birth-reserve
 votes. When the L1 address has code, it also compares the runtime to
 `CLONE_RUNTIME_HASH` and reads the live `state()` and `pqRoot()` from the clone.
-Enrollment requires both to match the birth opening. This rejects live copies that
-have rotated their reserve or migrated since birth. An undeployed L1 copy can enroll
-with the same birth proof and quorum. Its enrollment alone gives no assurance about
-the current reserves on other chains.
+A deployed bare clone with `liveState == 0 && liveRoot == bytes32(0)` enrolls
+under the same counterfactual rule as an undeployed address. Any other deployed
+clone must match the birth opening, which excludes copies that rotated their
+reserve or migrated since birth. Enrollment alone gives no assurance about
+current reserves on other chains. [Anchor check](../src/modules/GlauxKeystoreAnchor.sol#L282)
 
 The proposed bootstrap below adds a one-time settlement dependency for a profile
 that enrolls from the current reserves of reference rollups.

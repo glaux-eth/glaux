@@ -211,6 +211,27 @@ The store commits records and upgrade checkpoints atomically and durably. It wri
 
 Only a missing journal starts empty. Malformed records, duplicate reservations, inconsistent checkpoints and checksum failures stop signing. The checksum detects accidental damage. Protect the file against deletion, tampering and rollback separately. Contention fails immediately. After a crash, stop all writers, verify the journal and remove only the abandoned lock before retrying. The lock records a PID for diagnosis. Its age or PID alone cannot prove the writer has stopped.
 
+### Cross-format journal checks
+
+The recovery CLI `sign-update` defaults to an account-scoped journal under `XDG_STATE_HOME` (or the user’s default XDG state directory). Use `--sdk-journal SDK_PATH` to check a separate existing SDK journal before signing.
+
+In Node, choose the SDK and recovery paths explicitly. Import `FileJournalStore` and `assertNoRecoveryJournalConflict` from `@glaux-eth/sdk/node`. For a classical update, reserve the account, `updateNonce` and configuration digest in the SDK journal, then check the recovery journal inside the pre-sign callback.
+
+```ts
+await guardBeforeSign(
+  new FileJournalStore(sdkJournalPath),
+  { kind: "update", account, updateNonce, payloadHash: configDigest },
+  () => {
+    assertNoRecoveryJournalConflict(recoveryJournalPath, {
+      account, updateNonce, configDigest, updateIdentity,
+    });
+    return signUpdate();
+  },
+);
+```
+
+Derive `configDigest` from the exact intent being signed. Supply `updateIdentity` when available to also compare the base commitment, PQ root and old salt. The recovery file must exist and pass validation. Serialize writers across both tools for the entire reserve, cross-check and sign sequence. A failed cross-check stops signing and leaves the reservation intact.
+
 ## EIP-5792 wallet calls
 
 `GlauxEip5792Adapter` implements `wallet_getCapabilities`, `wallet_sendCalls`, and `wallet_getCallsStatus` at `EIP5792_VERSION` `2.0.0` for the accounts of one integrator. Every option is explicit:
@@ -308,15 +329,19 @@ Set `MultichainCopyStatus.commitmentHigh` to `bytesToHex(uintToBytes(decodeState
 
 For a classical copy, the planner combines the slots and salt at the reported update nonce with the reserve at the reported PQ epoch. A migrated copy freezes the classical commitment before migration, so an earlier installed reserve can also match. Native PQ birth and unanchored copies require a zero word when supplied.
 
-Supply `module`, `moduleCodeHash`, `moduleEpoch`, and `initPolicyHash` for a copy with module history, including after revocation. The planner checks these against the signed history at the reported update nonce. An observed `upgraded` copy, or one with an upgrade recorded in the descriptor for that chain, is reported as divergent.
+Supply `module`, `moduleCodeHash`, `moduleEpoch`, and `initPolicyHash` for a copy with module history, including after revocation. The planner checks these against the signed history at the reported update nonce. For an `upgraded` copy, supply its core epoch, target and code hash alongside the preserved scheme address and code hash. An upgraded copy needs matching signed tag-0 `upgradeCalldata`. Missing or conflicting authorization yields `diverged`. A copy that reports the base core also yields `diverged` if its snapshot records an upgrade.
 
 | Target status | Meaning |
 | --- | --- |
-| `catch_up` | Send the listed actions in order using each action's `to` and `calldata`. An untouched or otherwise unanchored target starts with an `initialize` action addressed to the pinned `GlauxEntry`, which can deploy and anchor the clone in one transaction. Subsequent `config` and `pq_cert` actions go to the account. |
-| `synced` | The copy has all applicable updates and certificates. A migrated copy retains its classical update nonce. |
-| `diverged` | The target's observed state, including module state, cannot be reconciled with the signed history or the target has an upgraded core. The plan includes a reason and zero actions. |
+| `catch_up` | Send the listed actions in order using each action's `to` and `calldata`. An untouched or otherwise unanchored target starts with an `initialize` action addressed to the pinned `GlauxEntry`, which can deploy and anchor the clone in one transaction. Subsequent `config`, `pq_cert`, `migra` and `upgrade` actions go to the account as needed. |
+| `synced` | The copy has all applicable updates, certificates and requested transitions. A migrated copy retains its classical update nonce. |
+| `diverged` | The target's observed state, including module state, cannot be reconciled with the signed history and supplied authorizations. The plan includes a reason and zero actions. |
 
-Each ordinary configuration update retains its signed fields. Its transport opening changes when the target received certificates in a different order. `INIT_RESERVE` advances the update nonce and reserve epoch together. Each `pq_cert` action carries at most four consecutive certificates. Classical copies need current slot hashes and salt in the opening, while migrated copies use the reserve opening stored in the descriptor. The planner performs no RPC reads, sends no transactions and never schedules a migration.
+Each ordinary configuration update retains its signed fields. Its transport opening changes when the target received certificates in a different order. `INIT_RESERVE` advances the update nonce and reserve epoch together. Each `pq_cert` action carries at most four consecutive certificates. Classical copies need current slot hashes and salt in the opening, while migrated copies use the reserve opening stored in the descriptor. The planner verifies authorizations offline. Submitters fetch live state and send calls in the returned order.
+
+Set `eagerMigra: true` to replay the descriptor’s signed `migra`, or supply signed `migraCalldata` explicitly to request migration and override the descriptor. Replay requires the current calldata format. The planner batches preceding certificates as needed and can trim certificates from MIGRA that the copy already received.
+
+Supply signed tag-0 `upgradeCalldata` for core activation. The planner schedules it at its signed reserve epoch and puts MIGRA first when both transitions share that reserve. A copy already past the upgrade’s signed PQ epoch cannot apply it and is `diverged`. An upgrade at the already-installed epoch must match the installed target and code hash. Pass `now` in Unix seconds to reject an authorization past its expiry. Submitters recheck the expiry and deployed code on the destination before sending calls.
 
 ## Passkey relying-party audit
 
@@ -340,7 +365,7 @@ The result includes `displayLines`, `risks`, the ordered `digests`, and `callsHa
 
 These helpers build the off-chain commitments for the opt-in `src/modules/` daily modules of `v0.11.0`. They sign nothing, send nothing, and read no chain state. The modules themselves need their own audit and qualification.
 
-`GlauxPqDailyModule`, `GlauxPqPolicyModule`, `GlauxClassicalPolicyModule` and `Glaux7579Adapter` occupy the account's `MODULE_SLOT` (one at a time) and run by `DELEGATECALL`. `FalconSessionValidator` is an ERC-7579 validator installed inside the adapter. `StarkBatchAggregator` is an external ERC-7766 aggregator. From `policy.ts`, `compute7579BootstrapPolicyHash` computes the adapter's bootstrap `initPolicyHash` for a module triple, and `compute7579Namespace` derives its active namespace from the account mode, module epoch, and policy hash. `computeCompactPolicyHash` and `encodeCompactEnrollment` encode the policy of the external `CompactModule v2`. `checkModuleCode` returns the code hash to sign for any module route. [Daily aggregation](pq-daily-aggregation.md), [STARK aggregator](pq-stark-aggregator-spec.md)
+`GlauxPqDailyModule`, `GlauxPqPolicyModule`, `GlauxClassicalPolicyModule`, `Glaux8151VouchModule` and `Glaux7579Adapter` occupy the account's `MODULE_SLOT` (one at a time) and run by `DELEGATECALL`. `FalconSessionValidator` is an ERC-7579 validator installed inside the adapter. `StarkBatchAggregator` is an external ERC-7766 aggregator. From `policy.ts`, `compute7579BootstrapPolicyHash` computes the adapter's bootstrap `initPolicyHash` for a module triple, and `compute7579Namespace` derives its active namespace from the account mode, module epoch, and policy hash. `computeCompactPolicyHash` and `encodeCompactEnrollment` encode the policy of the external `CompactModule v2`. `checkModuleCode` returns the code hash to sign for any module route. [Daily aggregation](pq-daily-aggregation.md), [STARK aggregator](pq-stark-aggregator-spec.md)
 
 ### Daily authorization
 
@@ -399,7 +424,9 @@ The `0.11.0` package exports these helpers from `@glaux-eth/sdk`. The associated
 |---|---|
 | `GlauxClassicalPolicyModule` | Use [`classicalPolicy`](../sdk/src/classicalPolicy.ts) to build a pre-`MIGRA` operation with `buildClassicalPolicyOperation`. Read the cancellation ring with `classicalPolicyEmergencyFeeRingSlots({ account, moduleEpoch, role })` for the signing role. A freeze bypasses all rings. |
 | `GlauxKeystoreAnchor` | [`l1L2Keystore`](../sdk/src/l1L2Keystore.ts) encodes enrollment and checkpoint publication with `encodeKeystoreEnrollCalldata` and `encodeKeystorePublishCheckpointCalldata`. |
-| `GlauxL2KeystoreAdapter` | `verifyL1KeystoreProof` checks inclusion against a supplied root. Establish finality independently before preparing `encodeKeystoreApplyL1CheckpointProofCalldata`. |
+| `GlauxL2KeystoreAdapter` | `verifyL1KeystoreProof` checks inclusion against a supplied root. Prepare the import with `encodeKeystoreApplyL1CheckpointProofCalldata` and wait for destination L2 block finality before relying on it. [Finality requirements](l1-l2-keystore-proofs.md#5-what-proves-ethereum-finality) |
+| `GlauxOpStackL1StateRootOracle`, `GlauxArbitrumL1StateRootOracle` and `GlauxArbitrumL1BlockHashPusher` | `l1L2Keystore` provides `decodeL1ExecutionHeader`, `verifyL1KeystoreProofWithHeader` and calldata builders `encodeCacheL1OriginCalldata`, `encodeCacheL1HeaderCalldata`, `encodeReceiveL1BlockHashCalldata` and `encodePushL1BlockHashCalldata`. |
+| Stealth receive | [`stealth`](../sdk/src/stealth.ts) parses stealth meta-addresses, encodes ERC-6538 registration and ERC-5564 announcements, and plans ERC-8441-compatible sweeps with `planStealthReceiveSweep`. |
 | `GlauxStarkDailyValidator` | [`starkDailyValidator`](../sdk/src/starkDailyValidator.ts) builds the signer configuration and wraps a per-operation proof with `buildStarkDailyUserOpSignature` for the adapter and `StarkBatchAggregator`. |
 | `TransparentFriBatchVerifier` | `starkBatch` computes the public-input hash. The [reference prover](../scripts/stark/fri_batch_prover.py) runs in Python. Its FRI proof alone cannot verify SLH-DSA signatures. |
 | `GlauxPqAccountFactsLens` | [`pqAccountFacts`](../sdk/src/pqAccountFacts.ts) encodes lens queries, decodes responses from the lens, shim or adapter and classifies core state with `classifyPqAccountFacts`. |

@@ -242,7 +242,7 @@ Discovery by classical key through `Discover` logs does not locate an account in
 
 ### Daily modules and qualification
 
-The `v0.6.0` candidate includes the opt-in `Glaux7579Adapter` and `FalconSessionValidator`. The adapter is OFF by default and requires separate qualification. The session validator accepts a code-hash-pinned external verifier, which local tests substitute with fixtures. [Adapter activation and limits](overview.md#opt-in-erc-7579-modularity-glaux7579adapter)
+The opt-in `Glaux7579Adapter` and `FalconSessionValidator` shipped in `v0.6.0`. The adapter is OFF by default and requires separate qualification. The session validator accepts a code-hash-pinned external verifier, which local tests substitute with fixtures. [Adapter activation and limits](overview.md#opt-in-erc-7579-modularity-glaux7579adapter)
 
 Release `v0.8.0` expands the opt-in `src/modules/` suite without changing the core. All of these modules are OFF by default and pinned in `codehash.lock` with `canonical: false`:
 
