@@ -10,10 +10,10 @@
 
 ## Status
 
-glaux `v0.10.0` is a reference implementation for testing. An independent external security audit and network qualification are pending. Do not use this candidate to hold real funds. The [security policy](SECURITY.md) covers disclosure, and [evidence](docs/evidence.md) records deployment and verification results.
+glaux `v0.11.0` is a reference implementation for testing. An independent external security audit and network qualification are pending. Do not use this candidate to hold real funds. The [security policy](SECURITY.md) covers disclosure, and [evidence](docs/evidence.md) records deployment and verification results.
 
 - **Audit-ready core (`v0.6.0` `d7dfcb46` + [`slh-dsa-verifier`](https://github.com/glaux-eth/slh-dsa-verifier) `v0.1.0`).** Six frozen `CREATE2` contracts (`GlauxAccount`, `GlauxCold`, `GlauxChecks`, `GlauxEntry`, `GlauxSlhVerifier`, `P256Verifier`) and the [candidate manifest](deploy/glaux-k1-testnet-candidate.json) (`canonical: false`) are ready for independent external audit. The manifest omits `chains`, which the SDK loads as `chains: {}`. The [2026-12-10 Sepolia deployments](docs/evidence.md#public-testnet-candidate-deployment-canonical-false) on Ethereum, Base and Arbitrum used `v0.4.0`.
-- **Experimental R&D (off by default, outside core audit scope).** The release includes the ERC-7579 adapter, policy, daily, keystore and lens modules, FRI and Poseidon2 STARK verifiers, and [same-address EOA migration](docs/eip7851-migration.md) for draft EIP-7851 and EIP-8151. [`@glaux-eth/sdk` `0.10.0`](docs/sdk.md) includes helpers for the [opt-in contracts](#opt-in-contracts-experimental-rd-off-by-default). The separate [`glaux-eth/pq-stark-prover`](https://github.com/glaux-eth/pq-stark-prover) supplies an experimental end-to-end prover and verifier.
+- **New in [`v0.11.0`](CHANGELOG.md#0110---2026-12-16).** The [opt-in contracts](#opt-in-contracts-experimental-rd-off-by-default) add an ERC-7579 policy validator and hook, a replacement core, relayable EIP-8151 vouches and keystore oracles for OP Stack and Arbitrum. These experiments ship off by default, outside the core audit scope. [`@glaux-eth/sdk` `0.11.0`](docs/sdk.md) adds stealth-receive sweeps and eager multichain migration and upgrade planning.
 
 Physical device testing, live bundler acceptance and formal [quantum random oracle model (QROM) analysis](docs/post-quantum.md) remain open.
 
@@ -115,7 +115,7 @@ flowchart TD
 
 The [six shared contracts](deploy/glaux-k1-testnet-candidate.json) use deterministic `CREATE2` deployment through `NICK`. The candidate uses role-specific salts in the `glaux/deploy/v1/` namespace. Canonical deployment awaits a post-audit ceremony. Each holder's clone uses the creation configuration commitment as its `CREATE2` salt. [Deployment rules](docs/spec/spec-part-02.md#51-components-and-addresses)
 
-Constructors check dependency code hashes (`CHECKS_HASH`, `COLD_HASH`, `P256_SOFT_HASH` and `SLH_VERIFIER_HASH`). In `v0.10.0`, all 34 entries in [`codehash.lock`](codehash.lock) have identical Prague and Osaka bytecode, including `Poseidon2DeepFriBatchVerifier` and the five [EOA migration](docs/eip7851-migration.md) entries. [Frozen core evidence](docs/evidence.md#v060-pre-canonical-candidate)
+Constructors check dependency code hashes (`CHECKS_HASH`, `COLD_HASH`, `P256_SOFT_HASH` and `SLH_VERIFIER_HASH`). In `v0.11.0`, all 41 entries in [`codehash.lock`](codehash.lock) have identical Prague and Osaka bytecode, including `Poseidon2DeepFriBatchVerifier` and the five [EOA migration](docs/eip7851-migration.md) entries. [Frozen core evidence](docs/evidence.md#v060-pre-canonical-candidate)
 
 | Contract | Role |
 |---|---|
@@ -129,11 +129,13 @@ Constructors check dependency code hashes (`CHECKS_HASH`, `COLD_HASH`, `P256_SOF
 
 ### Opt-in contracts (experimental R&D, off by default)
 
-All contracts below ship in `v0.10.0` outside the frozen core audit scope. Each is pinned in `codehash.lock` with `canonical: false` and needs its own audit and qualification before use. [Module evidence](docs/evidence.md#v0100-module-and-client-evidence)
+All contracts below ship in `v0.11.0` outside the frozen core audit scope. Each is pinned in `codehash.lock` with `canonical: false` and needs its own audit and qualification before use. [Module evidence](docs/evidence.md#v0110-module-and-client-evidence)
 
 | Contract | Role and limits |
 |---|---|
 | `Glaux7579Adapter` `1.1.0` | ERC-7579 adapter for validators, executors and hooks. Only aggregators authorized through `setAggregator` can participate. `uninstallModule` calls the submodule's `onUninstall`. `forceUninstallModule` skips that callback. [ERC-7579 interop](docs/erc7579-interop.md) |
+| `GlauxClassicalPolicyValidator` | Installs as both validator and hook in the adapter. Validation avoids `TIMESTAMP` and `TSTORE`. |
+| `GlauxCoreReplacementV2` | An opt-in [core upgrade](docs/post-quantum.md#core-upgrade-channel) target with a pluggable `IPqCoreVerifier`. |
 | `FalconSessionValidator` | Validator inside the adapter for bounded Falcon-512 sessions. It requires a separate verifier. |
 | `GlauxClassicalPolicyModule` | Anti-theft policy before `MIGRA`. Caps immediate spending per asset and counterparty over a rolling 24 hours. Approvals must start from zero and count against the cap until a full day after revocation. Larger transfers can queue for 1 hour to 30 days. An optional guardian can freeze module spending (`emergencyFreeze`) or cancel a queued transfer. Each role has its own cancellation fee ring (`EMERGENCY_FEE_RING_TAG`). A freeze bypasses every ring. Two classical keys can still spend through the core. |
 | `GlauxPqDailyModule` | In `MODE_PQ`, checks EIP-712 daily authorizations with per-operation limits and fixed-period token and fee caps. [Daily spending](docs/pq-daily-aggregation.md) |
@@ -143,7 +145,7 @@ All contracts below ship in `v0.10.0` outside the frozen core audit scope. Each 
 | `GlauxStarkDailyValidator` | ERC-7579 validator that checks the operation's signer IDs against the account's enrolled keys and threshold before returning the pinned aggregator. It adopts the aggregator's immutable `SCHEME_ID` at deployment. |
 | `TransparentFriBatchVerifier` | **Experimental. Anyone can prove an arbitrary header.** Checks Goldilocks FRI proximity and boundary openings with configurable proof-of-work grinding. It cannot authenticate `SLH-DSA` signatures and must never authorize spending on its own. |
 | `GlauxKeystoreAnchor` | Records ordered L1 checkpoints for reserve rotations and migration. Two current `SLH-DSA` keys authorize each step. [Keystore proofs](docs/l1-l2-keystore-proofs.md) |
-| `GlauxL2KeystoreAdapter` | Carries those checkpoints to L2: it advances an L2 mirror with account and storage Merkle Patricia proofs against a finalized L1 root supplied by a separate oracle (`IL1StateRootOracle`). A proof covers one block. A newer checkpoint may exist. |
+| `GlauxL2KeystoreAdapter` | Carries those checkpoints to L2: it advances an L2 mirror with account and storage Merkle Patricia proofs against a finalized L1 root from an OP Stack or Arbitrum oracle. `effectiveStateWithBlock` identifies the proven L1 block. A newer checkpoint may exist. |
 | `GlauxPqAccountFactsLens`, `GlauxPqAccountFactsShim`, `GlauxPqAccountFactsAdapter` | A standalone reader, single-account shim and ERC-7579 fallback handler expose `isPqMode()` and `pqRoot()` under the proposed [`IPostQuantumAccount` interface](https://github.com/ethereum/ERCs/pull/2327), so a client can tell a dormant reserve (classical spending still active) from an active post-quantum mode. Installed modules need separate checks. |
 | `Glaux7851Shell`, `Glaux7851Migration`, `Glaux8151VouchModule`, `Glaux7851AccountFactsLens` | Same-address EOA migration under draft EIP-7851 and EIP-8151. One EOA-signed transaction writes a two-to-four-key `SLH-DSA` configuration, proves it with a live `pqSpend`, then executes `SETSELFDELEGATE` (`0xA7`) to delegate permanently to an ordinary glaux clone (`0xef0101`). The module supports call-scoped vouches inside `pqSpend` and relayable vouches authorized by the live reserve. The lens checks the module pin before reporting migrated accounts. Measured only in a local simulation, per chain. [EOA migration](docs/eip7851-migration.md) |
 
@@ -153,11 +155,13 @@ All contracts below ship in `v0.10.0` outside the frozen core audit scope. Each 
 
 **Activation and revocation.** Two classical votes can set a module with `OP_SET_MODULE = 5` through standalone `config` only. `updateAndSpend` rejects it. Post-quantum authorization can select a module at `n = 0` creation, during `MIGRA` or via `SEL_PQ_MODULE`. The core rejects EIP-7702 delegation targets (`0xef0100`). A fresh `initPolicyHash` isolates a new adapter activation on the base core. An upgraded copy preserves `INIT_POLICY_SLOT` and relies on epoch rotation. [Module lifecycle](docs/overview.md#opt-in-erc-7579-modularity-glaux7579adapter)
 
-**Verification limits.** No STARK verifier, proof program or parameter set is qualified. The [reference prover](scripts/stark/fri_batch_prover.py) and [gas benchmark](scripts/stark/benchmark_fri_params.py) cover the FRI experiment, and the [DEEP-FRI prover](scripts/stark/deep_fri_prover.py) covers the Poseidon2 verifier. A proof system for SLH-DSA signatures is not implemented here, and this repository includes no production STARK or Falcon verifier. The separate [`glaux-eth/pq-stark-prover`](https://github.com/glaux-eth/pq-stark-prover) repository completes an end-to-end Rust prover and Solidity verifier. `P2SpxBatchVerifier` (`14,264 B`) and `P2SpxAirEval` (`9,482 B`) compile byte-identical on Prague and Osaka. A direct `verifyProof` call costs `6.22M` to `6.90M` gas, an ERC-4337 v0.7 flow costs `6.37M` to `7.25M` gas for one to four operations and signers, native verification takes `675` to `749 µs`, and `70/70` tests pass. Its `V1` parameters give about 62 bits of proven soundness (Johnson bound) and about 100 bits under the conjectured FRI query bound ([evidence](https://github.com/glaux-eth/pq-stark-prover/blob/main/docs/evidence.md)). `CompactModule v2` is an experimental Falcon-512 module for daily `MODE_PQ` spending via ERC-4337 v0.7 with optional paymasters. The separate [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module) repository is an archived read-only benchmark reference. Local tests use mocks and fixtures for its interface.
+**Companion proof on Ethereum Mainnet.** [`glaux-eth/pq-stark-prover v0.3.0`](https://github.com/glaux-eth/pq-stark-prover/releases/tag/v0.3.0) verified 128 FIPS 205 `SLH-DSA-SHA2-128s` signatures in a single recursive STARK for **38,277 gas per signature** including calldata. The [`SlhRecursiveBatchVerifier` contract verified on Etherscan](https://etherscan.io/address/0xF54f7a39d4851849eb87039f0E59B0539dC6C7b9#code) ran in a separate [verification-only demo](docs/post-quantum.md#transparent-stark-prover-and-verifier).
+
+**Verification limits.** No STARK verifier, proof program or parameter set is qualified. The local [FRI](scripts/stark/fri_batch_prover.py) and [DEEP-FRI](scripts/stark/deep_fri_prover.py) experiments cannot authenticate SLH-DSA signatures. The archived [Falcon-512 benchmark](https://github.com/glaux-eth/pq-compact-module) remains a separate reference. Local tests use mocks and fixtures for its interface.
 
 ### TypeScript SDK for wallet builders
 
-[`@glaux-eth/sdk` `0.10.0`](docs/sdk.md) has two runtime dependencies, `@noble/curves` and `@noble/hashes`. The [release record](CHANGELOG.md) lists 1,054 SDK tests across 70 suites. The release adds DEEP-FRI proof decoding, transcript derivation and verification through `starkDeepFri`. The SDK also supports three wallet workflows.
+[`@glaux-eth/sdk` `0.11.0`](docs/sdk.md) has two runtime dependencies, `@noble/curves` and `@noble/hashes`. All 1,098 tests across 71 [SDK suites](docs/sdk.md#development) passed. The SDK supports three wallet workflows.
 
 1. **Verify before funding.** Check a counterfactual address and every classical and `SLH-DSA` birth proof offline, either with the SDK CLI (`glaux-sdk verify-address`) or independently with the standard-library-only Python [`verify_address.py --proofs all`](scripts/tools/verify_address.py). `preflightGuards` checks destinations for lookalike addresses and EIP-7702 delegate pins, and `auditPasskeyRpIds` flags passkeys that share a relying party ID before two seats end up in one failure domain. [Address verification](docs/client-guidance.md#14-verify-counterfactual-addresses-and-all-birth-proofs-offline-before-funding)
 2. **Recover and resume without a vendor server.** Discover accounts and rebuild state from published chain history, restore and resume a `GlauxVault`, and plan a multichain fan-out that reports diverging copies. Recovery descriptors export as AES-256-GCM encrypted backups (`glaux.encrypted-backup.v1`) that any client can open with the secret. An [independent intent verifier](sdk/src/intent/verifier.ts) decodes account calldata and flags risks such as unlimited approvals before signing. The SDK supports EIP-5792 wallet calls and EntryPoint v0.7 operations with v0.8 and v0.9 hashing. [Recovery](docs/sdk.md#recovery)
@@ -167,12 +171,12 @@ All contracts below ship in `v0.10.0` outside the frozen core audit scope. Each 
 
 These are local test-bench results. Each figure applies to the scope named.
 
-| Check | `v0.10.0` result |
+| Check | `v0.11.0` result |
 |---|---|
-| Lock entries with identical Prague and Osaka bytecode | 34/34 |
-| LCOV branch coverage | 100.00% across all 26 executable `src/` files (913/913 branches, `v0.10.0` code at `18077525`) |
-| Targeted mutation catalog | 65 mutants across 15 module sources, including two constructor scheme checks added in PR #96 |
-| Strict Osaka size suite (`GlauxSize`) | 33/33 tests covering the core and 19 opt-in lock entries |
+| Lock entries with identical Prague and Osaka bytecode | 41/41 |
+| LCOV branch coverage | 100.00% across all 31 executable `src/` files (1,217/1,217 branches) |
+| Targeted mutation catalog | 83 mutants across 19 module sources |
+| Strict Osaka size suite (`GlauxSize`) | 39/39 tests |
 
 See [evidence](docs/evidence.md) for the full matrix and the open qualification work.
 
@@ -214,7 +218,7 @@ python3 -I -S scripts/tools/verify_address.py --proofs all \
 
 Set `GLAUX_INIT_HASH` to the independently verified clone initcode hash for the target deployment.
 
-Follow [BUILDING.md](BUILDING.md) to build and test a clean checkout. For `v0.10.0`, CI runs Solidity tests on Prague and Osaka, all `15,057` `ParityRead` oracle vectors, strict Osaka size checks and full-tree LCOV branch coverage. The main test steps filter `540` methods on Prague and `615` on Osaka. The two return-guard cases run in separate `-vvv` steps on both profiles. [Solidity CI scope and exclusions](docs/evidence.md#current-ci-scope-and-exclusions)
+Follow [BUILDING.md](BUILDING.md) to build and test a clean checkout. For `v0.11.0`, CI runs Solidity tests on Prague and Osaka, all `15,057` `ParityRead` oracle vectors, strict Osaka size checks and full-tree LCOV branch coverage. Moving the new `GlauxCoreReplacementV2` validation trace to a dedicated `-vvv` step raises the main suite’s exclusions from `540` to `541` on Prague and from `615` to `616` on Osaka. Both return-guard tests also run at `-vvv` on each profile. [Solidity CI scope and exclusions](docs/evidence.md#current-ci-scope-and-exclusions)
 
 The [CI workflow](.github/workflows/ci.yml) also checks `CHECKS_HASH`, Prague and Osaka bytecode identity against `codehash.lock`, public documentation consistency, and tracked-tree hygiene. [Contribution requirements](CONTRIBUTING.md)
 
@@ -239,7 +243,7 @@ The English normative specification lives in [docs/spec/](docs/spec/README.md).
 - [docs/eip7851-migration.md](docs/eip7851-migration.md) — same-address migration of an existing EOA to a post-quantum-only account under draft EIP-7851 and EIP-8151: design, local simulation results, per-chain limits, and notes for implementers.
 - [docs/threat-model.md](docs/threat-model.md) — assets, adversaries, guarantees, declared limits, and open proof obligations.
 - [docs/client-guidance.md](docs/client-guidance.md) — safeguards, optional Independent Exit Profile, recovery descriptor, opt-in ERC-7579, `n = 0` PQ birth, offline address verification, and operational rules for wallets integrating glaux.
-- [docs/sdk.md](docs/sdk.md) — technical reference for the TypeScript client SDK `@glaux-eth/sdk` (`0.10.0`, [`sdk/`](sdk/README.md)).
+- [docs/sdk.md](docs/sdk.md) — technical reference for the TypeScript client SDK `@glaux-eth/sdk` (`0.11.0`, [`sdk/`](sdk/README.md)).
 - [docs/pq-daily-aggregation.md](docs/pq-daily-aggregation.md) — stateless post-quantum daily authorization with the opt-in `GlauxPqDailyModule` and `GlauxPqPolicyModule`.
 - [docs/pq-stark-aggregator-spec.md](docs/pq-stark-aggregator-spec.md) — experimental batch aggregation with `StarkBatchAggregator` and the limits of FRI verification.
 - [docs/poseidon2-deep-fri.md](docs/poseidon2-deep-fri.md) — the experimental Poseidon2 DEEP-ALI and Merkle FRI verifier: statement, transcript, proof layout and local gas measurements.

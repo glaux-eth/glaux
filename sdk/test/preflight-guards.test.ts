@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { keccak_256 } from "@noble/hashes/sha3";
 
 import { type Address, type Hex, type Hex32, bytesToHex, hexToBytes, utf8ToBytes } from "../src/bytes.js";
-import { checkModuleCode } from "../src/commitment.js";
+import { checkModuleCode, hasDelegationPrefix } from "../src/commitment.js";
 import { checksumAddress } from "../src/deployments.js";
 import { CodecError, CommitmentError, GlauxError } from "../src/errors.js";
 import {
@@ -418,6 +419,33 @@ test("designator: truncated, oversized, foreign-prefix and zero-delegate codes a
   }
   assert.throws(() => parseEip7702Designator(designator(DELEGATE).toUpperCase() as Hex), CodecError);
   assert.throws(() => parseEip7702Designator(new Uint16Array(23) as unknown as Uint8Array), CodecError);
+});
+
+test("EIP-7851 detector cases distinguish exact designators from prefixes refused by module pins", () => {
+  const file = new URL("../../test/vectors/eip7851/detector-cases.json", import.meta.url);
+  const cases: Record<string, {
+    code: Hex;
+    expected: {
+      callsExecuteDelegate: boolean;
+      delegate: Address | null;
+      ecdsaDisabled: boolean;
+      extcodecopyFirst3: Hex;
+      extcodehash: Hex32 | null;
+      extcodesize: number;
+    };
+  }> = JSON.parse(readFileSync(file, "utf8")).cases;
+  assert.equal(Object.keys(cases).length, 9);
+  for (const [id, { code, expected }] of Object.entries(cases)) {
+    const prefixed = expected.extcodecopyFirst3.startsWith("0xef01");
+    const kind = expected.callsExecuteDelegate
+      ? (expected.ecdsaDisabled ? "eip7851" : "eip7702")
+      : (prefixed ? "malformed" : "none");
+    assert.deepEqual(parseDelegationDesignator(code), { kind, delegate: expected.delegate }, id);
+    assert.equal(hasDelegationPrefix(hexToBytes(code)), prefixed, id);
+    if (prefixed) assert.throws(() => checkModuleCode(code), /delegation prefix/, id);
+    else if (expected.extcodesize === 0) assert.throws(() => checkModuleCode(code), /empty/, id);
+    else assert.equal(checkModuleCode(code), expected.extcodehash, id);
+  }
 });
 
 test("delegation prefixes distinguish active ECDSA authority, retired authority and malformed code", () => {

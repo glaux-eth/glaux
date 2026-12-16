@@ -1,6 +1,6 @@
 # Transparent STARK aggregator for post-quantum daily authorization
 
-**Aggregator contract and proposed proof system for `v0.10.0`.** The core baseline is `v0.6.0` (`d7dfcb46`).
+**Aggregator contract and proposed proof system for `v0.11.0`.** The core baseline is `v0.6.0` (`d7dfcb46`).
 `StarkBatchAggregator` is implemented in
 [`src/modules/StarkBatchAggregator.sol`](../src/modules/StarkBatchAggregator.sol) and the
 [standalone daily module](../src/modules/GlauxPqDailyModule.sol) uses a different

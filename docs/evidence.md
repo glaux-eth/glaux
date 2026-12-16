@@ -2,13 +2,13 @@
 
 This page tracks what is specified, what has been exercised in the local test bench, and which real-world demonstrations and measurements are still required before claiming production readiness.
 
-Release `v0.10.0` (2026-12-15) is unbroadcast. It keeps the core contracts, their `codehash.lock` entries and `deploy/glaux-k1-testnet-candidate.json` at the `v0.6.0` baseline (`d7dfcb46`, `canonical: false`). The raw candidate manifest omits `chains`, and the SDK normalizes it to `chains: {}`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia and Ethereum Sepolia deployed `v0.4.0`. No network is qualified. See the [deployment record](#public-testnet-candidate-deployment-canonical-false) for the live checks and open qualification work.
+Release `v0.11.0` (2026-12-16) is unbroadcast. It keeps the core contracts, their `codehash.lock` entries and `deploy/glaux-k1-testnet-candidate.json` at the `v0.6.0` baseline (`d7dfcb46`, `canonical: false`). The raw candidate manifest omits `chains`, and the SDK normalizes it to `chains: {}`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia and Ethereum Sepolia deployed `v0.4.0`. No network is qualified. See the [deployment record](#public-testnet-candidate-deployment-canonical-false) for the live checks and open qualification work.
 
 ## Evidence levels
 
 | Level | Meaning |
 |---|---|
-| **Specified** | Defined in the normative [Specification](spec/README.md) for the `v0.10.0` candidate with its frozen `v0.6.0` core. |
+| **Specified** | Defined in the normative [Specification](spec/README.md) for the `v0.11.0` candidate with its frozen `v0.6.0` core. |
 | **Exercised in local test bench** | Compiled and tested in Foundry/Python with constructor pins that bind the deterministic NICK CREATE2 addresses of a testnet-qualification candidate (`deploy/glaux-k1-testnet-candidate.json`; `codehash.lock` records `canonical: false`; this is not a canonical deployment), subject to documented CI exclusions. |
 | **Reproduced independently** | Demonstrated end to end from a clean environment by a separately implemented client or external comparison fixture with pinned commit and inputs. |
 | **Qualified on real devices/networks** | Measured and verified on real commercial signing hardware, public networks, and bundlers under the release qualification criteria ([Specification §4.4](spec/spec-part-01.md#44-network-and-release-qualification), [§9](spec/spec-part-03.md#9-device-compatibility)). |
@@ -32,16 +32,30 @@ Every acceptance item below states a core protocol or ownership claim, the test 
 | External assurance and pre-mainnet gates | Resolve excluded mutation coverage (`132` `PqbProps` / `3,262` cases), correlated-key quorum assurance, red-team review, independent external security audit, and the post-audit canonical ceremony (canonical salts, literals, and addresses). | Open pre-mainnet work. The `132` `PqbProps` (`3,262` signature mutation cases) address-collision blocker is resolved locally against the testnet-candidate pins: all `136` `PqbProps` tests pass locally once the untracked PQB corpus is generated, while CI still excludes `PqbPropsTest` ([CI scope](#current-ci-scope-and-exclusions)). Correlated-key quorum assurance, red-team review, the external security audit, and the post-audit canonical ceremony remain open ([Issue #6](https://github.com/glaux-eth/glaux/issues/6)) |
 | Unassisted user recovery drill | Observe independent users completing setup, backup export, and recovery drills without developer help; measure completion, errors, and abandonment. | Open |
 
+## v0.11.0 module and client evidence
+
+Local measurements on 2026-12-16 use the production sources at `7363ab6` and include the shared [EIP-7851 detector fixture](../test/vectors/eip7851/detector-cases.json). The [companion Mainnet proof](post-quantum.md#transparent-stark-prover-and-verifier) is a separate verification demo.
+
+| Check | Result |
+|---|---|
+| [Prague LCOV](#current-ci-scope-and-exclusions) | 100.00% branch coverage (1,217/1,217) across all 31 executable `src/` files. 4,185 tests passed across 382 suites. |
+| [Bytecode pins](../codehash.lock) | 41/41 entries match on Prague and Osaka, including creation and runtime bytecode. All have `canonical: false`. |
+| [Strict Osaka size suite](../test/size/GlauxSize.t.sol) | 39/39 passed (38 `GlauxSizeTest`, one `Glaux7851SizeTest`). |
+| [Mutation catalog](../scripts/tools/run_mutation_campaign.py) | 83 mutants across 19 module sources. The catalog check validates the definitions without running the mutations. |
+| [SDK `0.11.0`](sdk.md#development) | Typecheck and builds passed. All 1,098 tests passed across 71 suites. |
+| [Detector cases](licences.md#test-only-material-and-exceptions) | All nine cases passed in the SDK and in the [lens suite](../test/modules/eip7851/Glaux7851Lens.t.sol) (6/6 tests on each profile). |
+
+The measured runtimes agree on both profiles. `GlauxClassicalPolicyValidator` uses `24,466 B`, `GlauxCoreReplacementV2` uses `17,989 B`, `GlauxClassicalPolicyModule` uses `16,774 B` and `GlauxPqPolicyModule` uses `14,003 B`.
+
 ## Experimental Poseidon2 verifier
 
-The [on-chain verifier](../src/modules/Poseidon2DeepFriBatchVerifier.sol) accounts for one of the 34 noncanonical [`codehash.lock`](../codehash.lock) entries. The
+The [on-chain verifier](../src/modules/Poseidon2DeepFriBatchVerifier.sol) accounts for one of the 41 noncanonical [`codehash.lock`](../codehash.lock) entries. The
 [vector tests](../test/modules/Poseidon2DeepFriBatchVerifier.t.sol) check two
 headers against one target. The [EntryPoint integration](../test/modules/Poseidon2DeepFriIntegration.t.sol)
 checks direct verifier rejection and uses a test-only bridge for two successful operations per batch.
 See [local size and gas measurements](poseidon2-deep-fri.md#local-measurements).
 The verifier added four cases to the [mutation catalog](../scripts/tools/run_mutation_campaign.py),
 which remove the OOD, grinding, DEEP fold and Merkle root checks individually.
-The Prague release run recorded 100.00% LCOV branch coverage across all 26 executable `src/` files (913/913 branches, `v0.10.0` code at `18077525`). [Current CI scope](#current-ci-scope-and-exclusions)
 
 This non-zero-knowledge preimage proof can expose the witness. It does not
 verify SLH-DSA signatures. Never use it alone for authorization.
@@ -53,8 +67,8 @@ Its sizes, gas figures and soundness budget are summarized in the
 
 ## Same-address EOA migration (draft EIP-7851 and EIP-8151)
 
-The [EOA migration contracts](eip7851-migration.md) add five noncanonical
-entries to [`codehash.lock`](../codehash.lock), for 34 in total:
+The [EOA migration contracts](eip7851-migration.md) account for five noncanonical
+entries in [`codehash.lock`](../codehash.lock):
 `Glaux7851AccountFactsLens`, `Glaux7851Migration`, `Glaux7851Shell`,
 `Glaux7851ShellCode` and `Glaux8151VouchModule`. The suites in
 `test/modules/eip7851/` run against a local model of both drafts
@@ -67,9 +81,6 @@ entries to [`codehash.lock`](../codehash.lock), for 34 in total:
 | Branch coverage of the three new sources | 100% |
 | Targeted mutants (`eip7851-*`, `eip8151-*`) | 16/16 killed |
 | Strict Osaka sizes ([`GlauxSize`](../test/size/GlauxSize.t.sol)) | Shell `127 B`, anchor clone `52 B` |
-
-The [mutation catalog](../scripts/tools/run_mutation_campaign.py) contains
-78 cases across 18 module sources. Two remove the scheme checks in the constructors of `StarkBatchAggregator` and `GlauxStarkDailyValidator`.
 
 ## L1→L2 keystore oracles
 
@@ -87,8 +98,7 @@ sizes below include constructor arguments.
 | `GlauxArbitrumL1StateRootOracle` | 2,767 | 3,127 | 13/13 for oracle and pusher |
 | `GlauxArbitrumL1BlockHashPusher` | 1,145 | 1,350 | Included with oracle |
 
-The isolated Forge LCOV run covered 959/959 branches across 29 production Solidity
-files. Local Prague measurements use `forge test --offline --gas-report --isolate
+Local Prague measurements use `forge test --offline --gas-report --isolate
 --match-path test/modules/GlauxL1StateRootOracles.t.sol`. These are maxima among
 tested calls with mocked rollup dependencies. They exclude live L1 data fees and
 the costs of executing the real Arbitrum Inbox and redeeming a ticket.
@@ -294,15 +304,15 @@ Read-only ERC-6492 counterfactual `eth_call` probes against the earlier pre-`v0.
 
 The current [CI workflow](../.github/workflows/ci.yml) verifies reproducible `src/` bytecode (`codehash_lock.py`, identical across Prague and Osaka), runs the Python oracle and tool tests across four shards, checks documentation separately, and runs the offline Foundry test suite with explicit exclusions documented in [`test/pq/README.md`](../test/pq/README.md#expected-failures):
 
-- **Branch coverage and parity.** The Prague release run recorded 100.00% LCOV branch coverage across all 26 executable `src/` files (913/913 branches, `v0.10.0` code at `18077525`). LCOV counts Solidity branches outside inline assembly. The coverage run passed 4,073 tests across 351 suites, with zero failures and zero skips. The committed parity manifest lists 64 parity files with 15,057 vectors and 12 machine files, for 76 files total. [Coverage gate](../.github/tools/run_branch_coverage.py)
-- **Solidity CI scope and exclusions (`v0.10.0`).** CI runs the offline Solidity suites on Prague and Osaka, all `15,057` `ParityRead` oracle parity vectors (`64` parity files), strict Osaka EIP-170 and EIP-3860 size checks (`33/33`), and the `100%` LCOV branch coverage gate across `src/`. The `540` methods filtered from the main Prague step fall into four groups.
+- **Branch coverage and parity.** The [`v0.11.0` run](#v0110-module-and-client-evidence) measured Solidity branches outside inline assembly on Prague. The coverage run had zero failures and zero skips. The committed parity manifest lists 64 parity files with 15,057 vectors and 12 machine files, for 76 files total. [Coverage gate](../.github/tools/run_branch_coverage.py)
+- **Solidity CI scope and exclusions (`v0.11.0`).** CI runs the offline Solidity suites on Prague and Osaka, all `15,057` `ParityRead` oracle parity vectors (`64` parity files), strict Osaka EIP-170 and EIP-3860 size checks (`39/39`), and the `100%` LCOV branch coverage gate across `src/`. Applying the CI filters to the 4,805 methods listed by `forge test --list` excludes 541 from the main Prague step. The four groups overlap.
 
   1. `ParityWrite`, the offline vector writer. CI runs `ParityRead` in full.
   2. Suites requiring the untracked `7,585`-file local PQB corpus. These include the matched `test/pqb-{migra,modlock,pqspend}/*` suites, `PqbPropsTest` (`136` methods and `3,262` mutation cases), `PqbKitParityTest`, `PqbReaderTest` and `test_presentVectorPreservesDirectReadBytes`. Local runs use the generated corpus.
   3. `CorpusReplayTest` (`52` methods) and two `PqaWorldsTest` cases (`test_T9_*`) tracked in the local gas-margin red list.
-  4. Thirteen `-vvv` debug-tracer tests. CI runs the two `test_returnGuard_*` cases in dedicated `-vvv` steps on both profiles. The eleven `ModLockOrderTrace` tests require the local PQB corpus.
+  4. Of 14 `-vvv` debug-tracer tests, CI runs 3 in dedicated `-vvv` steps on both Prague and Osaka. These are `test_returnGuard_precedesCopyInCore`, `test_returnGuard_traceWitnessOnModel` and `GlauxCoreReplacementV2TraceTest::testValidationOpcodeTrace`. The 11 `ModLockOrderTrace` tests require the local PQB corpus and overlap with the second group.
 
-  Osaka filters `75` more methods (`615` total). The same CI job runs those methods on Prague. They cover six absent-`0x100` trace tests, 36 single-transaction nonce harness tests, and 33 brute-force byte-mutation loops that exceed `2^30` gas under `--isolate`. [Build and test instructions](../BUILDING.md#run-the-tests)
+  Osaka filters `75` more methods (`616` total). The same CI job runs those methods on Prague. They cover six absent-`0x100` trace tests, 36 single-transaction nonce harness tests, and 33 brute-force byte-mutation loops that exceed `2^30` gas under `--isolate`. [Build and test instructions](../BUILDING.md#run-the-tests)
 - **Live Anvil recovery and comparative tests:** CI runs `scripts/recovery/tests/test_e2e_anvil.py` (recovery prototype evidence) live in the Solidity job after the full build, with `GLAUX_OUT_DIR=out`. In that run a missing `anvil` binary or missing artifacts fail the test instead of skipping it ([build instructions](../BUILDING.md#run-the-live-anvil-recovery-test)). The same file skips in the Python job, which has neither `anvil` nor compiled artifacts. The live test cases in `scripts/e8/tests/` (comparative fixtures) skip in CI because they also need out-of-tree upstream clones. The offline `scripts/e8/tests/` unit tests run in CI, and the live comparative suite runs locally when `GLAUX_OUT_DIR` and `E8_UPSTREAM_DIR` are provided.
 - **Leak scan coverage:** CI scans the tracked tree with `tree_scan.py` and runs `gitleaks` over a `git archive HEAD` export of that tree, in addition to the fixture checks for both scanners; `check_docs_consistency.py` checks that the README status names the latest release and links the security policy and evidence, rejects per-guide status banners, and checks root Markdown files, `docs/` and the SDK README for stale release statements, broken links, anchors and repository paths, unlinked specification references, factual regressions, internal references and first-person plural prose. Named wallet comparisons stay out of the root README and overview.
 

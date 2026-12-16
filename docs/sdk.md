@@ -4,7 +4,7 @@ This page is the technical reference for `@glaux-eth/sdk`, the TypeScript client
 
 ## Package
 
-The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.10.0` (an earlier alpha was published to npm under the `alpha` tag for `v0.4.0`). The examples and addresses on this page describe the `0.10.0` SDK interface over the frozen `v0.6.0` core contract baseline and the opt-in `src/modules/` suite of `v0.10.0`. See the [specification](spec/README.md) for the candidate wire formats. See [Development](#development).
+The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.11.0` (an earlier alpha was published to npm under the `alpha` tag for `v0.4.0`). The examples and addresses on this page describe the `0.11.0` SDK interface over the frozen `v0.6.0` core contract baseline and the opt-in `src/modules/` suite of `v0.11.0`. See the [specification](spec/README.md) for the candidate wire formats. See [Development](#development).
 
 ```bash
 npm --prefix sdk ci --ignore-scripts
@@ -13,7 +13,7 @@ npm --prefix sdk run build
 
 | Property | Value |
 | --- | --- |
-| Name and version | `@glaux-eth/sdk` `0.10.0` (MIT) |
+| Name and version | `@glaux-eth/sdk` `0.11.0` (MIT) |
 | Runtime | Node.js 20 or later, or any modern bundler. ESM (`dist/esm`), CommonJS (`dist/cjs`), and declarations (`dist/types`). `sideEffects: false`. |
 | Runtime dependencies | `@noble/hashes` and `@noble/curves` only |
 | Compiler settings | `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `verbatimModuleSyntax`, target ES2022, `NodeNext` modules |
@@ -72,7 +72,7 @@ const account = create2Address(c, deploymentInitHash(manifest)); // deployer def
 - `slotHashes` are the per-slot key commitments that every signer exposes as `signer.slotHash` (`slotHash(kind, key)`).
 - `keyIds` are the four post-quantum reserve positions. `keyId(pk)` fingerprints an SLH-DSA public key, and `ZERO_WORD` marks an empty position. `pqEpoch` must be `0` exactly when all four are empty.
 - `commitX`, `commitC`, `pqRoot`, `cloneInitCode`, `cloneRuntime`, and `initHash` expose the individual steps. `decodeStateWord` splits the 32-byte `STATE_SLOT` word into `nonce`, `updateNonce`, the flags `modePq`, `lock`, `rotated`, `upgraded`, and `anchored`, the `reserved` bits, and `commitmentHigh`.
-- `checkPqVector` enforces the epoch rule of a reserve vector. `checkModuleCode` refuses empty or EIP-7702-designator module code and returns the code hash that MIGRA and `pqSetModule` sign.
+- `checkPqVector` enforces the epoch rule of a reserve vector. `checkModuleCode` rejects empty code, every `0xef01` prefix (including malformed designators), EOF magic (`0xef00`), `SELFDESTRUCT` and unpinned `DELEGATECALL`. It returns the code hash that MIGRA and `pqSetModule` sign.
 
 The `BirthSegment` of an account is its opening plus one proof of possession per curve key (`birthDigest`, or the readable `GlauxBirth` struct for kind 4) and one SLH-DSA proof per non-empty reserve position (`birthpqDigest`). Do not show the address for receiving until every proof exists ([Specification §5.8](spec/spec-part-02.md#58-atomic-creation-with-full-proofs)).
 
@@ -229,7 +229,7 @@ For eligible accounts the adapter reports `atomic: { status: "supported" }`. It 
 
 - `birthConfirmedPersisted: true`: the birth must already be stored durably, so the account remains creatable.
 - `targetClone` must equal the address the birth commits to under `initHash` or `impl`, and every proof in the birth must be valid for that address.
-- With a `provider`, the planner reads all code and state at one pinned block. The clone must be absent, or be an untouched or initialized, unlocked, non-upgraded clone of the implementation. Every token must have code. The planner rejects EIP-7702 delegation designators on the destination clone, its module and all token contracts (`isEip7702DelegationCode`, `assertNotEip7702Delegated`).
+- With a `provider`, the planner reads all code and state at one pinned block. The clone must be absent, or be an untouched or initialized, unlocked, non-upgraded clone of the implementation. Every token must have code. The planner rejects any `0xef01` delegation prefix on the destination clone, its module and all token contracts (`isEip7702DelegationCode`, `assertNotEip7702Delegated`).
 
 Only the source EOA may be delegated. Inspect `EoaSweepPlan.source` (type `SweepSource`) before signing.
 
@@ -239,7 +239,7 @@ Only the source EOA may be delegated. Inspect `EoaSweepPlan.source` (type `Sweep
 | `0xef0100` followed by exactly one nonzero 20-byte address | `{ kind: "eip7702", delegate, warnings: ["DELEGATED_SOURCE"] }` | `true` |
 | No provider | `{ kind: "unchecked", warnings: [] }` | `false` |
 
-For `source.kind === "eip7702"`, `source.delegate` is the lowercase address from the designator. A zero delegate, malformed designator or any other nonempty source bytecode raises `CommitmentError`. Without a provider, the caller must verify chain state, including any source delegation.
+For `source.kind === "eip7702"`, `source.delegate` is the lowercase address from the designator. An exact `0xef0101` designator signals retired ECDSA authority and raises `CommitmentError` because the old key can no longer sign the sweep. A zero delegate, malformed designator or any other nonempty source bytecode also raises `CommitmentError`. Without a provider, the caller must verify chain state, including any source delegation.
 
 **Show `DELEGATED_SOURCE` before signing.** The delegation remains active and can authorize other asset movements until revoked. The planner adds no calls to the delegate, authorization lists or revocations. The sweep transfers assets to the clone without granting the delegate any Glaux authority.
 
@@ -338,7 +338,7 @@ The result includes `displayLines`, `risks`, the ordered `digests`, and `callsHa
 
 ## Post-quantum daily modules
 
-These helpers build the off-chain commitments for the opt-in `src/modules/` daily modules of `v0.10.0`. They sign nothing, send nothing, and read no chain state. The modules themselves need their own audit and qualification.
+These helpers build the off-chain commitments for the opt-in `src/modules/` daily modules of `v0.11.0`. They sign nothing, send nothing, and read no chain state. The modules themselves need their own audit and qualification.
 
 `GlauxPqDailyModule`, `GlauxPqPolicyModule`, `GlauxClassicalPolicyModule` and `Glaux7579Adapter` occupy the account's `MODULE_SLOT` (one at a time) and run by `DELEGATECALL`. `FalconSessionValidator` is an ERC-7579 validator installed inside the adapter. `StarkBatchAggregator` is an external ERC-7766 aggregator. From `policy.ts`, `compute7579BootstrapPolicyHash` computes the adapter's bootstrap `initPolicyHash` for a module triple, and `compute7579Namespace` derives its active namespace from the account mode, module epoch, and policy hash. `computeCompactPolicyHash` and `encodeCompactEnrollment` encode the policy of the external `CompactModule v2`. `checkModuleCode` returns the code hash to sign for any module route. [Daily aggregation](pq-daily-aggregation.md), [STARK aggregator](pq-stark-aggregator-spec.md)
 
@@ -391,7 +391,9 @@ Exit `0` prints the build, including `gasHash` and `maxOperationFeeWei`. Exit `1
 
 ## Opt-in contracts and client checks
 
-The `0.10.0` package exports these helpers from `@glaux-eth/sdk`. The associated contracts are off by default and outside the frozen core manifest.
+`encodeErc6538RegisterKeysCall` builds registration calldata and `encodeErc5564AnnounceCall` validates the ephemeral key before encoding an announcement. `planStealthReceiveSweep` distinguishes EIP-7702 (`0xef0100`) from draft EIP-7851 (`0xef0101`) when planning an ERC-8441 sweep. `planMultichainFanout` supports eager delivery of `migra` and `upgrade` actions.
+
+The `0.11.0` package exports these helpers from `@glaux-eth/sdk`. The associated contracts are off by default and outside the frozen core manifest.
 
 | Contract | Client workflow |
 |---|---|
@@ -433,7 +435,7 @@ The `sdk` job in `.github/workflows/ci.yml` uses Node.js 22, runs SDK commands f
 2. `npm ci --ignore-scripts`, then `npm run typecheck`, which runs `tsc` on the library and on the library plus tests.
 3. It type-checks both multi-testnet examples with the SDK compiler settings and Node.js types.
 4. `npm run build` produces the ESM, CommonJS, and declaration outputs.
-5. `npm test` runs `node --import tsx --test test/*.test.ts`. The SDK has 1,054 tests across 70 suites. It covers the codecs against `test/vectors/codec/`, constants and deployment parity against the Solidity sources and the candidate manifest, the built ESM and CommonJS exports, signers and SLH-DSA vectors, ERC-4337, ERC-1271, ERC-6492, the journal, EIP-5792, `GlauxPqPolicyModule` and `StarkBatchAggregator` codecs and both scheme IDs, Poseidon2 DEEP-FRI proof parity, and recovery (descriptors, chain reconstruction, and discovery). `sdk/test/cross-language.test.ts` compares TypeScript encodings with the Python oracle, recovery and STARK batch codecs and checks both EIP-712 type hashes against the Solidity sources. It finds the interpreter through `GLAUX_PYTHON`, which the job points at `.venv`. A missing Python dependency fails the test.
+5. `npm test` runs `node --import tsx --test test/*.test.ts`. The SDK has 1,098 tests across 71 suites. It covers the codecs against `test/vectors/codec/`, constants and deployment parity against the Solidity sources and the candidate manifest, the built ESM and CommonJS exports, signers and SLH-DSA vectors, ERC-4337, ERC-1271, ERC-6492, the journal, EIP-5792, `GlauxPqPolicyModule` and `StarkBatchAggregator` codecs and both scheme IDs, Poseidon2 DEEP-FRI proof parity, and recovery (descriptors, chain reconstruction, and discovery). `sdk/test/cross-language.test.ts` compares TypeScript encodings with the Python oracle, recovery and STARK batch codecs and checks both EIP-712 type hashes against the Solidity sources. It finds the interpreter through `GLAUX_PYTHON`, which the job points at `.venv`. A missing Python dependency fails the test.
 6. It runs both multi-testnet examples offline with simulated providers.
 7. It uses `npm pack --offline` to rebuild and pack the SDK, checks the tarball contents, and exercises the CLI and the ESM and CommonJS exports from an external consumer directory.
 

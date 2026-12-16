@@ -86,11 +86,13 @@ No core component has an owner, an administrator function, a pause switch, or a 
 
 ### Opt-in contracts
 
-The six shared core contracts above have a separate deployment manifest. The following extensions are off by default and each needs its own audit and qualification. The local contracts are pinned in [`codehash.lock`](../codehash.lock) with `canonical: false`. The local extensions ship in `v0.10.0` outside the frozen core audit scope. [SDK builders and client checks](sdk.md#opt-in-contracts-and-client-checks)
+The six shared core contracts above have a separate deployment manifest. The following extensions are off by default and each needs its own audit and qualification. The local contracts are pinned in [`codehash.lock`](../codehash.lock) with `canonical: false`. The local extensions ship in `v0.11.0` outside the frozen core audit scope. [SDK builders and client checks](sdk.md#opt-in-contracts-and-client-checks)
 
 | Component | Role | Authority and limits |
 |---|---|---|
 | `Glaux7579Adapter` `1.1.0` | Singleton adapter in `MODULE_SLOT` for ERC-7579 validators, executors and hooks. | The account must authorize an aggregator with `setAggregator`. State is scoped by mode, module epoch and `initPolicyHash`. |
+| `GlauxClassicalPolicyValidator` | Installs as both validator and hook in `Glaux7579Adapter`. | Applies policy to the adapter route. The core quorum retains its spending authority. |
+| `GlauxCoreReplacementV2` | An opt-in `SEL_UPGRADE` target with a pluggable `IPqCoreVerifier`. | Requires a [reserve-authorized upgrade](#core-upgrade-channel). |
 | `FalconSessionValidator` | Validator installed inside the adapter. | A Falcon-512 session binds a destination, expiry and native spending limits. Its verifier needs separate qualification. |
 | [`GlauxClassicalPolicyModule`](glossary.md#glauxclassicalpolicymodule) | Before `MIGRA`, enforces rolling 24-hour asset and counterparty caps. Approvals must start from zero. They reserve capacity until revocation and count against the cap for a full window afterward. Larger transfers can queue for 1 hour to 30 days. | An optional guardian can freeze module spending or cancel a queued transfer. The core quorum can still spend and can explicitly lift the freeze. |
 | `GlauxPqDailyModule` | In `MODE_PQ`, verifies EIP-712 daily authorizations with per-operation limits and fixed-period token and fee caps. | Uses a pinned verifier or aggregator for its enrolled signer set. [Daily aggregation](pq-daily-aggregation.md) |
@@ -227,7 +229,7 @@ The candidate includes the external singleton `Glaux7579Adapter` for holders who
 
 ### Core upgrade channel
 
-The frozen core in `v0.10.0` accepts `SEL_UPGRADE` before or after `MIGRA` and on native post-quantum accounts. Two distinct current `SLH-DSA` reserve keys (`m >= 2`) must authorize each replacement at the same account address. The signed authorization binds the destination, exact runtime hash, increasing epoch, expiry, full PQ root, and account. The destination must return the expected layout sentinel, and each upgrade replaces the previous target. Public deployment and module qualification remain pending ([Specification §8](spec/spec-part-03.md#8-code-upgrades)).
+The frozen core in `v0.11.0` accepts `SEL_UPGRADE` before or after `MIGRA` and on native post-quantum accounts. Two distinct current `SLH-DSA` reserve keys (`m >= 2`) must authorize each replacement at the same account address. The signed authorization binds the destination, exact runtime hash, increasing epoch, expiry, full PQ root, and account. The destination must return the expected layout sentinel, and each upgrade replaces the previous target. Public deployment and module qualification remain pending ([Specification §8](spec/spec-part-03.md#8-code-upgrades)).
 
 ---
 
@@ -269,7 +271,7 @@ The four [custody profiles](client-guidance.md#custody-profiles) assume one hold
 
 ### Other uses and limits
 
-- **A wallet integrating glaux.** A wallet developer uses glaux as the account layer, choosing its own supported devices, submitter (relayer, bundler, or user account), and client-side policies (spending limits, biometrics), with ERC-1271 sign-in and optional ERC-4337. *Limits:* the TypeScript client SDK `@glaux-eth/sdk` (`0.10.0`, [TypeScript SDK](sdk.md)) is a library, and a full end-user wallet application remains open; bundler acceptance of P-256 validation is not verified at run time on public networks; clients must implement the [client guidance](client-guidance.md).
+- **A wallet integrating glaux.** A wallet developer uses glaux as the account layer, choosing its own supported devices, submitter (relayer, bundler, or user account), and client-side policies (spending limits, biometrics), with ERC-1271 sign-in and optional ERC-4337. *Limits:* the TypeScript client SDK `@glaux-eth/sdk` (`0.11.0`, [TypeScript SDK](sdk.md)) is a library, and a full end-user wallet application remains open; bundler acceptance of P-256 validation is not verified at run time on public networks; clients must implement the [client guidance](client-guidance.md).
 - **Long-term holdings.** A holder registers three or more post-quantum fingerprints so the reserve survives losing one post-quantum key, archives creation data and signed updates off the signing devices, and can sign MIGRA once for delivery on every network without changing address or relying on the project. *Limits:* MIGRA is a per-network race with no automatic alarm; no proven quantum resistance is claimed; recovery depends on available on-chain history or saved artifacts ([Specification §6.7](spec/spec-part-02.md#67-consequences-of-broken-curves), [Specification §7.9](spec/spec-part-03.md#79-recovery), [Specification §10.4](spec/spec-part-04.md#104-limits-and-qualification-gates)).
 - **Sign-in with the real account.** A user signs a message with two keys to authenticate to a site via a free ERC-1271 `eth_call` (or simulated creation under ERC-6492 before the account exists). *Limits:* signed messages leave no on-chain nonce trace and must be displayed as authorizations; ERC-6492 passes local end-to-end tests and counterfactual `eth_call` probes against the earlier pre-`v0.4.0` candidate DAG of `2026-12-08` on three Sepolia testnets, but external third-party verifiers on public networks remain unverified ([Specification §7.3](spec/spec-part-03.md#73-message-signatures)).
 - **Separate-key custody outside the single-holder profile.** While technically any three or four distinct keys can participate, multi-party custody where different people hold separate keys or a third party supplies keys sits outside the analysed single-holder threat model because correlated-key independence remains open ([Specification §10.1](spec/spec-part-04.md#101-assets-and-adversaries), [Specification §10.2](spec/spec-part-04.md#102-guarantees)).
@@ -314,9 +316,9 @@ For a payment or swap, compare the total fee for the same result on the same net
 
 ## Release status and planned work
 
-The [README status](../README.md#status) records the current release and its audit status. Release `v0.10.0` uses the frozen `v0.6.0` (`d7dfcb46`) core contract baseline. It adds the [Poseidon2 proof verifier](poseidon2-deep-fri.md), immutable STARK scheme pins, and the [draft EIP-7851 and EIP-8151 migration suite](eip7851-migration.md) as opt-in research. The candidate manifest and code-hash pins are marked `canonical: false`. The manifest omits `chains`, which the SDK loads as `chains: {}`. The 2026-12-10 Sepolia broadcasts on Arbitrum, Base and Ethereum deployed `v0.4.0`. No network is qualified yet. [Release history](../CHANGELOG.md#0100---2026-12-15)
+The [README status](../README.md#status) records the current release and its audit status. Release `v0.11.0` uses the frozen `v0.6.0` (`d7dfcb46`) core contract baseline. The opt-in additions include an ERC-7579 policy validator and hook, a replacement core, [L1 root oracles](l1-l2-keystore-proofs.md) and [relayable vouches](eip7851-migration.md). The candidate manifest and code-hash pins are marked `canonical: false`. The manifest omits `chains`, which the SDK loads as `chains: {}`. The 2026-12-10 Sepolia broadcasts on Arbitrum, Base and Ethereum deployed `v0.4.0`. No network is qualified yet. [Release history](../CHANGELOG.md#0110---2026-12-16)
 
-See [what `v0.10.0` adds](milestones.md#what-v0100-adds) for the current release scope and [open items after v0.1.0](milestones.md#open-items-after-v010) for network qualification, device support, and external assurance.
+See [what `v0.11.0` adds](milestones.md#what-v0110-adds) for the current release scope and [open items after v0.1.0](milestones.md#open-items-after-v010) for network qualification, device support, and external assurance.
 
 Contract sources are released under the MIT licence, with offline-vendored dependencies and two test-only exceptions (NIST ACVP SLH-DSA test vectors and an Unlicense file in the test-only `account-abstraction` dependency); see [docs/licences.md](licences.md). Contributions are accepted through issues and pull requests on [`github.com/glaux-eth/glaux`](https://github.com/glaux-eth/glaux) and are reviewed and merged by the repository owner.
 
@@ -334,7 +336,7 @@ Contract sources are released under the MIT licence, with offline-vendored depen
 - [Wallet comparison](comparison.md) — Personal wallet signing and recovery models, smart-account designs, EIP-7702 positioning, and fee comparisons.
 - [docs/sdk.md](sdk.md) — TypeScript client SDK reference (`@glaux-eth/sdk`).
 - [docs/milestones.md](milestones.md) — Public roadmap and open problems.
-- [docs/spec/](spec/README.md) — Normative specification (`v0.10.0` candidate, frozen `v0.6.0` core).
+- [docs/spec/](spec/README.md) — Normative specification (`v0.11.0` candidate, frozen `v0.6.0` core).
 
 ---
 
