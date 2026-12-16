@@ -34,11 +34,26 @@ test("PUSH1 through PUSH32 skip their entire immediate and resume at the next op
   }
 });
 
-test("CBOR map trailers are excluded from scanning but included in the hash", () => {
-  const withMetadata = "0x6000a1617843fff4f20007";
+test("unreachable CBOR bytes stay in the hash and PUSH data cannot resume execution", () => {
+  const withMetadata = "0x00a1617843fff4f20007";
   assert.equal(checkModuleCode(hexToBytes(withMetadata)), hash(withMetadata));
-  for (const code of ["0x600081ff0002", "0x6000a0ff0010", "0xa1ff0002", "0xffa00001"] as const) {
+  const pushedJumpdest = "0x00a1605bff0004";
+  assert.equal(checkModuleCode(pushedJumpdest), hash(pushedJumpdest));
+  for (const code of ["0x600081ff0002", "0x6000a0ff0010", "0xa1ff0002", "0xffa00001",
+    "0x6000a1617843fff4f20007", "0x60a1ff0002"] as const) {
     assert.throws(() => checkModuleCode(code), /SELFDESTRUCT/);
+  }
+});
+
+test("JUMPDEST inside a candidate CBOR trailer resumes opcode screening", () => {
+  for (const code of ["0x61000556a15b33ff0004", "0x61000556a15b33f40004", "0x61000556a15b33f20004"] as const) {
+    assert.throws(() => checkModuleCode(code, pinned), CommitmentError);
+  }
+});
+
+test("a pinned gas operand cannot authorize the target of DELEGATECALL", () => {
+  for (const code of [`${literal}f4`, `0x5f5f5f5f600435${literal.slice(2)}f4`] as const) {
+    assert.throws(() => checkModuleCode(code, pinned), /unpinned DELEGATECALL/);
   }
 });
 
@@ -48,12 +63,29 @@ test("delegatecall requires opt-in and a matching PUSH20 within eight stack inst
     { ...pinned, pinnedDelegatecallTargets: [ZERO_ADDRESS] }]) {
     assert.throws(() => checkModuleCode(call, options), CommitmentError);
   }
-  for (const prep of ["", "5a", "61ffff", "8080808080808080"]) {
+  for (const prep of ["5a", "61ffff", "8080808080808080"]) {
     const code: Hex = `${literal}${prep}f4`;
     assert.equal(checkModuleCode(code, pinned), hash(code));
   }
   for (const prep of ["35", "54", "51", "5b", "50", "5f5a", "80".repeat(9), "5af4"]) {
     assert.throws(() => checkModuleCode(`${literal}${prep}f4`, pinned), /unpinned DELEGATECALL/);
+  }
+});
+
+test("module options reject unknown own keys and non-plain objects", () => {
+  for (const options of [{ deployedAt: 1n, current: 2n }, { [Symbol()]: true },
+    Object.defineProperty({}, "typo", { value: undefined }), Object.create(pinned), new Date(), [], null]) {
+    assert.throws(() => checkModuleCode("0x00", options as CheckModuleCodeOptions), CodecError);
+  }
+});
+
+test("inherited options cannot enable pinned DELEGATECALL", () => {
+  Object.defineProperty(Object.prototype, "allowPinnedDelegatecall", { configurable: true, value: true });
+  try {
+    assert.throws(() => checkModuleCode(`${literal}5af4`, { pinnedDelegatecallTargets: [address] }),
+      /unpinned DELEGATECALL/);
+  } finally {
+    Reflect.deleteProperty(Object.prototype, "allowPinnedDelegatecall");
   }
 });
 

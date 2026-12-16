@@ -327,7 +327,27 @@ export function assertModuleCodeStable(deployedAtBlock: bigint, currentBlock: bi
   }
 }
 
-/** Exclude only a length-delimited CBOR map following a nonempty executable prefix. */
+const MODULE_OPTIONS = new Set<PropertyKey>([
+  "deployedAtBlock", "currentBlock", "allowPinnedDelegatecall", "pinnedDelegatecallTargets",
+]);
+
+function moduleOptions(options: CheckModuleCodeOptions = {}) {
+  if (typeof options !== "object" || options === null || Array.isArray(options)) {
+    throw new CodecError("options must be a plain object");
+  }
+  const prototype = Object.getPrototypeOf(options);
+  if (prototype !== Object.prototype && prototype !== null) throw new CodecError("options must be a plain object");
+  for (const key of Reflect.ownKeys(options)) {
+    if (!MODULE_OPTIONS.has(key)) throw new CodecError(`Unknown module option ${String(key)}`);
+  }
+  const own = <K extends keyof CheckModuleCodeOptions>(key: K) => Object.hasOwn(options, key) ? options[key] : undefined;
+  return {
+    deployedAtBlock: own("deployedAtBlock"), currentBlock: own("currentBlock"),
+    allowPinnedDelegatecall: own("allowPinnedDelegatecall"), pinnedDelegatecallTargets: own("pinnedDelegatecallTargets"),
+  };
+}
+
+/** Locate a candidate length-delimited CBOR map. Its bytes may still be executable. */
 function moduleScanEnd(runtime: Uint8Array): number {
   const end = runtime.length;
   if (end < 4) return end;
@@ -335,6 +355,8 @@ function moduleScanEnd(runtime: Uint8Array): number {
   const start = end - 2 - length;
   return start > 0 && length > 0 && (runtime[start]! & 0xe0) === 0xa0 ? start : end;
 }
+
+const TERMINATORS = new Set([0x00, 0x56, 0xf3, 0xfd, 0xfe]);
 
 // Bit zero represents the stack top. Each set bit tracks a copy of the allowlisted PUSH20 literal.
 // Only stack preparation can preserve a pin. Loads and control flow always invalidate it.
@@ -365,7 +387,7 @@ export function checkModuleCode(code: BytesLike, options?: CheckModuleCodeOption
   if (runtime[0] === 0xef && runtime[1] === 0x00) {
     throw new CommitmentError("module code has EOF magic (0xef00)");
   }
-  const { deployedAtBlock, currentBlock, allowPinnedDelegatecall, pinnedDelegatecallTargets = [] } = options ?? {};
+  const { deployedAtBlock, currentBlock, allowPinnedDelegatecall, pinnedDelegatecallTargets = [] } = moduleOptions(options);
   if (deployedAtBlock !== undefined || currentBlock !== undefined) {
     if (deployedAtBlock === undefined || currentBlock === undefined) {
       throw new CodecError("deployedAtBlock and currentBlock must be supplied together");
@@ -377,25 +399,36 @@ export function checkModuleCode(code: BytesLike, options?: CheckModuleCodeOption
   }
   if (!Array.isArray(pinnedDelegatecallTargets)) throw new CodecError("pinnedDelegatecallTargets must be an array");
   const pins = new Set(pinnedDelegatecallTargets.map(address => assertHex(address, "pinnedDelegatecallTargets", 20)));
-  const scanEnd = moduleScanEnd(runtime);
+  const trailer = moduleScanEnd(runtime);
+  let prevOp = -1;
+  let entered = false;
+  let dead = false;
   let positions = 0;
   let prep = 0;
-  for (let pc = 0; pc < scanEnd;) {
+  for (let pc = 0; pc < runtime.length;) {
+    const at = pc;
     const op = runtime[pc++]!;
-    if (op === 0xff) throw new CommitmentError("module bytecode contains SELFDESTRUCT (0xff)");
-    if (op === 0xf2) throw new CommitmentError("module bytecode contains CALLCODE (0xf2)");
-    if (op === 0xf4) {
-      // A direct literal or a literal below the gas argument is the only accepted pin.
-      if (!allowPinnedDelegatecall || !(positions & (prep === 0 ? 1 : 2))) {
+    if (at >= trailer && !entered) {
+      entered = true;
+      dead = at === trailer && TERMINATORS.has(prevOp);
+    }
+    // The EVM recognizes JUMPDEST throughout the runtime, including within metadata.
+    if (dead && op === 0x5b) dead = false;
+    if (!dead) {
+      if (op === 0xff) throw new CommitmentError("module bytecode contains SELFDESTRUCT (0xff)");
+      if (op === 0xf2) throw new CommitmentError("module bytecode contains CALLCODE (0xf2)");
+      // DELEGATECALL pops gas first. Its target must be pinned in the second stack slot.
+      if (op === 0xf4 && (!allowPinnedDelegatecall || !(positions & 2))) {
         throw new CommitmentError("module bytecode contains unpinned DELEGATECALL (0xf4)");
       }
+      if (op === 0x73) {
+        positions = allowPinnedDelegatecall && pins.has(bytesToHex(runtime.subarray(pc, pc + ADDRESS_LENGTH))) ? 1 : 0;
+        prep = 0;
+      } else if (positions) {
+        positions = ++prep <= 8 ? movePin(positions, op) : 0;
+      }
     }
-    if (op === 0x73) {
-      positions = allowPinnedDelegatecall && pins.has(bytesToHex(runtime.subarray(pc, pc + ADDRESS_LENGTH))) ? 1 : 0;
-      prep = 0;
-    } else if (positions) {
-      positions = ++prep <= 8 ? movePin(positions, op) : 0;
-    }
+    prevOp = op;
     if (op >= 0x60 && op <= 0x7f) pc += op - 0x5f;
   }
   return hashHex(runtime);

@@ -9,7 +9,7 @@ import {
 import { rebuildUpdateBlockTransport } from "../codec/transport.js";
 import { commitC, commitX } from "../commitment.js";
 import { COMMITMENT_SHIFT, EMPTY_CODE_HASH, OP_INIT_RESERVE, ZERO_ADDRESS, ZERO_WORD } from "../constants.js";
-import { type DeploymentManifest, loadDeploymentManifest } from "../deployments.js";
+import { type DeploymentManifest, isLegacyProtocol, loadDeploymentManifest } from "../deployments.js";
 import { upgradeDigestFor } from "../digests.js";
 import { CodecError, CommitmentError } from "../errors.js";
 import { verifyPqPair } from "../signers/index.js";
@@ -177,11 +177,14 @@ function matchesCommitment(
     state.pqEpoch > 0 && state.pqEpoch < reserve.pqEpoch && matches(state.pqRoot));
 }
 
-function matchesModule(target: MultichainCopyStatus, state?: DerivedHistoryState): boolean {
-  // A revocation restores the zero triple but still advances the module epoch.
-  if (state?.moduleEpoch !== undefined) {
-    return target.module === state.module && target.moduleCodeHash === state.moduleCodeHash &&
-      target.moduleEpoch === state.moduleEpoch && target.initPolicyHash === state.initPolicyHash;
+function matchesModule(target: MultichainCopyStatus, state?: DerivedHistoryState, migrated?: Migra): boolean {
+  // MIGRA installs its own policy. Only an untouched empty module keeps epoch zero.
+  const expected = migrated ?? state;
+  const old = state?.moduleEpoch ?? 0;
+  const epoch = migrated && (old !== 0 || migrated.module !== ZERO_ADDRESS) ? old + 1 : old;
+  if (expected && epoch !== 0) {
+    return target.module === expected.module && target.moduleCodeHash === expected.moduleCodeHash &&
+      target.moduleEpoch === epoch && target.initPolicyHash === expected.initPolicyHash;
   }
   return (target.module ?? ZERO_ADDRESS) === ZERO_ADDRESS && (target.moduleCodeHash ?? ZERO_WORD) === ZERO_WORD &&
     (target.moduleEpoch ?? 0) === 0 && (target.initPolicyHash ?? ZERO_WORD) === ZERO_WORD;
@@ -189,18 +192,23 @@ function matchesModule(target: MultichainCopyStatus, state?: DerivedHistoryState
 
 interface MigrationPlan {
   readonly migra: Migra;
+  readonly explicit: boolean;
   readonly startEpoch: number;
   readonly state: DerivedHistoryState;
 }
 
 /** validatedRecoveryTimeline already verified the full bundle and final pair against these reserves. */
-function prepareMigration({ descriptor, timeline }: History, payload?: Hex): MigrationPlan {
+function prepareMigration({ descriptor, timeline }: History, explicit?: Hex): MigrationPlan {
+  if (isLegacyProtocol(descriptor.protocol_version)) {
+    throw new CommitmentError("Cannot encode MIGRA for a legacy protocol without the initial policy word");
+  }
+  const payload = explicit ?? descriptor.migra;
   if (timeline[0]!.state.n === 0) throw new CommitmentError("a native PQ birth cannot migrate");
   if (payload === undefined) throw new CommitmentError("eagerMigra requires signed migration calldata");
   const migra = decodeDescriptorMigration(descriptor.protocol_version, payload);
   const epoch = migra.opening.pqEpoch;
   const state = timeline.find(item => item.state.pqEpoch === epoch)!.state;
-  return { migra, startEpoch: epoch - migra.certificates.length, state };
+  return { migra, explicit: explicit !== undefined, startEpoch: epoch - migra.certificates.length, state };
 }
 
 function validRuntimeHash(hash: Hex32 | undefined): boolean {
@@ -286,20 +294,17 @@ function planCopy(
     if (!configAtNonce || !reserveAtEpoch) return diverged("Target counters are outside the signed history");
     classical = configAtNonce.state;
     reserve = reserveAtEpoch.state;
-    // MIGRA signs its own module outside the update nonce sequence. A different scheme cannot be
-    // synchronized by replaying the classical updates or the reserve certificates.
+    let migrated: Migra | undefined;
     if (!target.upgraded && target.modePq && !birthIsPq) {
-      const payload = descriptor.snapshots.find(s => s.chain_id === chainId && s.migra)?.migra ?? descriptor.migra;
-      if (payload !== undefined) {
-        const migration = decodeDescriptorMigration(descriptor.protocol_version, payload);
-        if (migration.module !== (classical.module ?? ZERO_ADDRESS) ||
-            migration.moduleCodeHash !== (classical.moduleCodeHash ?? ZERO_WORD) ||
-            migration.initPolicyHash !== (classical.initPolicyHash ?? ZERO_WORD)) {
-          return diverged("Migration installed a module outside the signed update history");
-        }
+      if (migration?.explicit) {
+        migrated = migration.migra;
+      } else {
+        const payload = descriptor.snapshots.find(s => s.chain_id === chainId && s.migra)?.migra ?? descriptor.migra;
+        if (payload !== undefined) migrated = decodeDescriptorMigration(descriptor.protocol_version, payload);
       }
     }
-    if (!target.upgraded && !matchesModule(target, classical)) {
+    if (!target.upgraded && !matchesModule(target, classical, migrated)) {
+      if (migrated) return diverged("Module observations disagree with the signed migration or its module epoch");
       return diverged("Module observations are missing or disagree with the signed history at the target update nonce");
     }
     if (target.currentRoot !== undefined && target.currentRoot !== reserve.pqRoot) {
@@ -327,8 +332,13 @@ function planCopy(
     return diverged("An unanchored copy must have zero counters, an empty reserve, a zero commitment and classical mode");
   }
 
-  if (migration && !target.upgraded && !effectiveModePq && reserve.pqEpoch > migration.state.pqEpoch) {
-    return diverged("Copy PQ epoch is ahead of the reserve signed by the migration authorization");
+  if (migration && coreEpoch === 0 && !effectiveModePq) {
+    if (upgrade && coreEpoch < upgrade.epoch && upgrade.opening.pqEpoch < migration.state.pqEpoch) {
+      return diverged("Cannot emit MIGRA after a core upgrade targeting an earlier PQ epoch");
+    }
+    if (reserve.pqEpoch > migration.state.pqEpoch) {
+      return diverged("Copy PQ epoch is ahead of the reserve signed by the migration authorization");
+    }
   }
   const actions: MultichainFanoutAction[] = [];
   const to = descriptor.account;
@@ -353,12 +363,8 @@ function planCopy(
     }
   };
   const advance = (): void => {
-    // If the upgrade signs an intermediate reserve, replay through it before slicing the migration bundle.
-    if (migration && !target.upgraded && !effectiveModePq && reserve.pqEpoch >= migration.startEpoch) {
-      if (upgrade && upgrade.opening.pqEpoch < migration.state.pqEpoch) {
-        applyUpgrade();
-        if (coreEpoch < upgrade.epoch) return;
-      }
+    // At a shared reserve, MIGRA must run before the upgrade sets UPGRADED.
+    if (migration && coreEpoch === 0 && !effectiveModePq && reserve.pqEpoch >= migration.startEpoch) {
       flush();
       const { migra, startEpoch, state } = migration;
       const certificates = migra.certificates.slice(reserve.pqEpoch - startEpoch);
@@ -424,7 +430,7 @@ export function planMultichainFanout(
   const timestamp = now === undefined ? undefined : toUint(now, 40, "options.now");
   const history = validatedRecoveryTimeline(descriptor, manifest, explicit);
   const migration = eagerMigra || explicit !== undefined ?
-    prepareMigration(history, explicit ?? history.descriptor.migra) : undefined;
+    prepareMigration(history, explicit) : undefined;
   const upgrade = upgradeCalldata === undefined ? undefined :
     verifyUpgrade(history, assertHex(upgradeCalldata, "options.upgradeCalldata"), timestamp);
   if (!Array.isArray(targets)) throw new CodecError("targets must be an array of copy statuses");
