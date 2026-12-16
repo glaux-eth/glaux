@@ -7,15 +7,83 @@ import {
 import { dirname, resolve } from "node:path";
 import { pid } from "node:process";
 
-import type { BytesLike, Hex32 } from "../bytes.js";
-import { GlauxError } from "../errors.js";
+import { keccak_256 } from "@noble/hashes/sha3";
+import {
+  type BytesLike, type Hex32, type UintLike, bytesToHex, concatBytes, hexToBytes, toHex, toUint, uintToBytes, utf8ToBytes,
+} from "../bytes.js";
+import { OP_ADD, OP_INIT_RESERVE, OP_REMOVE, OP_REPLACE, OP_SET_MODULE } from "../constants.js";
+import { configDigest } from "../digests.js";
+import { CodecError, EquivocationError, GlauxError } from "../errors.js";
 import {
   InMemoryJournalStore, canonicalRecord,
   type JournalEntryRecord, type JournalReservationResult, type JournalStore,
 } from "../journal.js";
-import { requireRecord } from "../support.js";
+import { JsonScanner } from "../recovery/descriptor.js";
+import { requireKnownFields, requireRecord } from "../support.js";
 
 const SCHEMA = "glaux-file-journal/v1";
+const RECOVERY_OPS = new Map([
+  ["ADD", OP_ADD], ["REPLACE", OP_REPLACE], ["REMOVE", OP_REMOVE],
+  ["SET_MODULE", OP_SET_MODULE], ["INIT_RESERVE", OP_INIT_RESERVE],
+]);
+const IDENTITY_DOMAIN = utf8ToBytes("glaux-recovery-sign-journal/update-identity/v1");
+
+export interface RecoveryUpdateIntent {
+  readonly account: BytesLike;
+  readonly updateNonce: UintLike;
+  readonly configDigest: BytesLike;
+  /** Supply this to also bind the base commitment, PQ root and old salt. */
+  readonly updateIdentity?: BytesLike;
+}
+
+function recoveryEntry(value: unknown) {
+  const entry = requireRecord(value, "entry");
+  requireKnownFields(entry, [
+    "account", "update_nonce", "op", "index", "subject", "new_salt", "base_commitment",
+    "pq_root", "old_salt", "config_digest", "update_identity",
+  ], "entry", "a recovery journal entry");
+  const account = hexToBytes(entry.account, "account", 20);
+  const nonce = toUint(entry.update_nonce, 16, "update_nonce");
+  const op = typeof entry.op === "string" ? RECOVERY_OPS.get(entry.op) : undefined;
+  if (!nonce || op === undefined) throw new CodecError("Invalid recovery journal operation or nonce");
+  const index = toUint(entry.index, 8, "index");
+  const word = (field: string) => hexToBytes(entry[field], field, 32);
+  const subject = word("subject");
+  const salt = word("new_salt");
+  const digest = configDigest(account, nonce, op, index, subject, salt);
+  const identity = bytesToHex(keccak_256(concatBytes(
+    IDENTITY_DOMAIN, account, uintToBytes(nonce, 32), Uint8Array.of(op, Number(index)), subject, salt,
+    word("base_commitment"), word("pq_root"), word("old_salt"), word("config_digest"),
+  )));
+  if (digest !== bytesToHex(word("config_digest")) || identity !== bytesToHex(word("update_identity"))) {
+    throw new CodecError("Recovery journal digest or identity does not match the recorded update");
+  }
+  return { key: `${bytesToHex(account)}:${nonce}`, digest, identity };
+}
+
+/** Read-only snapshot check. Serialize writers across tools and reserve in the SDK journal before signing. */
+export function assertNoRecoveryJournalConflict(recoveryJournalPath: string, intent: RecoveryUpdateIntent): void {
+  const account = toHex(intent.account, "account", 20);
+  const nonce = toUint(intent.updateNonce, 16, "updateNonce");
+  if (!nonce) throw new CodecError("updateNonce must be positive");
+  const digest = toHex(intent.configDigest, "configDigest", 32);
+  const identity = intent.updateIdentity === undefined ? undefined : toHex(intent.updateIdentity, "updateIdentity", 32);
+  const doc = requireRecord(new JsonScanner(readFileSync(recoveryJournalPath, "utf8")).document(), "journal");
+  requireKnownFields(doc, ["schema", "entries"], "journal", "a recovery journal");
+  if (doc.schema !== "glaux-recovery-sign-journal/v1" || !Array.isArray(doc.entries)) {
+    throw new CodecError("Invalid recovery sign journal");
+  }
+  const seen = new Set<string>();
+  for (const raw of doc.entries) {
+    const entry = recoveryEntry(raw);
+    if (seen.has(entry.key)) throw new CodecError("Duplicate recovery journal position");
+    seen.add(entry.key);
+    if (entry.key === `${account}:${nonce}` &&
+        (entry.digest !== digest || (identity !== undefined && entry.identity !== identity))) {
+      throw new EquivocationError(`Recovery journal holds a different update for ${entry.key}`);
+    }
+  }
+}
 
 /** Replay the successful writes, including renewals, through the same rules as a live reservation. */
 class Snapshot {
