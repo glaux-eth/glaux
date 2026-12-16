@@ -7,6 +7,8 @@ import {Execution, IUserOpExecution, IModule} from "../src/interfaces/IERC7579Ac
 import {PackedUserOperation} from "../src/interfaces/PackedUserOperation.sol";
 import "../src/lib/GlauxConstants.sol" as G;
 import {GlauxDigest} from "../src/lib/GlauxDigest.sol";
+import {GlauxState} from "../src/lib/GlauxState.sol";
+import {Glaux7579Adapter} from "../src/modules/Glaux7579Adapter.sol";
 import {
     GlauxClassicalPolicyValidator as Policy,
     IClassicalPolicySentinel as Action,
@@ -204,13 +206,38 @@ contract GlauxClassicalPolicyValidatorFeeTest is PolicyFixture {
     }
 }
 
-contract GlauxClassicalPolicyValidatorDefenseTest is PolicyFixture {
-    function _proof(bytes4 action, uint256 id, uint40 until) private view returns (bytes memory) {
+abstract contract PolicyDefenseFixture is PolicyFixture {
+    function _proof(bytes4 action, uint256 id, uint40 until) internal view returns (bytes memory) {
         bytes32 hash = keccak256(
             abi.encode(DEFENSE_TYPEHASH, address(policy), block.chainid, account, ns, uint64(1), action, id, until)
         );
         (bytes32 r, bytes32 s) = vm.signCompact(12, GlauxDigest.wrapFor(account, hash));
         return abi.encodePacked(r, s);
+    }
+}
+
+contract GlauxClassicalPolicyValidatorDefenseTest is PolicyDefenseFixture {
+    function test_directFreezeReplayAfterUnfreeze() public {
+        uint40 until = uint40(NOW + 1 hours);
+        bytes memory key = _key(12).material;
+        bytes memory freeze = _proof(Action.emergencyFreeze.selector, 0, until);
+        policy.guardianEmergencyFreezeDirect(account, ns, until, key, freeze);
+        _admin(abi.encodeCall(Policy.unfreeze, ()));
+        vm.expectRevert(Policy.Unauthorized.selector);
+        policy.guardianEmergencyFreezeDirect(account, ns, until, key, freeze);
+        _pre(_single(PAYEE, 1, ""));
+    }
+
+    function test_directCancelReplayAfterRequeue() public {
+        uint40 until = uint40(NOW + 1 hours);
+        bytes memory key = _key(12).material;
+        bytes memory cancel = _proof(Action.cancelLargeSpend.selector, 9, until);
+        _queue(9, Execution(PAYEE, 500, ""));
+        policy.guardianCancelLargeSpendDirect(account, ns, 9, until, key, cancel);
+        _queue(9, Execution(SECOND, 600, ""));
+        vm.expectRevert(Policy.Unauthorized.selector);
+        policy.guardianCancelLargeSpendDirect(account, ns, 9, until, key, cancel);
+        assertNotEq(_valid(_cancel(9), 1), 1);
     }
 
     function test_directDefenseWhilePausedWithoutFunds() public {
@@ -234,6 +261,62 @@ contract GlauxClassicalPolicyValidatorDefenseTest is PolicyFixture {
         vm.warp(until + 1);
         vm.expectRevert(Policy.Unauthorized.selector);
         policy.guardianEmergencyFreezeDirect(account, ns, until, key, freeze);
+    }
+}
+
+contract GlauxClassicalPolicyValidatorDefenseContextTest is PolicyDefenseFixture {
+    function _expectDefensesUnauthorized() private {
+        uint40 until = uint40(NOW + 1 hours);
+        bytes memory key = _key(12).material;
+        bytes memory freeze = _proof(Action.emergencyFreeze.selector, 0, until);
+        bytes memory cancel = _proof(Action.cancelLargeSpend.selector, 9, until);
+        vm.expectRevert(Policy.Unauthorized.selector);
+        policy.guardianEmergencyFreezeDirect(account, ns, until, key, freeze);
+        vm.expectRevert(Policy.Unauthorized.selector);
+        policy.guardianCancelLargeSpendDirect(account, ns, 9, until, key, cancel);
+    }
+
+    function test_directDefenseAfterForcedValidatorRemoval() public {
+        _queue(9, Execution(PAYEE, 500, ""));
+        _lock();
+        vm.prank(account);
+        Glaux7579Adapter(payable(account)).forceUninstallModule(1, address(policy), "");
+        _unlock();
+        assertEq(policy.installedValidatorNs(account), ns);
+        _expectDefensesUnauthorized();
+    }
+
+    function test_directDefenseAfterForcedHookRemoval() public {
+        _queue(9, Execution(PAYEE, 500, ""));
+        _module(4, false, true);
+        assertEq(policy.installedHookNs(account), ns);
+        _expectDefensesUnauthorized();
+    }
+
+    function test_directDefenseAfterUpgrade() public {
+        _queue(9, Execution(PAYEE, 500, ""));
+        _state(G.ANCHORED | G.ROTATED | G.UPGRADED);
+        _expectDefensesUnauthorized();
+    }
+
+    function test_directDefenseStaleNamespace() public {
+        _queue(9, Execution(PAYEE, 500, ""));
+        setWord(account, G.MODULE_SLOT, GlauxState.packModule(adapter, 2));
+        _module(1, true, false);
+        _module(4, true, false);
+        assertNotEq(policy.installedValidatorNs(account), ns);
+        _expectDefensesUnauthorized();
+    }
+
+    function test_directDefenseMalformedContext() public {
+        _queue(9, Execution(PAYEE, 500, ""));
+        bytes memory query = abi.encodeCall(Glaux7579Adapter.validatorContext, (address(policy)));
+        vm.mockCall(account, query, abi.encode(ns));
+        _expectDefensesUnauthorized();
+        vm.mockCall(account, query, abi.encode(ns, uint256(0)));
+        _expectDefensesUnauthorized();
+        vm.mockCall(account, query, abi.encode(ns, uint256(1) << 64));
+        _expectDefensesUnauthorized();
     }
 }
 

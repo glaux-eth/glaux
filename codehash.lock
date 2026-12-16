@@ -107,8 +107,8 @@
     },
     {
       "name": "GlauxClassicalPolicyValidator",
-      "runtime_keccak": "0xcc234071b4c853028803a747182cdbc1c64b3ef0fca7274fed88638195d7c0de",
-      "initcode_keccak": "0x107906f6d80ea9d8e1bfd156617f01cadd47f1122c20f9e088d8276e00127b3e",
+      "runtime_keccak": "0x5bc0e4cb0b919aa3c071121019e03e78f895173e1808736e1576486d93c8325b",
+      "initcode_keccak": "0xbf28d13a12cef1ee029c5bc80396f37f87cca1a37294f4f151b3f937b1e791a6",
       "solc": "0.8.28+commit.7893614a",
       "via_ir": false,
       "canonical": false

@@ -149,6 +149,9 @@ contract GlauxClassicalPolicyValidator is IValidator, IHook, IGlauxNamespaceAwar
     }
     mapping(bytes32 windowKey => mapping(address account => WindowRing)) private windows;
 
+    // Direct guardian calls only. A digest stays spent across unfreeze and spend ID reuse.
+    mapping(bytes32 digest => bool used) private usedDefenses;
+
     address public immutable P256_SOFT;
     address public immutable SENTINEL;
 
@@ -207,14 +210,15 @@ contract GlauxClassicalPolicyValidator is IValidator, IHook, IGlauxNamespaceAwar
 
     function onInstall(bytes calldata data) external payable {
         if (data.length == 0 || !isModuleType(uint8(data[0]))) _fail(uint32(InvalidModuleTypeTag.selector));
-        uint256 st = _accountState();
-        if (st & (G.ANCHORED | G.UPGRADED) != G.ANCHORED) _fail(uint32(Unauthorized.selector));
+        uint256 st = _accountState(msg.sender);
         (address adapter,, bytes32 pin) = IGlauxAccountState(msg.sender).module();
         if (!GlauxState.admissible(adapter, pin)) _fail(uint32(InvalidInstallation.selector));
         (bytes32 ns, uint64 gen) = IGlauxInstallContext(adapter).installContext(msg.sender, address(this));
-        if (gen == 0) _fail(uint32(InvalidInstallation.selector));
-        if (uint8(data[0]) == TAG_VALIDATOR) {
-            if (st & G.LOCK == 0 && !_installed(TAG_VALIDATOR)) _fail(uint32(InvalidInstallation.selector));
+        uint8 tag = uint8(data[0]);
+        if (gen == 0 || (st & G.LOCK == 0 && !_installed(msg.sender, tag))) {
+            _fail(uint32(InvalidInstallation.selector));
+        }
+        if (tag == TAG_VALIDATOR) {
             ValidatorInit memory init = abi.decode(data[1:], (ValidatorInit));
             ValidatorState storage vs = validatorStates[ns][msg.sender];
             ++vs.generation;
@@ -268,16 +272,15 @@ contract GlauxClassicalPolicyValidator is IValidator, IHook, IGlauxNamespaceAwar
         }
     }
 
-    function _accountState() private view returns (uint256) {
-        (bool ok, bytes memory result) = msg.sender.staticcall(abi.encodeCall(IGlauxAccountState.state, ()));
+    function _accountState(address account) private view returns (uint256 st) {
+        (bool ok, bytes memory result) = account.staticcall(abi.encodeCall(IGlauxAccountState.state, ()));
         if (!ok || result.length != 32) _fail(uint32(Unauthorized.selector));
-        return uint256(bytes32(result));
+        st = uint256(bytes32(result));
+        if (st & (G.ANCHORED | G.UPGRADED) != G.ANCHORED) _fail(uint32(Unauthorized.selector));
     }
 
     function _requireRootLock() private view {
-        uint256 st = _accountState();
-        // MUST be anchored, non-upgraded, and inside a core spend lock (2-of-3/4 classical or 2-of-4 PQ reserve).
-        if (st & (G.ANCHORED | G.LOCK | G.UPGRADED) != (G.ANCHORED | G.LOCK)) _fail(uint32(Unauthorized.selector));
+        if (_accountState(msg.sender) & G.LOCK == 0) _fail(uint32(Unauthorized.selector));
     }
 
     function _validator() private view returns (ValidatorState storage vs) {
@@ -441,6 +444,11 @@ contract GlauxClassicalPolicyValidator is IValidator, IHook, IGlauxNamespaceAwar
         bytes calldata material,
         bytes calldata sig
     ) private {
+        {
+            _accountState(account);
+            (bool live, bytes32 currentNs) = _liveContext(account);
+            if (!live || currentNs != ns) _fail(uint32(Unauthorized.selector));
+        }
         ValidatorState storage vs = validatorStates[ns][account];
         HookState storage hs = hookStates[ns][account];
         if (
@@ -452,7 +460,10 @@ contract GlauxClassicalPolicyValidator is IValidator, IHook, IGlauxNamespaceAwar
                 DEFENSE_TYPEHASH, address(this), block.chainid, account, ns, vs.generation, action, id, validUntil
             )
         );
-        if (!_verify(account, vs.guardianKind, material, sig, hash)) _fail(uint32(Unauthorized.selector));
+        if (usedDefenses[hash] || !_verify(account, vs.guardianKind, material, sig, hash)) {
+            _fail(uint32(Unauthorized.selector));
+        }
+        usedDefenses[hash] = true;
         if (action == FREEZE) _freeze(account, ns, hs);
         else _cancel(account, ns, hs, id);
     }
@@ -510,22 +521,27 @@ contract GlauxClassicalPolicyValidator is IValidator, IHook, IGlauxNamespaceAwar
         uint256 feeWord;
     }
 
-    function _installed(uint256 tag) private view returns (bool) {
+    function _installed(address account, uint256 tag) private view returns (bool) {
         (bool ok, bytes memory ret) =
-            msg.sender.staticcall(abi.encodeCall(IERC7579Account.isModuleInstalled, (tag, address(this), "")));
+            account.staticcall(abi.encodeCall(IERC7579Account.isModuleInstalled, (tag, address(this), "")));
         return ok && ret.length == 32 && uint256(bytes32(ret)) == 1;
+    }
+
+    function _liveContext(address account) private view returns (bool, bytes32) {
+        (bool ok, bytes memory ret) =
+            account.staticcall(abi.encodeCall(IGlauxValidatorContext.validatorContext, (address(this))));
+        if (!ok || ret.length != 64) return (false, 0);
+        uint256 generation;
+        assembly ("memory-safe") { generation := mload(add(ret, 64)) }
+        return (generation != 0 && generation <= type(uint64).max && _installed(account, TAG_HOOK), bytes32(ret));
     }
 
     function validateUserOp(PackedUserOperation calldata op, bytes32 userOpHash) external returns (uint256) {
         if (op.sender != msg.sender) return SIG_VALIDATION_FAILED;
-        (bool ok, bytes memory ret) =
-            msg.sender.staticcall(abi.encodeCall(IGlauxValidatorContext.validatorContext, (address(this))));
-        if (!ok || ret.length != 64 || !_installed(TAG_HOOK)) return SIG_VALIDATION_FAILED;
-        uint256 generation;
-        assembly ("memory-safe") { generation := mload(add(ret, 64)) }
-        if (generation == 0 || generation > type(uint64).max) return SIG_VALIDATION_FAILED;
         Request memory req;
-        req.ns = bytes32(ret);
+        bool live;
+        (live, req.ns) = _liveContext(msg.sender);
+        if (!live) return SIG_VALIDATION_FAILED;
         ValidatorState storage vs = validatorStates[req.ns][msg.sender];
         HookState storage hs = hookStates[req.ns][msg.sender];
         bytes calldata sig = op.signature;

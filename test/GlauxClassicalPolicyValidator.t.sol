@@ -276,6 +276,10 @@ contract GlauxClassicalPolicyValidatorTest is PolicyFixture {
         vm.expectRevert(Policy.InvalidInstallation.selector);
         vm.prank(account);
         IERC7579Account(account).installModule(4, address(policy), data);
+        data = _init(4);
+        vm.expectRevert(Policy.InvalidInstallation.selector);
+        vm.prank(account);
+        IERC7579Account(account).installModule(1, address(policy), data);
         _lock();
         vm.expectRevert(Policy.NotInstalled.selector);
         vm.prank(account);
