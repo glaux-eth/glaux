@@ -6,6 +6,7 @@ import {CoreTestBase} from "../GlauxV060Core.t.sol";
 import {GlauxPqDailyModule, DailyConfig, DailyRule} from "../../src/modules/GlauxPqDailyModule.sol";
 import {GlauxPqPolicyModule, PolicyConfig, PolicyRule} from "../../src/modules/GlauxPqPolicyModule.sol";
 import {ClassicalPolicyConfig} from "../../src/modules/GlauxClassicalPolicyModule.sol";
+import {GlauxClassicalPolicyValidator} from "../../src/modules/GlauxClassicalPolicyValidator.sol";
 import {ChainCode} from "../base/ChainCode.sol";
 
 /// @notice Size limits of the deployed components: EIP-170 (runtime) and EIP-3860 (initcode), read from the compiled
@@ -233,6 +234,15 @@ contract GlauxSizeTest is Test {
         vm.etch(P256_SOFT_ADDR, vm.getDeployedCode(P256_SOFT_ARTIFACT));
         ClassicalPolicyConfig memory config = ClassicalPolicyConfig(P256_SOFT_ADDR, 1 ether, 2 ether, 1 hours, 1 days);
         _deployModule("GlauxClassicalPolicyModule.sol:GlauxClassicalPolicyModule", abi.encode(config));
+    }
+
+    function test_EIP170_EIP3860_classicalPolicyValidator() public {
+        vm.etch(P256_SOFT_ADDR, vm.getDeployedCode(P256_SOFT_ARTIFACT));
+        address validator = _deployModule(
+            "GlauxClassicalPolicyValidator.sol:GlauxClassicalPolicyValidator", abi.encode(P256_SOFT_ADDR)
+        );
+        assertLt(validator.code.length, MAX_RUNTIME);
+        assertEq(GlauxClassicalPolicyValidator(validator).SENTINEL().code, hex"00");
     }
 
     function test_EIP170_EIP3860_keystoreAnchor() public {
