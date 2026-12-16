@@ -180,8 +180,9 @@ with the legacy pipeline, 10,000 optimizer runs and metadata hash disabled.
 The runtime occupies **11,225 B** of the 24,576 B EIP-170 limit. Creation
 code is 11,665 B. The three ABI constructor words bring the [tested initcode](../test/size/GlauxSize.t.sol)
 to **11,761 B** of the 49,152 B EIP-3860 limit. The lock records the compiler
-artifact. An aggregator pins the actual runtime hash after deployment with
-the chosen target, query count and grinding cost.
+artifact. The experimental entry point is `verifyExperimentalPreimageProof`.
+The aggregator accepts only the production interface. The table below records
+historical measurements before the selector change and test-only bridge.
 
 | Queries | Grinding bits | Call | Proof bytes | Prague gas | Osaka gas |
 | ---: | ---: | --- | ---: | ---: | ---: |
@@ -198,7 +199,7 @@ registration frame is well below the EIP-7825 cap of 16,777,216 gas.
 The [direct calls](../test/modules/Poseidon2DeepFriBatchVerifier.t.sol)
 use golden vectors 0, 1 and 2. Vector 3 verifies a second header on the same
 16-query, zero-grinding deployment in 1,066,046 gas. The [registration tests](../test/modules/Poseidon2DeepFriIntegration.t.sol)
-prove a different header built from two actual operations. Different query
+use a test-only mock to prove a different header built from two actual operations. Different query
 collisions and shared siblings change the work per proof, so subtracting the
 two rows for a parameter set does not measure aggregator overhead.
 

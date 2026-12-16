@@ -126,6 +126,10 @@ contract Glaux7851MigrationSim is Glaux7851Migration {
         SIM_HASH = keccak256(SimulationShell.code(address(this), anchor, host));
     }
 
+    function productionShellHash() external view returns (bytes32) {
+        return super._expectedShellHash();
+    }
+
     function _expectedShellHash() internal view override returns (bytes32) {
         return SIM_HASH;
     }
@@ -145,7 +149,7 @@ abstract contract MigrationFixture is CoreTestBase {
         vm.warp(100);
         anchor = clone(bytes32("anchor"));
         host = Eip7851VmHarness(vm.deployCode("Eip7851VmHarness.sol:Eip7851VmHarness"));
-        vm.etch(VOUCH, type(Glaux8151VouchModule).runtimeCode);
+        deployCodeTo("Glaux8151VouchModule.sol:Glaux8151VouchModule", abi.encode(V, V.codehash), VOUCH);
         _simulation(address(host));
         require(host.authorize(A, SHELL));
         vm.deal(A, 1 ether);

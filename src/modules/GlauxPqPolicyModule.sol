@@ -80,8 +80,8 @@ contract PolicyVaultRulesCode {
 /// @dev Runs by DELEGATECALL from the frozen account's module route. The EntryPoint v0.7 reaches it through
 /// `validateUserOp` and `executeUserOp`. An operating key, committed to by `authority`, signs each operation.
 /// Validation charges the worst-case fee to a rolling 24-hour budget and leaves a one-use transient ticket over (account, moduleEpoch, authorityGeneration, nonce,
-/// keccak256(callData)), which only the EntryPoint can consume. `emergencyFreeze` and `cancelLargeSpend` charge a
-/// second budget of the same size, so the account pays at most 2 * MAX_PERIOD_FEE_WEI in any 24 hours.
+/// keccak256(callData)), which only the EntryPoint can consume. Cancellations have a separate
+/// budget of the same size. Freeze takes effect at validation and costs at most MAX_FEE_WEI per unfreeze.
 /// Execution then enforces:
 /// - rolling 24-hour caps per asset and per allowlisted counterparty, over ring buffers of `RING` entries;
 /// - zero-first ERC-20 approvals (`ApprovalOutstanding`), with capped approvals reserved until explicitly revoked
@@ -214,10 +214,10 @@ contract GlauxPqPolicyModule {
         if (_tload(ticket) != 1) revert InvalidTicket();
         _tstore(ticket, 0);
         bytes calldata inner = op.callData[4:];
+        // The authenticated freeze already took effect at validation.
+        if (bytes4(inner) == IGlauxPqPolicyActions.emergencyFreeze.selector) return;
         uint256 kind = _admit(epoch, inner);
-        if (kind == FREEZE) {
-            _setFrozen(epoch, true);
-        } else if (kind == CANCEL) {
+        if (kind == CANCEL) {
             _cancel(epoch, abi.decode(inner[4:], (uint256)));
         } else if (kind == SPEND) {
             PolicyCall[] memory calls = abi.decode(inner[4:], (PolicyCall[]));
@@ -328,9 +328,9 @@ contract GlauxPqPolicyModule {
             uint256 end = validAfter + EXPIRY;
             if (end < validUntil) validUntil = uint48(end);
         }
-        // Every self-funded fee is debited. Emergency defenses draw on their own ring, so ordinary fees cannot
-        // exhaust it, and a validated freeze or cancellation that fails or repeats at execution stays bounded.
-        if (maxOpFee != 0) {
+        if (kind == FREEZE) {
+            _setFrozen(epoch, true);
+        } else if (maxOpFee != 0) {
             _debitRing(_feeRing(epoch, kind), MAX_PERIOD_FEE_WEI, maxOpFee, false, true);
         }
         _tstore(_ticket(epoch, op.nonce, callDataHash), 1);
@@ -568,7 +568,7 @@ contract GlauxPqPolicyModule {
         }
     }
 
-    /// @dev The fee ring of an action kind. FREEZE and CANCEL sort below SPEND and use the emergency ring, which
+    /// @dev The fee ring of an action kind. CANCEL sorts below SPEND and uses the emergency ring, which
     /// follows the 2 * RING words of the regular ring. Each ring is capped by MAX_PERIOD_FEE_WEI over RING entries.
     function _feeRing(uint32 epoch, uint256 kind) private pure returns (uint256) {
         return uint256(_slot(FEE_RING_TAG, epoch)) + (1 - kind / SPEND) * 2 * RING;

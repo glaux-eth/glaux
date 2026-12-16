@@ -641,11 +641,22 @@ def named_imports(tokens: list[str]) -> list[tuple[str, str | None, str]]:
 
 
 def definitions(tokens: list[str], path: str) -> list[tuple[str, str]]:
-    """Return (pin, literal) for every declaration of a pin; any other declaration form is drift."""
+    """Return core pin literals and separately validate the vouch module's deployment pin."""
     found = []
+    vouch = path == "src/modules/Glaux8151VouchModule.sol"
+    deployment_pin = []
     for index, token in enumerate(tokens):
         if token not in PINS or tokens[max(0, index - 1) : index] == ["."]:
             continue
+        # Only this module has an independent, constructor-bound pin with the same ABI name.
+        # Neither the immutable nor its assignment may introduce another core hash literal.
+        if vouch and token == "SLH_VERIFIER_HASH":
+            if tokens[index - 3 : index + 2] == ["bytes32", "public", "immutable", token, ";"]:
+                deployment_pin.append("declaration")
+                continue
+            if tokens[index : index + 4] == [token, "=", "verifierHash", ";"]:
+                deployment_pin.append("assignment")
+                continue
         cursor = index - 1
         modifiers = []
         while cursor >= 0 and tokens[cursor] in DECLARATION_MODIFIERS:
@@ -668,6 +679,8 @@ def definitions(tokens: list[str], path: str) -> list[tuple[str, str]]:
             f"{path}: literal drift for {token}",
         )
         found.append((token, literal))
+    if vouch:
+        require(deployment_pin == ["declaration", "assignment"], f"{path}: deployment pin drift for SLH_VERIFIER_HASH")
     return found
 
 

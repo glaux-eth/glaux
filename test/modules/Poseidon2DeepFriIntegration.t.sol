@@ -3,10 +3,25 @@ pragma solidity =0.8.28;
 
 import {PackedUserOperation} from "../../src/interfaces/PackedUserOperation.sol";
 import {GlauxStarkDailyValidator} from "../../src/modules/GlauxStarkDailyValidator.sol";
+// Include the artifact even when the runner selects only this integration suite.
+import {TransparentFriBatchVerifier} from "../../src/modules/TransparentFriBatchVerifier.sol";
 import {Poseidon2DeepFriBatchVerifier} from "../../src/modules/Poseidon2DeepFriBatchVerifier.sol";
-import {StarkBatchAggregator} from "../../src/modules/StarkBatchAggregator.sol";
+import {IStarkBatchVerifier, StarkBatchAggregator} from "../../src/modules/StarkBatchAggregator.sol";
 import {Test} from "forge-std/Test.sol";
 import {StarkDailyFixture, StarkDailyTarget} from "./GlauxStarkDailyValidator.t.sol";
+
+/// @dev Test-only bridge. The experimental proof does not authorize an operation.
+contract DeepFriVerifierMock is IStarkBatchVerifier {
+    Poseidon2DeepFriBatchVerifier private immutable experiment;
+
+    constructor(Poseidon2DeepFriBatchVerifier verifier) {
+        experiment = verifier;
+    }
+
+    function verifyProof(bytes32 inputs, bytes calldata proof) external view returns (bool) {
+        return experiment.verifyExperimentalPreimageProof(inputs, proof);
+    }
+}
 
 /// @dev Exercise the real ERC-7766 path on the local test bench. The public preimage
 /// witness offers no authorization. This test only demonstrates protocol integration.
@@ -47,6 +62,31 @@ contract Poseidon2DeepFriIntegrationTest is StarkDailyFixture {
         assertEq(EP.getNonce(address(account), uint192(uint160(address(daily))) << 32) & type(uint64).max, 2);
     }
 
+    function test_experimentalVerifiersCannotRegisterBatches() public {
+        assertEq(IStarkBatchVerifier.verifyProof.selector, bytes4(0x48203b07));
+        address proximity =
+            vm.deployCode("TransparentFriBatchVerifier.sol:TransparentFriBatchVerifier", abi.encode(16, 0));
+        address preimage = vm.deployCode(
+            "Poseidon2DeepFriBatchVerifier.sol:Poseidon2DeepFriBatchVerifier", abi.encode(bytes32(uint256(1)), 16, 0)
+        );
+        _rejectExperiment(proximity);
+        _rejectExperiment(preimage);
+    }
+
+    function _rejectExperiment(address experiment) private {
+        (bool ok,) = experiment.staticcall(abi.encodeCall(IStarkBatchVerifier.verifyProof, (bytes32(0), "")));
+        assertFalse(ok);
+        agg = StarkBatchAggregator(
+            vm.deployCode(
+                "StarkBatchAggregator.sol:StarkBatchAggregator",
+                abi.encode(address(EP), experiment, experiment.codehash, PROGRAM_ID, uint256(60), uint8(1))
+            )
+        );
+        StarkBatchAggregator.BatchHeader memory header = _nextHeader(1, bytes32(uint256(1)));
+        vm.expectRevert(StarkBatchAggregator.InvalidBatchProof.selector);
+        agg.submitBatch(header, "");
+    }
+
     function test_submitBatch16() public {
         _run(16, 0, ".proof16Grind0");
     }
@@ -78,6 +118,7 @@ contract DeepFriBatchFixture is Test {
             verifier
         );
         bytes32 program = Poseidon2DeepFriBatchVerifier(verifier).PROGRAM_ID();
+        verifier = address(new DeepFriVerifierMock(Poseidon2DeepFriBatchVerifier(verifier)));
         deployCodeTo(
             "StarkBatchAggregator.sol:StarkBatchAggregator",
             abi.encode(entryPoint, verifier, verifier.codehash, program, uint256(60), uint8(1)),

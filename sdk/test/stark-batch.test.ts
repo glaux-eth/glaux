@@ -275,7 +275,6 @@ test("the selectors are the keccak of their canonical signatures", () => {
 test("the error selectors are the aggregator's custom errors", () => {
   assert.deepEqual({ ...STARK_ERROR_SIGNATURES }, {
     InvalidConfiguration: "InvalidConfiguration()",
-    BatchAlreadySubmitted: "BatchAlreadySubmitted(bytes32)",
     InvalidHeader: "InvalidHeader(uint8)",
     VerifierUnavailable: "VerifierUnavailable()",
     InvalidBatchProof: "InvalidBatchProof()",
@@ -597,11 +596,9 @@ test("starkHeaderRejection couples a header to no global sequence", () => {
     assert.equal(starkHeaderRejection(header, context), undefined);
   }
   assert.equal(starkHeaderRejection(next(0, hash1), context), 6);
-  // Two submitters with the same batchSeq register distinct header hashes: neither blocks the other. A replay of one
-  // header is refused by BatchAlreadySubmitted(headerHash), which is read from batches(headerHash), not from here.
+  // Two submitters with the same batchSeq register distinct header hashes: neither blocks the other.
   assert.notEqual(hashStarkBatchHeader(next(2, hash1)), hashStarkBatchHeader(next(2, ZERO32)));
   assert.notEqual(hashStarkBatchHeader(next(2, hash1)), hash1);
-  assert.equal(STARK_ERROR_SELECTORS.BatchAlreadySubmitted, selector("BatchAlreadySubmitted(bytes32)"));
 });
 
 test("starkHeaderRejection refuses a malformed context", () => {

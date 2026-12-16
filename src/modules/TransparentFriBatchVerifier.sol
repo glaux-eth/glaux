@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 pragma solidity =0.8.28;
 
-import {IStarkBatchVerifier} from "./StarkBatchAggregator.sol";
-
 /// @notice Experimental transparent FRI proximity and boundary verifier. Anyone can prove any header.
 /// @dev Never use this alone for authorization. This verifier checks proximity and boundary openings.
 /// A full FIPS 205 SLH-DSA (SHA-256) AIR remains future work.
@@ -24,7 +22,7 @@ import {IStarkBatchVerifier} from "./StarkBatchAggregator.sol";
 /// to specific up-to-capacity Reed-Solomon conjectures (https://eprint.iacr.org/2025/2046).
 /// Adding GRINDING_BITS to the heuristic models query-phase work. The commit-phase error requires
 /// separate analysis of the protocol parameters, including the 64-bit field used for folding challenges.
-contract TransparentFriBatchVerifier is IStarkBatchVerifier {
+contract TransparentFriBatchVerifier {
     uint256 public constant P = 0xffffffff00000001;
     uint256 public constant DOMAIN_LOG2 = 8;
     uint256 public constant NUM_ROUNDS = 5;
@@ -73,7 +71,11 @@ contract TransparentFriBatchVerifier is IStarkBatchVerifier {
     /// Each round opens Q(x), Q(-x) as uint64s in lower-index-first order, plus T(x), T(-x)
     /// in round zero, followed by the bottom-up path for that pair. Queries sample with replacement.
     /// Returns false for a malformed proof, insufficient nonce work, or a field or Merkle mismatch.
-    function verifyProof(bytes32 publicInputsHash, bytes calldata proof) external view override returns (bool) {
+    function verifyExperimentalProximityProof(bytes32 publicInputsHash, bytes calldata proof)
+        external
+        view
+        returns (bool)
+    {
         if (proof.length != HEADER + OPENING * NUM_QUERIES) return false;
         Statement memory s;
         s.finalConstant = uint64(bytes8(proof[NUM_ROUNDS * 32:POW_OFFSET]));

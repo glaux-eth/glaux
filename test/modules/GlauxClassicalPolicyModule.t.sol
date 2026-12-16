@@ -527,18 +527,31 @@ contract ClassicalPolicyEntryPointTest is ClassicalPolicyFixture {
 }
 
 contract ClassicalPolicyEmergencyFeesTest is ClassicalPolicyFixture {
+    function test_operatorCannotBlockGuardianCancellationOrFreeze() public {
+        bytes memory sponsor = _paymasterData();
+        for (uint256 i; i < policy.RING(); ++i) {
+            PackedUserOperation memory cancel = _cancel(_sponsoredProposal(sponsor));
+            _sign(cancel, 0, OPERATING);
+            _handle(cancel);
+        }
+        uint256 id = _sponsoredProposal(sponsor);
+        PackedUserOperation memory capped = _cancel(id);
+        _sign(capped, 0, OPERATING);
+        _validationError(capped, Policy.FeeCapExceeded.selector);
+        _handle(_cancel(id));
+        _assertCancelled(id);
+        _handle(_freeze());
+        _assertFrozen(true);
+        _validationError(_freeze(), Policy.Frozen.selector);
+    }
+
     function test_cancelHitsEmergencyFeeCap() public {
         bytes memory sponsor = _paymasterData();
         _saturateEmergencyFeeRing(sponsor, PRICE);
         uint256 id = _sponsoredProposal(sponsor);
         _validationError(_cancel(id), Policy.FeeCapExceeded.selector);
-        _validationError(_freeze(), Policy.FeeCapExceeded.selector);
         _assertFrozen(false);
-
-        PackedUserOperation memory freeze = _freeze();
-        freeze.paymasterAndData = sponsor;
-        _sign(freeze, 1, GUARDIAN);
-        _handle(freeze);
+        _handle(_freeze());
         _assertFrozen(true);
 
         PackedUserOperation memory cancel = _cancel(id);

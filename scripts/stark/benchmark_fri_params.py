@@ -28,8 +28,8 @@ prover_grinding_trials_expected
     2**grinding_bits, the mean trial count in the geometric model for independent hashes with
     unlimited trials. The nonce on the wire is limited to 64 bits.
 estimated_verify_gas
-    Estimate of the verifyProof call frame, excluding transaction calldata charges and the
-    caller. The default fits the Foundry Prague and Osaka logs for blowup 8 and zero grinding
+    Estimate of the verifyExperimentalProximityProof call frame, excluding transaction calldata
+    charges and the caller. The default fits the Foundry Prague and Osaka logs for blowup 8 and zero grinding
     (16:500906 and 32:996420). Other rows extrapolate the analytical operation and memory
     model. The same estimate applies across grinding settings. Branches and sampled indices
     can change observed gas. Pass two --measured QUERIES:GAS values to replace the baseline.
@@ -238,7 +238,7 @@ def main() -> None:
         action="append",
         default=[],
         metavar="QUERIES:GAS",
-        help="measured verifyProof gas at blowup 8, given exactly twice, to refit the gas model",
+        help="measured proximity proof gas at blowup 8, given exactly twice, to refit the gas model",
     )
     args = parser.parse_args()
     try:

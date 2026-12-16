@@ -85,10 +85,10 @@ interface IClassicalPolicyToken {
 /// Freeze. `emergencyFreeze` blocks every spend, proposal and queued execution until the core lifts it. A frozen
 /// account still accepts cancellations and `approve(spender, 0)` on an asset that has a row.
 ///
-/// Fees. A self-funded operation is bounded by `MAX_FEE_WEI`. Regular operations and defense operations
-/// (`emergencyFreeze` and `cancelLargeSpend`) each have their own rolling budget of `MAX_PERIOD_FEE_WEI` over
-/// `RING` entries. The EntryPoint charges sponsored operations to the paymaster's deposit. Sponsored and
-/// zero-price operations use neither fee ring. Defense operations take effect during validation. A repeated
+/// Fees. A self-funded operation is bounded by `MAX_FEE_WEI`. Regular operations and each role's cancellations
+/// have separate rolling budgets of `MAX_PERIOD_FEE_WEI` over `RING` entries. Freeze bypasses all rings
+/// and costs at most one `MAX_FEE_WEI` until the core lifts it. The EntryPoint charges sponsored operations to the paymaster's deposit. Sponsored and
+/// zero-price operations use no fee ring. Defense operations take effect during validation. A repeated
 /// freeze or cancellation of the same spend fails validation.
 ///
 /// Module validation reads no timestamp and no code size, and touches only the storage of the account. The signed
@@ -361,9 +361,11 @@ contract GlauxClassicalPolicyModule {
             uint256 id = abi.decode(op.callData[8:], (uint256));
             (validAfter, validUntil) = _queueWindow(epoch, id, validAfter, validUntil);
         }
-        if (maxOpFee != 0) {
+        if (kind != FREEZE && maxOpFee != 0) {
             bytes32 tag = kind <= CANCEL ? EMERGENCY_FEE_RING_TAG : FEE_RING_TAG;
-            _debitRing(_slot(tag, epoch, 0, 0), MAX_PERIOD_FEE_WEI, maxOpFee, validUntil, validAfter, true);
+            _debitRing(
+                _slot(tag, epoch, uint8(op.signature[0]), 0), MAX_PERIOD_FEE_WEI, maxOpFee, validUntil, validAfter, true
+            );
         }
         _tstore(_ticket(epoch, op.nonce, keccak256(op.callData)), 1);
         validationData = (uint256(validAfter) << 208) | (uint256(validUntil) << 160);

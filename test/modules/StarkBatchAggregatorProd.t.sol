@@ -564,11 +564,14 @@ contract StarkProdSubmissionTest is StarkProdBase {
         assertEq(opCount2, 1);
     }
 
-    function test_duplicateRejectedBeforeProofVerification() public {
+    function test_duplicateReturnsBeforeProofVerification() public {
         StarkBatchAggregator.BatchHeader memory h = _next(agg, 1, bytes32(uint256(1)));
         bytes32 hash = agg.submitBatch(h, _proof(h));
-        vm.expectRevert(abi.encodeWithSelector(StarkBatchAggregator.BatchAlreadySubmitted.selector, hash));
-        agg.submitBatch(h, "");
+        vm.record();
+        vm.expectCall(address(agg.VERIFIER()), abi.encodePacked(IStarkBatchVerifier.verifyProof.selector), 0);
+        assertEq(agg.submitBatch(h, ""), hash);
+        (, bytes32[] memory writes) = vm.accesses(address(agg));
+        assertEq(writes.length, 0);
     }
 
     function test_headerFieldGuards() public {

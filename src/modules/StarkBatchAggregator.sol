@@ -103,7 +103,6 @@ contract StarkBatchAggregator is IAggregator {
     event BatchSubmitted(bytes32 indexed headerHash, BatchHeader header);
 
     error InvalidConfiguration();
-    error BatchAlreadySubmitted(bytes32 headerHash);
     /// @dev 1 version, 2 chainId, 3 entryPoint, 4 aggregator, 5 programId, 6 batchSeq,
     /// 8 opCount, 9 merkleBatchRoot, 10 validUntil.
     error InvalidHeader(uint8 field);
@@ -147,11 +146,11 @@ contract StarkBatchAggregator is IAggregator {
     }
 
     /// @notice Registers each distinct header once. The proof commits to the sequence and predecessor
-    /// chosen by the prover, independently of other submissions.
+    /// chosen by the prover. A replay within the registration window returns the hash without a new proof check.
     function submitBatch(BatchHeader calldata header, bytes calldata proof) external returns (bytes32 headerHash) {
         _checkHeader(header);
         headerHash = hashHeader(header);
-        if (batches[headerHash].opCount != 0) revert BatchAlreadySubmitted(headerHash);
+        if (batches[headerHash].opCount != 0) return headerHash;
         if (!GlauxState.admissible(address(VERIFIER), VERIFIER_HASH)) revert VerifierUnavailable();
         bytes memory query = abi.encodeCall(IStarkBatchVerifier.verifyProof, (publicInputsHash(header), proof));
         // Copy at most one word, even on a revert. Only an exact ABI true registers the batch.

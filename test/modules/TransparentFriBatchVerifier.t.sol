@@ -3,8 +3,15 @@ pragma solidity =0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {PackedUserOperation} from "../../src/interfaces/PackedUserOperation.sol";
-import {StarkBatchAggregator} from "../../src/modules/StarkBatchAggregator.sol";
+import {IStarkBatchVerifier, StarkBatchAggregator} from "../../src/modules/StarkBatchAggregator.sol";
 import {TransparentFriBatchVerifier} from "../../src/modules/TransparentFriBatchVerifier.sol";
+
+/// @dev Test-only bridge for the deterministic proximity vector. Never use for authorization.
+contract ProximityVerifierMock is IStarkBatchVerifier {
+    function verifyProof(bytes32 inputs, bytes calldata proof) external view returns (bool) {
+        return TransparentFriBatchVerifier(address(0xf112)).verifyExperimentalProximityProof(inputs, proof);
+    }
+}
 
 contract TransparentFriBatchVerifierTest is Test {
     address private constant VERIFIER = address(0xf112);
@@ -78,26 +85,28 @@ contract TransparentFriBatchVerifierTest is Test {
     }
 
     // STATICCALL frame only. Fixture decoding, caller memory, transaction and calldata costs are excluded.
-    function test_verifyProofGas16() public {
-        bool valid = FRI.verifyProof(PUBLIC, _proof());
-        emit log_named_uint("verifyProof 16 queries", vm.lastCallGas().gasTotalUsed);
+    function test_verifyExperimentalProximityProofGas16() public {
+        bool valid = FRI.verifyExperimentalProximityProof(PUBLIC, _proof());
+        emit log_named_uint("verifyExperimentalProximityProof 16 queries", vm.lastCallGas().gasTotalUsed);
         assertTrue(valid);
     }
 
-    function test_verifyProofGas16Grind8() public {
+    function test_verifyExperimentalProximityProofGas16Grind8() public {
         _deploy(16, 8);
-        bool valid = FRI.verifyProof(PUBLIC, _proofGrind8());
-        emit log_named_uint("verifyProof 16 queries, 8 grinding bits", vm.lastCallGas().gasTotalUsed);
+        bool valid = FRI.verifyExperimentalProximityProof(PUBLIC, _proofGrind8());
+        emit log_named_uint(
+            "verifyExperimentalProximityProof 16 queries, 8 grinding bits", vm.lastCallGas().gasTotalUsed
+        );
         assertTrue(valid);
     }
 
-    function test_verifyProofGas32() public {
+    function test_verifyExperimentalProximityProofGas32() public {
         _deploy(32, 0);
         bytes memory proof = bytes.concat(
             FriVector32A(vm.deployCode("FriVector32A")).data(), FriVector32B(vm.deployCode("FriVector32B")).data()
         );
-        bool valid = FRI.verifyProof(PUBLIC, proof);
-        emit log_named_uint("verifyProof 32 queries", vm.lastCallGas().gasTotalUsed);
+        bool valid = FRI.verifyExperimentalProximityProof(PUBLIC, proof);
+        emit log_named_uint("verifyExperimentalProximityProof 32 queries", vm.lastCallGas().gasTotalUsed);
         assertTrue(valid);
     }
 
@@ -132,39 +141,39 @@ contract TransparentFriBatchVerifierTest is Test {
 
     function test_statementAndVerifierBinding() public {
         bytes memory proof = _proof();
-        assertFalse(FRI.verifyProof(PUBLIC ^ bytes32(uint256(1)), proof));
-        assertFalse(new TransparentFriBatchVerifier(16, 0).verifyProof(PUBLIC, proof));
+        assertFalse(FRI.verifyExperimentalProximityProof(PUBLIC ^ bytes32(uint256(1)), proof));
+        assertFalse(new TransparentFriBatchVerifier(16, 0).verifyExperimentalProximityProof(PUBLIC, proof));
     }
 
     function test_grindingBitsBoundInTranscript() public {
         bytes memory plain = _proof();
         bytes memory ground = _proofGrind8();
-        assertTrue(FRI.verifyProof(PUBLIC, plain));
+        assertTrue(FRI.verifyExperimentalProximityProof(PUBLIC, plain));
         // Without grinding the work check is skipped, so only the transcript header rejects this proof.
-        assertFalse(FRI.verifyProof(PUBLIC, ground));
+        assertFalse(FRI.verifyExperimentalProximityProof(PUBLIC, ground));
         _deploy(16, 8);
-        assertTrue(FRI.verifyProof(PUBLIC, ground));
-        assertFalse(FRI.verifyProof(PUBLIC, plain));
+        assertTrue(FRI.verifyExperimentalProximityProof(PUBLIC, ground));
+        assertFalse(FRI.verifyExperimentalProximityProof(PUBLIC, plain));
         _deploy(16, 24);
-        assertFalse(FRI.verifyProof(PUBLIC, ground));
+        assertFalse(FRI.verifyExperimentalProximityProof(PUBLIC, ground));
     }
 
     function test_powNonceAbsorbedWithoutGrinding() public {
         bytes memory proof = _proof();
         // With zero bits the prover emits nonce zero and every nonce passes the work check.
         assertEq(_read64(proof, POW), 0);
-        assertTrue(FRI.verifyProof(PUBLIC, proof));
+        assertTrue(FRI.verifyExperimentalProximityProof(PUBLIC, proof));
         // Any other nonce moves the query set, so the openings no longer match.
         _write64(proof, POW, 1);
-        assertFalse(FRI.verifyProof(PUBLIC, proof));
+        assertFalse(FRI.verifyExperimentalProximityProof(PUBLIC, proof));
         _write64(proof, POW, type(uint64).max);
-        assertFalse(FRI.verifyProof(PUBLIC, proof));
+        assertFalse(FRI.verifyExperimentalProximityProof(PUBLIC, proof));
     }
 
     function test_badPowNonce() public {
         _deploy(16, 8);
         bytes memory proof = _proofGrind8();
-        assertTrue(FRI.verifyProof(PUBLIC, proof));
+        assertTrue(FRI.verifyExperimentalProximityProof(PUBLIC, proof));
         bytes32 state = _powState(proof, 16, 8);
         uint64 mined = _read64(proof, POW);
         assertTrue(_hasWork(state, mined, 8));
@@ -179,7 +188,7 @@ contract TransparentFriBatchVerifierTest is Test {
             if (nonce < mined) assertFalse(work);
             if (work ? rejectedSubstitute : rejectedInvalid) continue;
             _write64(proof, POW, nonce);
-            assertFalse(FRI.verifyProof(PUBLIC, proof));
+            assertFalse(FRI.verifyExperimentalProximityProof(PUBLIC, proof));
             if (work) {
                 rejectedSubstitute = true;
             } else {
@@ -191,12 +200,12 @@ contract TransparentFriBatchVerifierTest is Test {
 
     function test_exactLength() public {
         bytes memory proof = _proof();
-        assertFalse(FRI.verifyProof(PUBLIC, bytes.concat(proof, hex"00")));
+        assertFalse(FRI.verifyExperimentalProximityProof(PUBLIC, bytes.concat(proof, hex"00")));
         assembly ("memory-safe") {
             mstore(proof, sub(mload(proof), 1))
         }
-        assertFalse(FRI.verifyProof(PUBLIC, proof));
-        assertFalse(FRI.verifyProof(PUBLIC, ""));
+        assertFalse(FRI.verifyExperimentalProximityProof(PUBLIC, proof));
+        assertFalse(FRI.verifyExperimentalProximityProof(PUBLIC, ""));
     }
 
     function test_nonCanonicalFields() public {
@@ -205,7 +214,7 @@ contract TransparentFriBatchVerifierTest is Test {
         for (uint256 i; i < offsets.length; ++i) {
             bytes memory proof = _proof();
             _write64(proof, offsets[i], uint64(FRI.P()));
-            assertFalse(FRI.verifyProof(PUBLIC, proof));
+            assertFalse(FRI.verifyExperimentalProximityProof(PUBLIC, proof));
         }
     }
 
@@ -221,7 +230,7 @@ contract TransparentFriBatchVerifierTest is Test {
             if (wrong != original && _firstQuery(proof, 16, 0) == query) break;
         }
         assertLt(wrong, SEARCH);
-        assertFalse(FRI.verifyProof(PUBLIC, proof));
+        assertFalse(FRI.verifyExperimentalProximityProof(PUBLIC, proof));
     }
 
     function test_leafPathAndFold() public {
@@ -232,10 +241,10 @@ contract TransparentFriBatchVerifierTest is Test {
         uint256[5] memory offsets = [FIRST + 16, FIRST + 24, FIRST + 32, selected, proof.length - 1];
         for (uint256 i; i < offsets.length; ++i) {
             proof[offsets[i]] ^= 0x01;
-            assertFalse(FRI.verifyProof(PUBLIC, proof));
+            assertFalse(FRI.verifyExperimentalProximityProof(PUBLIC, proof));
             proof[offsets[i]] ^= 0x01;
         }
-        assertTrue(FRI.verifyProof(PUBLIC, proof));
+        assertTrue(FRI.verifyExperimentalProximityProof(PUBLIC, proof));
     }
 
     function _keys(uint256 index) private pure returns (bytes32[] memory keys) {
@@ -245,9 +254,10 @@ contract TransparentFriBatchVerifierTest is Test {
 
     // Membership and the header proof only. There are no SLH-DSA signatures in this example.
     function test_submitBatchAndValidateSignatures() public {
+        address mock = address(new ProximityVerifierMock());
         deployCodeTo(
             "StarkBatchAggregator.sol:StarkBatchAggregator",
-            abi.encode(ENTRY, FRI, VERIFIER.codehash, PROGRAM, uint256(0), uint8(1)),
+            abi.encode(ENTRY, mock, mock.codehash, PROGRAM, uint256(0), uint8(1)),
             AGGREGATOR
         );
         StarkBatchAggregator aggregator = StarkBatchAggregator(AGGREGATOR);

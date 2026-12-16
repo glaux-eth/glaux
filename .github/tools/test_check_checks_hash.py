@@ -1072,6 +1072,27 @@ class LockTests(GateTestCase):
 
 
 class PinTests(GateTestCase):
+    def test_vouch_deployment_pin_is_scoped_and_constructor_bound(self):
+        path = "src/modules/Glaux8151VouchModule.sol"
+        declaration = "bytes32 public immutable SLH_VERIFIER_HASH;"
+        assignment = "SLH_VERIFIER_HASH = verifierHash;"
+        source = f"contract M {{ {declaration} constructor(bytes32 verifierHash) {{ {assignment} }} }}"
+        self.tree.put(path, source)
+        self.section()
+        for changed in (
+            source.replace("immutable", "constant"),
+            source.replace(assignment, ""),
+            source.replace(assignment, "SLH_VERIFIER_HASH = bytes32(0);"),
+            source.replace(declaration, declaration * 2),
+            source + f"bytes32 constant SLH_VERIFIER_HASH = {hex0x(self.tree.pins['SLH_VERIFIER_HASH'])};",
+        ):
+            with self.subTest(changed=changed):
+                self.tree.put(path, changed)
+                self.assertFails("drift|pin definitions")
+        self.tree.put(path, source)
+        self.tree.put("src/modules/Other.sol", source)
+        self.assertFails("Other.sol: literal drift for SLH_VERIFIER_HASH")
+
     def test_p256_soft_hash_literal_drift(self):
         pins = self.tree.pins
         self.edit_text("src/lib/GlauxConstants.sol", hex0x(pins["P256_SOFT_HASH"]), hex0x(pins["COLD_HASH"]))
