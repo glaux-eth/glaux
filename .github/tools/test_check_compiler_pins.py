@@ -848,7 +848,7 @@ def test_the_osaka_assignment_is_neutralised_on_every_osaka_line(monkeypatch: py
     import check_compiler_pins as pins
 
     osaka_lines = [line for line in real_workflow().splitlines() if "FOUNDRY_CONFIG=foundry.osaka.toml" in line]
-    assert len(osaka_lines) == 5
+    assert len(osaka_lines) == 6
     for line in osaka_lines:
         remainder = pins.OSAKA_LINE.sub(r"\g<prefix>", line, count=1)
         assert "FOUNDRY_CONFIG" not in remainder, line
@@ -914,6 +914,17 @@ def test_the_workflow_has_no_skip_anchor_import_or_oracle_build() -> None:
     assert "import_anchors" not in text
     assert "forge build lib/p256-verifier" not in text
     tests = all_commands(text, "forge test")
-    assert len(tests) == 5
+    assert len(tests) == 7
     for command in tests:
         assert "--offline" in command.split() and "--no-compile" not in command.split(), command
+
+
+def test_replacement_trace_requires_verbose_runs_on_both_profiles() -> None:
+    tests = all_commands(real_workflow(), "forge test")
+    trace = "GlauxCoreReplacementV2TraceTest"
+    for osaka in (False, True):
+        profile = [cmd for cmd in tests if ("FOUNDRY_CONFIG=foundry.osaka.toml" in cmd) == osaka]
+        ordinary = [cmd for cmd in profile if "--no-match-contract" in cmd]
+        assert len(ordinary) == 1 and trace in ordinary[0]
+        dedicated = [cmd for cmd in profile if f"--match-contract '^{trace}$'" in cmd]
+        assert len(dedicated) == 1 and "-vvv" in dedicated[0].split()

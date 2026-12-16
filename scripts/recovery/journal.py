@@ -18,18 +18,21 @@ taken: a retry with different parameters is refused rather than producing a conf
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Final
+from typing import Final, TypedDict
 
 from . import crypto, signers
 
 JOURNAL_SCHEMA: Final = "glaux-recovery-sign-journal/v1"
+SDK_SCHEMA: Final = "glaux-file-journal/v1"
 _IDENTITY_DOMAIN: Final = b"glaux-recovery-sign-journal/update-identity/v1"
 _RECORD_FIELDS: Final = (
     "account",
@@ -147,24 +150,38 @@ def _check_record(raw: object, position: int) -> dict[str, object]:
     return record
 
 
-def load_journal(path: Path) -> list[dict[str, object]]:
-    """Return the entries of the journal at `path`, or an empty list when the file does not exist.
-
-    A journal that exists but cannot be parsed fails: reading it as empty would drop the record of what was signed.
-    """
+def _check_journal_path(path: Path) -> None:
     try:
-        text = path.read_text(encoding="utf-8")
+        info = os.lstat(path)
     except FileNotFoundError:
-        return []
-    except OSError as exc:
-        raise JournalError(f"failed reading sign journal {path}: {exc}") from exc
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise JournalError(f"sign journal {path} must be a regular file with a single link")
+
+
+def _read_document(path: Path, *, recovery: bool = False) -> dict[str, object]:
     try:
-        doc = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
+        _check_journal_path(path)
+        doc = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_keys)
     except JournalError:
         raise
+    except OSError as exc:
+        if recovery and isinstance(exc, FileNotFoundError) and not path.is_symlink():
+            return {"schema": JOURNAL_SCHEMA, "entries": []}
+        raise JournalError(f"failed reading sign journal {path}: {exc}") from exc
     except (ValueError, RecursionError) as exc:
         raise JournalError(f"sign journal {path} is not valid JSON: {exc}") from exc
-    if type(doc) is not dict or set(doc) != {"schema", "entries"}:
+    if type(doc) is not dict:
+        raise JournalError(f"sign journal {path} must be an object")
+    if recovery and doc.get("schema") == SDK_SCHEMA:
+        raise JournalError(f"{path} is an SDK journal. Use --sdk-journal {path} and a separate recovery journal")
+    return doc
+
+
+def load_journal(path: Path) -> list[dict[str, object]]:
+    """Return validated entries. Only a missing recovery journal can start empty."""
+    doc = _read_document(path, recovery=True)
+    if set(doc) != {"schema", "entries"}:
         raise JournalError(f"sign journal {path} must be an object with exactly 'schema' and 'entries'")
     if doc["schema"] != JOURNAL_SCHEMA:
         raise JournalError(f"sign journal {path} has schema {doc['schema']!r}, expected {JOURNAL_SCHEMA!r}")
@@ -181,6 +198,114 @@ def load_journal(path: Path) -> list[dict[str, object]]:
     return records
 
 
+_SDK_FIELDS: Final = {
+    "update": {"updateNonce", "payloadHash"},
+    "pqCert": {"oldPqRoot", "payloadHash"},
+    "migra": {"pqRoot", "payloadHash"},
+    "pqSetModule": {"pqRoot", "moduleEpoch", "payloadHash"},
+    "upgrade": {"n", "currentEpoch", "target", "codeHash", "validUntil", "pqRoot"},
+}
+_UPGRADE_TYPEHASH: Final = crypto.keccak(
+    b"GlauxUpgrade(address destination,bytes32 codeHash,uint32 n,uint40 validUntil,bytes32 pqRoot,bytes32 curveConfig)"
+)
+
+
+def _sdk_counter(value: object, label: str, bits: int) -> int:
+    number = _record_uint(value, label, bits)
+    if not number:
+        raise JournalError(f"{label} must be positive")
+    return number
+
+
+class _UpgradeCheckpoint(TypedDict):
+    n: int
+    validUntil: int
+    payloadHash: str
+
+
+def _sdk_upgrade(
+    entry: dict[str, object], account: bytes, root: bytes, checkpoints: dict[str, _UpgradeCheckpoint]
+) -> None:
+    """Replay the SDK's next-epoch and same-release renewal rules to verify latestUpgrades."""
+    n = _sdk_counter(entry["n"], "n", 32)
+    current = _record_uint(entry["currentEpoch"], "currentEpoch", 32)
+    expiry = _sdk_counter(entry["validUntil"], "validUntil", 40)
+    target = _record_hex(entry["target"], "target", 20)
+    code_hash = _record_hex(entry["codeHash"], "codeHash", 32)
+    valid_target = target != crypto.ZERO_ADDRESS and crypto.valid_module_pair(target, code_hash)
+    if not valid_target or not current < n <= current + 65536:
+        raise JournalError("invalid SDK upgrade target, code hash or epoch")
+
+    def digest(until: int) -> str:
+        data = (
+            _UPGRADE_TYPEHASH + target.rjust(32, b"\0") + code_hash + n.to_bytes(32, "big")
+            + until.to_bytes(32, "big") + root + crypto.ZERO_WORD
+        )
+        return "0x" + crypto.wrap_eip191(account, crypto.keccak(data)).hex()
+
+    key = "0x" + account.hex()
+    previous = checkpoints.get(key)
+    if previous and n == previous["n"]:
+        old_expiry = previous["validUntil"]
+        if expiry <= old_expiry or digest(old_expiry) != previous["payloadHash"]:
+            raise JournalError("invalid SDK upgrade renewal")
+    elif n != max(current, previous["n"] if previous else 0) + 1:
+        raise JournalError("invalid SDK upgrade sequence")
+    checkpoints[key] = {"n": n, "validUntil": expiry, "payloadHash": digest(expiry)}
+
+
+def check_cross_journal_conflicts(sdk_journal_path: Path, intent: signers.UpdateIntent) -> None:
+    """Check an existing SDK snapshot without writing it. A v1 update stores just one payload hash."""
+    doc = _read_document(sdk_journal_path)
+    if doc.get("schema") != SDK_SCHEMA or set(doc) - {"schema", "entries", "latestUpgrades", "checksum"}:
+        raise JournalError(f"expected an SDK {SDK_SCHEMA} journal at {sdk_journal_path}")
+    entries = doc.get("entries")
+    if type(entries) is not list:
+        raise JournalError("SDK journal entries must be a list")
+    # Snapshot.encode hashes compact JSON in insertion order, excluding the checksum itself.
+    data = {k: v for k, v in doc.items() if k != "checksum"}
+    raw = json.dumps(data, separators=(",", ":")).encode()
+    if doc.get("checksum") != hashlib.sha256(raw).hexdigest():
+        raise JournalError(f"missing or invalid SDK journal checksum at {sdk_journal_path}")
+
+    seen: set[tuple[object, ...]] = set()
+    checkpoints: dict[str, _UpgradeCheckpoint] = {}
+    for pos, entry in enumerate(entries):
+        label = f"SDK journal entries[{pos}]"
+        if type(entry) is not dict or type(kind := entry.get("kind")) is not str or kind not in _SDK_FIELDS:
+            raise JournalError(f"{label} has an invalid kind")
+        if set(entry) != {"account", "kind"} | _SDK_FIELDS[kind]:
+            raise JournalError(f"{label} has invalid fields for {kind}")
+        account = _record_hex(entry["account"], f"{label}.account", 20)
+        if kind == "update":
+            nonce = _sdk_counter(entry["updateNonce"], f"{label}.updateNonce", 16)
+            key = (kind, account, nonce)
+        else:
+            field = "oldPqRoot" if kind == "pqCert" else "pqRoot"
+            root = _record_hex(entry[field], f"{label}.{field}", 32)
+            if root == crypto.ZERO_WORD:
+                raise JournalError(f"{label}.{field} must be nonzero")
+            if kind == "upgrade":
+                _sdk_upgrade(entry, account, root, checkpoints)
+                continue
+            epoch = _sdk_counter(entry["moduleEpoch"], "moduleEpoch", 32) if kind == "pqSetModule" else None
+            key = (kind, account, root, epoch)
+        if key in seen:
+            raise JournalError(f"{label} duplicates a journal position")
+        seen.add(key)
+        payload = _record_hex(entry["payloadHash"], f"{label}.payloadHash", 32)
+        if key == ("update", intent.account, intent.update_nonce) and payload not in (
+            intent.config_digest, update_identity(intent)
+        ):
+            raise EquivocationError(
+                f"refusing to sign: SDK journal {sdk_journal_path} holds a different update "
+                f"for account 0x{account.hex()} at update_nonce {intent.update_nonce}"
+            )
+    # Compare JSON types too: Python considers True and 1 equal.
+    if json.dumps(doc.get("latestUpgrades", {}), sort_keys=True) != json.dumps(checkpoints, sort_keys=True):
+        raise JournalError("invalid SDK journal upgrade checkpoints")
+
+
 def write_journal_atomic(path: Path, records: list[dict[str, object]]) -> None:
     """Write `records` to `path` durably: temporary file in the same directory, `fsync`, then `os.replace`."""
     doc = {"schema": JOURNAL_SCHEMA, "entries": sorted(records, key=_slot_key)}
@@ -194,6 +319,7 @@ def write_journal_atomic(path: Path, records: list[dict[str, object]]) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
+        _check_journal_path(path)
         os.replace(tmp_path, path)
         tmp_path = None
     except OSError as exc:
@@ -201,20 +327,20 @@ def write_journal_atomic(path: Path, records: list[dict[str, object]]) -> None:
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
-    _fsync_directory(path.parent)
+    fsync_directory(path.parent, label="sign journal directory")
 
 
-def _fsync_directory(directory: Path) -> None:
+def fsync_directory(path: Path, *, label: str = "directory") -> None:
     """Persist the directory entry changed by `os.replace` if directory sync is supported."""
     try:
-        fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
     except OSError as exc:
         if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EBADF):
-            raise JournalError(f"failed syncing sign journal directory {directory}: {exc}") from exc
+            raise JournalError(f"failed syncing {label} {path}: {exc}") from exc
 
 
 @contextmanager
@@ -243,6 +369,9 @@ def record_intent(path: Path, intent: signers.UpdateIntent) -> str:
     """
     record = intent_record(intent)
     key = _slot_key(record)
+    # The SDK treats the mere presence of its .lock file as a busy writer. Detect a mistaken
+    # --journal before creating our persistent flock file, then reload under lock as usual.
+    _read_document(path, recovery=True)
     with _locked(path):
         records = load_journal(path)
         for existing in records:
@@ -250,7 +379,7 @@ def record_intent(path: Path, intent: signers.UpdateIntent) -> str:
                 continue
             if existing == record:
                 # A previous replace can be visible even when syncing the directory failed.
-                _fsync_directory(path.parent)
+                fsync_directory(path.parent, label="sign journal directory")
                 return STATUS_ALREADY_RECORDED
             differing = [name for name in _RECORD_FIELDS if existing[name] != record[name]]
             raise EquivocationError(

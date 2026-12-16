@@ -138,6 +138,14 @@
       "canonical": false
     },
     {
+      "name": "GlauxCoreReplacementV2",
+      "runtime_keccak": "0x34dc0c443b740280360731f1b994a7fd63ab1949936c6d455ed3b49b709fd251",
+      "initcode_keccak": "0xef76eb4b520ffe46a1983cf58a5defe29846844cf7c1ee156cbdebf0930a3fb0",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
       "name": "GlauxDigest",
       "runtime_keccak": "0xf46cba79260200f872f3b80f5b2327e928b2782a3e69626bfb87dbaf9d5e2e6b",
       "initcode_keccak": "0x3eafe870b21d76453f17c762f203e16f4cabc437301a6e8d33a47431c805a272",

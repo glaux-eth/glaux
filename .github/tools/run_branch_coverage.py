@@ -44,7 +44,7 @@ import check_checks_hash as cch  # noqa: E402
 NO_MATCH_PATH = "test/pqb-{migra,modlock,pqspend}/*"
 NO_MATCH_CONTRACT = (
     "^(ParityWrite|PqbPropsTest|PqbKitParityTest|PqbReaderTest"
-    "|CorpusReplayTest|GlauxSizeTest|GlauxCoreGatesTest|NickDagTest)$"
+    "|CorpusReplayTest|GlauxCoreReplacementV2TraceTest|GlauxSizeTest|GlauxCoreGatesTest|NickDagTest)$"
 )
 NO_MATCH_TEST = (
     "^(test_presentVectorPreservesDirectReadBytes"
