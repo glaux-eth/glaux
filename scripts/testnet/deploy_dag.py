@@ -107,7 +107,7 @@ def _is_hash(value: Any) -> bool:
     return isinstance(value, str) and HASH.fullmatch(value) is not None
 
 
-def validate_record(record: Any, manifest: dict[str, Any]) -> None:
+def validate_record(record: Any, manifest: dict[str, Any], *, expected_chain_id: int | None = None) -> None:
     """Raise ValueError if a chain record disagrees with the manifest or has unexpected fields."""
     nodes = _manifest_nodes(manifest)
     if not isinstance(record, dict) or record.keys() != RECORD_FIELDS:
@@ -115,6 +115,8 @@ def validate_record(record: Any, manifest: dict[str, Any]) -> None:
     chain_id = record["chain_id"]
     if type(chain_id) is not int or chain_id <= 0:
         raise ValueError("record chain_id must be a positive integer")
+    if expected_chain_id is not None and chain_id != expected_chain_id:
+        raise ValueError(f"record chain_id {chain_id} differs from expected {expected_chain_id}")
     if record["manifest_schema"] != manifest["schema"] or record["canonical"] is not manifest.get("canonical", False):
         raise ValueError("record manifest_schema or canonical differs from the manifest")
     for field, pin in (("addresses", "address"), ("verified_codehashes", "runtime_codehash")):
@@ -222,7 +224,7 @@ python3 -c 'import os
 from scripts.tools.rpc_url import validate_rpc_url
 validate_rpc_url(os.environ.get("GLAUX_RPC_URL", ""), allow_insecure_http={allow_insecure_rpc})'
 cast_dir=$(mktemp -d)
-trap 'rmdir "$cast_dir/.git" "$cast_dir"' EXIT
+trap 'cd / && rmdir "$cast_dir/.git" "$cast_dir"' EXIT
 mkdir "$cast_dir/.git"
 cd "$cast_dir"
 cast() {{
@@ -286,6 +288,8 @@ def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> in
         parser.error("--broadcast requires --account, --ledger or --trezor")
     if args.validate_record is None and args.rpc is None:
         parser.error("--rpc is required for planning or broadcasting")
+    if args.validate_record is not None and (args.rpc is not None or args.allow_insecure_rpc or signer):
+        parser.error("--validate-record cannot be combined with --rpc, --allow-insecure-rpc or a signer")
     if args.cast_script is not None and (args.broadcast or args.validate_record is not None):
         parser.error("--cast-script is available in dry-run mode")
     if args.record_out is not None and not args.broadcast:
@@ -295,7 +299,11 @@ def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> in
     try:
         manifest = loads(args.manifest.read_text(encoding="utf-8"))
         if args.validate_record is not None:
-            validate_record(loads(args.validate_record.read_text(encoding="utf-8")), manifest)
+            validate_record(
+                loads(args.validate_record.read_text(encoding="utf-8")),
+                manifest,
+                expected_chain_id=expected_chain_id,
+            )
             print("Chain record matches the manifest.")
             return 0
         validate_rpc_url(rpc, allow_insecure_http=args.allow_insecure_rpc)

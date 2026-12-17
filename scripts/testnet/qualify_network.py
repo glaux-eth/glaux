@@ -813,7 +813,9 @@ def build_report(
 
 def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> int:
     """Run the command line and return the exit code."""
-    parser = argparse.ArgumentParser(description="Qualify EVM networks for deterministic deployment.")
+    parser = argparse.ArgumentParser(
+        description="Qualify EVM networks for deterministic deployment.", allow_abbrev=False
+    )
     parser.add_argument("--networks", help="comma-separated names: " + ", ".join(NETWORKS))
     parser.add_argument("--custom-rpc", metavar="URL", help="RPC endpoint for a custom EVM network")
     parser.add_argument("--custom-name", metavar="NAME", help="name of the custom network (default: custom)")

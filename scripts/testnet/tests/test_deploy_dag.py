@@ -253,3 +253,23 @@ class DeployDagTests(unittest.TestCase):
         self.assertEqual(self.cli(*local)[0], 2)
         self.assertEqual(self.requests, [])
         self.assertEqual(self.cli(*local, "--allow-insecure-rpc")[0], 0)
+
+    def test_validate_record_enforces_chain_id_and_rejects_online_flags(self) -> None:
+        record = {
+            "chain_id": CHAIN_ID,
+            "manifest_schema": self.manifest["schema"],
+            "canonical": False,
+            "addresses": {role: self.steps[role]["address"] for role in ROLES},
+            "verified_codehashes": {role: self.steps[role]["runtime_codehash"] for role in ROLES},
+            "tx_hashes": {},
+        }
+        self.record_path.parent.mkdir(parents=True, exist_ok=True)
+        self.record_path.write_text(json.dumps(record), encoding="utf-8")
+        self.assertEqual(self.cli("--validate-record", str(self.record_path), "--chain-id", str(CHAIN_ID))[0], 0)
+        code, output, error = self.cli("--validate-record", str(self.record_path), "--chain-id", "10")
+        self.assertEqual((code, output), (2, ""))
+        self.assertIn("differs from expected 10", error)
+        for bad in (["--rpc", RPC], ["--allow-insecure-rpc"], ["--account", "deployer"], ["--ledger"]):
+            with self.subTest(bad=bad):
+                code, output, _ = self.cli("--validate-record", str(self.record_path), *bad)
+                self.assertEqual((code, output), (2, ""))
