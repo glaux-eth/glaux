@@ -479,6 +479,17 @@ contract TenPairQuorumMatrixTest is QuorumAssuranceKit {
 /// @notice Kind 1 vs Kind 2 exact domain separation, forgedZeroDigest(2, 4), non-canonical P-256 coordinate aliases,
 /// and pairwise distinctness of all 21 operational typehashes.
 contract WebAuthnP256DomainSeparationTest is QuorumAssuranceKit {
+    // Valid P-256 vectors under on-curve keys with x = 0 and y = 1 (pinned in test/verify/GlauxVerifyP256.t.sol),
+    // so x + p and y + p are genuine non-reduced aliases of verifying keys rather than off-curve points.
+    bytes32 internal constant XZ_H = 0x9f13fd6608a56f5c727a20bc6481e0f304380a00273c491c3e250d5d11207c61;
+    bytes32 internal constant XZ_R = 0x64a5f19735c301860a39aa6e55f81ecd732372bf57e6486b955c1a8b947cb204;
+    bytes32 internal constant XZ_S = 0x52f145a676f837b806bf6d728d9c972af5568f358bdf896eb006e79cb9fc1e9c;
+    bytes32 internal constant XZ_Y = 0x66485c780e2f83d72433bd5d84a06bb6541c2af31dae871728bf856a174f93f4;
+    bytes32 internal constant Y1_H = 0xac72a73e5902c431698dd63c80869de28713ffe2f6f95ad5a53b88e2aa04eb76;
+    bytes32 internal constant Y1_R = 0x39b2d44f6aafd9dcf034c1284b198bbac5b01ae68e13408ef36694b5c57b5f91;
+    bytes32 internal constant Y1_S = 0x8cc67d730502385ce74376b30c00d9d47c0f2b2e55bcd4eddafba5e79d664a78;
+    bytes32 internal constant Y1_X = 0x09e78d4ef60d05f750f6636209092bc43cbdd6b47e11a9de20a9feb2a50bb96c;
+
     function test_twinP256_rejectedAcrossAllSurfaces_zeroBackendAndSha256Calls() public {
         BKey[4] memory keys;
         keys[0] = makeKey(1, 0x301);
@@ -540,7 +551,7 @@ contract WebAuthnP256DomainSeparationTest is QuorumAssuranceKit {
         }
     }
 
-    function test_rawP256AndWebAuthnSignaturesNotInterchangeable_andDuplicateChallengeRejected() public {
+    function test_rawP256AndWebAuthnSignaturesNotInterchangeable_andForeignLeadingChallengeRejected() public {
         BKey memory kRaw = makeKey(1, 0x311);
         BKey memory kWeb = BKey({kind: 2, sk: kRaw.sk, key: kRaw.key});
         BKey memory kOther = makeKey(3, 0x312);
@@ -568,10 +579,15 @@ contract WebAuthnP256DomainSeparationTest is QuorumAssuranceKit {
             _reject(bWeb.acct, _spendWith(bWeb, 0, 1, vu, wrappedRaw, signVote(bWeb, 1, tWeb)), errBadAuth());
         }
 
-        // Duplicate "challenge":"..." injected in fields, signed over the injected challenge -> BadAuth.
+        // Authenticator signed a foreign leading challenge while `fields` carries the genuine vote challenge as a
+        // duplicate key -> BadAuth: the verifier fixes the leading challenge to the vote and never parses `fields`
+        // (Spec §11.2), so a duplicate "challenge" key cannot redirect the signed challenge.
         {
-            bytes memory injectedFields =
-                bytes('"origin":"https://example.test","challenge":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"');
+            bytes memory injectedFields = abi.encodePacked(
+                '"origin":"https://example.test","challenge":"',
+                GlauxRef.base64url(abi.encodePacked(keyVote(bWeb, 0, tWeb))),
+                '"'
+            );
             (bytes32 ir, bytes32 is_) =
                 vm.signP256(kWeb.sk, webauthnHash(keccak256("injected.challenge"), DEFAULT_AUTH_DATA, injectedFields));
             bytes memory injectedSig = abi.encodePacked(
@@ -673,6 +689,19 @@ contract WebAuthnP256DomainSeparationTest is QuorumAssuranceKit {
             assertFalse(GlauxVerify.p256(d, r, s, kx, bytes32(type(uint256).max), P256_SOFT_ADDR), "y > p rejected");
         }
 
+        // Genuine aliases: (0 + p, y0) and (x1, 1 + p) satisfy the curve equation mod p, so only the x < p and
+        // y < p range checks of the backends refuse the otherwise valid signatures.
+        assertTrue(GlauxVerify.p256(XZ_H, XZ_R, XZ_S, bytes32(0), XZ_Y, P256_SOFT_ADDR), "control: (0, y0) verifies");
+        assertFalse(
+            GlauxVerify.p256(XZ_H, XZ_R, XZ_S, bytes32(P256_P), XZ_Y, P256_SOFT_ADDR), "x = 0 + p alias rejected"
+        );
+        assertTrue(
+            GlauxVerify.p256(Y1_H, Y1_R, Y1_S, Y1_X, bytes32(uint256(1)), P256_SOFT_ADDR), "control: (x1, 1) verifies"
+        );
+        assertFalse(
+            GlauxVerify.p256(Y1_H, Y1_R, Y1_S, Y1_X, bytes32(P256_P + 1), P256_SOFT_ADDR), "y = 1 + p alias rejected"
+        );
+
         // Attempting to enroll a non-canonical x >= p key via REPLACE must fail BadAuth on candidate PoP.
         {
             BKey[4] memory keys;
@@ -703,8 +732,9 @@ contract WebAuthnP256DomainSeparationTest is QuorumAssuranceKit {
         }
     }
 
-    function test_all21Typehashes_pairwiseDistinct() public pure {
-        bytes32[21] memory hashes = [
+    /// @dev The 21 operational typehashes of Spec §5.7 (including PQRESERVEKEY and UPGRADE) plus DOMAIN_TYPEHASH.
+    function test_all21OperationalTypehashesAndDomain_pairwiseDistinct() public pure {
+        bytes32[22] memory hashes = [
             G.VOTE_TYPEHASH,
             G.SPEND_TYPEHASH,
             G.CALL_TYPEHASH,
@@ -724,8 +754,9 @@ contract WebAuthnP256DomainSeparationTest is QuorumAssuranceKit {
             G.MESSAGE_VOTE_TYPEHASH,
             G.BIRTH_TYPEHASH,
             G.BIRTHPQ_TYPEHASH,
-            G.DOMAIN_TYPEHASH,
-            G.UPGRADE_TYPEHASH
+            G.PQRESERVEKEY_TYPEHASH,
+            G.UPGRADE_TYPEHASH,
+            G.DOMAIN_TYPEHASH
         ];
         for (uint256 i = 0; i < hashes.length; i++) {
             assertTrue(hashes[i] != bytes32(0), "nonzero typehash");
