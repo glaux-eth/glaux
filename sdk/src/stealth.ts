@@ -74,6 +74,12 @@ export function parseStealthMetaAddress(uriOrBytes: string | Uint8Array, schemeI
   return Object.freeze({ schemeId: scheme, stealthMetaAddress: bytesToHex(bytes) });
 }
 
+function encodeRegisterKeysCalldata(scheme: bigint, bytes: Uint8Array): Hex {
+  // The bytes tail follows the two static words of the argument head.
+  const argumentsHex = bytesToHex(concatBytes(uintWord(scheme), uintWord(2 * WORD_LENGTH), bytesTail(bytes)));
+  return `${ERC6538_REGISTER_KEYS_SELECTOR}${argumentsHex.slice(2)}`;
+}
+
 /** Publish a public meta-address with an ordinary zero-value account call. */
 export function encodeErc6538RegisterKeysCall(
   schemeId: UintLike, stealthMetaAddress: string | Uint8Array, registry: Address = ERC6538_REGISTRY,
@@ -82,9 +88,23 @@ export function encodeErc6538RegisterKeysCall(
   const scheme = positiveUint(schemeId, "schemeId");
   const bytes = readMetaAddressBytes(stealthMetaAddress);
   validateMetaAddress(bytes, scheme);
-  // The bytes tail follows the two static words of the argument head.
-  const argumentsHex = bytesToHex(concatBytes(uintWord(scheme), uintWord(2 * WORD_LENGTH), bytesTail(bytes)));
-  return Object.freeze({ target, value: 0n, data: `${ERC6538_REGISTER_KEYS_SELECTOR}${argumentsHex.slice(2)}` });
+  return Object.freeze({ target, value: 0n, data: encodeRegisterKeysCalldata(scheme, bytes) });
+}
+
+/** Encode `registerKeys(schemeId, 0x)` to clear the caller's ERC-6538 entry for a scheme. */
+export function encodeClearStealthMetaAddressCalldata(schemeId: UintLike): Hex {
+  return encodeRegisterKeysCalldata(positiveUint(schemeId, "schemeId"), new Uint8Array(0));
+}
+
+/** Build a zero-value call to retire the caller's stealth meta-address for a scheme. */
+export function buildClearStealthMetaAddressCall(
+  schemeId: UintLike, registry: Address = ERC6538_REGISTRY,
+): StealthCall {
+  const target = assertSafeDestination({ destination: registry });
+  if (target === "0xfffffffffffffffffffffffffffffffffffffffe") {
+    throw new CommitmentError("registry must not be the EIP-7708 sentinel address");
+  }
+  return Object.freeze({ target, value: 0n, data: encodeClearStealthMetaAddressCalldata(schemeId) });
 }
 
 /** Encode an announcement with caller-supplied scheme data and a view tag in the first metadata byte. */
