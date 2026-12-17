@@ -787,10 +787,15 @@ export const TEST_CANDIDATE_IDENTIFIERS: ReadonlySet<string> = new Set<string>([
 /**
  * The test deployment candidate recorded in `deploy/glaux-k1-testnet-candidate.json`.
  *
- * The v0.6.0 candidate is unbroadcast, so `chains` is empty. Its addresses serve testing only, and
+ * The v0.6.0 candidate is deployed on four Sepolia testnets. Its addresses serve testing only, and
  * `canonical` is `false` in both the value and its type. The JSON file also contains the creation calldata.
  */
-export const TESTNET_CANDIDATE_K1_MANIFEST: NonCanonicalDeploymentManifest = candidateManifest(candidateNodes, {});
+export const TESTNET_CANDIDATE_K1_MANIFEST: NonCanonicalDeploymentManifest = candidateManifest(candidateNodes, {
+  "arbitrum-sepolia": { chain_id: 421614, date: "2026-12-17", init_hash: CANDIDATE_INIT_HASH, nick: NICK },
+  "base-sepolia": { chain_id: 84532, date: "2026-12-17", init_hash: CANDIDATE_INIT_HASH, nick: NICK },
+  "ethereum-sepolia": { chain_id: 11155111, date: "2026-12-17", init_hash: CANDIDATE_INIT_HASH, nick: NICK },
+  "op-sepolia": { chain_id: 11155420, date: "2026-12-17", init_hash: CANDIDATE_INIT_HASH, nick: NICK },
+});
 
 /** Candidate manifests by protocol version for recovery of earlier deployments. */
 export const TESTNET_CANDIDATE_MANIFESTS = Object.freeze({

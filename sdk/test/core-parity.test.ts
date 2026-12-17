@@ -629,15 +629,28 @@ describe("deployment manifest", () => {
     }
   });
 
-  it("matches the unbroadcast candidate and its clone creation hash", () => {
-    const source = file();
+  it("matches the candidate clone creation hash", () => {
     const manifest = TESTNET_CANDIDATE_K1_MANIFEST;
     assert.equal(initHash(manifest.addresses.I), pinnedInitHash);
     assert.equal(deploymentInitHash(manifest), pinnedInitHash);
     assert.equal(keccak(cloneInitCode(manifest.addresses.I)), pinnedInitHash);
     assert.equal(sdk.CANDIDATE_INIT_HASH, pinnedInitHash);
-    assert.deepEqual(source.chains ?? {}, {});
-    assert.deepEqual(manifest.chains, {});
+  });
+
+  it("loads all four live Tier 1 testnets with the shared init hash and NICK factory", () => {
+    const manifest = loadDeploymentManifest(text, optIn);
+    const chain = (chain_id: number) => ({
+      chain_id,
+      date: "2026-12-17",
+      init_hash: pinnedInitHash,
+      nick: "0x4e59b44847b379578588920ca78fbf26c0b4956c",
+    });
+    assert.deepEqual(manifest.chains, {
+      "arbitrum-sepolia": chain(421614),
+      "base-sepolia": chain(84532),
+      "ethereum-sepolia": chain(11155111),
+      "op-sepolia": chain(11155420),
+    });
     assert.ok(Object.isFrozen(manifest.chains));
   });
 

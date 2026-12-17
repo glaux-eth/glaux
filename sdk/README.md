@@ -1,6 +1,6 @@
 # `@glaux-eth/sdk`
 
-> **Project status:** see [glaux `v0.11.0` Status](https://github.com/glaux-eth/glaux#status). The embedded `TESTNET_CANDIDATE_K1_MANIFEST` describes the unbroadcast Glaux `v0.6.0` (`d7dfcb46`) frozen core contract candidate (`canonical: false`) and requires `{ allowNonCanonical: true }` in `loadDeploymentManifest`. The 2026-12-10 broadcasts on three Sepolia networks deployed `v0.4.0`.
+> **Project status:** see [glaux `v0.11.0` Status](https://github.com/glaux-eth/glaux#status). The embedded `TESTNET_CANDIDATE_K1_MANIFEST` records four Sepolia deployments of the Glaux `v0.6.0` frozen core (`canonical: false`). Pass `{ allowNonCanonical: true }` to `loadDeploymentManifest`.
 
 TypeScript client SDK for [glaux](https://github.com/glaux-eth/glaux), an EVM smart account with two account models: a hybrid 2-of-3 / 2-of-4 classical account with a dormant post-quantum reserve until MIGRA, and a native post-quantum account (`n = 0`) controlled only by two to four SLH-DSA reserve keys from birth. The SDK computes everything a wallet needs off chain: the account address, the signing digests, the compact calldata and the ERC-4337, ERC-1271, ERC-6492 and EIP-5792 wire formats. It holds no keys of its own and sends nothing without a provider and a sender.
 
@@ -197,7 +197,7 @@ const initCode = buildGlauxInitCode(manifest.addresses.Entry, birth, account);
 
 With CommonJS, use `const { loadDeploymentManifest } = require("@glaux-eth/sdk");`.
 
-From the repository’s `sdk/` directory, install the development dependencies and build the package to run the multichain demo. The raw `v0.6.0` candidate manifest omits `chains`. The SDK normalizes it to `chains: {}`, so the demo uses simulated network records to exercise ERC-6492 signatures, codecs, sweep planning and EIP-5792 capabilities offline. [Demo source](https://github.com/glaux-eth/glaux/blob/main/sdk/examples/multi-testnet-demo.ts)
+From the repository’s `sdk/` directory, install the development dependencies and build the package to run the multichain demo. The demo uses simulated providers for the four recorded networks to exercise ERC-6492 signatures, codecs, sweep planning and EIP-5792 capabilities offline. [Demo source](https://github.com/glaux-eth/glaux/blob/main/sdk/examples/multi-testnet-demo.ts)
 
 ```bash
 npm ci --ignore-scripts
@@ -226,7 +226,7 @@ Use `validatePqSeedEnvelope` to parse a stored envelope, `unsealPqSeed` to recov
 
 ## Security and status
 
-- **Unbroadcast candidate.** The `v0.6.0` frozen candidate manifest records zero deployments, including on Sepolia. EIP-5792 requires a manifest with a deployment record for the configured network.
+- **Testnet candidate.** The frozen core is deployed on four Sepolia testnets for testing. EIP-5792 requires a manifest with a deployment record for the configured network.
 - **SLH-DSA counter uniqueness.** `LocalSlhSigner` counts every signature in a `SlhCounterStore` and persists the new count before it uses the key. Never copy an SLH-DSA secret key or its counter state to a second device, process or backup that can sign on its own. Never restore an older copy of the counter store. Treat the key and its count like one-time-signature (OTS/WOTS+) state: two copies that sign independently lose track of the key's cumulative use. `InMemorySlhCounterStore` is for tests only.
 - **Journal before signing.** Route every configuration change, post-quantum certificate, MIGRA, post-quantum module change and core upgrade through `guardBeforeSign` with a durable `JournalStore`. Two different authorizations for the same counter or root fork the account across networks.
 - **Message signatures are authorizations.** An ERC-1271 or ERC-6492 signature leaves no nonce on chain. Its `validUntil` is the latest time it can be valid: before then, validity still depends on the account's current configuration commitment and quorum at the verification block. Keep expiries short and show the user what they sign.

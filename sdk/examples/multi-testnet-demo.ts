@@ -2,11 +2,7 @@
 
 /**
  * Multi-testnet, read-only walkthrough of `@glaux-eth/sdk` against the testnet candidate deployment
- * `TESTNET_CANDIDATE_K1_MANIFEST` (`canonical: false`): Arbitrum Sepolia (421614), Base Sepolia (84532) and
- * Ethereum Sepolia (11155111).
- *
- * The unbroadcast v0.6.0 candidate has empty chain records. The offline preview supplies simulated
- * records for these three networks to the adapter and skips live inspection.
+ * `TESTNET_CANDIDATE_K1_MANIFEST` (`canonical: false`), which records four Sepolia networks.
  *
  * Offline by default. The demo makes three throwaway curve keys in memory (fresh random bytes on every run, never
  * printed, never written to disk), derives the counterfactual account address, which is the same on every network
@@ -25,7 +21,7 @@
  * hash of every contract of the manifest, the clone inspection of the EOA sweep planner, ERC-6492 verification
  * against the deployed entry contract, and `wallet_getCapabilities` of the EIP-5792 adapter.
  *
- *     GLAUX_RPC_421614=https://...   GLAUX_RPC_84532=https://...   GLAUX_RPC_11155111=https://...
+ *     GLAUX_RPC_<chainId>=https://...   (421614, 84532, 11155111, or 11155420)
  *     GLAUX_TESTNET_RPCS="421614=https://...,84532=https://..."     (a per-network variable wins)
  *
  * Run from the `sdk/` directory:
@@ -99,6 +95,7 @@ const PREVIEW_NETWORKS: readonly ChainTarget[] = [
   { name: "arbitrum-sepolia", chainId: 421614n },
   { name: "base-sepolia", chainId: 84532n },
   { name: "ethereum-sepolia", chainId: 11155111n },
+  { name: "op-sepolia", chainId: 11155420n },
 ];
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -604,7 +601,7 @@ async function main(): Promise<void> {
   const endpoints = rpcEndpoints(recorded);
   if (endpoints.size === 0) {
     heading("Live inspection skipped");
-    line("Set GLAUX_RPC_421614, GLAUX_RPC_84532 or GLAUX_RPC_11155111 (or GLAUX_TESTNET_RPCS) to read the networks.");
+    line("Set GLAUX_RPC_<chainId> or GLAUX_TESTNET_RPCS to read the recorded networks.");
     return;
   }
 
