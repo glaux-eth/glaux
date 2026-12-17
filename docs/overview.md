@@ -190,7 +190,7 @@ With any two usable keys in a network's active configuration, the holder replace
 
 ### Network support
 
-The contracts use network-independent constructor code ([Specification §5.1](spec/spec-part-02.md#51-components-and-addresses)). Account creation is planned on Ethereum, Base, and Arbitrum; the final set of supported networks depends on deployment and support. No network is declared qualified yet, and the three Sepolia deployments of `v0.4.0` use testnet-candidate salts ([docs/multichain.md](multichain.md)).
+The contracts use network-independent constructor code ([Specification §5.1](spec/spec-part-02.md#51-components-and-addresses)). Account creation is planned on Ethereum, Base, and Arbitrum; the final set of supported networks depends on deployment and support. The frozen core is live on [four Tier 1 testnets](multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false). Full release qualification remains open.
 
 ---
 
@@ -320,7 +320,7 @@ For a payment or swap, compare the total fee for the same result on the same net
 
 ## Release status and planned work
 
-The [README status](../README.md#status) records the current release and its audit status. Release `v0.11.0` uses the frozen `v0.6.0` (`d7dfcb46`) core contract baseline. The opt-in additions include an ERC-7579 policy validator and hook, a replacement core, [L1 root oracles](l1-l2-keystore-proofs.md) and [relayable vouches](eip7851-migration.md). The candidate manifest and code-hash pins are marked `canonical: false`. The manifest omits `chains`, which the SDK loads as `chains: {}`. The 2026-12-10 Sepolia broadcasts on Arbitrum, Base and Ethereum deployed `v0.4.0`. No network is qualified yet. [Release history](../CHANGELOG.md#0110---2026-12-16)
+The [README status](../README.md#status) records the current release and its audit status. Release `v0.11.0` uses the frozen `v0.6.0` (`d7dfcb46`) core contract baseline. The opt-in additions include an ERC-7579 policy validator and hook, a replacement core, [L1 root oracles](l1-l2-keystore-proofs.md) and [relayable vouches](eip7851-migration.md). The candidate manifest and code-hash pins are marked `canonical: false`. The manifest records the [four Tier 1 testnet deployments](multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false). Full release qualification remains open. [Release history](../CHANGELOG.md#0110---2026-12-16)
 
 See [what `v0.11.0` adds](milestones.md#what-v0110-adds) for the current release scope and [open items after v0.1.0](milestones.md#open-items-after-v010) for network qualification, device support, and external assurance.
 
