@@ -5,8 +5,9 @@ object has an integer `chain_id`, a nonempty `receipts` array and, optionally,
 `execution_fork` ("osaka" or "glamsterdam"). A receipt has `wallet`,
 `operation`, `tx_hash`, `block_number`, `gas_used`, `effective_gas_price_wei`,
 `calldata_bytes` and, on L2, `l1_fee_wei`. Receipt quantities are uint64 JSON
-integers. Fee components supplied for a receipt must be disjoint.
-On Arbitrum (421614), `gas_used` includes L1 data gas by default. Supply `l1_fee_wei` only if that gas was excluded.
+integers. Transaction hashes must be unique across the bundle and `gas_used`
+must be at least 21,000. Fee components must be disjoint. On Arbitrum
+(421614), `gas_used` already includes L1 data gas, so `l1_fee_wei` must be zero.
 
 The SHA-256 covers compact UTF-8 JSON with sorted object keys, chains ordered
 by chain ID, and receipts ordered by operation and wallet as listed below.
@@ -25,6 +26,8 @@ import json
 import os
 import re
 import sys
+import tempfile
+from contextlib import ExitStack
 from fractions import Fraction
 from html import escape
 from pathlib import Path
@@ -35,13 +38,14 @@ if not __package__:
 
 from scripts.tools import strict_json  # noqa: E402
 
+ARBITRUM = 421614
 NETWORKS = {
     11155111: "Ethereum Sepolia",
-    421614: "Arbitrum Sepolia",
+    ARBITRUM: "Arbitrum Sepolia",
     84532: "Base Sepolia",
     11155420: "OP Sepolia",
 }
-L2_CHAINS = {421614, 84532, 11155420}
+L2_CHAINS = {ARBITRUM, 84532, 11155420}
 WALLETS = ("glaux", "eoa", "safe_2of3")
 WALLET_LABELS = {"glaux": "Glaux v0.6.0", "eoa": "EOA", "safe_2of3": "Safe 2-of-3"}
 OPERATIONS = ("deploy", "spend", "key_rotation", "recovery_replace", "pq_migra")
@@ -129,7 +133,7 @@ def _uint64(value: object, label: str) -> int:
     return value
 
 
-def _receipt(value: object, label: str, *, is_l2: bool, allow_zero_l1_fee: bool) -> Receipt:
+def _receipt(value: object, label: str, *, chain_id: int, allow_zero_l1_fee: bool) -> Receipt:
     row = _object(value, RECEIPT_FIELDS, label, optional=("l1_fee_wei",))
     wallet = row["wallet"]
     if not isinstance(wallet, str) or wallet not in WALLETS:
@@ -149,10 +153,15 @@ def _receipt(value: object, label: str, *, is_l2: bool, allow_zero_l1_fee: bool)
         effective_gas_price_wei=_uint64(row["effective_gas_price_wei"], f"{label}.effective_gas_price_wei"),
         calldata_bytes=_uint64(row["calldata_bytes"], f"{label}.calldata_bytes"),
     )
+    if receipt["gas_used"] < 21_000:
+        raise ValueError(f"{label}.gas_used must be at least 21000")
+    is_l2 = chain_id in L2_CHAINS
     if "l1_fee_wei" in row or not is_l2:
         l1_fee = _uint64(row.get("l1_fee_wei", 0), f"{label}.l1_fee_wei")
         if not is_l2 and l1_fee > 0:
             raise ValueError(f"{label}.l1_fee_wei must be zero on L1")
+        if chain_id == ARBITRUM and l1_fee > 0:
+            raise ValueError(f"{label}.l1_fee_wei must be zero on Arbitrum because gas_used includes L1 data gas")
         receipt["l1_fee_wei"] = l1_fee
     elif not allow_zero_l1_fee:
         raise ValueError(f"{label}.l1_fee_wei is required on L2 (use --allow-zero-l1-fee to assume zero)")
@@ -167,6 +176,7 @@ def normalize_bundle(bundle: object, *, allow_zero_l1_fee: bool = False) -> dict
         raise ValueError("bundle.chains must be a nonempty array")
 
     normalized: dict[int, Chain] = {}
+    seen_hashes: set[str] = set()
     for index, value in enumerate(chains):
         where = f"chains[{index}]"
         row = _object(value, {"chain_id", "receipts"}, where, optional=("execution_fork",))
@@ -190,8 +200,12 @@ def normalize_bundle(bundle: object, *, allow_zero_l1_fee: bool = False) -> dict
         for receipt_index, raw in enumerate(rows):
             receipt = _receipt(
                 raw, f"chain {chain_id} receipts[{receipt_index}]",
-                is_l2=chain_id in L2_CHAINS, allow_zero_l1_fee=allow_zero_l1_fee,
+                chain_id=chain_id, allow_zero_l1_fee=allow_zero_l1_fee,
             )
+            tx_hash = receipt["tx_hash"]
+            if tx_hash in seen_hashes:
+                raise ValueError(f"duplicate tx_hash {tx_hash}")
+            seen_hashes.add(tx_hash)
             operation, wallet = receipt["operation"], receipt["wallet"]
             key = (OPERATIONS.index(operation), WALLETS.index(wallet))
             if key in receipts:
@@ -303,6 +317,13 @@ def markdown(report: Report) -> str:
             "",
             f"{fork_label}.",
             "",
+        ]
+        if chain["chain_id"] == ARBITRUM:
+            lines += [
+                "On Arbitrum Sepolia, `gas_used` already includes L1 data gas (`l1_fee_wei = 0`).",
+                "",
+            ]
+        lines += [
             _table_row(
                 "Operation", "Glaux (wei)", "EOA (wei)", "Safe 2-of-3 (wei)", "Glaux / EOA", "Glaux / Safe 2-of-3"
             ),
@@ -353,11 +374,53 @@ def markdown(report: Report) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _samefile(first: Path, second: Path) -> bool:
-    try:
-        return os.path.samefile(first, second)
-    except FileNotFoundError:
-        return False
+def _validate_paths(source: Path, targets: list[Path]) -> None:
+    existing = [source]
+    for path in targets:
+        if path.is_symlink():
+            raise ValueError(f"report path must not be a symlink: {path}")
+        if not path.exists():
+            continue
+        if not path.is_file():
+            raise ValueError(f"report path must be a regular file: {path}")
+        if any(path.samefile(other) for other in existing):
+            raise ValueError("input and report paths must be distinct")
+        existing.append(path)
+
+
+def _write_reports(source: Path, outputs: dict[Path, bytes]) -> None:
+    """Stage both reports and roll back the first replacement if the second fails."""
+    with ExitStack() as cleanup, ExitStack() as rollback:
+        staged: dict[Path, Path] = {}
+        for path, data in outputs.items():
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+                staged[path] = Path(temp.name)
+                cleanup.callback(staged[path].unlink, missing_ok=True)
+                temp.write(data)
+
+        # Reserve new names before comparing inodes. The filesystem decides
+        # whether case or Unicode variants refer to the same directory entry.
+        new: set[Path] = set()
+        for path in outputs:
+            if not path.exists():
+                with path.open("xb"):
+                    rollback.callback(path.unlink, missing_ok=True)
+                    new.add(path)
+        _validate_paths(source, list(outputs))
+
+        # Each replace is atomic. Keep the original inode available until
+        # the last replace succeeds, without moving the live report aside.
+        first = next(iter(outputs))
+        backup = None
+        if len(outputs) == 2 and first not in new:
+            directory = cleanup.enter_context(tempfile.TemporaryDirectory(dir=first.parent))
+            backup = Path(directory) / "original"
+            backup.hardlink_to(first)
+        for path, temp_path in staged.items():
+            os.replace(temp_path, path)
+            if path == first and backup is not None:
+                rollback.callback(os.replace, backup, first)
+        rollback.pop_all()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -380,13 +443,10 @@ def main(argv: list[str] | None = None) -> int:
             glamsterdam_fresh_eoa=args.glamsterdam_fresh_eoa,
         )
         outputs: dict[Path, bytes] = {}
-        paths = [args.input.resolve()]
-        for path in (args.json_out, args.md_out):
-            if path is not None:
-                resolved = path.resolve()
-                if resolved in paths or any(_samefile(resolved, previous) for previous in paths):
-                    raise ValueError("input and report paths must be distinct")
-                paths.append(resolved)
+        paths = [path for path in (args.json_out, args.md_out) if path is not None]
+        if len(set(paths)) != len(paths):
+            raise ValueError("input and report paths must be distinct")
+        _validate_paths(args.input, paths)
         if args.json_out is not None:
             serialized = json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"
             outputs[args.json_out] = serialized.encode("utf-8")
@@ -399,10 +459,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"report differs: {path}", file=sys.stderr)
             return int(bool(drift))
         if outputs:
-            for path, output in outputs.items():
-                path.write_bytes(output)
+            _write_reports(args.input, outputs)
         else:
             print(markdown(report), end="")
+    except strict_json.DuplicateKeyError as error:
+        key = error.key if len(error.key) <= 80 else error.key[:80] + "..."
+        parser.error(f"duplicate key {key!r}")
     except (OSError, ValueError, RecursionError, RuntimeError) as error:
         parser.error(str(error))
     return 0
