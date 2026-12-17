@@ -24,7 +24,8 @@ contract Erc1820RegistryMock {
         require(msg.sender == _managerOf(account), "not the manager");
         require(interfaceHash == RECIPIENT_INTERFACE_HASH, "unsupported interface");
         if (implementer != address(0) && implementer != msg.sender) {
-            bytes32 acceptance = IERC1820Implementer(implementer).canImplementInterfaceForAddress(interfaceHash, account);
+            bytes32 acceptance =
+                IERC1820Implementer(implementer).canImplementInterfaceForAddress(interfaceHash, account);
             require(acceptance == ACCEPT_MAGIC, "implementer did not accept");
         }
         _recipients[account] = implementer;
@@ -110,24 +111,17 @@ contract Erc777Erc1820RegistryTest is BirthKit {
         assertEq(token.balanceOf(account), 0);
     }
 
-    function test_erc777Send_succeedsWhenExternalManagerRegistersClone() public {
+    function test_erc777Send_succeedsWhenCloneRegistersItself() public {
         address account = bornAccount(_birth());
-        // Simulate external registry setup, including the clone's consent to a manager and an implementer.
+        // Under EIP-1820, an account is its own default manager and implementer == msg.sender skips
+        // canImplementInterfaceForAddress, which GlauxAccount does not implement.
         vm.prank(account);
-        registry.setManager(account, address(this));
-        vm.mockCall(
-            account,
-            abi.encodeCall(IERC1820Implementer.canImplementInterfaceForAddress, (RECIPIENT_INTERFACE_HASH, account)),
-            abi.encode(keccak256("ERC1820_ACCEPT_MAGIC"))
-        );
         registry.setInterfaceImplementer(account, RECIPIENT_INTERFACE_HASH, account);
-        vm.clearMockedCalls();
 
         assertEq(registry.getInterfaceImplementer(account, RECIPIENT_INTERFACE_HASH), account);
         uint256 nativeBalance = account.balance;
-        bytes memory hookData = abi.encodeCall(
-            IERC777Recipient.tokensReceived, (address(this), address(this), account, AMOUNT, DATA, "")
-        );
+        bytes memory hookData =
+            abi.encodeCall(IERC777Recipient.tokensReceived, (address(this), address(this), account, AMOUNT, DATA, ""));
         vm.expectCall(account, hookData, 1);
         startDiff();
         token.send(account, AMOUNT, DATA);
@@ -136,6 +130,16 @@ contract Erc777Erc1820RegistryTest is BirthKit {
         assertEq(account.balance, nativeBalance);
         assertEq(token.balanceOf(address(this)), 0);
         assertEq(token.balanceOf(account), AMOUNT);
+    }
+
+    function test_erc1820ExternalManager_cannotRegisterCloneAsImplementer() public {
+        address account = bornAccount(_birth());
+        vm.prank(account);
+        registry.setManager(account, address(this));
+
+        vm.expectRevert(errNoModule());
+        registry.setInterfaceImplementer(account, RECIPIENT_INTERFACE_HASH, account);
+        assertEq(registry.getInterfaceImplementer(account, RECIPIENT_INTERFACE_HASH), address(0));
     }
 
     function test_erc777Send_succeedsToCounterfactualEmptyAddress() public {
