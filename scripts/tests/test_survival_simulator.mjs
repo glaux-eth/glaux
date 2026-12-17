@@ -498,10 +498,9 @@ test("page is zero-backend, CSP-locked and accessible", () => {
     "base-uri": "'none'",
     "form-action": "'none'",
   });
-  const scripts = [...HTML.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
-  assert.equal(scripts.length, 1);
-  assert.equal(scripts[0][1].trim(), 'src="simulator.js"');
-  assert.equal(scripts[0][2].trim(), "");
+  assert.equal(HTML.toLowerCase().split("<script").length - 1, 1);
+  assert.equal(HTML.toLowerCase().split("</script").length - 1, 1);
+  assert.ok(HTML.includes('<script src="simulator.js"></script>'));
   for (const tag of HTML.matchAll(/<[a-z][^>]*>/gi)) {
     assert.doesNotMatch(tag[0], /\son[a-z]+\s*=/i, "inline event handler in " + tag[0]);
     assert.doesNotMatch(tag[0], /\b(?:src|href|action)\s*=\s*"(?:[a-z]+:)?\/\//i, "external URL in " + tag[0]);
