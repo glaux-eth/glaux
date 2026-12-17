@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { secp256k1 } from "@noble/curves/secp256k1";
 import { keccak_256 } from "@noble/hashes/sha3";
@@ -8,7 +9,8 @@ import {
   type Address, type Hex, type PlanStealthReceiveSweepParams,
   ANCHORED, LOCK, MODE_PQ, UPGRADED, ZERO_ADDRESS, ZERO_WORD,
   CodecError, ERC5564_ANNOUNCE_SELECTOR, ERC6538_REGISTER_KEYS_SELECTOR,
-  bytesToHex, encodeErc5564AnnounceCall, encodeErc6538RegisterKeysCall, glauxCloneRuntimeCode,
+  buildClearStealthMetaAddressCall, bytesToHex, encodeClearStealthMetaAddressCalldata,
+  encodeErc5564AnnounceCall, encodeErc6538RegisterKeysCall, glauxCloneRuntimeCode,
   hexToBytes, parseStealthMetaAddress, planStealthReceiveSweep, utf8ToBytes,
 } from "../src/index.js";
 
@@ -42,6 +44,119 @@ test("ERC-6538 encodes registerKeys with the correct selector, bytes offset and 
   });
   assert.throws(() => encodeErc6538RegisterKeysCall(0, META), CodecError);
   assert.throws(() => encodeErc6538RegisterKeysCall(1, "0x1234"), /66 bytes/);
+});
+
+test("ERC-6538 explicitly clears a scheme with canonical empty registerKeys calldata", () => {
+  const expected = `0x042c7aa3${word(3n)}${word(64n)}${word(0n)}`;
+  const data = encodeClearStealthMetaAddressCalldata(3n);
+  assert.equal(data, expected);
+  assert.equal(hexToBytes(data).length, 100);
+  assert.deepEqual(buildClearStealthMetaAddressCall(3), {
+    to: "0x6538e6bf4b0ebd30a8ea093027ac2422ce5d6538", value: 0n, data: expected,
+  });
+  assert.deepEqual(buildClearStealthMetaAddressCall(3n, TOKEN), { to: TOKEN, value: 0n, data: expected });
+  assert.throws(() => buildClearStealthMetaAddressCall(3, ZERO_ADDRESS), /zero address/);
+});
+
+test("ERC-6538 clearing requires a positive uint256 scheme ID", () => {
+  for (const schemeId of [0, -1, 0n, -1n, 3.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, 1n << 256n]) {
+    assert.throws(() => encodeClearStealthMetaAddressCalldata(schemeId), CodecError);
+    assert.throws(() => buildClearStealthMetaAddressCall(schemeId), CodecError);
+  }
+  const max = (1n << 256n) - 1n;
+  assert.equal(encodeClearStealthMetaAddressCalldata(max), `0x042c7aa3${word(max)}${word(64n)}${word(0n)}`);
+});
+
+test("ERC-6538 registration rejects empty meta-addresses even for unknown schemes", () => {
+  for (const schemeId of [1n, 3n, 42n]) {
+    for (const input of ["0x", "st:eth:0x", new Uint8Array(0)]) {
+      assert.throws(() => encodeErc6538RegisterKeysCall(schemeId, input), /stealthMetaAddress must not be empty/);
+    }
+  }
+});
+
+// erc8441-ts's viem ABI oracle for the Kohaku payment, pinned at 1443698cb0af771d6658a323dfaa90f8eb15d50d.
+// https://github.com/siriusthemaster/erc8441-ts/blob/1443698cb0af771d6658a323dfaa90f8eb15d50d/tests/vectors/abi-oracle.json
+test("ERC-6538 scheme 3 registration matches the 1380-byte erc8441-ts ABI vector", () => {
+  const metaAddress = (
+    "0x03f324133f92f203537cd7f9c4f1cf1078020159111a18457809ce3c11950d87eb03049ba937bb735e69dd91f7eb9a031416993e2464a630" +
+    "6068304b77cf802676fa5d1a87b4010f29d59d356671792b82d0e4cdb8b382d0591f95bb64f8a913bd01142709984feb22150b745ef3a8e6" +
+    "66272d188f9dc254bd709905665834599ec37054a9c9ae667593f6e047b48252674139e4707564d773735a7112702932120bf78881bb9241" +
+    "5c6b4827187180da3a6b653502e54283c336e5d366375c4ebd185e83020a1cd0167d646e391555007513b6f97cf3ec5c49945cb2084c73d3" +
+    "1641c29b2117c2e4dc7c06263a74e0ba413a1d9a57c528f86ed2f5627a326051cb7a93f08db296a2be7b7b1d21c5e87320f89baf5797231e" +
+    "155ce97116305253f138a0900c881012698238a73887b6e910a961a0829e2a073083b2ca0337e2e888e69aaef5cace3d9290d1955949d258" +
+    "28332b10275424580a177c193879c83912862336454eb54b22518e3aaa6c9f437954e039f2e070148a693c5b7a1906348d6643c8f3b8bcd7" +
+    "9cf6d0479328aad2a54a763946cd614e939a4c82327e0149c166b77df846b2130b8ab6a0b57e3b60d8a471b0c91e5d692bf974204b2b847c" +
+    "c508877cb6646b8d9ff388daea5b3d8cc60e296a7b835ee527adf0a43aedf140586a69f2807e5a06cb57316eeef23aa3c8575f10435e0c36" +
+    "d8377657b461722b0a041a73ec785249345397a2707fc8a36e89bf4cbb5764779d77c137add57fdb0949f0626cf88b7add961a545c8204bc" +
+    "143d4394f6f58a72668a2345776fe6c4a0b925bcc4638f724bd60c3ed1e22996f65c9023009ea196d9958881b04d36564e594b6bbc405b16" +
+    "95c8cee484e5ab2e682bb7d471172e143ed212967d4660a75a24eb2c499204415ef1ba4143163892ad3cc523a5602478f13625658b40a8c9" +
+    "d7f8ac158240b132be1ae9414b8a8cd64a226d3040de4152c2427eba2287e0488357eab206a5cd45d07351c73333d7624205854ac901a87b" +
+    "cafc58b25be04a9b97428d363949d6bb8fe822ee00b7fca7bb26e1a1e0ca646b5a244010444cc000c2e77b2873393197bdbb09aea1332c8c" +
+    "47083ebb32921a353df6c0a9a6bc75006a9e5581d55939a4932d4eb7231dbc1f70036c5820bca39656e0f6318485a84a91a60b14b9a14721" +
+    "dc957cb0a6235b8825c6869ed1b9ab343a793c63cdcf91c37124890ff12c43893dbab957394865c8947a294a3e7350ae1c755f5042ab894b" +
+    "61d12a3e296ab40c047111a0c3b0ac940ce27f619b6c4b814b8054661cfa17a76220ded170ee56b7b7f5b8361969ccd070a691a163fb1610" +
+    "266b184cc09ac69670475091f82d43333594e4b3e95a10bf09358ef22ef75a038391bd9a2514c2f868f9dbc54a2c588659761b213e1b7611" +
+    "6c4a54b7c16058377d84f57c92676336b20c167240d3b0556e5832762b2570628f79b0ac553821b7640b7c2c7ac32b43528a3061e2c897a1" +
+    "c7e17896c53007f0ac18f159020da2564e18b8cc7c5d8c86c3adb62f015b6d3c413a89f50b4677a9504781d4b59e5da74789a320740781c0" +
+    "3815f5268700c6a4449c2ce0e57cbc52bda66c44896a2791f3451317cea8d5751276b3f9c29daa13c046e06b89946aa43549cde9939c0aa1" +
+    "aeba0557c5ab8dc18c2673226dcbb8263704641b0155ea1e2154678d1146b196181b371e7f21a8b0579ded58736ed9981c140e07a7592a88" +
+    "50b8b81c7a6d5ddc6fe0424eab6412b12fd2"
+  );
+  const { data } = encodeErc6538RegisterKeysCall(3, metaAddress);
+  const calldata = hexToBytes(data);
+  assert.equal(hexToBytes(metaAddress).length, 1250);
+  assert.equal(calldata.length, 1380);
+  assert.equal(createHash("sha256").update(calldata).digest("hex"),
+    "e839cae9c92209826fc29aa29effb60f9d43693b4f43633eb08801d4949458fc");
+});
+
+// erc8441-ts's copy of ERC-8441 V3-08a (ephemeral key and native metadata) and V3-13 (address).
+// https://github.com/siriusthemaster/erc8441-ts/blob/1443698cb0af771d6658a323dfaa90f8eb15d50d/tests/vectors/section-2.json
+test("ERC-5564 scheme 3 announcement round-trips the 57-byte native payment metadata vector", () => {
+  const ephemeral = (
+    "0x02466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f270385e8044d17e2b96b3f50ed28c2502216322ac33f69d2" +
+    "ce34f0a11e9b3de339aebe98283a6010a34bdc98b0e5bbe142a38575da305066331d8d11d161f512b4b56b60fd049dfee3771473253a0310" +
+    "cd842c71cb7734474bfbdbbadd2b9b87c37804d8558b00d77b1f79f0fd2c94552a8d3b19fdd6a5511c4ebeea40aa839a489aec636b510bf5" +
+    "1bf3782f24f53f752ee2db9fb4964e8379d0fa70603cb8c2c7293bc35a56b818257b65fbe6b2c98178b61d7ceb58c7e1a9100650a945c739" +
+    "e3603c188ba3c179823950c6d874d7fc8f8ddb7a9ee941f4a78a0f8a1eae080d4d77893aaefb0db452659b0275d171736390a1b23661c690" +
+    "58869a8c4d0bb46d1655858162012a057c7c067fd035d47d5d627e3cd27cd3ca021a34f8db6695c7e581ece67d898482d509e4df61dce5bb" +
+    "dfaac89465a9209c547b4263e9155940f8fcb1da3a4a7d25df2969f31644741a8c6fe8065d5f176214a4db8fe76bf41869b0f22e1f5cf5c3" +
+    "4a5067b1d9f39f3ab4b0b9f6330d7cf6ec7477b53d9223fa70e4c680d49b32883d92b50c53cf9e61915437cf57eca49d6bbc88c64ccb222d" +
+    "4f20227cccd4f7e7c21f95ce74d6ab5dece17f600ad1715248648e4d1af6fe41a02023eb5cff871ec654756b7d156e601e82827e17dd0fe4" +
+    "f5357136120a810506a40f28a0b860c3ce75bf7796653327939b507043ab8be0175a9b312319818063ac40302eb42452da0b1cb9e3c2e43c" +
+    "49d740a03ac1b9057fb44eff830d548d12585f50dbaf7404c2dfa7f4403db8b7cee65df528f575c7f552d0632553fc6c90a3b09c11144923" +
+    "92c165e9b1b0a10e9556c72cde2bb23df6da784521249eec542012ec33599b97b95ff5234158a6d553b3bbae9704e630d64a66d658f74f27" +
+    "c8c30237e87686fb04551bb128d917305173e2788883352a0216fd8d0035d748c9b42a600073adba73f851bb5eca287ad325a3a356176986" +
+    "8c56e6d84fb661ed5a41649342ea342f82be528fd9bb4f492452c0a9426ed8677113ec6f1cac51233f0520425c3b27acfaa0d25a07bc2ca0" +
+    "1115c90432ed14a1f4dda693c6e704a16bece8972d8218b62cec4f255058988b224d86f2bde4b221a3c672cb744ca8f9158a4e5c97d0c56a" +
+    "f5dfc1c5f0191f64cb6d7ab86b14432eceb5a3ed77a8d3ea651a07c9a0cf95e631f41c2ab29191f66dd9a73271f47a455999c5fc8391550b" +
+    "bb346ca1bcad598a32a50cb52281156874f36de9d8ea5860d99703ea3f4907c640b47a75a285b4347845cd6c94407995f569fd8a4b12461d" +
+    "8236e4015ae000e2acaf2bd9f8d28377ec0d9e4cae714c481c5abae37448b3f84a291b84b4213c8fe1f6e0fdfa1a6d1a52c974f795c5947f" +
+    "667a8dbe162983ec0c71c0f0237e6ed8bcb7ac9e4c73b5a1ed85fd5e0fa2810c842d484d6f9dfcc8472f05683d9d1144ef6c36294bd06a01" +
+    "9efec202fc46288eba2ade82aa3363faf32b9b027c75a7d615845cf2ec538141f1746009737600f697cc8d90c80c1e19f1ab2c08646c0e39" +
+    "58"
+  ) as Hex;
+  const amountWei = 10n ** 18n;
+  const metadata: Hex = `0x02${"ee".repeat(4)}${"ee".repeat(20)}${word(amountWei)}`;
+  const { data } = encodeErc5564AnnounceCall(3, "0x1c41f46a98415cd7d6db5d3dc110f658ab04ef22", ephemeral, metadata);
+  const calldata = Buffer.from(data.slice(2), "hex");
+  // The full calldata digest was generated with cast calldata.
+  assert.equal(createHash("sha256").update(calldata).digest("hex"),
+    "e2bd6f88b8a8854e8e02e5d33ac4e542ebb517640f915051b66875c4eac761e8");
+
+  const args = calldata.subarray(4);
+  const readWord = (offset: number) => BigInt(`0x${args.subarray(offset, offset + 32).toString("hex")}`);
+  const metadataOffset = Number(readWord(96));
+  const metadataLength = Number(readWord(metadataOffset));
+  const decoded = args.subarray(metadataOffset + 32, metadataOffset + 32 + metadataLength);
+  assert.equal(decoded.length, 57);
+  assert.equal(bytesToHex(decoded),
+    "0x02eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee0000000000000000000000000000000000000000000000000de0b6b3a7640000");
+  assert.equal(decoded[0], 0x02);
+  assert.equal(bytesToHex(decoded.subarray(1, 5)), "0xeeeeeeee");
+  assert.equal(bytesToHex(decoded.subarray(5, 25)), "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+  assert.equal(BigInt(bytesToHex(decoded.subarray(25))), amountWei);
 });
 
 test("ERC-5564 encodes announce with the correct selector and two independent dynamic offsets", () => {
