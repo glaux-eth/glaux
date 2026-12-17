@@ -2,7 +2,7 @@
 
 ## Purpose and verification status
 
-The Glaux Device Compatibility Kit collects field evidence for the `v0.13.0` device qualification work in [Issue #26](https://github.com/glaux-eth/glaux/issues/26). It tests WebAuthn P-256 (`P256_WEBAUTHN`, kind 2) and readable, chainless EIP-712 secp256k1 (`SECP256K1_EIP712`, kind 4) using fixed, non-spendable diagnostic vectors. Use no real funds. See the [public roadmap](milestones.md#open-items-after-v010) and [key types and signing rules](client-guidance.md#key-types-and-signing-rules).
+The Glaux Device Compatibility Kit collects field evidence for the device qualification work in [Issue #26](https://github.com/glaux-eth/glaux/issues/26). It tests WebAuthn P-256 (`P256_WEBAUTHN`, kind 2) and readable, chainless EIP-712 secp256k1 (`SECP256K1_EIP712`, kind 4) using fixed, non-spendable diagnostic vectors. Use no real funds. See the [public roadmap](milestones.md#open-items-after-v010) and [key types and signing rules](client-guidance.md#key-types-and-signing-rules).
 
 | Status | Evidence required |
 | --- | --- |
@@ -47,7 +47,7 @@ Choose a configuration below and report its product names and versions. All rows
 
    Where the wallet exposes a blind-signing setting, try with it off first. Record whether each vote was accepted, which fields appeared on the hardware display, whether you saw only a hash or a blind-signing warning, and whether enabling the setting was required. If you retry with it enabled, use only the same throwaway account and diagnostic votes, save the failed run before retrying, and restore the setting afterward. Record per-vote differences in the report notes. Fill in **Human-readable display**, **Blind signing required** and the total **Wallet confirmations** across both votes. Use **Unrecorded** when you could not determine a display or blind-signing result. Leave WebAuthn unused if it is outside your test.
 
-4. **Export the report.** Fill in **Operating system**, **Browser** and **Device model** with product names and versions. Review **Report preview** for private information and select **Download JSON** or **Copy JSON**. Save the original export as `glaux-device-probe.json`. Wallet error text stays on the page. Copy only redacted error details into the issue notes. Keep the signed proof fields intact.
+4. **Export the report.** Fill in **Operating system**, **Browser** and **Device model** with product names and versions; avoid `/`, `\`, `@`, URLs or long hex in these fields because the probe blanks values matching those patterns. Confirm the fields and check **Report preview** for private information, then select **Download JSON** or **Copy JSON**. Save the original export as `glaux-device-probe.json`. Wallet error text stays on the page. Copy only redacted error details into the issue notes. Keep the signed proof fields intact.
 
 5. **Verify offline.** Use a Python environment with the pinned dependencies from `scripts/requirements.lock` already installed. See the [build instructions](../BUILDING.md). From the repository root, run the following, substituting the path to your export if needed. The report path is positional.
 
@@ -89,5 +89,5 @@ Original app or domain unavailable (how tested and outcome, or not run):
 Redacted errors or steps to reproduce:
 JSON bundle (attachment or fenced JSON):
 verify_device_probe.py output (stdout, stderr and exit code):
-Redaction check (no real seed phrases, private keys or personal account details):
+Redaction check (no seed phrases, private keys or personal account details):
 ```
