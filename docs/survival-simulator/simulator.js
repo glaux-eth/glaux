@@ -260,11 +260,16 @@
       : ", and a MODE_PQ copy is never a valid discovery result.");
   }
 
+  function pqSigners(c) {
+    const unexposedP = c.usableP.filter((id) => !c.exposedP.includes(id));
+    return unexposedP.length >= 2 ? unexposedP : c.usableP;
+  }
+
   function pqRotationStep(c) {
     const stale = [...new Set(c.lostP.concat(c.exposedP))].sort();
     if (!stale.length || c.up < 2) return null;
     return "Rotate reserve " + (stale.length === 1 ? "seat " : "seats ") + listIds(stale) +
-      " with a certificate (SEL_PQ_CERT, pqCert) signed by two usable reserve keys (" + listIds(c.usableP) +
+      " with a certificate (SEL_PQ_CERT, pqCert) signed by two usable reserve keys (" + listIds(pqSigners(c)) +
       ") plus a possession proof from each incoming key.";
   }
 
@@ -309,9 +314,12 @@
   function migraSteps(c) {
     const steps = [locateStep(c)];
     const stale = [...new Set(c.lostP.concat(c.exposedP))].sort();
-    steps.push("Two usable reserve keys (" + listIds(c.usableP.slice(0, 2)) + ") sign the chain-agnostic SEL_MIGRA " +
-      "tail, optionally preceded by 0 to 4 pqCert certificates; deliver any earlier certificates first through " +
-      "SEL_PQ_CERT in batches of 1 to 4." +
+    const signers = pqSigners(c).slice(0, 2);
+    const tailSigners = signers.some((id) => stale.includes(id))
+      ? "After the rotation certificate, two surviving or incoming reserve keys"
+      : "Two usable reserve keys (" + listIds(signers) + ")";
+    steps.push(tailSigners + " sign the chain-agnostic SEL_MIGRA tail. The tail can follow up to 4 pqCert " +
+      "certificates. Deliver any earlier certificates first through SEL_PQ_CERT in batches of 1 to 4." +
       (stale.length ? " Include a certificate that rotates out " + listIds(stale) + "." : ""));
     steps.push("Deliver SEL_MIGRA on each network." + (c.s.networks.untouched
       ? " On an untouched network, send one native GlauxEntry transaction carrying BirthSegment || SEL_MIGRA; it " +
@@ -327,7 +335,7 @@
     const steps = [locateStep(c)];
     if (c.mode === "native") steps.push("No MIGRA: SEL_MIGRA reverts with BadState on a native n = 0 account.");
     steps.push("Spend through SEL_PQ_SPEND (pqSpend) with two usable reserve keys (" +
-      listIds(c.usableP.slice(0, 2)) + ").");
+      listIds(pqSigners(c).slice(0, 2)) + ").");
     const rotation = pqRotationStep(c);
     if (rotation) steps.push(rotation);
     if (c.s.networks.untouched) {
@@ -710,6 +718,13 @@
       } else if (c.mode === "migrated") {
         const pqQuorumExposed = c.exposedP.length >= 2;
         const locked = verdict === "LOCKOUT" && c.uc < 2;
+        const recovery = locked
+          ? " The holder has fewer than two usable keys in each group."
+          : verdict === "LOCKOUT"
+            ? " Evacuate funds on this lagging network with two classical keys before any MIGRA reaches it. " +
+              "MIGRA would retire those keys and strand the funds."
+            : (c.uc >= 2 ? " The holder can still move funds here with two classical keys before MIGRA lands." : "") +
+              " Deliver SEL_MIGRA with pending certificates at its head (0 to 4; earlier ones through pqCert).";
         lagging = {
           tone: exposedC.length >= 2 || pqQuorumExposed || locked ? "bad" : "warn",
           status: locked ? "Locked: no two-key group" : "MIGRA pending here",
@@ -719,11 +734,7 @@
               : "") +
             (pqQuorumExposed
               ? " The exposed reserve seats " + listIds(c.exposedP) + " form a PQ quorum that can authorize MIGRA here."
-              : "") +
-            (c.uc >= 2 ? " The holder can still move funds here with two classical keys before MIGRA lands." : "") +
-            (locked
-              ? " The holder has fewer than two usable keys in each group."
-              : " Deliver SEL_MIGRA with pending certificates at its head (0 to 4; earlier ones through pqCert).")
+              : "") + recovery
         };
       } else {
         lagging = {

@@ -302,6 +302,7 @@ test("network timeline", () => {
     classical: ["compromised", "compromised", "usable", "usable"] }));
   assert.equal(migratedRace.lagging.tone, "bad");
   assert.match(migratedRace.lagging.detail, /can still spend and REPLACE here/);
+  assert.match(migratedRace.lagging.detail, /Deliver SEL_MIGRA/);
 
   const race = byId(scenario({ n: 4, m: 3, networks, classical: ["compromised", "compromised", "usable", "usable"] }));
   assert.match(race.funded.status, /^Race: /);
@@ -360,12 +361,37 @@ test("pqCert rotates out domain-exposed and lost reserve seats", () => {
   assert.match(steps, /Rotate reserve seats P0, P1, P2 with a certificate \(SEL_PQ_CERT, pqCert\)/);
 });
 
+test("PQ spending and rotation prefer unexposed reserve keys", () => {
+  const input = scenario({ n: 0, m: 4, pq: [
+    { domain: "Shared backup", state: "usable" },
+    "usable",
+    "usable",
+    { domain: "Shared backup", state: "compromised" },
+  ] });
+  const steps = S.evaluate(input).survival.steps.join("\n");
+  assert.match(steps, /SEL_PQ_SPEND \(pqSpend\) with two usable reserve keys \(P1, P2\)/);
+  assert.match(steps, /Rotate reserve seats P0, P3 with a certificate \(SEL_PQ_CERT, pqCert\) signed by two usable reserve keys \(P1, P2\)/);
+});
+
 test("MIGRA includes a certificate for domain-exposed reserve seats", () => {
   const input = withStates(S.presetScenario("everyday-exit"), { A: "compromised", B: "lost", C: "lost" });
   input.pq[0].domain = "Phone + Cloud";
   const result = S.evaluate(input);
   assert.equal(result.survival.verdict, "RECOVERABLE_MIGRA");
-  assert.match(result.survival.steps.join("\n"), /Include a certificate that rotates out P0\./);
+  const step = result.survival.steps.find((item) => item.includes("SEL_MIGRA tail"));
+  assert.match(step, /^Two usable reserve keys \(P1, P2\) sign the chain-agnostic SEL_MIGRA tail/);
+  assert.match(step, /Include a certificate that rotates out P0\./);
+});
+
+test("MIGRA uses the updated reserve when fewer than two clean keys survive rotation", () => {
+  const input = withStates(S.presetScenario("everyday-exit"),
+    { A: "compromised", B: "lost", C: "lost", P2: "lost" });
+  input.pq[0].domain = "Phone + Cloud";
+  const result = S.evaluate(input);
+  assert.equal(result.survival.verdict, "RECOVERABLE_MIGRA");
+  const step = result.survival.steps.find((item) => item.includes("SEL_MIGRA tail"));
+  assert.match(step, /^After the rotation certificate, two surviving or incoming reserve keys sign the chain-agnostic SEL_MIGRA tail/);
+  assert.match(step, /Include a certificate that rotates out P0, P2\./);
 });
 
 test("a PQ quorum exposed through one domain puts the lagging copy at risk after MIGRA", () => {
@@ -389,11 +415,17 @@ test("a lagging copy is locked when neither group has two usable keys after MIGR
   const lagging = result.networks.find((item) => item.id === "lagging");
   assert.equal(lagging.tone, "bad");
   assert.equal(lagging.status, "Locked: no two-key group");
+});
 
-  input.classical[2].state = "usable";
-  const withClassicalQuorum = S.evaluate(input);
-  assert.equal(withClassicalQuorum.survival.verdict, "LOCKOUT");
-  assert.equal(withClassicalQuorum.networks.find((item) => item.id === "lagging").tone, "warn");
+test("a lagging copy with only a classical quorum must evacuate funds before MIGRA", () => {
+  const input = scenario({ n: 4, m: 3, migrated: true, networks: { lagging: true },
+    classical: ["lost", "lost", "usable", "usable"], pq: ["usable", "lost", "lost"] });
+  const result = S.evaluate(input);
+  assert.equal(result.survival.verdict, "LOCKOUT");
+  const lagging = result.networks.find((item) => item.id === "lagging");
+  assert.equal(lagging.tone, "warn");
+  assert.doesNotMatch(lagging.status + "\n" + lagging.detail, /Deliver SEL_MIGRA/);
+  assert.match(lagging.detail, /Evacuate funds on this lagging network with two classical keys before any MIGRA reaches it\./);
 });
 
 test("one-click scenarios", () => {
