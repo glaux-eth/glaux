@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts.testnet import probe_bundler_erc6492 as probe
 from scripts.tools import render_pq_aa_matrix as matrix
 
 ETH = 11155111
@@ -112,7 +113,7 @@ def test_multi_chain_cli_and_canonical_digest(tmp_path):
 
 def test_error_and_unwrapped_signature_are_distinct_from_rejection():
     item = bundler("alpha_beta")
-    item.update(ok=False, gas_estimate=None, error="AA23 reverted | <redacted>\n![link](x) api_key=<redacted>")
+    item.update(ok=False, gas_estimate=None, error="AA23 reverted | <redacted> ![link](x) api_key=<redacted>")
     result = matrix.build_matrix(
         [
             report(item, call=verifier(wrapped=False)),
@@ -130,14 +131,132 @@ def test_error_and_unwrapped_signature_are_distinct_from_rejection():
     assert deployless["verdict"] == "error"
 
 
-def test_chainless_results_cannot_qualify_any_network():
+@pytest.mark.parametrize(
+    "message",
+    [
+        "AA23 reverted 0x08c379a0" + "aB" * 40 + " from 0x" + "fE" * 20,
+        "UserOperation hash 0x" + "12" * 32,
+        "basic validation failed: Key not found",
+        "API key is invalid",
+        "auth required",
+    ],
+)
+def test_rpc_errors_are_accepted_but_never_published(tmp_path, message):
+    item = bundler() | {"ok": False, "gas_estimate": None, "error": message}
+    source = save(tmp_path / "input", report(item))
+    output, md = tmp_path / "out.json", tmp_path / "out.md"
+    assert run([source], output, md) == 0
+    raw, text = output.read_text(), md.read_text()
+    assert json.loads(raw)["networks"][0]["bundlers"][0]["user_op_estimate"] == "error"
+    assert message not in raw + text
+    assert "0x08c379a0" not in raw + text
+
+
+@pytest.mark.parametrize("error", [False, 1, [], {}, "", " ", "x" * 301, "x\x00", "x\n", "x\x7f", "x\u202e", "x\ud800"])
+def test_invalid_rpc_error(error):
+    with pytest.raises(matrix.InvalidReport):
+        matrix.build_matrix([report(call=verifier(valid=None) | {"error": error})])
+
+
+def test_chainless_results_across_runs_cannot_qualify_any_network():
     item = bundler(chain=None, gas=None)
     item.update(ok=False, entrypoint=None, error="eth_chainId: malformed JSON-RPC response")
-    result = matrix.build_matrix([report(item, call=verifier(None))])
-    assert result["probes_without_chain_id"] == 2
+    result = matrix.build_matrix([report(item, call=verifier(None)), report(item, call=verifier(None, valid=False))])
+    assert result["probes_without_chain_id"] == 4
+    assert result["probes_out_of_scope"] == result["probes_unassigned"] == 0
     for net in result["networks"]:
+        assert net["bundlers"][0]["bundler_label"] is None
         assert net["bundlers"][0]["status"] == "untested"
         assert all(v["verdict"] == "untested" for v in net["verifiers"])
+
+
+def test_out_of_scope_probes_are_counted_and_hashed_without_adding_rows():
+    local = report(bundler())
+    other = report(bundler("outside", 8453), call=verifier(8453))
+    expected = matrix.build_matrix([local])
+    result = matrix.build_matrix([other, local, other, report(bundler("elsewhere", 2**256 - 1))])
+    assert result["networks"] == expected["networks"]
+    assert result["evidence_sha256"] != expected["evidence_sha256"]
+    assert result["probes_out_of_scope"] == 5
+    assert result["probes_without_chain_id"] == result["probes_unassigned"] == 0
+    assert "outside the four networks (5)" in matrix.render_markdown(result)
+
+
+@pytest.fixture
+def deployed_probe(tmp_path):
+    fixture = save(
+        tmp_path / "fixture.json",
+        {"signer": "0x" + "23" * 20, "digest": "0x" + "45" * 32, "signature": "0x" + probe.ERC6492_MAGIC_SUFFIX},
+    )
+    return ["--erc6492-fixture", str(fixture), "--validator-address", "0x" + "ab" * 20]
+
+
+def test_probe_cli_chain_mismatches_do_not_take_network_slots(tmp_path, monkeypatch, deployed_probe):
+    def transport(url, **kwargs):
+        chain = 8453 if url == "https://bundler.invalid" else BASE
+
+        def rpc(method, params):
+            results = {"eth_chainId": hex(chain), "eth_call": "0x" + "00" * 31 + "01"}
+            return {"jsonrpc": "2.0", "id": 1, "result": results[method]}
+
+        return rpc
+
+    monkeypatch.setattr(probe, "http_transport", transport)
+    args = [*deployed_probe, "--rpc", "https://verifier.invalid"]
+    wrong, right = tmp_path / "wrong.json", tmp_path / "right.json"
+    mismatch = [*args, "--chain-id", str(ETH), "--bundler", "outside=https://bundler.invalid"]
+    assert probe.main([*mismatch, "--json-out", str(wrong)]) == 1
+    assert probe.main([*args, "--chain-id", str(BASE), "--json-out", str(right)]) == 0
+    raw = wrong.read_text()
+    doc = json.loads(raw)
+    assert raw == json.dumps(doc, indent=2, sort_keys=True) + "\n"
+    assert doc["bundlers"][0]["chain_id"] == 8453
+    assert doc["erc6492"]["chain_id"] == BASE and doc["erc6492"]["latency_ms"] is None
+
+    output, md = tmp_path / "out.json", tmp_path / "out.md"
+    assert run([wrong], output, md) == 0
+    result = json.loads(output.read_text())
+    assert result["probes_out_of_scope"] == result["probes_unassigned"] == 1
+    assert result["probes_without_chain_id"] == 0
+    assert all(v["verdict"] == "untested" for net in result["networks"] for v in net["verifiers"])
+    assert all(row["bundler_label"] is None for net in result["networks"] for row in net["bundlers"])
+    assert run([wrong, right], output, md) == 0
+    assert json.loads(output.read_text())["networks"][2]["verifiers"][0]["erc6492"] == "valid"
+
+
+def test_probe_cli_redacted_rpc_error_and_deployed_endpoint_failure(tmp_path, monkeypatch, deployed_probe):
+    url = "https://bundler.invalid/example-path"
+
+    def rpc(method, params):
+        replies = {
+            "eth_chainId": {"result": hex(ETH)},
+            "eth_supportedEntryPoints": {"result": [EP]},
+            "eth_estimateUserOperationGas": {
+                "error": {"code": -32500, "message": f"AA23 reverted at {url} with example-path"}
+            },
+        }
+        return {"jsonrpc": "2.0", "id": 1, **replies[method]}
+
+    monkeypatch.setattr(probe, "http_transport", lambda url, **kwargs: rpc)
+    source = tmp_path / "probe.json"
+    user_op = save(tmp_path / "op.json", {"sender": "0x" + "12" * 20})
+    args = [*deployed_probe, "--rpc", "http://verifier.invalid", "--chain-id", str(ETH)]
+    args.extend(["--bundler", f"alpha={url}", "--user-op", str(user_op)])
+    assert probe.main([*args, "--json-out", str(source)]) == 1
+    doc = json.loads(source.read_text())
+    assert "at <redacted> with <redacted>" in doc["bundlers"][0]["error"]
+    call = doc["erc6492"]
+    assert call["validator_address"] and call["chain_id"] is call["latency_ms"] is None
+    assert "RPC URL" in call["error"]
+
+    output, md = tmp_path / "out.json", tmp_path / "out.md"
+    assert run([source], output, md) == 0
+    raw, text = output.read_text(), md.read_text()
+    result = json.loads(raw)
+    assert result["probes_without_chain_id"] == 1
+    assert result["networks"][0]["bundlers"][0]["user_op_estimate"] == "error"
+    for fragment in ("AA23", "<redacted>", "RPC URL", "example-path"):
+        assert fragment not in raw + text
 
 
 def test_verifier_only_and_no_guessed_bundler():
@@ -270,7 +389,11 @@ def test_bounded_reads(tmp_path, monkeypatch):
         report(bundler("ab|cd")),
         report(bundler("<redacted>")),
         report(bundler(chain=True)),
-        report(bundler(chain=1)),
+        report(bundler(chain=0)),
+        report(bundler(chain=-1)),
+        report(bundler(chain=2**256)),
+        report(bundler(chain="8453")),
+        report(bundler(chain=8453.0)),
         report(bundler(chain=None)),
         report(bundler() | {"latency_ms": False}),
         report(bundler() | {"latency_ms": -1}),
@@ -345,23 +468,12 @@ def test_forged_hash_reuse(tmp_path, field, other_chain):
         "hTTps://user:pass@host",
         "https://localhost",
         "HtTpS%3A%2F%2Fhost",
-        "authorization: Bearer dummy",
-        "API_KEY=example",
-        "X-Api-Key: demo",
+        "https://%20rpc.invalid",
+        "user:pass@host",
         "www.example.invalid",
-        "Cookie: demo",
-        "?project_id=example",
-        "private_key=dummy",
-        "token=example",
-        "accessToken: sample",
-        "password=example",
-        "basic dXNlcjpwYXNz",
-        "sk-" + "x" * 24,
-        "0x" + "a" * 64,
-        'bad "apiKey":"dummy"',
     ],
 )
-def test_leak_fails_closed_without_echo(tmp_path, capsys, leak):
+def test_endpoint_fails_closed_without_echo(tmp_path, capsys, leak):
     call = verifier(valid=None)
     call["error"] = "eth_call: JSON-RPC error: " + leak
     item = bundler() | {"ok": False, "error": leak, "gas_estimate": None}
@@ -373,9 +485,35 @@ def test_leak_fails_closed_without_echo(tmp_path, capsys, leak):
         assert list(tmp_path.iterdir()) == [path]
 
 
-@pytest.mark.parametrize("name", ["api_key-example", "token_dummy", "sk-" + "x" * 20, "a" * 64])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "authorization: Bearer dummy",
+        "API_KEY=example",
+        "X-Api-Key: demo",
+        "Cookie: demo",
+        "?project_id=example",
+        "private_key=dummy",
+        "token=example",
+        "accessToken: sample",
+        "password=example",
+        "basic dXNlcjpwYXNz",
+        "sk-" + "x" * 24,
+        "0x" + "a" * 64,
+        'bad "apiKey":"dummy"',
+        "api_key-example",
+        "token_dummy",
+        "a" * 64,
+    ],
+)
 def test_credential_like_public_label(name):
     with pytest.raises(ValueError):
+        matrix.build_matrix([report(bundler(name))])
+
+
+@pytest.mark.parametrize("name", ["untested", "pass", "fail", "error", "UnTested", "PASS"])
+def test_reserved_bundler_label(name):
+    with pytest.raises(matrix.InvalidReport):
         matrix.build_matrix([report(bundler(name))])
 
 

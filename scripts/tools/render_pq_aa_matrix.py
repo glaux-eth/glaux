@@ -105,10 +105,12 @@ def read_reports(paths: list[Path]) -> list[dict]:
     return reports
 
 
-# Only labels and errors admit free text. Other strings and all object keys
-# have closed vocabularies or exact address formats. Never publish errors.
+# The producer's endpoint diagnostics can mention a bare scheme such as
+# "http://" without a host. Reject URLs and userinfo in both free-text fields.
+_ENDPOINT = re.compile(r"://\S|www\.|[^\s:]+:[^\s@]+@", re.IGNORECASE)
+# Only labels are published. RPC errors routinely contain long hex strings
+# and phrases such as "basic validation failed".
 _CREDENTIAL = re.compile(
-    r"://|(?:https?|wss?):|www\.|[^\s:]+:[^\s@]+@|"
     r"(?:authorization|auth|token|secret|password|passwd|pwd|credential|bearer|basic|key|cookie|session|"
     r"project[_-]?id|client[_-]?id|[?&][\w-]+)[\"']?[\s:=._-]+[\"']?(?!<redacted>)[^\s:=._\-\"']|"
     r"(?:sk[-_]|gh[pousr]_|github_pat_|AKIA|ASIA|AIza|xox[baprs]-|eyJ)[a-z0-9_-]{6,}|"
@@ -120,11 +122,11 @@ _CREDENTIAL = re.compile(
 def _check_text(value: Any) -> None:
     if not isinstance(value, str) or not 1 <= len(value) <= 300 or not value.strip():
         raise InvalidReport("invalid probe text")
-    if any(unicodedata.category(c) in {"Cs", "Cf"} or c == "\0" for c in value):
+    if any(unicodedata.category(c) in {"Cc", "Cs", "Cf"} for c in value):
         raise InvalidReport("invalid text character")
     text = unicodedata.normalize("NFKC", html.unescape(unquote(value)))
-    if _CREDENTIAL.search(text):
-        raise InvalidReport("possible credential or endpoint in report")
+    if _ENDPOINT.search(value) or _ENDPOINT.search(text):
+        raise InvalidReport("possible endpoint in report")
 
 
 def _inspect(value: Any, seen: set[str], depth: int = 0) -> None:
@@ -174,8 +176,8 @@ def assess_limits(gas: dict | None, signature_bytes: int | None) -> dict:
 
 def _common(item: dict) -> None:
     chain = item["chain_id"]
-    if chain is not None and (type(chain) is not int or chain not in NETWORKS):
-        raise InvalidReport("unsupported chain ID")
+    if chain is not None and (type(chain) is not int or not 0 < chain < 2**256):
+        raise InvalidReport("invalid chain ID")
     if type(item["ok"]) is not bool:
         raise InvalidReport("invalid probe status")
     if item["error"] is not None:
@@ -188,8 +190,13 @@ def _common(item: dict) -> None:
 def _bundler(item: dict) -> None:
     _fields(item, BUNDLER)
     _common(item)
-    _check_text(item["name"])
-    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", item["name"]):
+    label = item["name"]
+    _check_text(label)
+    if (
+        not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", label)
+        or label.lower() in {UNTESTED, "pass", "fail", "error"}
+        or _CREDENTIAL.search(label)
+    ):
         raise InvalidReport("invalid or redacted bundler label")
     ep = item["entrypoint"]
     if ep is not None and (ep != ENTRYPOINT_V07 or item["chain_id"] is None):
@@ -301,21 +308,34 @@ def build_matrix(reports: list[dict]) -> dict:
 
     encoded = []
     bundlers, verifiers = {}, {}
+    without_chain_id = out_of_scope = unassigned = 0
     for report in reports:
         _validate(report)
         items = sorted(report["bundlers"], key=lambda b: b["name"])
         encoded.append(canonical({**report, "bundlers": items}))
-        for item in items:
-            slot = item["chain_id"], item["name"]
-            if slot in bundlers:
-                raise InvalidReport("duplicate bundler slot")
-            bundlers[slot] = item
         verifier = report["erc6492"]
-        if verifier:
-            slot = verifier["chain_id"], verifier["mode"]
-            if slot in verifiers:
-                raise InvalidReport("duplicate verifier slot")
-            verifiers[slot] = verifier
+        # Count exclusions per probe before reserving any network slots.
+        for item in [*items, verifier]:
+            if item is None:
+                continue
+            chain = item["chain_id"]
+            if chain is None:
+                without_chain_id += 1
+            elif chain not in NETWORKS:
+                out_of_scope += 1
+            elif item is verifier and item["latency_ms"] is None:
+                # A chain check can record the wrong network and abort before eth_call.
+                unassigned += 1
+            elif item is verifier:
+                slot = chain, item["mode"]
+                if slot in verifiers:
+                    raise InvalidReport("duplicate verifier slot")
+                verifiers[slot] = item
+            else:
+                slot = chain, item["name"]
+                if slot in bundlers:
+                    raise InvalidReport("duplicate bundler slot")
+                bundlers[slot] = item
 
     labels = sorted({label for _, label in bundlers}) or [None]
     networks = []
@@ -328,16 +348,15 @@ def build_matrix(reports: list[dict]) -> dict:
                 "verifiers": [_verifier_row(mode, verifiers.get((chain, mode))) for mode in MODES],
             }
         )
-    # Without --chain-id the producer can return a verdict for an unidentified
-    # network. Never infer that network from another probe in the same file.
-    unassigned = sum(chain is None for chain, _ in bundlers) + sum(chain is None for chain, _ in verifiers)
     payload = "[" + ",".join(sorted(encoded)) + "]"
     return {
         "schema": "pq-aa-matrix/1",
         "evidence_sha256": hashlib.sha256(payload.encode()).hexdigest(),
         "limits": {"verification_gas_exclusive": GAS_LIMIT, "signature_bytes_inclusive": SIZE_LIMIT},
         "networks": networks,
-        "probes_without_chain_id": unassigned,
+        "probes_without_chain_id": without_chain_id,
+        "probes_out_of_scope": out_of_scope,
+        "probes_unassigned": unassigned,
     }
 
 
@@ -363,6 +382,9 @@ def render_markdown(matrix: dict) -> str:
         "",
         "These read-only probes check EntryPoint support, gas estimates and signature verification. "
         "They provide no evidence of mempool admission or on-chain inclusion.",
+        "",
+        "The input files provide self-reported offline evidence, and `evidence_sha256` pins their exact "
+        "canonical contents without independently verifying RPC state.",
         "",
         f"Evidence SHA-256: `{matrix['evidence_sha256']}`",
         "",
@@ -442,7 +464,9 @@ def render_markdown(matrix: dict) -> str:
             "",
             *sizes,
             "",
-            f"Probes without a chain ID ({matrix['probes_without_chain_id']}) are excluded from network results.",
+            f"Network results exclude probes without a chain ID ({matrix['probes_without_chain_id']}), "
+            f"probes outside the four networks ({matrix['probes_out_of_scope']}) and "
+            f"unassigned verifier probes that stopped before eth_call ({matrix['probes_unassigned']}).",
         ]
     )
     return "\n".join(lines) + "\n"
