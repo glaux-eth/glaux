@@ -1,0 +1,25 @@
+# Pre-canonical v1 architecture decisions
+
+These decisions define the client policies and supported v1 configuration for the `v0.12.0` release and core audit.
+
+## 1. Post-quantum reserve at account creation
+
+SDK and wallet integrations targeting post-quantum (PQ) readiness default to `m = 2` SLH-DSA-SHA2-128s fingerprints at birth, or `m = 3` where custody for a third key is available. The contract still accepts `m = 0` as an explicit classical-only opt-out. Clients must disclose the consequence before creation. EntryPoint v0.7 is immutable in the core, and `SEL_UPGRADE` requires two distinct current PQ reserve keys. An account created with `m = 0` must first add two reserve keys via `INIT_RESERVE` before it can authorize a core replacement that supports a different EntryPoint. [Specification §6.1](spec/spec-part-02.md#61-reserve-at-creation), [§6.2](spec/spec-part-02.md#62-reserve-vector-and-epoch), [§8](spec/spec-part-03.md#8-code-upgrades)
+
+## 2. Key revocation on lagging networks
+
+Clients use `planMultichainFanout` in `@glaux-eth/sdk` to plan eager delivery of signed key changes to active, funded chains. Dormant chains catch up lazily in `updateNonce` order when next used. Clients must show delivery status and disclose the risk per chain, since a revoked key remains valid on each copy until that copy applies the update. Delivery requires no project-operated relayer or server. [SDK fan-out](sdk.md#multichain-catch-up), [Lagging networks and their risks](multichain.md#lagging-networks-and-their-risks)
+
+## 3. Core bytecode freeze
+
+Reject the 118-byte trim studied in Issue #42 for v1. The frozen `GlauxAccount` runtime is `22,956 B`, leaving `1,620 B` below the `24,576 B` EIP-170 ceiling. That headroom makes the trim insufficient reason to break the `v0.6.0` (`d7dfcb46`) audit baseline and change constructor pins and deterministic addresses. [Issue #42](https://github.com/glaux-eth/glaux/issues/42), [Candidate size evidence](evidence.md#candidate-contract-sizes)
+
+## 4. Readable EIP-712 structs
+
+Retain the per-operation readable EIP-712 structs introduced in `v0.2.0` for `kind = 4` so signers can display operation details. The opaque `GlauxAuthorize(bytes32)` format stays retired. Revisit this decision only on documented device-compatibility findings in Issue #26. [Specification §5.7](spec/spec-part-02.md#57-signature-domains), [Issue #26](https://github.com/glaux-eth/glaux/issues/26)
+
+## 5. Supported scope and ERC-777 reception
+
+The supported pre-audit v1 configuration consists solely of the six frozen `v0.6.0` contracts `P256Verifier`, `GlauxSlhVerifier`, `GlauxChecks`, `GlauxCold`, `GlauxAccount`, and `GlauxEntry`. All opt-in contracts under `src/modules/` are off by default and outside both the supported v1 configuration and the core audit scope. Core replacement modules require separate qualification. [Specification §5.1](spec/spec-part-02.md#51-components-and-addresses), [§8.6](spec/spec-part-03.md#86-qualification-tests-and-evidence)
+
+`GlauxAccount.tokensReceived` (`0x0023de29`) is an empty `pure` hook, and `GlauxAccount` does not implement `IERC1820Implementer.canImplementInterfaceForAddress`. Glaux prohibits ERC-1820 registration on its own paths, so a compliant ERC-777 `send()` to a deployed clone reverts unless the account itself self-registers via a signed user call (`implementer == msg.sender`) or registers a separate implementer contract. Direct zero-value calls to the hook succeed. Standard ERC-20 `transfer` and `transferFrom` are unaffected by the missing registry entry. [Specification §5.9](spec/spec-part-02.md#59-receiving-assets), [ERC-777](https://eips.ethereum.org/EIPS/eip-777), [ERC-1820](https://eips.ethereum.org/EIPS/eip-1820)

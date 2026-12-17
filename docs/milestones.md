@@ -151,11 +151,9 @@ Every temporary gap outside `v0.1.0` is tracked in the table below, with current
 
 ## Open pre-canonical design decisions
 
-The following choices must be settled before a canonical release. None of them changes the immutable core bytecode: items 1 and 2 are client policy, and item 3 concerns separately deployed replacement modules.
+The default PQ reserve at creation, eager client fan-out for key revocations, the core bytecode freeze in Issue #42, retention of readable EIP-712 structs, and the supported v1 configuration are recorded in the [pre-canonical v1 ADR](adr-pre-canonical-v1.md).
 
-1. **Default post-quantum reserve at account creation (client policy).** Current guidance recommends `m >= 2` fingerprints at creation where mobile hardware-backed keystores or offline reserve custody are used ([client guidance](client-guidance.md#collecting-keys-reserve-fingerprints-and-proofs), [post-quantum design](post-quantum.md#how-many-fingerprints-and-why)), while the contract accepts `m = 0..4`. Whether the shipped client SDK defaults to `m = 0` or `m >= 2` while standalone hardware wallets lack FIPS 205 firmware remains open, weighing early quantum readiness against software-signing and offline-custody trade-offs for post-quantum reserve keys ([Specification §6.1](spec/spec-part-02.md#61-reserve-at-creation)).
-2. **Propagating key revocations to lagging networks (client policy).** Whether to pair the client SDK with an opt-in watcher or relayer, or automated multi-network fan-out, so that revocations reach networks where old keys remain valid until delivery ([multichain](multichain.md), [threat model](threat-model.md#declared-limits)).
-3. **Core replacement modules.** Qualify individual modules before publication or activation. [Specification §8](spec/spec-part-03.md#8-code-upgrades)
+Qualification of individual core replacement modules remains a separate prerequisite for publication or activation. [Specification §8](spec/spec-part-03.md#8-code-upgrades)
 
 ## Before any mainnet use
 
