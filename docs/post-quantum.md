@@ -263,7 +263,9 @@ Daily keys never replace the reserve. While `UPGRADED` is clear, the reserve quo
 
 ### Transparent STARK prover and verifier
 
-On 2026-12-16, [`glaux-eth/pq-stark-prover v0.3.0`](https://github.com/glaux-eth/pq-stark-prover/releases/tag/v0.3.0) verified 128 FIPS 205 `SLH-DSA-SHA2-128s` signatures in one recursive STARK proof on Ethereum Mainnet in an unaudited demo. The demo used synthetic operation hashes. It exercised proof verification only. The [qualification requirements for activating the aggregator](pq-stark-aggregator-spec.md#7-qualification-before-activation) remain open.
+On 2026-12-16, an unaudited Ethereum Mainnet demo verified 128 FIPS 205 `SLH-DSA-SHA2-128s` signatures in one recursive STARK proof. The demo used synthetic operation hashes. It exercised proof verification only. The [qualification requirements for activating the aggregator](pq-stark-aggregator-spec.md#7-qualification-before-activation) remain open.
+
+[`glaux-eth/pq-stark-prover v0.3.1`](https://github.com/glaux-eth/pq-stark-prover/releases/tag/v0.3.1) preserves the Mainnet demo bytecode from `v0.3.0` and reports 388/388 Foundry tests passing across 28 suites on each fork. [Companion release evidence](https://github.com/glaux-eth/pq-stark-prover/blob/v0.3.1/docs/evidence-v3.md)
 
 | Ethereum Mainnet demo | Result |
 |---|---|
@@ -274,7 +276,7 @@ On 2026-12-16, [`glaux-eth/pq-stark-prover v0.3.0`](https://github.com/glaux-eth
 | `verifyProof` within that transaction | `3,097,972` gas |
 | Signed transaction (RLP) | `105,842 B` |
 
-At capacity 128 the [companion analysis](https://github.com/glaux-eth/pq-stark-prover/blob/v0.3.0/docs/evidence-v3.md) reports about `101.42` bits of proven soundness under the classical Johnson union bound. The estimate excludes hash attacks and quantum reductions.
+At capacity 128 the [companion analysis](https://github.com/glaux-eth/pq-stark-prover/blob/v0.3.1/docs/evidence-v3.md) reports about `101.42` bits of proven soundness under the classical Johnson union bound. The estimate excludes hash attacks and quantum reductions.
 
 ### Core upgrade channel
 

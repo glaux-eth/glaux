@@ -6,7 +6,7 @@ This policy covers the glaux contracts, the reference tooling and `@glaux-eth/sd
 
 | Version | Contents | Supported for security reports |
 |---|---|---|
-| `v0.11.0` | Unbroadcast candidate (core frozen at `v0.6.0`) with the opt-in `GlauxCoreReplacementV2`, `GlauxClassicalPolicyValidator`, L1 state root oracles, relayable EIP-8151 vouches and `@glaux-eth/sdk` `0.11.0` | Yes |
+| `v0.11.0` | Opt-in modules unbroadcast (core frozen at `v0.6.0`, live on four Sepolia testnets). This release includes `GlauxCoreReplacementV2`, `GlauxClassicalPolicyValidator`, L1 state root oracles, relayable EIP-8151 vouches and `@glaux-eth/sdk` `0.11.0`. | Yes |
 | `v0.10.0` | Unbroadcast candidate (core frozen at `v0.6.0`) with experimental `Poseidon2DeepFriBatchVerifier`, constructor-immutable `SCHEME_ID` (`1` / `3`) on `StarkBatchAggregator` and `GlauxStarkDailyValidator`, draft `EIP-7851`/`EIP-8151` EOA migration suite (`Glaux7851Shell`, `Glaux7851Migration`, `Glaux8151VouchModule`, `Glaux7851AccountFactsLens`), and `@glaux-eth/sdk` `0.10.0` | Yes |
 | `v0.9.0` | Unbroadcast candidate (core frozen at `v0.6.0`) with expanded opt-in `src/modules/` (`GlauxClassicalPolicyModule`, `GlauxKeystoreAnchor`, `GlauxL2KeystoreAdapter`, `GlauxStarkDailyValidator`, `TransparentFriBatchVerifier`, `GlauxPqAccountFactsLens`/`Shim`/`Adapter`, hardened `GlauxPqDailyModule`/`GlauxPqPolicyModule`) and `@glaux-eth/sdk` `0.9.0` | Yes |
 | `v0.8.0` | Unbroadcast candidate (core frozen at `v0.6.0`) with opt-in `src/modules/` `Glaux7579Adapter` `1.1.0` (`IAggregator` support), `StarkBatchAggregator`, `GlauxPqDailyModule`, `GlauxPqPolicyModule`, and `@glaux-eth/sdk` `0.8.0` | Yes |
