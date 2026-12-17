@@ -210,6 +210,36 @@ def test_chunk_sweep_counts_calls_bytes_and_latency(node, deployment, capsys):
     assert sum(report["rpc"]["calls"] for report in reports) == len(node.requests)
 
 
+def test_percentiles_rank_unequal_latencies(node, deployment, tmp_path, capsys):
+    now = 0
+    log_calls = 0
+
+    def transport(url: str, request: bytes) -> requests.Response:
+        # The n-th eth_getLogs of the benchmark takes n ms. Every other call takes no time.
+        nonlocal now, log_calls
+        if json.loads(request)["method"] == "eth_getLogs":
+            log_calls += 1
+            now += log_calls * 1_000_000
+        return node(url, request)
+
+    summary_file = tmp_path / "benchmark.md"
+    argv = arguments(deployment, proof.hx(bytes([42]) * 32)) + [
+        "--chunk-sizes", "50", "--repeats", "2", "--markdown-out", str(summary_file),
+    ]
+    assert bench.main(argv, transport=transport, clock=lambda: now) == 0
+    sweep, = json.loads(capsys.readouterr().out)["endpoints"][0]["sweeps"]
+    first, second = sweep["runs"]
+    # Each run reads 26 chunks, in 1..26 ms then 27..52 ms. Nearest rank takes the 13th and the 25th of 26
+    # samples, the 26th and the 50th of 52.
+    for report, calls, p50, p95 in ((first, 26, 13, 25), (second, 26, 39, 51), (sweep, 52, 26, 50)):
+        stats = report["rpc"]["by_method"]["eth_getLogs"]
+        assert (stats["calls"], stats["p50_ms"], stats["p95_ms"]) == (calls, p50, p95)
+        assert report["rpc"]["by_group"]["discovery_logs"] == stats
+    assert (first["elapsed_ms"], second["elapsed_ms"]) == (351, 1027)
+    assert sweep["end_to_end"] == {"p50_ms": 351, "p95_ms": 1027}
+    assert "| 351.000 / 1027.000 | — |" in summary_file.read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize(("reply", "kind"), [
     ({"result": [], "error": {"code": -32005, "message": "maximum block range is 100"}}, "range_limit"),
     ({"error": {"code": -32001, "message": "log history has been pruned"}}, "retention"),
@@ -326,6 +356,34 @@ def test_missing_historical_account_logs_fail_authentication_run(node, deploymen
     assert trial["rpc"]["failures"] == [{
         "method": "eth_getLogs", "group": "authentication", "kind": "retention", "code": -32000,
         "from_block": FROM_BLOCK, "to_block": TO_BLOCK, "message": "historical logs unavailable",
+    }]
+
+
+def test_transport_failure_echoing_a_pruned_host_fails_authentication_run(node, deployment, capsys):
+    def drop_connection(url, method, params):
+        if url == PRUNED and method == "eth_getLogs" and "address" in params[0]:
+            # The recovery client reads the host name in this message as a pruned-history answer.
+            raise requests.ConnectionError("HTTPSConnectionPool(host='pruned.example.invalid', port=443): timed out")
+        return None
+
+    node.override = drop_connection
+    argv = arguments(deployment, slot_hashes(node)[2]) + [
+        "--rpc", f"pruned={PRUNED}", "--chunk-sizes", "2000", "--repeats", "1",
+    ]
+    assert run(node, argv) == 1
+    text = capsys.readouterr().out
+    assert "example.invalid" not in text
+    archive, pruned = json.loads(text)["endpoints"]
+    assert archive["status"] == "ok"
+    assert archive["sweeps"][0]["runs"][0]["metrics"]["matched_accounts"] == 1
+    trial, = pruned["sweeps"][0]["runs"]
+    assert trial["status"] == pruned["status"] == "error"
+    assert trial["error"] == "ConnectionError"
+    assert "metrics" not in trial and "candidates" not in trial
+    assert trial["rpc"]["retries"] == 0
+    assert trial["rpc"]["failures"] == [{
+        "method": "eth_getLogs", "group": "authentication", "kind": "transport", "message": "ConnectionError",
+        "from_block": FROM_BLOCK, "to_block": TO_BLOCK,
     }]
 
 

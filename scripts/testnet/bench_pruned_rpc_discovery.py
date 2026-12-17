@@ -76,6 +76,7 @@ class Attempt:
     response_bytes: int
     retry: bool
     error: dict[str, Any] | None
+    transient: bool
 
 
 class MeteredProvider(JSONBaseProvider):
@@ -106,6 +107,7 @@ class MeteredProvider(JSONBaseProvider):
         start = self.clock()
         body = b""
         error = None
+        transient = False
         try:
             response = self.transport(self.url, request)
             body = response.content
@@ -119,14 +121,17 @@ class MeteredProvider(JSONBaseProvider):
         except OSError as exc:
             if error is None:
                 error = {"kind": "transport", "message": type(exc).__name__}
-            if chain._is_transient_rpc_error(exc):
+            transient = chain._is_transient_rpc_error(exc)
+            if transient:
                 self._retry_params[method] = params
             raise
         finally:
             if error is not None and log_filter is not None:
                 error.update({"from_block": int(log_filter["fromBlock"], 16),
                               "to_block": int(log_filter["toBlock"], 16)})
-            self.attempts.append(Attempt(method, group, _milliseconds(self.clock() - start), len(body), retry, error))
+            self.attempts.append(
+                Attempt(method, group, _milliseconds(self.clock() - start), len(body), retry, error, transient)
+            )
 
     def _reply(self, request: bytes, status: int, body: bytes, method: str) -> tuple[Any, dict[str, Any] | None]:
         try:
@@ -268,10 +273,12 @@ def _scan(rpc: chain.Web3RpcClient, provider: MeteredProvider, args: argparse.Na
             )
             for slot_hash in args.slot_hash
         ]
-        # Discovery can reject an individual emitter when the node withholds its state or transaction history.
-        # Preserve these RPC failures at the run level, where a partial result would otherwise look complete.
+        # Discovery can reject an individual emitter when a read of its state or history fails. Only a failure
+        # the client retries is harmless: every other one fails the run, where a partial result would otherwise
+        # look complete. The kind does not decide it, since a transport error that echoes a host named after
+        # pruning reads as missing history to the client.
         failure = next((attempt.error for attempt in provider.attempts if attempt.error is not None
-                        and attempt.error["kind"] != "transport"), None)
+                        and not attempt.transient), None)
         if failure is not None:
             raise chain.ChainError(failure["message"])
         if args.release_manifest is not None:
