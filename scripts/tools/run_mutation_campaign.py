@@ -63,6 +63,10 @@ FINGERPRINT_PATHS = ("src", "test", "foundry.toml", "foundry.osaka.toml", "remap
 #: Directories that forge tests write to (fs_permissions read-write); left out of the fingerprint.
 FINGERPRINT_SKIP = ("test/gas/out", "test/vectors/solidity_out")
 P256_ANCHOR = "test/base/P256Anchor.sol"
+#: The code-hash gate and configuration that compute the GlauxChecks runtime pin, and the source holding the pin.
+CHECKS_HASH_TOOL = ".github/tools/check_checks_hash.py"
+CHECKS_HASH_CONFIG = ".github/tools/checks_hash_config.json"
+CHECKS_PIN_SOURCE = "src/GlauxCold.sol"
 
 _ID = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -1672,12 +1676,21 @@ def _ignore(root: Path) -> Callable[[str, list[str]], set[str]]:
     return ignore
 
 
+def _copy_file(copy: Path, relative: str, label: str) -> Path:
+    """Return the regular file `relative` of `copy`, refusing symlinks and anything that leaves the copy."""
+    path = copy / relative
+    try:
+        safe = not path.is_symlink() and path.is_file() and path.resolve() == copy.resolve() / relative
+    except (OSError, RuntimeError):
+        safe = False
+    if not safe:
+        raise cli.ToolError("UNSAFE_TARGET", f"{label}: {relative} is not a regular file of the copy")
+    return path
+
+
 def _target(copy: Path, m: Mutant) -> Path:
     """Return the source file of `m` inside `copy`, refusing anything that leaves the copy."""
-    target = copy / m.path
-    if target.is_symlink() or not target.is_file() or not target.resolve().is_relative_to(copy.resolve()):
-        raise cli.ToolError("UNSAFE_TARGET", f"{m.mutant_id}: {m.path} is not a regular file of the copy")
-    return target
+    return _copy_file(copy, m.path, m.mutant_id)
 
 
 def _last_line(output: str) -> str:
@@ -1692,16 +1705,22 @@ def _build(copy: Path, runner: Runner, *args: str) -> tuple[int, str]:
 
 def _rebind_checks_pin(copy: Path, restore: ExitStack) -> None:
     """Bind the cold fixture to the mutated checks runtime while retaining its codehash comparison."""
-    helper = runpy.run_path(str(copy / ".github/tools/check_checks_hash.py"))
-    config_path = copy / ".github/tools/checks_hash_config.json"
-    config = helper["parse_config"](helper["read_json"](config_path, config_path.as_posix()), config_path.as_posix())
-    build = helper["Build"](copy, "out")
-    artifact = build.artifact("GlauxChecks")
-    binding = helper["resolve_immutables"](build, artifact, config.immutables["GlauxChecks"])
-    runtime = helper["materialize"](artifact, binding, config.addresses["pre_canonical"])
-    pin = helper["hex0x"](helper["keccak256"](runtime))
+    # Every file read, executed or rewritten here must be a regular file of the disposable copy.
+    tool = _copy_file(copy, CHECKS_HASH_TOOL, "checks pin")
+    config_path = _copy_file(copy, CHECKS_HASH_CONFIG, "checks pin")
+    cold = _copy_file(copy, CHECKS_PIN_SOURCE, "checks pin")
+    try:
+        helper = runpy.run_path(str(tool))
+        label = config_path.as_posix()
+        config = helper["parse_config"](helper["read_json"](config_path, label), label)
+        build = helper["Build"](copy, "out")
+        artifact = build.artifact("GlauxChecks")
+        binding = helper["resolve_immutables"](build, artifact, config.immutables["GlauxChecks"])
+        runtime = helper["materialize"](artifact, binding, config.addresses["pre_canonical"])
+        pin = helper["hex0x"](helper["keccak256"](runtime))
+    except (ImportError, KeyError, OSError, ValueError) as exc:
+        raise cli.ToolError("CHECKS_PIN", f"cannot compute the mutated GlauxChecks runtime hash: {exc}") from exc
 
-    cold = copy / "src/GlauxCold.sol"
     pristine = cold.read_bytes()
     pattern = rb"(bytes32 constant CHECKS_HASH = )0x[0-9a-f]{64}(;)"
     updated, count = re.subn(pattern, rb"\g<1>" + pin.encode("ascii") + rb"\g<2>", pristine)

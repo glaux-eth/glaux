@@ -315,16 +315,69 @@ class CampaignTest(unittest.TestCase):
         self.assertEqual(calls, [("build", False), ("test", False), ("build", True), ("test", True)])
         self.assertEqual(outcomes[0].status, "killed")
 
-    def test_checks_runtime_pin_is_rebound_and_restored_in_the_copy(self) -> None:
-        copy = Path(self.enterContext(tempfile.TemporaryDirectory()))
+    @staticmethod
+    def _pin_copy(copy: Path) -> tuple[campaign.Mutant, Path, Path]:
+        """Lay out the files that the checks pin rebinding reads in `copy`; return the mutant, target and cold."""
         mutant = next(m for m in campaign.CORE_CATALOG if m.mutant_id == "checks-pq-module-trailing")
         target = copy / mutant.path
         target.parent.mkdir()
-        source = mutant.original + "\n"
-        target.write_text(source, encoding="utf-8")
-        cold = copy / "src/GlauxCold.sol"
+        target.write_text(mutant.original + "\n", encoding="utf-8")
+        for helper in (campaign.CHECKS_HASH_TOOL, campaign.CHECKS_HASH_CONFIG):
+            (copy / helper).parent.mkdir(parents=True, exist_ok=True)
+            (copy / helper).write_text("# placeholder\n", encoding="utf-8")
+        cold = copy / campaign.CHECKS_PIN_SOURCE
+        cold.write_text(f"bytes32 constant CHECKS_HASH = 0x{'a' * 64};\n", encoding="utf-8")
+        return mutant, target, cold
+
+    @staticmethod
+    def _passing_build(mutant: campaign.Mutant):
+        def runner(args, cwd):
+            if args[0] == "build":
+                return 0, "Compiler run successful"
+            return 1, f"[FAIL: assertion failed] {mutant.test_names[0]}() (gas: 1)"
+
+        return runner
+
+    def test_checks_pin_files_must_be_regular_files_of_the_copy(self) -> None:
+        for relative in (campaign.CHECKS_PIN_SOURCE, campaign.CHECKS_HASH_TOOL, campaign.CHECKS_HASH_CONFIG):
+            with self.subTest(relative=relative):
+                base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                copy = base / "copy"
+                copy.mkdir()
+                mutant, target, _ = self._pin_copy(copy)
+                outside = base / "outside.txt"
+                foreign = f"bytes32 constant CHECKS_HASH = 0x{'c' * 64};\n"
+                outside.write_text(foreign, encoding="utf-8")
+                linked = copy / relative
+                linked.unlink()
+                linked.symlink_to(outside.resolve())
+                with patch.object(campaign.runpy, "run_path") as run_path:
+                    with self.assertRaises(campaign.cli.ToolError) as caught:
+                        campaign._run_one(copy, mutant, self._passing_build(mutant), None)
+                self.assertEqual(caught.exception.code, "UNSAFE_TARGET")
+                self.assertIn(relative, caught.exception.detail)
+                run_path.assert_not_called()
+                self.assertEqual(outside.read_text(encoding="utf-8"), foreign)
+                self.assertEqual(target.read_text(encoding="utf-8"), mutant.original + "\n")
+
+    def test_checks_pin_helper_failure_is_a_tool_error_and_restores_the_copy(self) -> None:
+        copy = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        mutant, target, cold = self._pin_copy(copy)
+        cold_before = cold.read_bytes()
+        for error in (ValueError("missing artifact"), ImportError("no Crypto"), KeyError("GlauxChecks")):
+            with self.subTest(error=type(error).__name__):
+                with patch.object(campaign.runpy, "run_path", side_effect=error):
+                    with self.assertRaises(campaign.cli.ToolError) as caught:
+                        campaign._run_one(copy, mutant, self._passing_build(mutant), None)
+                self.assertEqual(caught.exception.code, "CHECKS_PIN")
+                self.assertEqual(target.read_text(encoding="utf-8"), mutant.original + "\n")
+                self.assertEqual(cold.read_bytes(), cold_before)
+
+    def test_checks_runtime_pin_is_rebound_and_restored_in_the_copy(self) -> None:
+        copy = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        mutant, target, cold = self._pin_copy(copy)
+        source = target.read_text(encoding="utf-8")
         pin = "bytes32 constant CHECKS_HASH = 0x{};\n"
-        cold.write_text(pin.format("a" * 64), encoding="utf-8")
         helper = {
             "parse_config": lambda *_: SimpleNamespace(immutables={"GlauxChecks": {}}, addresses={"pre_canonical": {}}),
             "read_json": lambda *_: {},
