@@ -92,6 +92,7 @@ import {
 const CHAIN_BASE_SEPOLIA = 84532n;
 const CHAIN_ARB_SEPOLIA = 421614n;
 const CHAIN_ETH_SEPOLIA = 11155111n;
+const CHAIN_OP_SEPOLIA = 11155420n;
 const CANDIDATE = loadDeploymentManifest(TESTNET_CANDIDATE_K1_MANIFEST, { allowNonCanonical: true });
 const IMPL_ADDR = CANDIDATE.addresses.I;
 const IMPL_INIT_HASH = initHash(IMPL_ADDR);
@@ -248,8 +249,9 @@ describe("EIP-5792 adapter", () => {
           throw new Error("unused");
         },
       });
-    for (const chainId of [CHAIN_BASE_SEPOLIA, CHAIN_ARB_SEPOLIA, CHAIN_ETH_SEPOLIA, 1n, 10n]) {
-      assert.throws(() => build(chainId, CANDIDATE), (error: unknown) => {
+    const emptyManifest = { ...CANDIDATE, chains: {} };
+    for (const chainId of [CHAIN_BASE_SEPOLIA, CHAIN_ARB_SEPOLIA, CHAIN_ETH_SEPOLIA, CHAIN_OP_SEPOLIA, 1n, 10n]) {
+      assert.throws(() => build(chainId, emptyManifest), (error: unknown) => {
         assert.ok(error instanceof CodecError);
         assert.match(error.message, /records no deployment on the network/);
         return true;
@@ -259,6 +261,13 @@ describe("EIP-5792 adapter", () => {
     assert.throws(() => build(10n, MANIFEST), /records no deployment on the network 10/);
     for (const chainId of [CHAIN_BASE_SEPOLIA, CHAIN_ARB_SEPOLIA, CHAIN_ETH_SEPOLIA]) {
       assert.ok(build(chainId, MANIFEST) instanceof GlauxEip5792Adapter);
+    }
+    // The real v0.6.0 candidate manifest accepts all four live Tier 1 testnets and refuses unrecorded chains.
+    for (const chainId of [CHAIN_BASE_SEPOLIA, CHAIN_ARB_SEPOLIA, CHAIN_ETH_SEPOLIA, CHAIN_OP_SEPOLIA]) {
+      assert.ok(build(chainId, CANDIDATE) instanceof GlauxEip5792Adapter);
+    }
+    for (const chainId of [1n, 10n, 8453n, 42161n]) {
+      assert.throws(() => build(chainId, CANDIDATE), /records no deployment on the network/);
     }
   });
 

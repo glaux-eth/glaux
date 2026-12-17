@@ -43,6 +43,9 @@ INT_FIELDS = (
 )
 FIELDS = {"scenario", "system", "operation", "provenance", "execution_fork", *INT_FIELDS}
 BATCH_OPS = {"batch_spend_5": 5}
+TRANSACTION_BASE_GAS = 21_000
+GLAMSTERDAM_FRESH_EOA_GAS = 204_600
+EOA_ETH_SWEEP = "eoa.key_rotation.1"
 
 PROVENANCE = {
     "local-measured": "gas measured by test/comparison/SafeEoaAnnualMatrix.t.sol on this tree",
@@ -75,7 +78,7 @@ PROFILES = {
 
 def eip7623_total(exec_gas, zero_bytes, nonzero_bytes):
     tokens = zero_bytes + 4 * nonzero_bytes
-    return 21_000 + max(4 * tokens + exec_gas, 10 * tokens)
+    return TRANSACTION_BASE_GAS + max(4 * tokens + exec_gas, 10 * tokens)
 
 
 def validate(rows):
@@ -139,6 +142,10 @@ def _blob_gas(calldata_bytes):
 
 def operations(rows):
     validate(rows)
+    return _aggregate_operations(rows)
+
+
+def _aggregate_operations(rows):
     out = {}
     for (system, operation), group in sorted(_groups(rows).items()):
         out.setdefault(system, {})[operation] = {
@@ -206,13 +213,32 @@ def annual(costs):
     return out
 
 
-def matrix(rows, eth_usd=ETH_USD):
+def matrix(rows, eth_usd=ETH_USD, *, fork="osaka"):
     if type(eth_usd) not in (int, float) or not math.isfinite(eth_usd) or eth_usd <= 0:
         raise ValueError("ETH price must be finite and positive")
-    ops = operations(rows)
+    validate(rows)
+    provenance = PROVENANCE
+    sensitivity = {}
+    if fork == "glamsterdam":
+        # Price the fresh account's state creation separately from benchmark execution gas.
+        rows = [
+            {**row, "eip7623_total_gas": GLAMSTERDAM_FRESH_EOA_GAS} if row["scenario"] == EOA_ETH_SWEEP else row
+            for row in rows
+        ]
+        provenance = {
+            **PROVENANCE,
+            "protocol-constant": "a protocol gas cost for an ETH transfer with no calldata under the selected fork",
+        }
+        sensitivity["fork-sensitivity"] = {
+            "fork": fork,
+            "scenario": EOA_ETH_SWEEP,
+            "gas_delta": GLAMSTERDAM_FRESH_EOA_GAS - TRANSACTION_BASE_GAS,
+        }
+    ops = _aggregate_operations(rows)
     costs = operation_costs(ops, eth_usd)
     return {
-        "provenance": PROVENANCE,
+        "provenance": provenance,
+        **sensitivity,
         "transaction-rows": rows,
         "operations": ops,
         "fee-model": {
@@ -247,6 +273,16 @@ def markdown(report):
         "",
         f"Local execution fork is {report['transaction-rows'][0]['execution_fork']}. Gas refunds are excluded.",
         "Glaux rows use the frozen v0.6.0 core in the v0.9.0 candidate tree.",
+    ]
+    if sensitivity := report.get("fork-sensitivity"):
+        lines += [
+            "",
+            f"Glamsterdam sensitivity prices the ETH sweep to a fresh EOA at {GLAMSTERDAM_FRESH_EOA_GAS:,} gas "
+            f"(+{sensitivity['gas_delta']:,} gas, {GLAMSTERDAM_FRESH_EOA_GAS / TRANSACTION_BASE_GAS:.2f}x "
+            f"the {TRANSACTION_BASE_GAS:,}-gas baseline). Plain ETH transfers to funded EOAs use "
+            f"{TRANSACTION_BASE_GAS:,} gas.",
+        ]
+    lines += [
         "",
         "| Scenario | Ops | Execution gas | Bytes | Zero | Nonzero | EIP-7623 total gas | Provenance |",
         "|---|---:|---:|---:|---:|---:|---:|---|",
@@ -321,11 +357,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--input", type=Path, action="append")
     parser.add_argument("--eth-usd", type=float, default=ETH_USD)
+    parser.add_argument("--fork", choices=("osaka", "glamsterdam"), default="osaka",
+                        help="fork used to price the fresh-EOA ETH sweep (default: %(default)s)")
     parser.add_argument("--json-out", type=Path)
     parser.add_argument("--markdown-out", type=Path)
     args = parser.parse_args(argv)
     try:
-        report = matrix(load(args.input or DEFAULT_INPUTS), args.eth_usd)
+        report = matrix(load(args.input or DEFAULT_INPUTS), args.eth_usd, fork=args.fork)
         if args.json_out:
             args.json_out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         if args.markdown_out:

@@ -1,17 +1,17 @@
 # Security Policy
 
-This policy covers the glaux contracts, the reference tooling and `@glaux-eth/sdk` in this repository. The current release, its deployment records and its audit status are summarized in the [README status](README.md#status). The core contracts, their `codehash.lock` entries and `deploy/glaux-k1-testnet-candidate.json` are frozen at `v0.6.0` (`d7dfcb46`, `canonical: false`). The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia and Ethereum Sepolia deployed `v0.4.0`.
+This policy covers the glaux contracts, the reference tooling and `@glaux-eth/sdk` in this repository. The current release, its deployment records and its audit status are summarized in the [README status](README.md#status). The core contracts, their `codehash.lock` entries and `deploy/glaux-k1-testnet-candidate.json` are frozen at `v0.6.0` (`d7dfcb46`, `canonical: false`) and deployed across four Tier 1 Sepolia testnets (Ethereum, Arbitrum, Base and OP Sepolia on 2026-12-17, following the earlier 2026-12-10 `v0.4.0` broadcasts on three networks).
 
 ## Supported versions
 
 | Version | Contents | Supported for security reports |
 |---|---|---|
-| `v0.11.0` | Unbroadcast candidate (core frozen at `v0.6.0`) with the opt-in `GlauxCoreReplacementV2`, `GlauxClassicalPolicyValidator`, L1 state root oracles, relayable EIP-8151 vouches and `@glaux-eth/sdk` `0.11.0` | Yes |
+| `v0.11.0` | Opt-in modules unbroadcast (core frozen at `v0.6.0`, live on four Sepolia testnets). This release includes `GlauxCoreReplacementV2`, `GlauxClassicalPolicyValidator`, L1 state root oracles, relayable EIP-8151 vouches and `@glaux-eth/sdk` `0.11.0`. | Yes |
 | `v0.10.0` | Unbroadcast candidate (core frozen at `v0.6.0`) with experimental `Poseidon2DeepFriBatchVerifier`, constructor-immutable `SCHEME_ID` (`1` / `3`) on `StarkBatchAggregator` and `GlauxStarkDailyValidator`, draft `EIP-7851`/`EIP-8151` EOA migration suite (`Glaux7851Shell`, `Glaux7851Migration`, `Glaux8151VouchModule`, `Glaux7851AccountFactsLens`), and `@glaux-eth/sdk` `0.10.0` | Yes |
 | `v0.9.0` | Unbroadcast candidate (core frozen at `v0.6.0`) with expanded opt-in `src/modules/` (`GlauxClassicalPolicyModule`, `GlauxKeystoreAnchor`, `GlauxL2KeystoreAdapter`, `GlauxStarkDailyValidator`, `TransparentFriBatchVerifier`, `GlauxPqAccountFactsLens`/`Shim`/`Adapter`, hardened `GlauxPqDailyModule`/`GlauxPqPolicyModule`) and `@glaux-eth/sdk` `0.9.0` | Yes |
 | `v0.8.0` | Unbroadcast candidate (core frozen at `v0.6.0`) with opt-in `src/modules/` `Glaux7579Adapter` `1.1.0` (`IAggregator` support), `StarkBatchAggregator`, `GlauxPqDailyModule`, `GlauxPqPolicyModule`, and `@glaux-eth/sdk` `0.8.0` | Yes |
 | `v0.7.0` | Unbroadcast candidate (`src/` frozen at `v0.6.0`) with `@glaux-eth/sdk` `0.7.0`, EntryPoint `v0.8`/`v0.9` helpers, `GlauxVault`, recovery proof verifier, and third-party ERC-7579 interop matrix | Yes |
-| `v0.6.0` | Unbroadcast contract baseline (`d7dfcb46`) with native PQ birth, opt-in module configuration, and a sender-aware static ERC-1271 relay | Yes |
+| `v0.6.0` | Pre-canonical contract baseline (`d7dfcb46`) live on four Sepolia testnets with native PQ birth, opt-in module configuration, and a sender-aware static ERC-1271 relay | Yes |
 | `v0.5.0` | Historical pre-canonical candidate with the PQ-only core upgrade channel | No (superseded by `v0.6.0` and later) |
 | `v0.4.0` | Historical candidate deployed on three Sepolia testnets on 2026-12-10 | No (superseded by `v0.6.0` and later) |
 | `v0.3.0` | Superseded pre-canonical reference build (`O(1)` update memory + linearity gate, dead `ROTATED`/`UPGRADED` branch removal + branch coverage gate, ERC-4337 recovery unwrapping & offline signature verification, local ERC-6492 E2E, bundler probe, testnet manifest/qualifier, pre-audit assurance suite) | No (superseded by `v0.4.0`) |

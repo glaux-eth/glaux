@@ -1,0 +1,29 @@
+{
+  "addresses": {
+    "C": "0xD09dfd9DAEF8A1c6b89b54c759351913917D3a2d",
+    "E": "0x1338667649bBfb818ee6d9F938CF34C3f722b79f",
+    "F": "0xA8Aa7d6525aB427D1A4a51cE2a4b2ad7D97d6EF3",
+    "I": "0x91cc8B13A3860F6b35DDb2E6860825E833b0dC06",
+    "R": "0x3b7A0Ba150d21F5081Ad382E325D26a9536882da",
+    "V": "0x8E54Ce06A80620061bf0c54251F5F888b800CAf9"
+  },
+  "canonical": false,
+  "chain_id": 11155420,
+  "manifest_schema": "create2-dag-manifest/1",
+  "tx_hashes": {
+    "C": "0x0628338af4baff816e69ebb2063452cdec303b63f7c5e370c8f75e55e782a3c5",
+    "E": "0x5cb3d4b67912cd1f3ad8b8c9c00e13465b0ca204f5abe66a39df3b03d2130dd9",
+    "F": "0xcf7d8c6dd29ee5c50631d525fcea0fe978dfaeb104bb7e98a66126e07d976a79",
+    "I": "0xe376a93d4559e857a82adcdc779de761e4c76514f86fb90f57e5f9194b26f745",
+    "R": "0x56cbb51f45d838dc2da9e4586c6651e127c24f3ca67943a9f52c7ba4318e463a",
+    "V": "0xb82239c15ced17692d17b1149abca3f78b0e1a3f8e5a50a42ad3e6a596105e33"
+  },
+  "verified_codehashes": {
+    "C": "0xb08ebf8c79fb1ce79dd4013face5b96bc148674ab6a6b3a09df7d916bb5ec351",
+    "E": "0x21be2ac762724605878b58a633263d6a82656e4e6b310c70b08dd41fc37233a7",
+    "F": "0x861fcab33b8882c3e9d109fdeaf29d2c8b62a06079561b1c0b106c1ce04575f4",
+    "I": "0x7364195c6178a99525a138d906bbf7b0b4d26da643dd40de376b0a082d5193ad",
+    "R": "0x52d43c7c23cb019b86bef9188ba50fcb8cdc098f630e9a5214e6647b273a4cba",
+    "V": "0xe12f569992d5fe0c2c122e12f661ee1af45c14df882f3c4f37258f42b4207039"
+  }
+}

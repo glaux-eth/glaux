@@ -2,7 +2,7 @@
 
 This page tracks what is specified, what has been exercised in the local test bench, and which real-world demonstrations and measurements are still required before claiming production readiness.
 
-Release `v0.11.0` (2026-12-16) is unbroadcast. It keeps the core contracts, their `codehash.lock` entries and `deploy/glaux-k1-testnet-candidate.json` at the `v0.6.0` baseline (`d7dfcb46`, `canonical: false`). The raw candidate manifest omits `chains`, and the SDK normalizes it to `chains: {}`. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia and Ethereum Sepolia deployed `v0.4.0`. No network is qualified. See the [deployment record](#public-testnet-candidate-deployment-canonical-false) for the live checks and open qualification work.
+Release `v0.11.0` (2026-12-16) uses the frozen `v0.6.0` core (`d7dfcb46`). The core went live on [four Tier 1 testnets](multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false) on 2026-12-17 with `canonical: false`. Full release qualification remains open. See the [historical deployment record](#public-testnet-candidate-deployment-canonical-false) for the 2026-12-10 broadcasts of `v0.4.0`.
 
 ## Evidence levels
 
@@ -170,7 +170,7 @@ The compiler size report below excludes constructor arguments from both initcode
 
 ## v0.6.0 pre-canonical candidate
 
-The v0.6.0 deployment manifest records the six-node NICK CREATE2 DAG with `canonical: false` and omits `chains`. The SDK supplies `chains: {}` when loading it. The salts are `keccak256("glaux/deploy/v1/" || role)`. The supporting `F` and `V` addresses carry forward from the historical DAG. The other four nodes have new addresses. `Glaux7579Adapter` and `FalconSessionValidator` are optional modules outside the six-node core DAG (see the [v0.8.0 module sizes](#v080-module-sizes) and the `v0.11.0` 39-test strict Osaka size suite in [`test/size/GlauxSize.t.sol`](../test/size/GlauxSize.t.sol), which covers 25 non-core `codehash.lock` entries, including `Glaux7851ShellCode` and `GlauxL1Header`). `CompactModule v2` is available as an archived read-only benchmark reference in [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module).
+The deployment manifest records the frozen six-node NICK CREATE2 DAG and its four testnet deployments with `canonical: false`. The salts are `keccak256("glaux/deploy/v1/" || role)`. The supporting `F` and `V` addresses carry forward from the historical DAG. The other four nodes have new addresses. `Glaux7579Adapter` and `FalconSessionValidator` are optional modules outside the six-node core DAG (see the [v0.8.0 module sizes](#v080-module-sizes) and the `v0.11.0` 39-test strict Osaka size suite in [`test/size/GlauxSize.t.sol`](../test/size/GlauxSize.t.sol), which covers 25 non-core `codehash.lock` entries, including `Glaux7851ShellCode` and `GlauxL1Header`). `CompactModule v2` is available as an archived read-only benchmark reference in [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module).
 
 | Role | Contract | Candidate address |
 |---|---|---|
@@ -284,7 +284,7 @@ These six transactions completed the historical `v0.4.0` DAG on the three testne
 
 On 2026-12-10, the manifest check reported `6/6` DAG nodes `deployed` on each network. Each live `GlauxAccount.initHash()` matched `0xe69d9c52a1a0b2399091e19a04441cd563c78e1dba278dd28cebdb5b5e428952`. Both `call_overhead` and `p256_precompile` passed on all three networks.
 
-The live verification used `scripts.testnet.qualify_network --manifest` with the historical deployment manifest. The manifest in this checkout describes the unbroadcast v0.6.0 DAG.
+The live verification used `scripts.testnet.qualify_network --manifest` with the historical deployment manifest. The manifest in this checkout describes the newer [live Tier 1 testnet deployments](multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false).
 
 With live RPCs, the [SDK multi-testnet demo](../sdk/examples/multi-testnet-demo.ts) matched `18/18` runtime code hashes. Its read-only ERC-6492 counterfactual signature probe returned `valid` on `3/3` networks using the deployed `GlauxEntry` address, live chain data, and local signature verification. The SDK adapter reported `supported` for EIP-5792 `wallet_getCapabilities` on `3/3` networks.
 
