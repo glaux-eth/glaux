@@ -271,6 +271,13 @@
       ") plus a possession proof from each incoming key.";
   }
 
+  /** Advice for an untouched network while the adversary holds a reserve quorum the holder cannot rotate out. */
+  function untouchedHoldStep(c) {
+    return "Do not deploy or fund the untouched network copy: the exposed reserve seats " + listIds(c.exposedP) +
+      " would form a quorum there too, and the holder cannot rotate them out. Evacuate the existing copies and " +
+      "move to a fresh account.";
+  }
+
   function classicalSteps(c) {
     const steps = [locateStep(c)];
     if (c.pqQuorumIrremovable) return steps;
@@ -328,10 +335,14 @@
     steps.push(tailSigners + " sign the chain-agnostic SEL_MIGRA tail. The tail can follow up to 4 pqCert " +
       "certificates. Deliver any earlier certificates first through SEL_PQ_CERT in batches of 1 to 4." +
       (stale.length ? " Include a certificate that rotates out " + listIds(stale) + "." : ""));
-    steps.push("Deliver SEL_MIGRA on each network." + (c.s.networks.untouched
-      ? " On an untouched network, send one native GlauxEntry transaction carrying BirthSegment || SEL_MIGRA; it " +
-        "exceeds the ERC-7562 limits (8,192 bytes, 500,000 verification gas) and cannot travel as a UserOperation."
-      : ""));
+    const untouched = c.s.networks.untouched;
+    steps.push("Deliver SEL_MIGRA on each network" + (untouched && c.pqQuorumIrremovable
+      ? " that already holds a copy. " + untouchedHoldStep(c)
+      : untouched
+        ? ". On an untouched network, send one native GlauxEntry transaction carrying BirthSegment || SEL_MIGRA; " +
+          "it exceeds the ERC-7562 limits (8,192 bytes, 500,000 verification gas) and cannot travel as a " +
+          "UserOperation."
+        : "."));
     steps.push("MIGRA permanently retires the classical keys on each network where it lands. Afterwards spend " +
       "through SEL_PQ_SPEND (pqSpend), install a post-quantum module through SEL_PQ_MODULE, or replace the core " +
       "through SEL_UPGRADE.");
@@ -350,8 +361,10 @@
       steps.push(c.mode === "native"
         ? "On an untouched network, replay the BirthSegment through GlauxEntry (native path), then the ordered " +
           "pqCert certificates and SEL_PQ_MODULE changes."
-        : "On an untouched network, create and migrate atomically with GlauxEntry carrying BirthSegment || " +
-          "SEL_MIGRA, so classical keys never become active on that copy.");
+        : c.pqQuorumIrremovable
+          ? untouchedHoldStep(c)
+          : "On an untouched network, create and migrate atomically with GlauxEntry carrying BirthSegment || " +
+            "SEL_MIGRA, so classical keys never become active on that copy.");
     }
     return steps;
   }
@@ -734,13 +747,27 @@
       if (verdict === "INVALID") {
         lagging = {tone: "bad", status: "Invalid configuration", detail: "Fix the configuration errors first."};
       } else if (c.mode === "hybrid") {
+        const exposed = exposedC.length || c.exposedP.length;
+        let action;
+        if (!c.pqQuorumIrremovable) {
+          action = "Deliver pending updates in updateNonce order: updateAndSpend carries 1 to 255 classical blocks, " +
+            "OP_SET_MODULE travels only through standalone config, and certificates through pqCert (1 to 4 per call).";
+        } else {
+          // The recovery plan stops at evacuation, so no update is pending for this copy.
+          action = "The exposed reserve seats " + listIds(c.exposedP) + " form a quorum that can authorize MIGRA " +
+            "here, and the holder cannot rotate them out. " + (verdict === "LOCKOUT"
+            ? "The holder has no two-key group to move funds first. Stop depositing to this copy."
+            : "No update is pending for this copy. " + (c.uc >= 2
+              ? "Evacuate its funds immediately with two classical keys, before any SEL_MIGRA reaches this copy."
+              : "Evacuate its funds immediately, before the adversary's SEL_MIGRA reaches this copy: with fewer " +
+                "than two usable classical keys, the only exit is the holder's own MIGRA followed immediately by " +
+                "pqSpend."));
+        }
         lagging = {
-          tone: exposedC.length || c.exposedP.length ? "bad" : "warn",
-          status: exposedC.length || c.exposedP.length ? "Exposed until delivery" : "Stale until delivery",
+          tone: exposed ? "bad" : "warn",
+          status: c.pqQuorumIrremovable ? "Evacuate now" : exposed ? "Exposed until delivery" : "Stale until delivery",
           detail: "Old classical keys" + (exposedC.length ? " (including exposed seats " + listIds(exposedC) + ")" : "") +
-            " and old reserve fingerprints remain valid here until each REPLACE, certificate or MIGRA lands. " +
-            "Deliver pending updates in updateNonce order: updateAndSpend carries 1 to 255 classical blocks, " +
-            "OP_SET_MODULE travels only through standalone config, and certificates through pqCert (1 to 4 per call)."
+            " and old reserve fingerprints remain valid here until each REPLACE, certificate or MIGRA lands. " + action
         };
         if (verdict === "LOCKOUT") {
           lagging.tone = "bad";
@@ -749,16 +776,32 @@
       } else if (c.mode === "migrated") {
         const pqQuorumExposed = c.exposedP.length >= 2;
         const locked = verdict === "LOCKOUT" && c.uc < 2;
-        const recovery = locked
-          ? " The holder has fewer than two usable keys in each group."
-          : verdict === "LOCKOUT"
-            ? " Evacuate funds on this lagging network with two classical keys before any MIGRA reaches it. " +
-              "MIGRA would retire those keys and strand the funds."
-            : (c.uc >= 2 ? " The holder can still move funds here with two classical keys before MIGRA lands." : "") +
-              " Deliver SEL_MIGRA with pending certificates at its head (0 to 4; earlier ones through pqCert).";
+        // MIGRA would hand this copy to a reserve whose exposed quorum the holder cannot rotate out.
+        const hold = c.pqQuorumIrremovable && verdict !== "LOCKOUT";
+        let recovery;
+        if (locked) {
+          recovery = " The holder has fewer than two usable keys in each group.";
+        } else if (verdict === "LOCKOUT") {
+          recovery = " Evacuate funds on this lagging network with two classical keys before any MIGRA reaches it. " +
+            "MIGRA would retire those keys and strand the funds.";
+        } else if (hold && c.uc >= 2) {
+          recovery = " Evacuate funds on this lagging network with two classical keys before any SEL_MIGRA lands " +
+            "on this copy. Do not send SEL_MIGRA here: it would retire those keys and leave the copy to a reserve " +
+            "in which the adversary holds a quorum.";
+        } else if (hold) {
+          recovery = " No classical evacuation path remains on this copy: the holder has fewer than two usable " +
+            "classical keys. Do not send SEL_MIGRA here as a recovery step: once it lands, the exposed reserve " +
+            "quorum can spend through pqSpend, so any balance on this copy is contested. Stop depositing to it.";
+        } else {
+          recovery = (c.uc >= 2
+            ? " The holder can still move funds here with two classical keys before MIGRA lands."
+            : "") + " Deliver SEL_MIGRA with pending certificates at its head (0 to 4; earlier ones through pqCert).";
+        }
+        const pending = !hold ? "MIGRA pending here"
+          : c.uc >= 2 ? "Evacuate before MIGRA lands" : "Exposed: no classical exit";
         lagging = {
           tone: exposedC.length >= 2 || pqQuorumExposed || locked ? "bad" : "warn",
-          status: locked ? "Locked: no two-key group" : "MIGRA pending here",
+          status: locked ? "Locked: no two-key group" : pending,
           detail: "MIGRA has not landed on this copy, so its classical keys stay active." +
             (exposedC.length >= 2
               ? " An adversary holding seats " + listIds(exposedC) + " can still spend and REPLACE here."
@@ -785,6 +828,8 @@
 
     if (c.s.networks.untouched) {
       let untouched;
+      // Set where the card gives the holder an action on this copy. Only then can an exposed quorum be a race.
+      let actionable = false;
       if (verdict === "INVALID" || verdict === "LOCKOUT") {
         untouched = {tone: "bad", status: verdict === "LOCKOUT" ? "Locked: no two-key group" : "Invalid configuration",
           detail: "The holder needs a two-key group to create and operate this copy."};
@@ -793,15 +838,20 @@
           detail: "Deposits at the counterfactual address cannot be reached without the BirthSegment, unless every " +
             "original birth signer can re-sign the creation proofs."};
       } else if (c.mode === "native") {
+        actionable = true;
         untouched = {tone: "good", status: "Create on demand",
           detail: "Submit the BirthSegment through GlauxEntry (native path only), then deliver the ordered pqCert " +
             "certificates and SEL_PQ_MODULE changes."};
       } else if (verdict === "RECOVERABLE_CLASSICAL") {
+        actionable = true;
         untouched = {tone: "good", status: "Create on demand",
           detail: "No copy exists yet. Submit the BirthSegment through GlauxEntry, then replay the ordered signed " +
             "updates through config or updateAndSpend." +
             (c.m >= 1 ? " With reserve fingerprints (m >= 1), creation uses the native GlauxEntry path only." : "")};
+      } else if (c.pqQuorumIrremovable) {
+        untouched = {tone: "bad", status: "Do not deploy or fund", detail: untouchedHoldStep(c)};
       } else {
+        actionable = true;
         untouched = {tone: "warn", status: "Atomic BirthSegment || SEL_MIGRA",
           detail: "Create and migrate in one native GlauxEntry transaction (c || birthLen || BirthSegment || " +
             "SEL_MIGRA calldata, zero value). It exceeds the ERC-7562 limits (8,192 bytes, 500,000 verification gas), " +
@@ -810,7 +860,7 @@
       const classicalQuorum = c.mode !== "native" && exposedC.length >= 2;
       if (classicalQuorum || c.pqQuorumExposed) {
         untouched.tone = "bad";
-        untouched.status = "Race: " + untouched.status;
+        if (actionable) untouched.status = "Race: " + untouched.status;
         if (classicalQuorum) {
           untouched.detail += " The adversary can create this copy from the public BirthSegment and spend " +
             "classically first.";
@@ -961,13 +1011,20 @@
           message = "No classical seat to lose.";
           break;
         }
+        // Losing a device does not undo an earlier compromise: only usable seats become lost.
+        const kept = [];
         for (const x of s.classical.concat(s.pq)) {
           if (x === phone || sameDomain(x, phone) || x.device === "synced-passkey") {
-            x.state = "lost";
-            changed.push(x.id);
+            if (x.state === "usable") {
+              x.state = "lost";
+              changed.push(x.id);
+            } else if (x.state === "compromised") {
+              kept.push(x.id);
+            }
           }
         }
-        message = "Lost " + listIds(changed) + ".";
+        message = (changed.length ? "Lost " + listIds(changed) + "." : "No usable seat left to lose.") +
+          (kept.length ? " Seats already compromised stay compromised: " + listIds(kept) + "." : "");
         break;
       }
       case "hardware-lost": {
