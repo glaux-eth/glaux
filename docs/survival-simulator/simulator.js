@@ -261,7 +261,7 @@
   }
 
   function pqRotationStep(c) {
-    const stale = c.lostP.concat(c.compromisedP).sort();
+    const stale = [...new Set(c.lostP.concat(c.exposedP))].sort();
     if (!stale.length || c.up < 2) return null;
     return "Rotate reserve " + (stale.length === 1 ? "seat " : "seats ") + listIds(stale) +
       " with a certificate (SEL_PQ_CERT, pqCert) signed by two usable reserve keys (" + listIds(c.usableP) +
@@ -270,18 +270,20 @@
 
   function classicalSteps(c) {
     const steps = [locateStep(c)];
-    const stale = c.s.classical.filter((x) => x.state !== "usable")
-      .sort((x, y) => (x.state === y.state ? (x.id < y.id ? -1 : 1) : (x.state === "compromised" ? -1 : 1)))
-      .map((x) => x.id);
+    const stale = c.s.classical.filter((x) => x.state !== "usable" || c.exposedC.includes(x.id))
+      .map((x) => x.id)
+      .sort((a, b) => Number(c.exposedC.includes(b)) - Number(c.exposedC.includes(a)));
     const k = stale.length;
     if (k > 0) {
+      const unexposed = c.usableC.filter((id) => !c.exposedC.includes(id));
+      const signers = unexposed.length >= 2 ? unexposed : c.usableC;
       steps.push("Sign " + plural(k, "sequential REPLACE block") + " (OP_REPLACE = 1) for " +
         (k === 1 ? "seat " : "seats ") + listIds(stale) + ", in that order. Each block carries two votes from " +
-        "surviving classical keys (" + listIds(c.usableC) + ") and the incoming key's possession proof over " +
+        "surviving classical keys (" + listIds(signers) + ") and the incoming key's possession proof over " +
         "GlauxConfig, at updateNonce u+1" + (k > 1 ? " to u+" + k : "") + ".");
       steps.push("Deliver each block on every funded network through SEL_CONFIG (config), or atomically through " +
         "SEL_UPDATE_SPEND (updateAndSpend: 1 to 255 ordered blocks followed by a spend)." +
-        (c.compromisedC.length ? " Deliver the replacement of a compromised seat immediately." : ""));
+        (c.exposedC.length > 0 ? " Deliver replacements for exposed seats immediately." : ""));
       if (c.s.networks.untouched) {
         steps.push("On an untouched network, submit the original chainless BirthSegment through GlauxEntry, then " +
           "the ordered signed REPLACE blocks through config or updateAndSpend. Retired keys are never needed.");
@@ -298,7 +300,7 @@
       steps.push("Post-quantum authority cannot be restored on this account: fewer than two reserve keys remain " +
         "and INIT_RESERVE stays closed while m >= 2. Classical recovery still works.");
     }
-    if (k === 0 && c.m >= 2 && c.up === c.m) {
+    if (k === 0 && c.m >= 2 && c.up === c.m && c.exposedP.length === 0) {
       steps.push("No seat needs replacement. Keep the journal and the public artifacts current.");
     }
     return steps;
@@ -306,7 +308,7 @@
 
   function migraSteps(c) {
     const steps = [locateStep(c)];
-    const stale = c.lostP.concat(c.compromisedP).sort();
+    const stale = [...new Set(c.lostP.concat(c.exposedP))].sort();
     steps.push("Two usable reserve keys (" + listIds(c.usableP.slice(0, 2)) + ") sign the chain-agnostic SEL_MIGRA " +
       "tail, optionally preceded by 0 to 4 pqCert certificates; deliver any earlier certificates first through " +
       "SEL_PQ_CERT in batches of 1 to 4." +
@@ -670,7 +672,7 @@
     } else if (verdict === "LOCKOUT") {
       funded = {tone: "bad", status: "Locked: no two-key group", detail: lockoutSteps(c)[0]};
     } else if (verdict === "RECOVERABLE_CLASSICAL") {
-      const k = c.lostC.length + c.compromisedC.length;
+      const k = new Set(c.lostC.concat(exposedC)).size;
       funded = k
         ? {tone: "warn", status: "Deliver " + plural(k, "REPLACE block") + " now",
           detail: "Old seats stay authorized here until each REPLACE lands."}
@@ -706,15 +708,22 @@
           lagging.status = "Locked: no two-key group";
         }
       } else if (c.mode === "migrated") {
+        const pqQuorumExposed = c.exposedP.length >= 2;
+        const locked = verdict === "LOCKOUT" && c.uc < 2;
         lagging = {
-          tone: exposedC.length >= 2 ? "bad" : "warn",
-          status: "MIGRA pending here",
+          tone: exposedC.length >= 2 || pqQuorumExposed || locked ? "bad" : "warn",
+          status: locked ? "Locked: no two-key group" : "MIGRA pending here",
           detail: "MIGRA has not landed on this copy, so its classical keys stay active." +
             (exposedC.length >= 2
               ? " An adversary holding seats " + listIds(exposedC) + " can still spend and REPLACE here."
               : "") +
+            (pqQuorumExposed
+              ? " The exposed reserve seats " + listIds(c.exposedP) + " form a PQ quorum that can authorize MIGRA here."
+              : "") +
             (c.uc >= 2 ? " The holder can still move funds here with two classical keys before MIGRA lands." : "") +
-            " Deliver SEL_MIGRA with pending certificates at its head (0 to 4; earlier ones through pqCert)."
+            (locked
+              ? " The holder has fewer than two usable keys in each group."
+              : " Deliver SEL_MIGRA with pending certificates at its head (0 to 4; earlier ones through pqCert).")
         };
       } else {
         lagging = {

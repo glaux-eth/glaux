@@ -327,6 +327,75 @@ test("recovery steps name the protocol paths", () => {
   assert.match(lockout.survival.steps[0], /1 classical \+ 1 PQ is not a quorum/);
 });
 
+test("shared classical exposure requires replacing both seats with the exit pair", () => {
+  const result = S.evaluate(withStates(S.presetScenario("everyday-exit"), { A: "compromised" }));
+  const steps = result.survival.steps.join("\n");
+  assert.match(steps, /2 sequential REPLACE blocks \(OP_REPLACE = 1\) for seats A, B, in that order/);
+  assert.match(steps, /two votes from surviving classical keys \(C, D\)/);
+  assert.match(result.networks.find((item) => item.id === "funded").status, /Deliver 2 REPLACE blocks now/);
+});
+
+test("a compromised reserve key can expose a usable classical seat", () => {
+  const input = withStates(S.presetScenario("everyday-exit"), { P0: "compromised" });
+  input.pq[0].domain = "Phone + Cloud";
+  input.classical[1].domain = "Separate passkey account";
+  const result = S.evaluate(input);
+  const steps = result.survival.steps.join("\n");
+  assert.match(steps, /1 sequential REPLACE block \(OP_REPLACE = 1\) for seat A, in that order/);
+  assert.match(steps, /two votes from surviving classical keys \(B, C, D\)/);
+  assert.match(steps, /Deliver replacements for exposed seats immediately/);
+  const funded = result.networks.find((item) => item.id === "funded");
+  assert.equal(funded.tone, "warn");
+  assert.match(funded.status, /Deliver 1 REPLACE block now/);
+});
+
+test("pqCert rotates out domain-exposed and lost reserve seats", () => {
+  const input = scenario({ n: 0, m: 4, pq: [
+    { domain: "Shared backup", state: "usable" },
+    "lost",
+    { domain: "Shared backup", state: "compromised" },
+    "usable",
+  ] });
+  const steps = S.evaluate(input).survival.steps.join("\n");
+  assert.match(steps, /Rotate reserve seats P0, P1, P2 with a certificate \(SEL_PQ_CERT, pqCert\)/);
+});
+
+test("MIGRA includes a certificate for domain-exposed reserve seats", () => {
+  const input = withStates(S.presetScenario("everyday-exit"), { A: "compromised", B: "lost", C: "lost" });
+  input.pq[0].domain = "Phone + Cloud";
+  const result = S.evaluate(input);
+  assert.equal(result.survival.verdict, "RECOVERABLE_MIGRA");
+  assert.match(result.survival.steps.join("\n"), /Include a certificate that rotates out P0\./);
+});
+
+test("a PQ quorum exposed through one domain puts the lagging copy at risk after MIGRA", () => {
+  const input = scenario({ n: 4, m: 3, migrated: true, networks: { lagging: true }, pq: [
+    { domain: "Shared backup", state: "compromised" },
+    { domain: "Shared backup", state: "usable" },
+    "usable",
+  ] });
+  const result = S.evaluate(input);
+  assert.equal(result.survival.verdict, "RECOVERABLE_PQ");
+  const lagging = result.networks.find((item) => item.id === "lagging");
+  assert.equal(lagging.tone, "bad");
+  assert.match(lagging.detail, /exposed reserve seats P0, P1 form a PQ quorum/i);
+});
+
+test("a lagging copy is locked when neither group has two usable keys after MIGRA", () => {
+  const input = scenario({ n: 4, m: 3, migrated: true, networks: { lagging: true },
+    classical: ["lost", "lost", "lost", "usable"], pq: ["usable", "lost", "lost"] });
+  const result = S.evaluate(input);
+  assert.equal(result.survival.verdict, "LOCKOUT");
+  const lagging = result.networks.find((item) => item.id === "lagging");
+  assert.equal(lagging.tone, "bad");
+  assert.equal(lagging.status, "Locked: no two-key group");
+
+  input.classical[2].state = "usable";
+  const withClassicalQuorum = S.evaluate(input);
+  assert.equal(withClassicalQuorum.survival.verdict, "LOCKOUT");
+  assert.equal(withClassicalQuorum.networks.find((item) => item.id === "lagging").tone, "warn");
+});
+
 test("one-click scenarios", () => {
   const apply = (input, action) => S.applyScenario(input, action);
   const stolen = apply(S.presetScenario("everyday-exit"), "phone-stolen");
