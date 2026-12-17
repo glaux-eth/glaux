@@ -672,7 +672,8 @@ def test_an_ast_id_collision_outside_src_is_ignored_and_one_inside_src_is_refuse
 ARBITRUM = qn.NETWORKS["arbitrum-sepolia"]
 BASE = qn.NETWORKS["base-sepolia"]
 ETHEREUM = qn.NETWORKS["ethereum-sepolia"]
-ALL_NETWORKS = "arbitrum-sepolia,base-sepolia,ethereum-sepolia"
+OP = qn.NETWORKS["op-sepolia"]
+ALL_NETWORKS = "arbitrum-sepolia,base-sepolia,ethereum-sepolia,op-sepolia"
 OVERRIDE_URL = "https://user:secret@rpc.invalid/v1"
 HEAD = 7_654_321
 ONE_WORD = "0x" + "00" * 31 + "01"
@@ -843,7 +844,7 @@ REDIRECTED_URLS = [
     pytest.param("http://user:secret@rpc.invalid/v1", id="http"),
 ]
 SAFE = [("safe_singleton", qn.SAFE_V141_SINGLETON), ("safe_proxy_factory", qn.SAFE_PROXY_FACTORY)]
-L2_ORACLES = [pytest.param(ARBITRUM, 6, id="arbitrum-sepolia"), pytest.param(BASE, 1, id="base-sepolia")]
+L2_ORACLES = [pytest.param(network, words, id=network.name) for network, words in ((ARBITRUM, 6), (BASE, 1), (OP, 1))]
 #: Replies of `0x100` that must not pass: (reply to the valid vector, reply to the flipped one, accepts, rejects).
 P256_FAILURES = [
     pytest.param("0x", "0x", False, True, id="absent"),
@@ -1048,6 +1049,7 @@ def test_the_report_details_what_each_check_observed() -> None:
         "rejects_invalid": True,
         "valid_reply": ONE_WORD,
         "invalid_reply": "0x",
+        "p256_mode": "precompile_0x100",
     }
 
 
@@ -1077,6 +1079,7 @@ def test_p256_precompile_must_accept_and_reject(valid: str, invalid: str, accept
     detail = _detail(entry, "p256_precompile")
     assert (detail["accepts_valid"], detail["rejects_invalid"]) == (accepts, rejects)
     assert (detail["valid_reply"], detail["invalid_reply"]) == (valid, invalid)
+    assert detail["p256_mode"] == ("software_fallback" if valid == invalid == "0x" else "non_conforming")
 
 
 def test_a_precompile_that_rejects_with_a_zero_word_passes() -> None:
@@ -1099,7 +1102,10 @@ def test_a_precompile_probe_that_errors_is_a_structured_failure(reply: Any, erro
     entry = _qualify(node)
 
     assert _failed(entry) == ["p256_precompile"]
-    assert _detail(entry, "p256_precompile") == {"error": error}
+    expected = {"error": error}
+    if reply is None:
+        expected["p256_mode"] = "non_conforming"
+    assert _detail(entry, "p256_precompile") == expected
 
 
 @pytest.mark.parametrize(("check", "address"), PINNED)
@@ -1364,7 +1370,7 @@ def test_build_report_is_deterministic_and_qualifies_only_when_every_network_doe
 
     nodes[BASE.rpc].p256 = dict.fromkeys((qn.PROBE_VALID, qn.PROBE_INVALID), ONE_WORD)
     report = qn.build_report(names, _transport(nodes))
-    expected = {"arbitrum-sepolia": True, "base-sepolia": False, "ethereum-sepolia": True}
+    expected = {"arbitrum-sepolia": True, "base-sepolia": False, "ethereum-sepolia": True, "op-sepolia": True}
     assert report["qualified"] is False
     assert {name: entry["qualified"] for name, entry in report["networks"].items()} == expected
 
@@ -1394,6 +1400,7 @@ def test_qualification_cli_exits_one_and_names_the_failed_checks(capsys: pytest.
         "arbitrum-sepolia: QUALIFIED",
         "base-sepolia: NOT QUALIFIED (nick_factory, p256_precompile)",
         "ethereum-sepolia: QUALIFIED",
+        "op-sepolia: QUALIFIED",
     ]
 
 
@@ -1418,6 +1425,110 @@ def test_qualification_cli_rpc_override_stays_out_of_the_output(capsys: pytest.C
     assert "secret" not in captured.out + captured.err
 
 
+def test_op_sepolia_has_the_expected_chain_rpc_and_oracle() -> None:
+    assert OP.chain_id == 11155420
+    assert OP.rpc == "https://sepolia.optimism.io"
+    assert OP.fee_oracle == ("op_gas_price_oracle", "0x420000000000000000000000000000000000000F", "0x49948e0e")
+
+
+@pytest.mark.parametrize(
+    ("selector", "oracle", "kind"),
+    [("none", None, None), ("op", OP.fee_oracle, "op_gas_price_oracle"), ("arb", ARBITRUM.fee_oracle, "arb_gas_info")],
+)
+def test_custom_rpc_auto_detects_chain_id_and_checks_the_requested_oracle(
+    selector: str, oracle: tuple[str, str, str] | None, kind: str | None, capsys: pytest.CaptureFixture[str],
+) -> None:
+    node = FakeNode(qn.Network("local-test", 98765, OVERRIDE_URL, oracle))
+    args = ["--custom-rpc", OVERRIDE_URL, "--custom-name", "local-test", "--fee-oracle", selector]
+    assert qn.main(args, _transport({OVERRIDE_URL: node})) == 0
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    entry = report["networks"]["local-test"]
+    assert report["schema"] == "testnet-qualification/2"
+    assert entry["chain_id"] == 98765 and entry["rpc"] == "override"
+    assert _detail(entry, "chain_id") == {"expected": None, "found": 98765}
+    assert _detail(entry, "fee_oracle").get("kind") == kind
+    assert node.requests.count(("eth_chainId", [])) == 1
+    assert OVERRIDE_URL not in captured.out + captured.err
+
+
+def test_custom_rpc_can_be_added_to_a_builtin_and_pinned_to_a_chain(capsys: pytest.CaptureFixture[str]) -> None:
+    nodes = _healthy() | {OVERRIDE_URL: FakeNode(ETHEREUM)}
+    args = ["--networks", "op-sepolia", "--custom-rpc", OVERRIDE_URL, "--chain-id", "1337"]
+    assert qn.main(args, _transport(nodes)) == 1
+    entries = json.loads(capsys.readouterr().out)["networks"]
+    assert entries["op-sepolia"]["qualified"]
+    assert _failed(entries["custom"]) == ["chain_id"]
+    assert _detail(entries["custom"], "chain_id") == {"expected": 1337, "found": ETHEREUM.chain_id}
+    assert _detail(entries["custom"], "fee_oracle") == {"applicable": False}
+
+
+@pytest.mark.parametrize("reply", ["0x0", "0x-1", "0x+1", "0x 1", "0x", None, 1])
+def test_custom_rpc_rejects_an_invalid_detected_chain_id(reply: Any, capsys: pytest.CaptureFixture[str]) -> None:
+    node = FakeNode(ETHEREUM)
+    node.chain_id = reply
+    assert qn.main(["--custom-rpc", OVERRIDE_URL], _transport({OVERRIDE_URL: node})) == 1
+    entry = json.loads(capsys.readouterr().out)["networks"]["custom"]
+    assert entry["chain_id"] is None
+    assert _failed(entry) == ["chain_id"]
+
+
+@pytest.mark.parametrize("flag", ["--allow-software-p256", "--core-only"])
+def test_custom_rpc_allows_software_p256_only_with_opt_in(flag: str, capsys: pytest.CaptureFixture[str]) -> None:
+    node = FakeNode(ETHEREUM)
+    node.p256[qn.PROBE_VALID] = "0x"
+    args, transport = ["--custom-rpc", OVERRIDE_URL], _transport({OVERRIDE_URL: node})
+    assert qn.main(args, transport) == 1
+    entry = json.loads(capsys.readouterr().out)["networks"]["custom"]
+    assert _failed(entry) == ["p256_precompile"]
+    assert _detail(entry, "p256_precompile")["p256_mode"] == "software_fallback"
+    assert qn.main([*args, flag], transport) == 0
+    captured = capsys.readouterr()
+    entry = json.loads(captured.out)["networks"]["custom"]
+    assert not _failed(entry)
+    assert _detail(entry, "p256_precompile")["p256_mode"] == "software_fallback"
+    assert len(entry["warnings"]) == 1
+    assert "WARNING p256_precompile" in captured.err
+
+
+@pytest.mark.parametrize(("valid", "invalid"), [(ONE_WORD, ONE_WORD), ("0x01", "0x"), ("0x ", "0x")])
+@pytest.mark.parametrize("flag", ["--allow-software-p256", "--core-only"])
+def test_non_conforming_p256_always_blocks(
+    valid: str, invalid: str, flag: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    node = FakeNode(ETHEREUM)
+    node.p256 = {qn.PROBE_VALID: valid, qn.PROBE_INVALID: invalid}
+    assert qn.main(["--custom-rpc", OVERRIDE_URL, flag], _transport({OVERRIDE_URL: node})) == 1
+    entry = json.loads(capsys.readouterr().out)["networks"]["custom"]
+    assert _failed(entry) == ["p256_precompile"]
+    assert _detail(entry, "p256_precompile")["p256_mode"] == "non_conforming"
+
+
+def test_core_only_still_reports_optional_failures_and_requires_the_dag(capsys: pytest.CaptureFixture[str]) -> None:
+    node = _deployed(OP)
+    for address in (qn.ENTRYPOINT_V07, qn.SAFE_V141_SINGLETON, qn.SAFE_PROXY_FACTORY):
+        del node.code[address]
+    node.oracle_reply = "0x"
+    args = ["--custom-rpc", OVERRIDE_URL, "--fee-oracle", "op"]
+    transport = _transport({OVERRIDE_URL: node})
+    assert qn.main(args, transport) == 1
+    capsys.readouterr()
+    assert qn.main([*args, "--core-only"], transport) == 0
+    captured = capsys.readouterr()
+    entry = json.loads(captured.out)["networks"]["custom"]
+    assert set(_failed(entry)) == {"entrypoint_v07", "safe_singleton", "safe_proxy_factory", "fee_oracle"}
+    assert len(entry["warnings"]) == 4
+    assert captured.err.splitlines()[0] == "custom: QUALIFIED"
+
+    custom = qn.Network("custom", None, OVERRIDE_URL, OP.fee_oracle)
+    report = qn.build_report([], transport, manifest=_dag_manifest(), core_only=True, custom_network=custom)
+    assert report["qualified"]
+    _remove(node, "I")
+    report = qn.build_report([], transport, manifest=_dag_manifest(), core_only=True, custom_network=custom)
+    assert not report["qualified"]
+    assert "dag_nodes" in _failed(report["networks"]["custom"])
+
+
 @pytest.mark.parametrize(
     "argv",
     [
@@ -1431,6 +1542,12 @@ def test_qualification_cli_rpc_override_stays_out_of_the_output(capsys: pytest.C
         ["--networks", "base-sepolia", "--rpc", "base-sepolia=https://rpc.invalid:badport"],
         ["--networks", "base-sepolia", "--rpc", "base-sepolia"],
         ["--networks", "base-sepolia", "--allow-insecure-rpc", "--rpc", "base-sepolia=file:///etc/hosts"],
+        ["--custom-rpc", "http://localhost:8545"],
+        ["--custom-rpc", "https://rpc.invalid", "--chain-id", "-1"],
+        ["--custom-rpc", "https://rpc.invalid", "--chain-id", "malformed"],
+        ["--custom-rpc", "https://rpc.invalid", "--fee-oracle", "other"],
+        ["--custom-rpc", "https://rpc.invalid", "--custom-name", "op-sepolia"],
+        ["--networks", "op-sepolia", "--chain-id", "11155420"],
     ],
 )
 def test_qualification_cli_rejects_invalid_arguments_before_any_request(
@@ -2262,7 +2379,12 @@ def test_build_report_verifies_the_dag_on_every_network() -> None:
     _remove(nodes[BASE.rpc], "V")
     nodes[ETHEREUM.rpc].calls[(DAG_ADDRESS["I"], INIT_HASH_SELECTOR)] = ZERO_WORD
     report = qn.build_report(names, _transport(nodes), manifest=_dag_manifest())
-    expected = {"arbitrum-sepolia": [], "base-sepolia": ["dag_nodes"], "ethereum-sepolia": ["account_init_hash"]}
+    expected = {
+        "arbitrum-sepolia": [],
+        "base-sepolia": ["dag_nodes"],
+        "ethereum-sepolia": ["account_init_hash"],
+        "op-sepolia": [],
+    }
     assert report["qualified"] is False
     assert {name: _failed(entry) for name, entry in report["networks"].items()} == expected
     assert qn.build_report(names, _transport(nodes))["qualified"] is True
@@ -2302,6 +2424,7 @@ def test_qualification_cli_exits_one_and_names_the_failed_dag_checks(
         "arbitrum-sepolia": True,
         "base-sepolia": False,
         "ethereum-sepolia": False,
+        "op-sepolia": True,
     }
     assert _statuses(report["networks"]["base-sepolia"]) == ["deployed"] * 4 + ["missing", "deployed"]
     assert _statuses(report["networks"]["ethereum-sepolia"]) == ["deployed"] * 3 + ["mismatch"] + ["deployed"] * 2
@@ -2311,6 +2434,7 @@ def test_qualification_cli_exits_one_and_names_the_failed_dag_checks(
         "arbitrum-sepolia: QUALIFIED",
         "base-sepolia: NOT QUALIFIED (dag_nodes, account_init_hash)",
         "ethereum-sepolia: NOT QUALIFIED (dag_nodes)",
+        "op-sepolia: QUALIFIED",
     ]
 
 
@@ -2960,6 +3084,7 @@ def test_a_repriced_account_creation_is_warned_about_in_the_report_and_on_stderr
         "base-sepolia: QUALIFIED",
         "ethereum-sepolia: QUALIFIED",
         *(f"ethereum-sepolia: WARNING {warning}" for warning in warnings),
+        "op-sepolia: QUALIFIED",
     ]
 
 
@@ -2976,6 +3101,7 @@ def test_an_exceeded_bound_disqualifies_the_network_and_fails_the_cli(capsys: py
         "arbitrum-sepolia": True,
         "base-sepolia": True,
         "ethereum-sepolia": False,
+        "op-sepolia": True,
     }
     assert warnings == [
         "call_overhead: a CALL with value to a cold empty account costs 247145 gas, 210545 above the L1 reference of "
@@ -2989,6 +3115,7 @@ def test_an_exceeded_bound_disqualifies_the_network_and_fails_the_cli(capsys: py
         "base-sepolia: QUALIFIED",
         "ethereum-sepolia: NOT QUALIFIED (call_overhead)",
         *(f"ethereum-sepolia: WARNING {warning}" for warning in warnings),
+        "op-sepolia: QUALIFIED",
     ]
 
 
