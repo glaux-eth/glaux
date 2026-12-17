@@ -1,4 +1,4 @@
-"""Qualify public testnets for the deterministic deployment of the account core.
+"""Qualify EVM networks for deterministic deployment of the account core.
 
 Every check is a read-only JSON-RPC request. For each requested network:
 
@@ -74,6 +74,7 @@ Usage::
 
     python -m scripts.testnet.qualify_network --networks arbitrum-sepolia,base-sepolia,ethereum-sepolia
         [--json-out FILE] [--rpc net=url] [--allow-insecure-rpc] [--manifest FILE]
+    python -m scripts.testnet.qualify_network --custom-rpc URL [--chain-id INT] [--core-only]
 
 The return code is 0 when every requested network qualifies, 1 otherwise and 2
 when the arguments are invalid or the manifest cannot be read or is invalid.
@@ -131,6 +132,12 @@ LOG_WINDOW = 1_000
 DEEP_LOG_WINDOW = 100_000
 #: Number of 32-byte words each fee oracle read returns.
 FEE_ORACLE_WORDS = {"arb_gas_info": 6, "op_gas_price_oracle": 1}
+FEE_ORACLES = {
+    "none": None,
+    "op": ("op_gas_price_oracle", "0x420000000000000000000000000000000000000F", "0x49948e0e"),  # getL1Fee(bytes)
+    "arb": ("arb_gas_info", "0x000000000000000000000000000000000000006C", "0x41b247a8"),  # getPricesInWei()
+}
+OPTIONAL_CHECKS = frozenset({"entrypoint_v07", "safe_singleton", "safe_proxy_factory", "fee_oracle"})
 
 #: Roles of the DAG nodes of a deployment manifest; the entry contract is written `E` or `Entry`.
 DAG_ROLES = ("F", "V", "C", "R", "I")
@@ -195,10 +202,10 @@ class RpcError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class Network:
-    """A testnet: chain id, default public RPC and L2 fee oracle `(kind, address, selector)`, if any."""
+    """An EVM network with an optional chain ID pin and an optional L2 fee oracle."""
 
     name: str
-    chain_id: int
+    chain_id: int | None
     rpc: str
     fee_oracle: tuple[str, str, str] | None
 
@@ -206,19 +213,10 @@ class Network:
 NETWORKS = {
     network.name: network
     for network in (
-        Network(
-            "arbitrum-sepolia",
-            421614,
-            "https://sepolia-rollup.arbitrum.io/rpc",
-            ("arb_gas_info", "0x000000000000000000000000000000000000006C", "0x41b247a8"),  # getPricesInWei()
-        ),
-        Network(
-            "base-sepolia",
-            84532,
-            "https://sepolia.base.org",
-            ("op_gas_price_oracle", "0x420000000000000000000000000000000000000F", "0x49948e0e"),  # getL1Fee(bytes)
-        ),
+        Network("arbitrum-sepolia", 421614, "https://sepolia-rollup.arbitrum.io/rpc", FEE_ORACLES["arb"]),
+        Network("base-sepolia", 84532, "https://sepolia.base.org", FEE_ORACLES["op"]),
         Network("ethereum-sepolia", 11155111, "https://ethereum-sepolia-rpc.publicnode.com", None),
+        Network("op-sepolia", 11155420, "https://sepolia.optimism.io", FEE_ORACLES["op"]),
     )
 }
 
@@ -288,16 +286,24 @@ def http_rpc_call(url: str, method: str, params: list[Any], timeout: float = 20.
 
 def _data(value: Any) -> bytes:
     """Decode a `0x` byte-string result."""
-    if not isinstance(value, str) or not value.startswith("0x"):
+    if not isinstance(value, str) or re.fullmatch(r"0x(?:[0-9a-fA-F]{2})*", value) is None:
         raise ValueError("malformed data result")
     return bytes.fromhex(value[2:])
 
 
 def _quantity(value: Any) -> int:
     """Decode a `0x` quantity result."""
-    if not isinstance(value, str) or not value.startswith("0x") or len(value) < 3:
+    if not isinstance(value, str) or re.fullmatch(r"0x[0-9a-fA-F]+", value) is None:
         raise ValueError("malformed quantity result")
     return int(value[2:], 16)
+
+
+def read_chain_id(call: Callable[[str, list[Any]], Any]) -> int:
+    """Read a positive chain ID from the endpoint."""
+    chain_id = _quantity(call("eth_chainId", []))
+    if chain_id <= 0:
+        raise ValueError("chain ID must be positive")
+    return chain_id
 
 
 def _check_code(
@@ -324,12 +330,28 @@ def _check_code(
 
 
 def _check_p256(call: Callable[[str, list[Any]], Any]) -> Check:
-    """Require the precompile to accept the valid vector and to reject the flipped one."""
-    valid = _data(call("eth_call", [{"to": P256_PRECOMPILE, "data": PROBE_VALID}, "latest"]))
-    invalid = _data(call("eth_call", [{"to": P256_PRECOMPILE, "data": PROBE_INVALID}, "latest"]))
+    """Classify the two probe replies. The default check passes only with a conforming precompile."""
+    valid_reply = call("eth_call", [{"to": P256_PRECOMPILE, "data": PROBE_VALID}, "latest"])
+    invalid_reply = call("eth_call", [{"to": P256_PRECOMPILE, "data": PROBE_INVALID}, "latest"])
+    try:
+        valid, invalid = _data(valid_reply), _data(invalid_reply)
+    except ValueError as exc:
+        return False, {"p256_mode": "non_conforming", "error": str(exc)}
     accepts, rejects = valid == ONE, invalid in (b"", bytes(WORD))
-    detail = {"address": P256_PRECOMPILE, "accepts_valid": accepts, "rejects_invalid": rejects}
-    return accepts and rejects, detail | {"valid_reply": "0x" + valid.hex(), "invalid_reply": "0x" + invalid.hex()}
+    if accepts and rejects:
+        mode = "precompile_0x100"
+    elif not valid and not invalid:
+        mode = "software_fallback"
+    else:
+        mode = "non_conforming"
+    return accepts and rejects, {
+        "address": P256_PRECOMPILE,
+        "accepts_valid": accepts,
+        "rejects_invalid": rejects,
+        "valid_reply": "0x" + valid.hex(),
+        "invalid_reply": "0x" + invalid.hex(),
+        "p256_mode": mode,
+    }
 
 
 def _check_fee_oracle(call: Callable[[str, list[Any]], Any], oracle: tuple[str, str, str] | None) -> Check:
@@ -412,29 +434,30 @@ def extract_manifest_nodes(manifest: dict[str, Any]) -> tuple[list[dict[str, str
     return normalized, next(node["address"] for node in normalized if node["role"] == "I")
 
 
+def read_dag_node(call: Callable[[str, list[Any]], Any], node: dict[str, str]) -> dict[str, Any]:
+    """Check one DAG node against its pinned runtime code hash."""
+    raw = _data(call("eth_getCode", [node["address"], "latest"]))
+    found = "0x" + keccak(raw).hex() if raw else None
+    if found is None:
+        status = "missing"
+    elif found == node["runtime_codehash"]:
+        status = "deployed"
+    else:
+        status = "mismatch"
+    return {
+        "role": node["role"],
+        "contract": node["contract"],
+        "address": node["address"],
+        "status": status,
+        "bytes": len(raw),
+        "expected_codehash": node["runtime_codehash"],
+        "found_codehash": found,
+    }
+
+
 def _check_dag_nodes(call: Callable[[str, list[Any]], Any], nodes: list[dict[str, str]]) -> Check:
-    """Require every DAG node to carry code whose keccak256 is the runtime code hash that the manifest pins."""
-    results: list[dict[str, Any]] = []
-    for node in nodes:
-        raw = _data(call("eth_getCode", [node["address"], "latest"]))
-        found = "0x" + keccak(raw).hex() if len(raw) > 0 else None
-        if found is None:
-            status = "missing"
-        elif found == node["runtime_codehash"]:
-            status = "deployed"
-        else:
-            status = "mismatch"
-        results.append(
-            {
-                "role": node["role"],
-                "contract": node["contract"],
-                "address": node["address"],
-                "status": status,
-                "bytes": len(raw),
-                "expected_codehash": node["runtime_codehash"],
-                "found_codehash": found,
-            }
-        )
+    """Require every DAG node to carry its pinned runtime code."""
+    results = [read_dag_node(call, node) for node in nodes]
     return all(item["status"] == "deployed" for item in results), {"nodes": results}
 
 
@@ -654,6 +677,8 @@ def qualify_network(
     manifest: dict[str, Any] | None = None,
     *,
     allow_insecure_rpc: bool = False,
+    core_only: bool = False,
+    allow_software_p256: bool = False,
 ) -> dict:
     """Run every check against one network and return its report entry.
 
@@ -661,11 +686,13 @@ def qualify_network(
     whose text never echoes the URL, before any request is sent. With `manifest`, the checks `dag_nodes` and
     `account_init_hash` follow `p256_precompile`; a manifest whose DAG nodes are invalid raises `ValueError` before
     any request is sent. The check `call_overhead` comes last: it fails when a projected overhead exceeds its bound
-    or the probe is unavailable. Its warnings are listed under `warnings`.
+    or the probe is unavailable. `core_only` keeps ecosystem checks in the report without requiring them to pass.
+    `allow_software_p256` and `core_only` both accept an empty precompile with a warning.
     """
     url = rpc_url or network.rpc
     validate_rpc_url(url, allow_insecure_http=allow_insecure_rpc)
     head: list[int] = []
+    resolved_chain_id = network.chain_id
 
     def call(method: str, params: list[Any]) -> Any:
         try:
@@ -675,8 +702,11 @@ def qualify_network(
             raise RpcError(redact(str(exc), url)) from exc
 
     def chain_id() -> Check:
-        found = _quantity(call("eth_chainId", []))
-        return found == network.chain_id, {"expected": network.chain_id, "found": found}
+        nonlocal resolved_chain_id
+        found = read_chain_id(call)
+        if resolved_chain_id is None:
+            resolved_chain_id = found
+        return found == resolved_chain_id, {"expected": network.chain_id, "found": found}
 
     def block_number() -> Check:
         head.append(_quantity(call("eth_blockNumber", [])))
@@ -705,26 +735,36 @@ def qualify_network(
         ("logs_window", lambda: _check_logs(call, head)),
     )
     checks = []
+    warnings = []
     for name, body in plan:
         try:
             ok, detail = body()
         except (RpcError, ValueError) as exc:
             ok, detail = False, {"error": redact(str(exc), url)}
+        if name == "p256_precompile":
+            for key in ("valid_reply", "invalid_reply"):
+                if key in detail:
+                    detail[key] = redact(detail[key], url)
+            if detail.get("p256_mode") == "software_fallback" and (allow_software_p256 or core_only):
+                ok = True
+                warnings.append("p256_precompile: 0x100 returned empty replies, using the Glaux software verifier")
+        if core_only and name in OPTIONAL_CHECKS and not ok:
+            warnings.append(f"{name}: optional check failed in core-only qualification")
         checks.append({"name": name, "ok": ok, "detail": detail})
     # The probe runs last; an exceeded bound and an unavailable probe both fail the check.
     try:
-        call_overhead, warnings = _probe_call_overhead(call)
+        call_overhead, overhead_warnings = _probe_call_overhead(call)
     except (RpcError, ValueError) as exc:
-        call_overhead, warnings = unavailable_call_overhead(redact(str(exc), url))
+        call_overhead, overhead_warnings = unavailable_call_overhead(redact(str(exc), url))
     checks.append(
         {"name": "call_overhead", "ok": call_overhead["status"] == STATUS_WITHIN, "detail": call_overhead}
     )
     return {
-        "chain_id": network.chain_id,
+        "chain_id": resolved_chain_id,
         "rpc": "override" if rpc_url else "default",
-        "qualified": all(check["ok"] for check in checks),
+        "qualified": all(check["ok"] for check in checks if not core_only or check["name"] not in OPTIONAL_CHECKS),
         "checks": checks,
-        "warnings": warnings,
+        "warnings": warnings + overhead_warnings,
     }
 
 
@@ -735,22 +775,37 @@ def build_report(
     manifest: dict[str, Any] | None = None,
     *,
     allow_insecure_rpc: bool = False,
+    core_only: bool = False,
+    allow_software_p256: bool = False,
+    custom_network: Network | None = None,
 ) -> dict:
     """Qualify the named networks, each on its default RPC unless `urls` overrides it, and return the report.
 
     Every URL is validated, and with `manifest` every network is also checked for the DAG of that manifest; an
     invalid URL or a manifest whose DAG nodes are invalid raises `ValueError` before any request is sent.
     """
-    overrides = urls or {}
-    for name in names:
-        validate_rpc_url(overrides.get(name) or NETWORKS[name].rpc, allow_insecure_http=allow_insecure_rpc)
+    requested = {name: NETWORKS[name] for name in names}
+    overrides = dict(urls or {})
+    if custom_network is not None:
+        if custom_network.name in NETWORKS:
+            raise ValueError("the custom network name must differ from the built-in network names")
+        requested[custom_network.name] = custom_network
+        overrides[custom_network.name] = custom_network.rpc
+    for name, network in requested.items():
+        validate_rpc_url(overrides.get(name) or network.rpc, allow_insecure_http=allow_insecure_rpc)
     if manifest is not None:
         extract_manifest_nodes(manifest)
     networks = {
         name: qualify_network(
-            NETWORKS[name], rpc_call, overrides.get(name), manifest, allow_insecure_rpc=allow_insecure_rpc
+            network,
+            rpc_call,
+            overrides.get(name),
+            manifest,
+            allow_insecure_rpc=allow_insecure_rpc,
+            core_only=core_only,
+            allow_software_p256=allow_software_p256,
         )
-        for name in names
+        for name, network in requested.items()
     }
     qualified = bool(networks) and all(entry["qualified"] for entry in networks.values())
     return {"schema": SCHEMA, "qualified": qualified, "networks": networks}
@@ -758,8 +813,14 @@ def build_report(
 
 def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> int:
     """Run the command line and return the exit code."""
-    parser = argparse.ArgumentParser(description="Qualify testnets for the deterministic deployment.")
-    parser.add_argument("--networks", required=True, help="comma-separated names: " + ", ".join(NETWORKS))
+    parser = argparse.ArgumentParser(description="Qualify EVM networks for deterministic deployment.")
+    parser.add_argument("--networks", help="comma-separated names: " + ", ".join(NETWORKS))
+    parser.add_argument("--custom-rpc", metavar="URL", help="RPC endpoint for a custom EVM network")
+    parser.add_argument("--custom-name", metavar="NAME", help="name of the custom network (default: custom)")
+    parser.add_argument("--chain-id", metavar="INT", help="expected custom chain ID (default: auto-detect)")
+    parser.add_argument("--fee-oracle", metavar="{none,op,arb}", help="custom network fee oracle (default: none)")
+    parser.add_argument("--core-only", action="store_true", help="require only checks for the native core")
+    parser.add_argument("--allow-software-p256", action="store_true", help="accept an absent P-256 precompile")
     parser.add_argument("--json-out", type=Path, help="write the JSON report to this file instead of stdout")
     parser.add_argument(
         "--rpc", action="append", default=[], metavar="NET=URL", help="override one network's RPC (https://)"
@@ -772,10 +833,36 @@ def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> in
     parser.add_argument(
         "--manifest", type=Path, default=None, metavar="FILE", help="also verify the DAG of this deployment manifest"
     )
-    args = parser.parse_args(argv)
-    names = list(dict.fromkeys(name.strip() for name in args.networks.split(",") if name.strip()))
-    if not names or any(name not in NETWORKS for name in names):
+    args, unknown = parser.parse_known_args(argv)
+    if unknown:
+        parser.error("unrecognized arguments")
+    names = list(dict.fromkeys(name.strip() for name in (args.networks or "").split(",") if name.strip()))
+    if args.networks is not None and (not names or any(name not in NETWORKS for name in names)):
         parser.error("--networks must name one or more of: " + ", ".join(NETWORKS))
+    custom_network = None
+    if args.custom_rpc is None:
+        if not names:
+            parser.error("specify --networks or --custom-rpc")
+        if any(value is not None for value in (args.custom_name, args.chain_id, args.fee_oracle)):
+            parser.error("--custom-name, --chain-id and --fee-oracle require --custom-rpc")
+    else:
+        name = args.custom_name if args.custom_name is not None else "custom"
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) is None or name in NETWORKS:
+            parser.error("--custom-name must be a label distinct from the built-in names")
+        try:
+            validate_rpc_url(args.custom_rpc, allow_insecure_http=args.allow_insecure_rpc)
+        except ValueError as exc:
+            parser.error(f"--custom-rpc: {exc}")
+        try:
+            chain_id = None if args.chain_id is None else int(args.chain_id)
+        except ValueError:
+            parser.error("--chain-id must be a positive integer")
+        if chain_id is not None and chain_id <= 0:
+            parser.error("--chain-id must be a positive integer")
+        oracle = args.fee_oracle if args.fee_oracle is not None else "none"
+        if oracle not in FEE_ORACLES:
+            parser.error("--fee-oracle must be one of: none, op, arb")
+        custom_network = Network(name, chain_id, args.custom_rpc, FEE_ORACLES[oracle])
     overrides: dict[str, str] = {}
     for item in args.rpc:
         name, _, url = item.partition("=")
@@ -794,17 +881,34 @@ def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> in
             manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
             extract_manifest_nodes(manifest)
         except (OSError, ValueError) as exc:
-            print(f"qualify_network: invalid manifest: {type(exc).__name__}: {exc}", file=sys.stderr)
+            endpoints = [*overrides.values()]
+            if custom_network is not None:
+                endpoints.append(custom_network.rpc)
+            message = f"qualify_network: invalid manifest: {type(exc).__name__}: {exc}"
+            print(redact(message, *endpoints), file=sys.stderr)
             return 2
 
-    report = build_report(names, rpc_call, overrides, manifest, allow_insecure_rpc=args.allow_insecure_rpc)
+    report = build_report(
+        names,
+        rpc_call,
+        overrides,
+        manifest,
+        allow_insecure_rpc=args.allow_insecure_rpc,
+        core_only=args.core_only,
+        allow_software_p256=args.allow_software_p256,
+        custom_network=custom_network,
+    )
     text = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.json_out is not None:
         args.json_out.write_text(text, encoding="utf-8")
     else:
         sys.stdout.write(text)
     for name, entry in report["networks"].items():
-        failed = ", ".join(check["name"] for check in entry["checks"] if not check["ok"])
+        failed = ", ".join(
+            check["name"]
+            for check in entry["checks"]
+            if not check["ok"] and (not args.core_only or check["name"] not in OPTIONAL_CHECKS)
+        )
         print(f"{name}: " + (f"NOT QUALIFIED ({failed})" if failed else "QUALIFIED"), file=sys.stderr)
         for warning in entry["warnings"]:
             print(f"{name}: WARNING {warning}", file=sys.stderr)
