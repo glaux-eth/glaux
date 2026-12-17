@@ -123,7 +123,7 @@ A real EIP-7702 pointer supplies dispatch, and only the raw code seen by the sim
 | One-transaction migration, two-key reserve (`MigrationStateTest.test_prefixGas --isolate`, optimized build) | `4,112,212` gas, `24.51%` of Osaka's EIP-7825 cap of `16,777,216` |
 | Prague and Osaka bytecode for the five new lock entries | Identical |
 | Branch coverage of the three new sources | 100% |
-| Targeted mutants in [`run_mutation_campaign.py`](../scripts/tools/run_mutation_campaign.py) | 20 targets (12 `eip7851-*` and 8 `eip8151-*`). The earlier local run killed 16/16 targets. |
+| Targeted mutants in [`run_mutation_campaign.py`](../scripts/tools/run_mutation_campaign.py) | 20/20 targets killed locally (`12` `eip7851-*` and `8` `eip8151-*`; 16/16 in the earlier run plus 4/4 for the `v0.11.0` delta). |
 
 `test_prefixGas` with `--isolate` measures the isolated transaction through the shell with `STOP` in place of `0xA7` (`4,078,112` gas including intrinsic and 31,950-byte calldata), adds a modeled `9,100` gas for `SETSELFDELEGATE` (`4,087,212`) and `25,000` gas for one EIP-7702 authorization before refunds (`4,112,212`), and asserts that the total stays under the cap. The transaction verifies four `SLH-DSA` signatures: two possession proofs in the birth segment and two in the canary.
 
