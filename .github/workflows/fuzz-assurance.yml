@@ -1,0 +1,117 @@
+name: Seeded fuzz assurance
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      fuzz_runs:
+        description: Default runs per fuzz test (1 through 10000)
+        type: number
+        default: 1024
+      fuzz_seed:
+        description: 32-byte hex seed with 0x prefix (empty derives the seed from the commit)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@b00af27efadbc7b4ca8b82abbd903b17cc874d2a # v1.9.0
+        with:
+          version: v1.7.1
+          cache: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version-file: .python-version
+
+      - name: Check approved Solidity compiler pins
+        run: python .github/tools/check_compiler_pins.py
+
+      - name: Install the pinned Solidity compilers
+        run: |
+          compiler_dir=$(mktemp -d)
+          trap 'rm -f -- "$compiler_dir/solc-0.8.21" "$compiler_dir/solc-0.8.28"; rmdir "$compiler_dir"' EXIT
+          for build in 0.8.21+commit.d9974bed 0.8.28+commit.7893614a; do
+            version=${build%%+*}
+            curl --fail --silent --show-error --location --retry 3 \
+              --connect-timeout 15 --max-time 120 --proto '=https' --proto-redir '=https' \
+              "https://binaries.soliditylang.org/linux-amd64/solc-linux-amd64-v$build" \
+              -o "$compiler_dir/solc-$version"
+          done
+          (
+            cd "$compiler_dir"
+            # https://binaries.soliditylang.org/linux-amd64/list.json
+            sha256sum --check <<'SHA256'
+          f2857a898be15c69e8de5598dcd3f3e169e94964a0ce9a0bbb1b111f145a81df  solc-0.8.21
+          9a0fb7e0db2c0641dbae1c5cc645dc686820c83af516226abb1c0a2f76636f25  solc-0.8.28
+          SHA256
+          )
+          for version in 0.8.21 0.8.28; do
+            install -D -m 0755 "$compiler_dir/solc-$version" "$HOME/.svm/$version/solc-$version"
+          done
+
+      - name: Fetch and verify the Solidity test dependency
+        run: |
+          dependency_path=lib/account-abstraction
+          dependency_commit=7af70c8993a6f42973f520ae0752386a5032abe7
+          dependency_tree=a7587c3d8bf7b9c5564e3c8aea2b04e289d05184
+          test ! -e "$dependency_path"
+          staging_dir=$(mktemp -d lib/.account-abstraction.XXXXXX)
+          git init -q "$staging_dir"
+          git -C "$staging_dir" -c fetch.fsckObjects=true fetch --depth 1 --no-tags --no-recurse-submodules \
+            https://github.com/eth-infinitism/account-abstraction.git "$dependency_commit"
+          test "$(git -C "$staging_dir" rev-parse --verify FETCH_HEAD)" = "$dependency_commit"
+          if [[ $(git -C "$staging_dir" rev-parse --verify "${dependency_commit}^{tree}") != "$dependency_tree" ]]; then
+            echo '::error::The account-abstraction tree does not match the pinned hash.'
+            exit 1
+          fi
+          git -C "$staging_dir" checkout --detach --no-recurse-submodules "$dependency_commit"
+          mv "$staging_dir" "$dependency_path"
+
+      - name: Run seeded Prague and Osaka fuzz tests offline
+        id: fuzz
+        env:
+          FUZZ_RUNS: ${{ github.event.inputs.fuzz_runs }}
+          FUZZ_SEED: ${{ github.event.inputs.fuzz_seed }}
+        run: |
+          args=(--json-out "$RUNNER_TEMP/seeded-fuzz.json")
+          if [[ -n "$FUZZ_RUNS" ]]; then
+            args+=(--fuzz-runs "$FUZZ_RUNS")
+          fi
+          if [[ -n "$FUZZ_SEED" ]]; then
+            args+=(--fuzz-seed "$FUZZ_SEED")
+          fi
+          python -B scripts/tools/run_seeded_fuzz.py "${args[@]}"
+
+      - name: Publish the fuzz report
+        if: ${{ !cancelled() && (steps.fuzz.outcome == 'success' || steps.fuzz.outcome == 'failure') }}
+        run: |
+          report="$RUNNER_TEMP/seeded-fuzz.json"
+          if [[ -f "$report" ]]; then
+            {
+              echo '### Seeded fuzz assurance'
+              echo
+              echo '```json'
+              cat "$report"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
