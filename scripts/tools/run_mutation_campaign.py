@@ -1677,10 +1677,19 @@ def _ignore(root: Path) -> Callable[[str, list[str]], set[str]]:
 
 
 def _copy_file(copy: Path, relative: str, label: str) -> Path:
-    """Return the regular file `relative` of `copy`, refusing symlinks and anything that leaves the copy."""
-    path = copy / relative
+    """Return the regular file `relative` of `copy`, refusing absolute paths, symlinks, and escapes."""
+    rel_path = Path(relative)
+    path = copy / rel_path
     try:
-        safe = not path.is_symlink() and path.is_file() and path.resolve() == copy.resolve() / relative
+        copy_root = copy.resolve()
+        resolved = path.resolve()
+        safe = (
+            not rel_path.is_absolute()
+            and not path.is_symlink()
+            and path.is_file()
+            and resolved.is_relative_to(copy_root)
+            and resolved == copy_root / rel_path
+        )
     except (OSError, RuntimeError):
         safe = False
     if not safe:

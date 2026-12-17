@@ -360,6 +360,28 @@ class CampaignTest(unittest.TestCase):
                 self.assertEqual(outside.read_text(encoding="utf-8"), foreign)
                 self.assertEqual(target.read_text(encoding="utf-8"), mutant.original + "\n")
 
+    def test_copy_file_rejects_absolute_paths_and_symlinked_parent_directories(self) -> None:
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        copy = base / "copy"
+        copy.mkdir()
+        outside_dir = base / "outside"
+        outside_dir.mkdir()
+        outside_file = outside_dir / "Guard.sol"
+        outside_file.write_text(MODULE, encoding="utf-8")
+
+        # Canonical absolute path outside `copy` must be rejected even though Path.__truediv__ ignores `copy`.
+        abs_target = str(outside_file.resolve())
+        with self.assertRaises(campaign.cli.ToolError) as caught_abs:
+            campaign._copy_file(copy, abs_target, "abs-test")
+        self.assertEqual(caught_abs.exception.code, "UNSAFE_TARGET")
+
+        # Regular file reached through a symlinked ancestor directory must also be rejected.
+        (copy / "src").mkdir()
+        (copy / "src" / "modules").symlink_to(outside_dir.resolve(), target_is_directory=True)
+        with self.assertRaises(campaign.cli.ToolError) as caught_parent:
+            campaign._copy_file(copy, "src/modules/Guard.sol", "parent-link-test")
+        self.assertEqual(caught_parent.exception.code, "UNSAFE_TARGET")
+
     def test_checks_pin_helper_failure_is_a_tool_error_and_restores_the_copy(self) -> None:
         copy = Path(self.enterContext(tempfile.TemporaryDirectory()))
         mutant, target, cold = self._pin_copy(copy)
