@@ -99,9 +99,12 @@ export function encodeClearStealthMetaAddressCalldata(schemeId: UintLike): Hex {
 /** Build a zero-value call to retire the caller's stealth meta-address for a scheme. */
 export function buildClearStealthMetaAddressCall(
   schemeId: UintLike, registry: Address = ERC6538_REGISTRY,
-): Readonly<{ to: Address; value: 0n; data: Hex }> {
-  const to = assertSafeDestination({ destination: registry });
-  return Object.freeze({ to, value: 0n, data: encodeClearStealthMetaAddressCalldata(schemeId) });
+): StealthCall {
+  const target = assertSafeDestination({ destination: registry });
+  if (target === "0xfffffffffffffffffffffffffffffffffffffffe") {
+    throw new CommitmentError("registry must not be the EIP-7708 sentinel address");
+  }
+  return Object.freeze({ target, value: 0n, data: encodeClearStealthMetaAddressCalldata(schemeId) });
 }
 
 /** Encode an announcement with caller-supplied scheme data and a view tag in the first metadata byte. */

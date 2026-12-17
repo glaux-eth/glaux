@@ -51,20 +51,40 @@ test("ERC-6538 explicitly clears a scheme with canonical empty registerKeys call
   const data = encodeClearStealthMetaAddressCalldata(3n);
   assert.equal(data, expected);
   assert.equal(hexToBytes(data).length, 100);
-  assert.deepEqual(buildClearStealthMetaAddressCall(3), {
-    to: "0x6538e6bf4b0ebd30a8ea093027ac2422ce5d6538", value: 0n, data: expected,
+  const call = buildClearStealthMetaAddressCall(3);
+  assert.deepEqual(call, {
+    target: "0x6538e6bf4b0ebd30a8ea093027ac2422ce5d6538", value: 0n, data: expected,
   });
-  assert.deepEqual(buildClearStealthMetaAddressCall(3n, TOKEN), { to: TOKEN, value: 0n, data: expected });
-  assert.throws(() => buildClearStealthMetaAddressCall(3, ZERO_ADDRESS), /zero address/);
+  assert.ok(Object.isFrozen(call));
+  assert.deepEqual(buildClearStealthMetaAddressCall(3n, TOKEN), { target: TOKEN, value: 0n, data: expected });
 });
 
 test("ERC-6538 clearing requires a positive uint256 scheme ID", () => {
-  for (const schemeId of [0, -1, 0n, -1n, 3.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, 1n << 256n]) {
-    assert.throws(() => encodeClearStealthMetaAddressCalldata(schemeId), CodecError);
-    assert.throws(() => buildClearStealthMetaAddressCall(schemeId), CodecError);
+  const invalidSchemes = [
+    0, -1, 0n, -1n, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1,
+    true as unknown as number, "3" as unknown as number,
+    null as unknown as number, undefined as unknown as number, 1n << 256n,
+  ];
+  for (const schemeId of invalidSchemes) {
+    const input = `${typeof schemeId} ${String(schemeId)}`;
+    assert.throws(() => encodeClearStealthMetaAddressCalldata(schemeId), CodecError, `encode ${input}`);
+    assert.throws(() => buildClearStealthMetaAddressCall(schemeId), CodecError, `build ${input}`);
   }
   const max = (1n << 256n) - 1n;
   assert.equal(encodeClearStealthMetaAddressCalldata(max), `0x042c7aa3${word(max)}${word(64n)}${word(0n)}`);
+});
+
+test("ERC-6538 clearing rejects invalid registries", () => {
+  const invalidRegistries = [
+    [ZERO_ADDRESS, /zero address/],
+    ["0x0000000000000000000000000000000000000005", /precompile/],
+    ["0xfffffffffffffffffffffffffffffffffffffffe", /EIP-7708/],
+    ["0x6538e6bf4B0eBd30A8Ea093027Ac2422ce5d6538", /EIP-55 checksum/],
+    ["0x6538e6bf4b0ebd30a8ea093027ac2422ce5d653g", /40 hex digits/],
+  ] as const;
+  for (const [registry, error] of invalidRegistries) {
+    assert.throws(() => buildClearStealthMetaAddressCall(3, registry), error, registry);
+  }
 });
 
 test("ERC-6538 registration rejects empty meta-addresses even for unknown schemes", () => {
