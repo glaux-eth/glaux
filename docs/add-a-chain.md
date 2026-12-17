@@ -2,6 +2,8 @@
 
 Run these commands from the repository root with the pinned Python dependencies and Foundry installed. Set `RPC_URL` to the target endpoint and `CHAIN_ID` to its decimal chain ID. Use the same reviewed [deployment manifest](../deploy/glaux-k1-testnet-candidate.json) throughout. The checked-in candidate has `canonical: false`.
 
+The candidate is already live on Ethereum Sepolia (11155111), Arbitrum Sepolia (421614), Base Sepolia (84532), and OP Sepolia (11155420). Find the shared CREATE2 addresses and transaction hashes in [Live Tier 1 Testnets](multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false).
+
 ## 1. Qualify the endpoint
 
 ```bash
@@ -30,9 +32,18 @@ python3 -m scripts.testnet.deploy_dag --manifest deploy/glaux-k1-testnet-candida
 
 Review the plan, then replace `--dry-run` with `--broadcast --account "$DEPLOYER_ACCOUNT" --record-out "deploy/chains/$CHAIN_ID.json"`. `DEPLOYER_ACCOUNT` is the name of a funded Foundry keystore account. Use `--ledger` or `--trezor` in place of `--account` to sign with a hardware wallet. For local `http://` endpoints, pass `--allow-insecure-rpc` to each command.
 
-The planner skips nodes with matching code, including previously deployed `F` and `V`, and aborts on any mismatch. `--cast-script FILE` exports the planned Cast commands for inspection. Use the deployment CLI to verify the runtime codehash after each receipt and write the chain record. The record lists transaction hashes for the nodes deployed during that run. Use `--validate-record FILE --manifest FILE` to check a record against its manifest offline.
+The planner skips nodes with matching code, including previously deployed `F` and `V`, and aborts on any mismatch. `--cast-script FILE` exports the planned Cast commands for inspection. Use the deployment CLI to verify the runtime code hash after each receipt and write the chain record. The record lists transaction hashes for the nodes deployed during that run.
 
 ## 3. Verify the deployed core
+
+Validate the chain record offline, then set `ADDRESS` to a role's address and compare its live runtime code hash with `verified_codehashes`.
+
+```bash
+python3 -m scripts.testnet.deploy_dag --manifest deploy/glaux-k1-testnet-candidate.json --chain-id "$CHAIN_ID" --validate-record "deploy/chains/$CHAIN_ID.json"
+cast code "$ADDRESS" --rpc-url "$RPC_URL" | cast keccak
+```
+
+Run the core checks on the live endpoint.
 
 ```bash
 python3 -m scripts.testnet.qualify_network --custom-rpc "$RPC_URL" \

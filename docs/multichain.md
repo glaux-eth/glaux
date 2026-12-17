@@ -4,6 +4,66 @@ A glaux account has the same address on every EVM network, including networks ad
 
 Lazy delivery has declared trade-offs: until a signed change reaches a lagging network, the old keys remain valid there, and signing conflicting changes for the same counter or root forks the networks ([Specification §10.4](spec/spec-part-04.md#104-limits-and-qualification-gates)).
 
+## Live Tier 1 Testnets (`v0.6.0` pre-canonical candidate, `canonical: false`)
+
+On 2026-12-17 the frozen core passed live P-256 precompile, deployment, and runtime-codehash verification across four Tier 1 testnets. The [candidate manifest](../deploy/glaux-k1-testnet-candidate.json) records their chain IDs, the shared clone init hash, and the NICK factory.
+
+| Network | Chain ID | Deployment record |
+| --- | ---: | --- |
+| Ethereum Sepolia | 11155111 | [11155111.json](../deploy/chains/11155111.json) |
+| Arbitrum Sepolia | 421614 | [421614.json](../deploy/chains/421614.json) |
+| Base Sepolia | 84532 | [84532.json](../deploy/chains/84532.json) |
+| OP Sepolia | 11155420 | [11155420.json](../deploy/chains/11155420.json) |
+
+### Shared CREATE2 addresses
+
+| Role | Contract | Address on all four testnets |
+| --- | --- | --- |
+| F | `P256Verifier` | `0xA8Aa7d6525aB427D1A4a51cE2a4b2ad7D97d6EF3` |
+| V | `GlauxSlhVerifier` | `0x8E54Ce06A80620061bf0c54251F5F888b800CAf9` |
+| C | `GlauxChecks` | `0xD09dfd9DAEF8A1c6b89b54c759351913917D3a2d` |
+| R | `GlauxCold` | `0x3b7A0Ba150d21F5081Ad382E325D26a9536882da` |
+| I | `GlauxAccount` | `0x91cc8B13A3860F6b35DDb2E6860825E833b0dC06` |
+| Entry (`E` in chain records) | `GlauxEntry` | `0x1338667649bBfb818ee6d9F938CF34C3f722b79f` |
+
+### Deployment transactions
+
+The broadcasts reused the existing matching `F` and `V` deployments on Ethereum, Arbitrum, and Base Sepolia. On OP Sepolia the broadcast deployed all six contracts.
+
+| Chain ID | Role | Transaction hash |
+| ---: | --- | --- |
+| 11155111 | C | `0x40c9371f84f58b527888b11f32c2fac313d9f9bccde74ba7f38bf785cceff657` |
+| 11155111 | R | `0xef42532346dc9f7bb669d11873068e8f98d6dfbdf8cf1c8462dc4d39528fc389` |
+| 11155111 | I | `0x7a6ba77d49f9343e76aec08dac50e6c8239e668e4585fe1b99c4ce8a4a72cad8` |
+| 11155111 | Entry | `0x5172b80db881cea248668d97c5e67001560b78e50d40d534d4c6a8c516aed9ef` |
+| 421614 | C | `0x718285fef4eed20937597ac0be2502635920b4d020e5fc5f16540d863670bb69` |
+| 421614 | R | `0xc30816e2cc203446fa1e2e1527ca0df6c52aeeb2b8cbec76ef0b1782c3283a79` |
+| 421614 | I | `0x64ad00488b5e91edf56649457ce2ff772fc644948556f5499c14e19ccac25350` |
+| 421614 | Entry | `0xdea3a40e36aa52411140f2faa97fd9261faba8f548925f74b07a06812781f306` |
+| 84532 | C | `0x8c728af19c0447f5e900318f0a961b500b837f9ac0b2dfc11d1267db83a127ff` |
+| 84532 | R | `0x4bb4cacd0f3aac9767be5aff4d1ad1b0be39062b7f639979b9be07149b172ac0` |
+| 84532 | I | `0x04e7b3fc03cd7ffb4038a03edd40b9a0fdd32bd9fcc7e1512f486105a3e9303e` |
+| 84532 | Entry | `0x8651957abc16041dc8ddf7cf5a477c8c8aa2543c0bc0623f5ad7f238525aad6c` |
+| 11155420 | F | `0xcf7d8c6dd29ee5c50631d525fcea0fe978dfaeb104bb7e98a66126e07d976a79` |
+| 11155420 | V | `0xb82239c15ced17692d17b1149abca3f78b0e1a3f8e5a50a42ad3e6a596105e33` |
+| 11155420 | C | `0x0628338af4baff816e69ebb2063452cdec303b63f7c5e370c8f75e55e782a3c5` |
+| 11155420 | R | `0x56cbb51f45d838dc2da9e4586c6651e127c24f3ca67943a9f52c7ba4318e463a` |
+| 11155420 | I | `0xe376a93d4559e857a82adcdc779de761e4c76514f86fb90f57e5f9194b26f745` |
+| 11155420 | Entry | `0x5cb3d4b67912cd1f3ad8b8c9c00e13465b0ca204f5abe66a39df3b03d2130dd9` |
+
+### Verify the records and runtime code
+
+From the repository root (with the Python testnet dependencies and Foundry installed), set `CHAIN_ID` and `RPC_URL` for one of the testnets, `ADDRESS` to a contract address above, and `TX` to a deployment hash above. Compare the output of `cast keccak` with that role's `verified_codehashes` entry in the chain record.
+
+```bash
+python3 -m scripts.testnet.deploy_dag --manifest deploy/glaux-k1-testnet-candidate.json --chain-id "$CHAIN_ID" --validate-record "deploy/chains/$CHAIN_ID.json"
+python3 -m scripts.testnet.qualify_network --networks op-sepolia --manifest deploy/glaux-k1-testnet-candidate.json
+cast code "$ADDRESS" --rpc-url "$RPC_URL" | cast keccak
+cast receipt "$TX" --rpc-url "$RPC_URL" contractAddress status
+```
+
+Full end-to-end testing, live recovery, cost benchmarks, bundler interoperability, and npm publication remain on the [`v0.12.0` roadmap](milestones.md#v0120-testnet-milestone).
+
 ## Address derivation
 
 The initial configuration determines the account address on each eligible network ([Specification §5.1](spec/spec-part-02.md#51-components-and-addresses), [§5.3](spec/spec-part-02.md#53-configuration-commitment)). See the [primitive catalogue](primitives.md#summary).
@@ -213,7 +273,7 @@ For the self-service workflow, see [Add an EVM chain](add-a-chain.md).
 
 The six frozen core components are network independent and their constructors do not read the chain ID ([Specification §5.1](spec/spec-part-02.md#51-components-and-addresses)). The opt-in `GlauxArbitrumL1StateRootOracle` intentionally checks `block.chainid` against ArbSys during construction. Account creation is planned on **Ethereum, Base, and Arbitrum**; the final set of supported networks depends on deployment and support.
 
-The 2026-12-10 deployment records cover `v0.4.0` on Arbitrum Sepolia (`421614`), Base Sepolia (`84532`), and Ethereum Sepolia (`11155111`). The `v0.11.0` candidate with its frozen `v0.6.0` core is unbroadcast. No network is declared qualified. Per-network recovery and delivery tests, live bundler acceptance, and real-device tests remain open. See the [deployment record](evidence.md#public-testnet-candidate-deployment-canonical-false) and [milestones](milestones.md).
+The [live Tier 1 testnets](#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false) passed deployment checks for the frozen core. Full release qualification, including per-network recovery and delivery tests, live bundler acceptance, and real-device tests, remains open. See the [milestones](milestones.md). The [2026-12-10 deployment records](evidence.md#public-testnet-candidate-deployment-canonical-false) cover the earlier `v0.4.0` core.
 
 ### Requirements to qualify a network
 

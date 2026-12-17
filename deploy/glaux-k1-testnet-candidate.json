@@ -8,6 +8,32 @@
     "V": "0x8E54Ce06A80620061bf0c54251F5F888b800CAf9"
   },
   "canonical": false,
+  "chains": {
+    "arbitrum-sepolia": {
+      "chain_id": 421614,
+      "date": "2026-12-17",
+      "init_hash": "0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6",
+      "nick": "0x4e59b44847b379578588920cA78FbF26c0B4956C"
+    },
+    "base-sepolia": {
+      "chain_id": 84532,
+      "date": "2026-12-17",
+      "init_hash": "0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6",
+      "nick": "0x4e59b44847b379578588920cA78FbF26c0B4956C"
+    },
+    "ethereum-sepolia": {
+      "chain_id": 11155111,
+      "date": "2026-12-17",
+      "init_hash": "0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6",
+      "nick": "0x4e59b44847b379578588920cA78FbF26c0B4956C"
+    },
+    "op-sepolia": {
+      "chain_id": 11155420,
+      "date": "2026-12-17",
+      "init_hash": "0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6",
+      "nick": "0x4e59b44847b379578588920cA78FbF26c0B4956C"
+    }
+  },
   "checks_hash": {
     "addresses": {
       "C": "0xd09dfd9daef8a1c6b89b54c759351913917d3a2d",

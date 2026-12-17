@@ -4,7 +4,7 @@ This page records releases through `v0.11.0` and the qualification work required
 
 ## Before mainnet use
 
-The core contracts, their `codehash.lock` entries and `deploy/glaux-k1-testnet-candidate.json` remain at the `v0.6.0` baseline (`d7dfcb46`, `canonical: false`). The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia and Ethereum Sepolia deployed `v0.4.0`. End-to-end multi-testnet qualification, an external audit and the post-audit canonical ceremony remain open. No canonical salts or deployment exist yet. The [README status](../README.md#status) summarizes the current release.
+The frozen `v0.6.0` core (`d7dfcb46`, `canonical: false`) is live on [four Tier 1 testnets](multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false). End-to-end multi-testnet qualification, an external audit and the post-audit canonical ceremony remain open. No canonical salts or deployment exist yet. The [README status](../README.md#status) summarizes the current release.
 
 ## What v0.1.0 delivers
 
@@ -116,7 +116,17 @@ The [opt-in contracts](overview.md#opt-in-contracts) add a dual ERC-7579 validat
 
 ### Next steps after v0.11.0
 
-- **Testnet qualification.** Per-network qualification records and end-to-end multi-testnet recovery and delivery demonstrations remain open.
+#### v0.12.0 testnet milestone
+
+The 2026-12-17 broadcasts deployed the `v0.6.0` pre-canonical candidate (`canonical: false`) on Ethereum Sepolia (11155111), Arbitrum Sepolia (421614), Base Sepolia (84532), and OP Sepolia (11155420). The records include [shared CREATE2 addresses, deployment transaction hashes, and verification commands](multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false).
+
+- **End-to-end testnet qualification.** Full multi-testnet account flows, ordered delivery, and [live recovery (#46)](https://github.com/glaux-eth/glaux/issues/46) remain open.
+- **Cost benchmarks.** [Per-network cost measurements (#3)](https://github.com/glaux-eth/glaux/issues/3) remain open.
+- **Bundler interoperability.** [ERC-4337 bundler testing (#4)](https://github.com/glaux-eth/glaux/issues/4) and [live interoperability (#47)](https://github.com/glaux-eth/glaux/issues/47) remain open.
+- **SDK publication.** [npm publication (#5)](https://github.com/glaux-eth/glaux/issues/5) remains open.
+
+#### Other work before mainnet
+
 - **Device and bundler qualification ([Issue #26](https://github.com/glaux-eth/glaux/issues/26)).** Qualification of commercial hardware wallets, FIDO2/WebAuthn passkeys, and ERC-4337 bundlers.
 - **Optional modules.** All optional contracts are off by default. The PQ and classical policy modules already provide rolling 24-hour caps, 1-hour to 30-day delay queues, emergency freeze and cancellation. The separate [`glaux-eth/pq-stark-prover`](https://github.com/glaux-eth/pq-stark-prover) verified 128 SLH-DSA signatures in a four-layer recursive proof on Ethereum Mainnet using synthetic operation hashes. [Companion Mainnet demo](post-quantum.md#transparent-stark-prover-and-verifier) Independent audits, policy and proof-system qualification, ERC-7562 and public bundler admission of aggregated operations, and broader third-party module interoperability remain open. [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module) is an archived read-only benchmark reference for the off-by-default Falcon-512 `CompactModule v2`. Local tests use mocks and fixtures for that module interface. [Daily modules and qualification](post-quantum.md#daily-modules-and-qualification)
 - **Client tooling.** The SDK’s `planMultichainFanout` and recovery CLI’s `plan-exit` provide offline plans. A full end-user recovery UI remains open.
@@ -170,7 +180,7 @@ Any controlled mainnet experiment requires a separately documented scope and its
 
 ## Network qualification
 
-Constructors are network independent. The computed manifest for the frozen `v0.6.0` contract baseline records the deterministic salts and constructor pins. The v0.4.0 deployment record archives the 2026-12-10 testnet receipts and live checks. Per-network qualification, end-to-end multi-testnet demonstrations, and the post-audit canonical ceremony remain open. [Candidate and deployment evidence](evidence.md#v060-pre-canonical-candidate)
+Constructors are network independent. The manifest for the frozen `v0.6.0` contract baseline records deterministic salts, constructor pins, and the four testnets that passed live core checks. Full per-network release qualification, end-to-end multi-testnet demonstrations, and the post-audit canonical ceremony remain open. [Candidate and deployment evidence](evidence.md#v060-pre-canonical-candidate)
 
 No network is declared qualified yet, and no canonical deployment exists. Account creation is planned on Ethereum, Base, and Arbitrum; the final set of networks depends on deployment and support.
 

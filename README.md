@@ -12,10 +12,23 @@
 
 glaux `v0.11.0` is a reference implementation for testing. An independent external security audit and network qualification are pending. Do not use this candidate to hold real funds. The [security policy](SECURITY.md) covers disclosure, and [evidence](docs/evidence.md) records deployment and verification results.
 
-- **Audit-ready core (`v0.6.0` `d7dfcb46` + [`slh-dsa-verifier`](https://github.com/glaux-eth/slh-dsa-verifier) `v0.1.0`).** Six frozen `CREATE2` contracts (`GlauxAccount`, `GlauxCold`, `GlauxChecks`, `GlauxEntry`, `GlauxSlhVerifier`, `P256Verifier`) and the [candidate manifest](deploy/glaux-k1-testnet-candidate.json) (`canonical: false`) are ready for independent external audit. The manifest omits `chains`, which the SDK loads as `chains: {}`. The [2026-12-10 Sepolia deployments](docs/evidence.md#public-testnet-candidate-deployment-canonical-false) on Ethereum, Base and Arbitrum used `v0.4.0`.
+- **Audit-ready core (`v0.6.0` `d7dfcb46` + [`slh-dsa-verifier`](https://github.com/glaux-eth/slh-dsa-verifier) `v0.1.0`).** Six frozen `CREATE2` contracts (`GlauxAccount`, `GlauxCold`, `GlauxChecks`, `GlauxEntry`, `GlauxSlhVerifier`, `P256Verifier`) and the [candidate manifest](deploy/glaux-k1-testnet-candidate.json) (`canonical: false`) are ready for independent external audit.
 - **New in [`v0.11.0`](CHANGELOG.md#0110---2026-12-16).** The [opt-in contracts](#opt-in-contracts-experimental-rd-off-by-default) add an ERC-7579 policy validator and hook, a replacement core and relayable EIP-8151 vouches. The trustless L1→L2 keystore path adds `GlauxL1Header`, `GlauxOpStackL1StateRootOracle`, `GlauxArbitrumL1StateRootOracle` and `GlauxArbitrumL1BlockHashPusher`. These experiments ship off by default, outside the core audit scope. [`@glaux-eth/sdk` `0.11.0`](docs/sdk.md) adds stealth-receive sweeps and eager multichain migration and upgrade planning. The separate [`pq-stark-prover v0.3.0` Mainnet demo](docs/post-quantum.md#transparent-stark-prover-and-verifier) verified a four-layer recursive STARK using synthetic operation hashes.
 
 Physical device testing, live bundler acceptance and formal [quantum random oracle model (QROM) analysis](docs/post-quantum.md) remain open.
+
+## Live Tier 1 Testnets (`v0.6.0` pre-canonical candidate, `canonical: false`)
+
+All six frozen core contracts are live at identical CREATE2 addresses on these four testnets. The 2026-12-17 deployment records include transaction hashes (reusing existing matching `F` and `V` contracts on Ethereum, Arbitrum, and Base Sepolia) and verified runtime code hashes.
+
+| Network | Chain ID | Deployment record |
+| --- | ---: | --- |
+| Ethereum Sepolia | 11155111 | [11155111.json](deploy/chains/11155111.json) |
+| Arbitrum Sepolia | 421614 | [421614.json](deploy/chains/421614.json) |
+| Base Sepolia | 84532 | [84532.json](deploy/chains/84532.json) |
+| OP Sepolia | 11155420 | [11155420.json](deploy/chains/11155420.json) |
+
+See the [shared addresses, transaction hashes, and verification commands](docs/multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false). [Planned `v0.12.0` work](docs/milestones.md#v0120-testnet-milestone) includes full end-to-end testing, live recovery, cost benchmarks, bundler interoperability, and npm publication.
 
 ## Why glaux exists
 
