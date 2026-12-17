@@ -10,8 +10,11 @@ and `signature` (bytes). With `--validator-address`, the probe ABI-encodes
 `isValidSig(address,bytes32,bytes)`. For a deployless call, supply
 `deployless_calldata` in the fixture, consisting of verifier initcode
 followed by ABI-encoded constructor arguments (signer, digest, signature).
-The initcode must return a 32-byte ABI bool. For the ERC-6492 reference
-constructor this means using `return(0, 32)` after storing the verdict.
+
+The two modes return the verdict in different formats and each accepts only
+its own. A deployed validator returns a 32-byte ABI bool. The deployless
+initcode returns a single byte, `0x01` or `0x00`, as the ERC-6492 reference
+`ValidateSigOffchain` constructor does.
 
 JSON goes to stdout by default. Exit status is 0 when all probes pass, 1
 for a failed probe or rejected signature, and 2 for a CLI or file error.
@@ -50,8 +53,13 @@ _GAS_REQUIRED = ("preVerificationGas", "verificationGasLimit", "callGasLimit")
 _GAS_OPTIONAL = ("paymasterVerificationGasLimit", "paymasterPostOpGasLimit")
 _QUANTITY = re.compile(r"0x[0-9a-fA-F]+")
 _DATA = re.compile(r"0x(?:[0-9a-fA-F]{2})+")
-_BOOL_FALSE = "0x" + "00" * 32
-_BOOL_TRUE = "0x" + "00" * 31 + "01"
+_MAX_UINT256 = 2**256 - 1
+# The rejecting result, the accepting result and the name of the format, per mode. A deployed validator returns
+# an ABI bool; the ERC-6492 deployless constructor returns one raw byte.
+_VERDICTS = {
+    "deployed": ("0x" + "00" * 32, "0x" + "00" * 31 + "01", "a canonical 32-byte ABI boolean"),
+    "deployless": ("0x00", "0x01", "a single 0x00 or 0x01 byte"),
+}
 RpcResult = Callable[[str, list[Any]], Any]
 
 
@@ -60,7 +68,15 @@ def _rpc_result(transport: Transport, method: str, params: list[Any]) -> Any:
         raise RpcError("RPC method is outside the read-only probe")
     try:
         reply = transport(method, params)
-    except (TransportError, OSError, ValueError, TypeError, RecursionError, http.client.HTTPException) as exc:
+    except (
+        TransportError,
+        OSError,
+        ValueError,
+        TypeError,
+        OverflowError,
+        RecursionError,
+        http.client.HTTPException,
+    ) as exc:
         raise RpcError(f"{method}: transport failure: {exc}") from None
     if isinstance(reply, dict):
         error = reply.get("error")
@@ -93,6 +109,8 @@ def _endpoint(url: str, rpc_call: Transport | None, timeout: float, allow_insecu
 
 def _check_chain(call: RpcResult, report: dict[str, Any], chain_id: int | None) -> None:
     found = read_chain_id(call)
+    if found > _MAX_UINT256:
+        raise ValueError("chain ID exceeds uint256")
     report["chain_id"] = found
     if chain_id is not None and found != chain_id:
         raise ValueError(f"chain ID mismatch: expected {chain_id}, found {found}")
@@ -117,9 +135,11 @@ def _gas_estimates(reply: Any) -> dict[str, int]:
         value = reply.get(field)
         if isinstance(value, str) and _QUANTITY.fullmatch(value):
             value = int(value, 16)
-        if type(value) is not int or value < int(required):
+        # EntryPoint v0.7 packs every gas limit as uint128; only preVerificationGas is a uint256.
+        bits = 256 if field == "preVerificationGas" else 128
+        if type(value) is not int or not int(required) <= value < 2**bits:
             requirement = "a positive" if required else "a non-negative"
-            raise ValueError(f"gas estimate {field} must be {requirement} hex quantity or integer")
+            raise ValueError(f"gas estimate {field} must be {requirement} uint{bits} hex quantity or integer")
         estimates[field] = value
     return estimates
 
@@ -222,9 +242,10 @@ def probe_erc6492(
         if chain_id is not None:
             _check_chain(call, report, chain_id)
         result = _timed_result(call, "eth_call", [transaction, "latest"], report)
-        if result not in (_BOOL_FALSE, _BOOL_TRUE):
-            raise ValueError("eth_call must return a canonical 32-byte ABI boolean")
-        report["valid"] = report["ok"] = result == _BOOL_TRUE
+        rejected, accepted, expected = _VERDICTS[report["mode"]]
+        if not isinstance(result, str) or result not in (rejected, accepted):
+            raise ValueError(f"eth_call must return {expected}")
+        report["valid"] = report["ok"] = result == accepted
     except (RpcError, ValueError) as exc:
         report["error"] = redact_and_truncate(str(exc), MESSAGE_LIMIT, url, *redact_urls)
     return report
@@ -236,7 +257,9 @@ def _markdown_cell(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     text = " ".join(str(value).splitlines())
-    return html.escape(text, quote=False).translate(str.maketrans({"|": "&#124;", "`": "&#96;", "\\": "&#92;"}))
+    # Brackets are escaped too: a remote error message must not render as a link or as an image that is fetched.
+    escapes = {"|": "&#124;", "`": "&#96;", "\\": "&#92;", "[": "&#91;", "]": "&#93;"}
+    return html.escape(text, quote=False).translate(str.maketrans(escapes))
 
 
 def markdown_report(report: dict[str, Any]) -> str:
@@ -338,8 +361,8 @@ def main(argv: list[str] | None = None) -> int:
                     chain_id = int(args.chain_id, 10)
                 except ValueError:
                     pass
-            if not chain_id:
-                raise ValueError("--chain-id must be a positive integer")
+            if not chain_id or chain_id > _MAX_UINT256:
+                raise ValueError("--chain-id must be a positive uint256 integer")
         bundlers = {}
         for item in args.bundler:
             name, separator, url = item.partition("=")

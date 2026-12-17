@@ -27,6 +27,8 @@ USER_OP = {"sender": SIGNER, "nonce": "0x0", "callData": "0x"}
 GAS = {"preVerificationGas": "0x5208", "verificationGasLimit": "0x3e8", "callGasLimit": "0xff"}
 TRUE_WORD = "0x" + "00" * 31 + "01"
 FALSE_WORD = "0x" + "00" * 32
+# PUSH1 1, PUSH1 0, MSTORE8, PUSH1 1, PUSH1 0, RETURN: one raw byte, as the ERC-6492 reference constructor returns.
+ONE_BYTE_INITCODE = "600160005360016000f3"
 
 
 @pytest.fixture(autouse=True)
@@ -48,6 +50,16 @@ def _bundler(*estimates: Any) -> Mock:
 
 def _call_fixture(signature: str = SIGNATURE) -> bytes:
     return encode(("address", "bytes32", "bytes"), (SIGNER, bytes.fromhex(DIGEST[2:]), bytes.fromhex(signature[2:])))
+
+
+def _deployless_fixture() -> dict[str, str]:
+    return {**FIXTURE, "deployless_calldata": "0x" + ONE_BYTE_INITCODE + _call_fixture().hex()}
+
+
+def _hand_encoded(signature: bytes) -> str:
+    """Lay out (address, bytes32, bytes) word by word, without eth_abi."""
+    head = "00" * 12 + SIGNER[2:] + DIGEST[2:] + f"{0x60:064x}"
+    return head + f"{len(signature):064x}" + signature.hex() + "00" * (-len(signature) % 32)
 
 
 def _write_json(path: Path, value: Any) -> Path:
@@ -105,11 +117,36 @@ def test_bundler_chain_id_mismatch_stops_before_entrypoints() -> None:
     transport.assert_called_once_with("eth_chainId", [])
 
 
-@pytest.mark.parametrize("chain_id", [8453, "8453", "0xnothex", "0x0"])
+@pytest.mark.parametrize(
+    "chain_id",
+    [
+        8453,
+        "8453",
+        "0xnothex",
+        "0x0",
+        True,
+        None,
+        pytest.param("0x1" + "0" * 64, id="uint256-overflow"),
+        pytest.param("0x" + "f" * 5000, id="oversized"),
+    ],
+)
 def test_bundler_rejects_malformed_or_zero_chain_id(chain_id: Any) -> None:
     transport = Mock(return_value=_result(chain_id))
-    assert probe.probe_bundler(BUNDLER_URL, rpc_call=transport)["ok"] is False
+    result = probe.probe_bundler(BUNDLER_URL, rpc_call=transport)
+
+    assert result["ok"] is False
+    assert result["chain_id"] is None
+    json.dumps(result)
     transport.assert_called_once_with("eth_chainId", [])
+
+
+def test_bundler_accepts_largest_uint256_chain_id() -> None:
+    transport = Mock(side_effect=[_result("0x" + "f" * 64), _result([ENTRYPOINT])])
+    result = probe.probe_bundler(BUNDLER_URL, rpc_call=transport)
+
+    assert result["ok"] is True
+    assert result["chain_id"] == 2**256 - 1
+    assert json.loads(json.dumps(result))["chain_id"] == 2**256 - 1
 
 
 @pytest.mark.parametrize("entrypoints", [[], [VALIDATOR], ENTRYPOINT])
@@ -146,6 +183,16 @@ def test_bundler_redacts_json_rpc_rejection() -> None:
         {key: value for key, value in GAS.items() if key != "callGasLimit"},
         {**GAS, "paymasterPostOpGasLimit": -1},
         {**GAS, "paymasterVerificationGasLimit": None},
+        {**GAS, "paymasterPostOpGasLimit": False},
+        {**GAS, "callGasLimit": -1},
+        {**GAS, "callGasLimit": 255.0},
+        {**GAS, "callGasLimit": "0x"},
+        {**GAS, "callGasLimit": "0xff\n"},
+        {**GAS, "callGasLimit": "0x1" + "0" * 32},
+        {**GAS, "verificationGasLimit": 2**128},
+        {**GAS, "paymasterPostOpGasLimit": 2**128},
+        {**GAS, "preVerificationGas": "0x1" + "0" * 64},
+        {**GAS, "paymasterVerificationGasLimit": "0x" + "f" * 5000},
     ],
 )
 def test_bundler_fails_closed_on_invalid_gas(gas: Any) -> None:
@@ -154,10 +201,24 @@ def test_bundler_fails_closed_on_invalid_gas(gas: Any) -> None:
     assert result["ok"] is False
     assert result["gas_estimate"] is None
     assert result["error"].startswith("gas estimate ")
+    json.dumps(result)
 
 
-@pytest.mark.parametrize("exception", [OSError, TimeoutError])
-def test_bundler_redacts_transport_failure(exception: type[OSError]) -> None:
+def test_bundler_accepts_gas_at_entrypoint_field_widths() -> None:
+    gas = {"preVerificationGas": "0x" + "f" * 64, "verificationGasLimit": "0x" + "f" * 32, "callGasLimit": 2**128 - 1}
+    result = probe.probe_bundler(BUNDLER_URL, user_op=USER_OP, rpc_call=_bundler(_result(gas)))
+
+    assert result["ok"] is True
+    assert result["gas_estimate"] == {
+        "preVerificationGas": 2**256 - 1,
+        "verificationGasLimit": 2**128 - 1,
+        "callGasLimit": 2**128 - 1,
+    }
+    assert json.loads(json.dumps(result))["gas_estimate"] == result["gas_estimate"]
+
+
+@pytest.mark.parametrize("exception", [OSError, TimeoutError, OverflowError])
+def test_bundler_redacts_transport_failure(exception: type[Exception]) -> None:
     transport = _bundler(exception(f"failed at {BUNDLER_URL} with probe-password and bundler-path-secret"))
     result = probe.probe_bundler(BUNDLER_URL, user_op=USER_OP, rpc_call=transport)
 
@@ -215,15 +276,101 @@ def test_erc6492_accepts_true_and_encodes_deployed_validator_call() -> None:
 
 
 def test_erc6492_deployless_omits_recipient_and_pins_chain() -> None:
-    calldata = "0x600160005260206000f3" + _call_fixture().hex()
-    transport = Mock(side_effect=[_result("0x1"), _result(TRUE_WORD)])
-    result = probe.probe_erc6492(RPC_URL, {**FIXTURE, "deployless_calldata": calldata}, chain_id=1, rpc_call=transport)
+    fixture = _deployless_fixture()
+    calldata = fixture["deployless_calldata"]
+    transport = Mock(side_effect=[_result("0x1"), _result("0x01")])
+    result = probe.probe_erc6492(RPC_URL, fixture, chain_id=1, rpc_call=transport)
 
+    assert result["ok"] is True
     assert result["valid"] is True
     assert result["validator_address"] is None
     assert result["chain_id"] == 1
     assert result["mode"] == "deployless"
     assert transport.call_args_list == [call("eth_chainId", []), call("eth_call", [{"data": calldata}, "latest"])]
+
+
+@pytest.mark.parametrize(("reply", "valid"), [("0x01", True), ("0x00", False)])
+def test_erc6492_deployless_reads_reference_single_byte_verdict(reply: str, valid: bool) -> None:
+    transport = Mock(return_value=_result(reply))
+    result = probe.probe_erc6492(RPC_URL, _deployless_fixture(), rpc_call=transport)
+
+    assert result["mode"] == "deployless"
+    assert result["valid"] is valid
+    assert result["ok"] is valid
+    assert result["error"] is None
+    transport.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        TRUE_WORD,
+        FALSE_WORD,
+        "0x02",
+        "0xff",
+        "0x",
+        "0x1",
+        "0x0",
+        "0X01",
+        "01",
+        "0x01\n",
+        "0x0001",
+        "0x0100",
+        "0x" + "00" * 32 + "01",
+        1,
+        0,
+        True,
+        False,
+        None,
+        ["0x01"],
+        {"0x01": True},
+    ],
+)
+def test_erc6492_deployless_rejects_anything_but_one_canonical_byte(reply: Any) -> None:
+    result = probe.probe_erc6492(RPC_URL, _deployless_fixture(), rpc_call=Mock(return_value=_result(reply)))
+
+    assert result["ok"] is False
+    assert result["valid"] is None
+    assert result["error"] == "eth_call must return a single 0x00 or 0x01 byte"
+
+
+@pytest.mark.parametrize("size", [1, 31, 32, 33, 64, 65, 4096, 4097])
+def test_erc6492_encodes_signature_bytes_in_both_modes(size: int) -> None:
+    signature = bytes(index % 251 + 1 for index in range(size))
+    encoded = _hand_encoded(signature)
+    assert len(encoded) % 64 == 0
+    fixture = {**FIXTURE, "signature": "0x" + signature.hex()}
+
+    transport = Mock(return_value=_result(TRUE_WORD))
+    deployed = probe.probe_erc6492(
+        RPC_URL, fixture, validator_address=VALIDATOR, allow_deployed_sig=True, rpc_call=transport
+    )
+    assert deployed["valid"] is True
+    transport.assert_called_once_with("eth_call", [{"to": VALIDATOR, "data": "0x98ef1ed8" + encoded}, "latest"])
+
+    calldata = "0x" + ONE_BYTE_INITCODE + encoded
+    transport = Mock(return_value=_result("0x01"))
+    deployless = probe.probe_erc6492(
+        RPC_URL, {**fixture, "deployless_calldata": calldata}, allow_deployed_sig=True, rpc_call=transport
+    )
+    assert deployless["valid"] is True
+    transport.assert_called_once_with("eth_call", [{"data": calldata}, "latest"])
+
+
+@pytest.mark.parametrize("signature", ["0x", "", "0x1", "0xzz", "1234", None, 5])
+def test_erc6492_rejects_empty_or_malformed_signature(signature: Any) -> None:
+    transport = Mock()
+    result = probe.probe_erc6492(
+        RPC_URL,
+        {**FIXTURE, "signature": signature},
+        validator_address=VALIDATOR,
+        allow_deployed_sig=True,
+        rpc_call=transport,
+    )
+
+    assert result["ok"] is False
+    assert result["error"] == "signature must be non-empty 0x-prefixed hex bytes"
+    transport.assert_not_called()
 
 
 def test_erc6492_deployless_requires_fixture_arguments() -> None:
@@ -245,7 +392,25 @@ def test_erc6492_reports_canonical_false_without_rpc_error() -> None:
     assert result["error"] is None
 
 
-@pytest.mark.parametrize("reply", ["0x" + "00" * 31 + "02", "0x01", TRUE_WORD + "00", "0x", 1, True])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "0x" + "00" * 31 + "02",
+        "0x" + "00" * 31 + "ff",
+        "0x01" + "00" * 31,
+        "0x01",
+        "0x00",
+        TRUE_WORD + "00",
+        "0x00" + TRUE_WORD[2:],
+        "0X" + TRUE_WORD[2:],
+        TRUE_WORD[2:],
+        "0x",
+        1,
+        True,
+        None,
+        [TRUE_WORD],
+    ],
+)
 def test_erc6492_rejects_noncanonical_bool(reply: Any) -> None:
     result = probe.probe_erc6492(
         RPC_URL, FIXTURE, validator_address=VALIDATOR, rpc_call=Mock(return_value=_result(reply))
@@ -393,6 +558,63 @@ def test_cli_uses_allow_deployed_sig_flag(
         == 0
     )
     assert json.loads(capsys.readouterr().out)["erc6492"]["is_erc6492_wrapped"] is False
+
+
+def test_cli_deployless_accepts_reference_return_format(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    transport = Mock(return_value=_result("0x01"))
+    monkeypatch.setattr(probe, "http_transport", Mock(return_value=transport))
+    fixture = _write_json(tmp_path / "fixture.json", _deployless_fixture())
+    md_path = tmp_path / "report.md"
+
+    assert probe.main(["--rpc", RPC_URL, "--erc6492-fixture", str(fixture), "--md-out", str(md_path)]) == 0
+    verifier = json.loads(capsys.readouterr().out)["erc6492"]
+    assert (verifier["mode"], verifier["valid"], verifier["validator_address"]) == ("deployless", True, None)
+    assert "| ERC-6492 | deployless | — | PASS |" in md_path.read_text(encoding="utf-8")
+    transport.assert_called_once()
+
+
+def test_markdown_neutralizes_links_images_and_table_syntax() -> None:
+    error = "boom ![x](//tracker.example/p) [a](b) <img src=x> `c` \\| d\r\ne f"
+    item = {
+        "name": "alto",
+        "ok": False,
+        "chain_id": None,
+        "entrypoint": None,
+        "gas_estimate": None,
+        "latency_ms": None,
+        "error": error,
+    }
+    markdown = probe.markdown_report({"schema": probe.SCHEMA, "ok": False, "bundlers": [item], "erc6492": None})
+
+    lines = markdown.splitlines()
+    assert len(lines) == 3
+    assert lines[2].count("|") == 10
+    assert all(char not in lines[2] for char in "[]`\\<>")
+    assert lines[2].endswith(
+        "| boom !&#91;x&#93;(//tracker.example/p) &#91;a&#93;(b) &lt;img src=x&gt; &#96;c&#96; &#92;&#124; d e f |"
+    )
+
+
+@pytest.mark.parametrize(
+    "chain_id",
+    [
+        "0",
+        "0x0",
+        "0x",
+        "1.5",
+        "abc",
+        pytest.param("9" * 100, id="decimal-above-uint256"),
+        pytest.param("0x1" + "0" * 64, id="uint256-overflow"),
+        pytest.param("9" * 5000, id="oversized-decimal"),
+    ],
+)
+def test_cli_rejects_chain_id_outside_uint256(chain_id: str, capsys: pytest.CaptureFixture[str]) -> None:
+    assert probe.main(["--bundler", "alto=https://bundler.example/rpc", "--chain-id", chain_id]) == 2
+    captured = capsys.readouterr()
+    assert captured.err == "--chain-id must be a positive uint256 integer\n"
+    assert not captured.out
 
 
 def test_cli_malformed_argument_does_not_echo_url(capsys: pytest.CaptureFixture[str]) -> None:
