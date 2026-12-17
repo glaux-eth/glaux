@@ -26,7 +26,13 @@ def render_matrix(tmp_path):
 def test_osaka_matches_default(render_matrix):
     report, markdown = render_matrix("--fork", "osaka")
     assert (report, markdown) == render_matrix()
-    rows = {row["scenario"]: row for row in json.loads(report)["transaction-rows"]}
+    baseline = json.loads(report)
+    # The Osaka report keeps its shape: no fork key, no relabeling, untouched rows, no sensitivity note.
+    assert list(baseline) == ["provenance", "transaction-rows", "operations", "fee-model", "operation-costs", "annual"]
+    assert baseline["provenance"] == annual.PROVENANCE
+    assert baseline["transaction-rows"] == [{**row, "execution_fork": "osaka"} for row in _all_rows()]
+    assert b"Glamsterdam" not in markdown
+    rows = {row["scenario"]: row for row in baseline["transaction-rows"]}
     assert rows["eoa.key_rotation.1"]["eip7623_total_gas"] == 21_000
     assert rows["eoa.eth_transfer.0"]["eip7623_total_gas"] == 21_000
 
