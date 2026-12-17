@@ -682,6 +682,8 @@ export {
 } from "./eip5792.js";
 
 export {
+  type Eip8141FrameLog,
+  type Eip8141FrameOutcome,
   type Eip8141FrameReceipt,
   type Eip8141FrameStatus,
   type Eip8141ReceiptExpectations,
