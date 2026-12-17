@@ -237,6 +237,11 @@ def test_unknown_execution_fork_rejected() -> None:
         comparator.compare(_bundle(_chain(ETHEREUM, _receipt(), fork="unknown")))
 
 
+def test_nonzero_ethereum_l1_fee_is_rejected() -> None:
+    with pytest.raises(ValueError, match="l1_fee_wei must be zero on L1"):
+        comparator.compare(_bundle(_chain(ETHEREUM, _receipt(l1_fee_wei=1))), allow_zero_l1_fee=True)
+
+
 @pytest.mark.parametrize("chain_id", [ARBITRUM, BASE, OP])
 def test_missing_l2_l1_fee_is_fail_closed(chain_id: int) -> None:
     with pytest.raises(ValueError, match="l1_fee_wei is required on L2"):
@@ -344,6 +349,61 @@ def test_cli_rejects_output_alias_of_input(bundle_path: Path, tmp_path: Path) ->
     assert result.returncode == 2
     assert "paths must be distinct" in result.stderr
     assert bundle_path.read_bytes() == original
+
+
+@pytest.mark.parametrize("alias_target", ["input", "json_out"])
+def test_cli_rejects_hard_link_alias(alias_target: str, bundle_path: Path, tmp_path: Path) -> None:
+    json_out, md_out = tmp_path / "report.json", tmp_path / "report.md"
+    if alias_target == "json_out":
+        json_out.write_bytes(b"existing report")
+    target = bundle_path if alias_target == "input" else json_out
+    original = target.read_bytes()
+    md_out.hardlink_to(target)
+
+    result = _run("--input", bundle_path, "--json-out", json_out, "--md-out", md_out, cwd=tmp_path)
+
+    assert result.returncode == 2
+    assert "paths must be distinct" in result.stderr
+    assert target.read_bytes() == md_out.read_bytes() == original
+    if alias_target == "input":
+        assert not json_out.exists()
+
+
+def test_cli_rejects_case_variant_alias(bundle_path: Path, tmp_path: Path) -> None:
+    alias = bundle_path.with_name(bundle_path.name.upper())
+    if not alias.exists():
+        pytest.skip("requires a case-insensitive filesystem")
+    original = bundle_path.read_bytes()
+    json_out = tmp_path / "report.json"
+
+    result = _run("--input", bundle_path, "--json-out", json_out, "--md-out", alias, cwd=tmp_path)
+
+    assert result.returncode == 2
+    assert "paths must be distinct" in result.stderr
+    assert bundle_path.read_bytes() == original
+    assert not json_out.exists()
+
+
+def test_cli_rejects_identical_output_paths(bundle_path: Path, tmp_path: Path) -> None:
+    output = tmp_path / "report"
+
+    result = _run("--input", bundle_path, "--json-out", output, "--md-out", output, cwd=tmp_path)
+
+    assert result.returncode == 2
+    assert "paths must be distinct" in result.stderr
+    assert not output.exists()
+
+
+def test_cli_rejects_output_symlink_loop(bundle_path: Path, tmp_path: Path) -> None:
+    json_out, loop = tmp_path / "report.json", tmp_path / "loop.md"
+    loop.symlink_to(loop.name)
+
+    result = _run("--input", bundle_path, "--json-out", json_out, "--md-out", loop, cwd=tmp_path)
+
+    assert result.returncode == 2
+    assert "loop.md" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert not json_out.exists()
 
 
 def test_cli_l2_fee_override(tmp_path: Path) -> None:

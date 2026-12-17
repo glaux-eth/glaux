@@ -6,6 +6,7 @@ object has an integer `chain_id`, a nonempty `receipts` array and, optionally,
 `operation`, `tx_hash`, `block_number`, `gas_used`, `effective_gas_price_wei`,
 `calldata_bytes` and, on L2, `l1_fee_wei`. Receipt quantities are uint64 JSON
 integers. Fee components supplied for a receipt must be disjoint.
+On Arbitrum (421614), `gas_used` includes L1 data gas by default. Supply `l1_fee_wei` only if that gas was excluded.
 
 The SHA-256 covers compact UTF-8 JSON with sorted object keys, chains ordered
 by chain ID, and receipts ordered by operation and wallet as listed below.
@@ -21,6 +22,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 from fractions import Fraction
@@ -148,7 +150,10 @@ def _receipt(value: object, label: str, *, is_l2: bool, allow_zero_l1_fee: bool)
         calldata_bytes=_uint64(row["calldata_bytes"], f"{label}.calldata_bytes"),
     )
     if "l1_fee_wei" in row or not is_l2:
-        receipt["l1_fee_wei"] = _uint64(row.get("l1_fee_wei", 0), f"{label}.l1_fee_wei")
+        l1_fee = _uint64(row.get("l1_fee_wei", 0), f"{label}.l1_fee_wei")
+        if not is_l2 and l1_fee > 0:
+            raise ValueError(f"{label}.l1_fee_wei must be zero on L1")
+        receipt["l1_fee_wei"] = l1_fee
     elif not allow_zero_l1_fee:
         raise ValueError(f"{label}.l1_fee_wei is required on L2 (use --allow-zero-l1-fee to assume zero)")
     return receipt
@@ -348,6 +353,13 @@ def markdown(report: Report) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _samefile(first: Path, second: Path) -> bool:
+    try:
+        return os.path.samefile(first, second)
+    except FileNotFoundError:
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     """Generate reports or verify existing report bytes."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -368,13 +380,13 @@ def main(argv: list[str] | None = None) -> int:
             glamsterdam_fresh_eoa=args.glamsterdam_fresh_eoa,
         )
         outputs: dict[Path, bytes] = {}
-        paths = {args.input.resolve()}
+        paths = [args.input.resolve()]
         for path in (args.json_out, args.md_out):
             if path is not None:
                 resolved = path.resolve()
-                if resolved in paths:
+                if resolved in paths or any(_samefile(resolved, previous) for previous in paths):
                     raise ValueError("input and report paths must be distinct")
-                paths.add(resolved)
+                paths.append(resolved)
         if args.json_out is not None:
             serialized = json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"
             outputs[args.json_out] = serialized.encode("utf-8")
@@ -391,7 +403,7 @@ def main(argv: list[str] | None = None) -> int:
                 path.write_bytes(output)
         else:
             print(markdown(report), end="")
-    except (OSError, ValueError, RecursionError) as error:
+    except (OSError, ValueError, RecursionError, RuntimeError) as error:
         parser.error(str(error))
     return 0
 
