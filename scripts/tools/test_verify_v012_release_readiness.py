@@ -20,7 +20,9 @@ CHAINS = (11155111, 421614, 84532, 11155420)
 RECORDS = [f"deploy/chains/{chain}.json" for chain in CHAINS]
 LOCK = "codehash.lock"
 PACKAGE = "sdk/package.json"
+MANIFEST = "deploy/glaux-k1-testnet-candidate.json"
 REQUIRED = (
+    MANIFEST,
     "docs/device-probe/index.html",
     "docs/adr-pre-canonical-v1.md",
     "docs/add-a-chain.md",
@@ -54,15 +56,23 @@ def run(*args):
     return subprocess.CompletedProcess(argv, status, stdout.getvalue(), stderr.getvalue())
 
 
-def failure(repo, source):
+def failure(repo, source, message, *args):
     output = repo / "out.json"
-    result = run("--root", repo, "--json-out", output)
+    result = run("--root", repo, "--json-out", output, *args)
     assert result.returncode == 1, result
     assert "FAIL" in result.stderr
     report = read(output)
     assert report["offline_ok"] is False
-    assert any(source in error for error in report["errors"])
+    expected = f"{source}: {message}"
+    assert expected in report["errors"]
+    assert expected in result.stderr.splitlines()
     return result, report
+
+
+def invalid_cli(*args):
+    result = run(*args)
+    assert result.returncode == 2, result
+    assert result.stderr == "Invalid arguments, input path or unsafe output path. See --help.\n"
 
 
 def test_checkout_passes_from_any_directory(tmp_path):
@@ -85,7 +95,9 @@ def test_checkout_passes_from_any_directory(tmp_path):
     sdk = report["sdk"]
     package = read(ROOT / PACKAGE)
     assert sdk["version"] == package["version"]
-    assert sdk["scripts"] == {key: package["scripts"][key] for key in ("build", "test")}
+    assert sdk["has_build_script"] is True and sdk["has_test_script"] is True
+    assert "scripts" not in sdk
+    assert set(report["required_files"]) == set(REQUIRED)
     assert sdk["forbidden_fields"] == 0
     assert set(report["operator_checks"]) == {"#3", "#4", "#46", "#47", "#5"}
     for issue, check in report["operator_checks"].items():
@@ -107,50 +119,159 @@ def test_mismatched_address(repo, role):
     record = read(path)
     record["addresses"][role] = "0x" + "12" * 20
     write(path, record)
-    _, report = failure(repo, RECORDS[2])
+    _, report = failure(repo, RECORDS[2], f"addresses.{role} differs from {CHAINS[0]}")
     assert not report["addresses"]
+
+
+def test_case_only_address_changes_pass(repo):
+    path = repo / RECORDS[0]
+    record = read(path)
+    record["addresses"] = {role: addr.lower() for role, addr in record["addresses"].items()}
+    write(path, record)
+    assert run("--root", repo).returncode == 0
+
+
+@pytest.mark.parametrize("role", "FVCRIE")
+def test_mismatched_verified_codehash(repo, role):
+    path = repo / RECORDS[2]
+    record = read(path)
+    record["verified_codehashes"][role] = "0x" + "ab" * 32
+    write(path, record)
+    _, report = failure(repo, RECORDS[2], f"verified_codehashes.{role} differs from {CHAINS[0]}")
+    assert f"{RECORDS[2]}: verified_codehashes.{role} differs from manifest" in report["errors"]
+    assert not report["addresses"]
+
+
+@pytest.mark.parametrize("field,size", [("addresses", 20), ("verified_codehashes", 32)])
+@pytest.mark.parametrize("role", "FVCRIE")
+def test_wrong_on_all_chains_still_fails_manifest_binding(repo, field, size, role):
+    for filename in RECORDS:
+        record = read(repo / filename)
+        record[field][role] = "0x" + "ab" * size
+        write(repo / filename, record)
+    message = f"{field}.{role} differs from manifest"
+    _, report = failure(repo, RECORDS[0], message)
+    assert report["errors"] == [f"{filename}: {message}" for filename in RECORDS]
+    assert not report["addresses"]
+
+
+@pytest.mark.parametrize("filename", RECORDS)
+def test_swapped_transactions(repo, filename):
+    record = read(repo / filename)
+    hashes = record["tx_hashes"]
+    hashes["C"], hashes["E"] = hashes["E"], hashes["C"]
+    write(repo / filename, record)
+    failure(repo, filename, "tx_hashes.C differs from manifest")
+
+
+def test_wrong_chain_transaction(repo):
+    record = read(repo / RECORDS[0])
+    record["tx_hashes"]["E"] = read(repo / RECORDS[1])["tx_hashes"]["E"]
+    write(repo / RECORDS[0], record)
+    failure(repo, RECORDS[0], "tx_hashes.E differs from manifest")
+
+
+@pytest.mark.parametrize(
+    "keys,value,error",
+    [
+        (("schema",), "other", "unexpected manifest schema"),
+        (("canonical",), True, "expected pre-canonical deployment"),
+        (("nick_dag",), [], "expected nick_dag object"),
+        (("nick_dag", "nodes"), [], "invalid nick_dag.nodes"),
+        (("nick_dag", "nodes", 1, "role"), "F", "invalid nick_dag.nodes roles"),
+        (("nick_dag", "nodes", 0, "address"), "0x" + "12" * 20, "steps address differs from DAG for F"),
+        (("nick_dag", "nodes", 5, "runtime_codehash"), "0x" + "12" * 32, "steps runtime differs from DAG for E"),
+        (("chains", "base-sepolia", "chain_id"), 421614, "wrong chain_id for base-sepolia"),
+        (("chains", "base-sepolia", "chain_id"), 84532.0, "wrong chain_id for base-sepolia"),
+        (("chains", "base-sepolia", "steps"), [], "invalid base-sepolia steps"),
+        (("chains", "base-sepolia", "steps", 5, "tx_hash"), None, "invalid base-sepolia tx_hash for E"),
+        (
+            ("chains", "base-sepolia", "steps", 3, "address"),
+            "0x" + "12" * 20,
+            "base-sepolia steps address differs from DAG for R",
+        ),
+        (
+            ("chains", "base-sepolia", "steps", 4, "runtime_codehash"),
+            "0x" + "12" * 32,
+            "base-sepolia steps runtime differs from DAG for I",
+        ),
+        (("checks_hash", "contracts"), {}, "unexpected checks_hash.contracts"),
+        (("checks_hash", "version"), 2.0, "wrong checks_hash version"),
+        (("checks_hash", "contracts", "GlauxAccount", "runtime_keccak"), None, "invalid GlauxAccount.runtime_keccak"),
+        (
+            ("checks_hash", "contracts", "GlauxCold", "materialized_runtime_keccak"),
+            "0x" + "12" * 32,
+            "GlauxCold.materialized_runtime_keccak differs from DAG",
+        ),
+        (("checks_hash", "pins", "CHECKS_HASH"), "0x" + "12" * 32, "checks_hash.pins.CHECKS_HASH differs from DAG"),
+        (("pins", "COLD_HASH", "value"), "0x" + "12" * 32, "pins.COLD_HASH differs from DAG"),
+    ],
+)
+def test_corrupt_manifest(repo, keys, value, error):
+    manifest = read(repo / MANIFEST)
+    obj = manifest
+    for key in keys[:-1]:
+        obj = obj[key]
+    obj[keys[-1]] = value
+    write(repo / MANIFEST, manifest)
+    failure(repo, MANIFEST, error)
 
 
 @pytest.mark.parametrize("filename", [*RECORDS, LOCK, PACKAGE, *REQUIRED])
 def test_missing_required_input(repo, filename):
     (repo / filename).unlink()
-    failure(repo, filename)
+    json_input = filename in (*RECORDS, LOCK, PACKAGE, MANIFEST)
+    failure(repo, filename, "expected a regular file" if json_input else "expected a non-empty regular file")
 
 
-@pytest.mark.parametrize("filename", [RECORDS[1], LOCK, PACKAGE])
-@pytest.mark.parametrize("bad", [b"{", b"\xff", b"[]", b"NaN", b"Infinity", b"-Infinity", b"1e9999"])
+@pytest.mark.parametrize("filename", [RECORDS[1], LOCK, PACKAGE, MANIFEST])
+@pytest.mark.parametrize("bad", [b"{", b"\xff", b"[]", b"\xef\xbb\xbf"])
 def test_invalid_json(repo, filename, bad):
     path = repo / filename
-    if bad in (b"NaN", b"Infinity", b"-Infinity", b"1e9999"):
-        bad = b'{"value":' + bad + b',' + path.read_bytes()[1:]
+    if bad == b"\xef\xbb\xbf":
+        bad += path.read_bytes()
     path.write_bytes(bad)
-    failure(repo, filename)
+    failure(repo, filename, "expected a JSON object" if bad == b"[]" else "invalid JSON")
 
 
-@pytest.mark.parametrize("filename,key", [(RECORDS[0], "F"), (LOCK, "name"), (PACKAGE, "build")])
+@pytest.mark.parametrize("filename,key", [(RECORDS[1], "chain_id"), (LOCK, "version"), (MANIFEST, "step")])
+@pytest.mark.parametrize("bad", ["NaN", "Infinity", "-Infinity", "1e9999"])
+def test_non_finite_number(repo, filename, key, bad):
+    path = repo / filename
+    data = read(path)
+    obj = data["steps"][0] if filename == MANIFEST else data
+    assert type(obj[key]) is int
+    obj[key] = bad
+    path.write_text(json.dumps(data).replace(json.dumps(bad), bad, 1))
+    failure(repo, filename, "non-finite JSON number")
+
+
+@pytest.mark.parametrize("filename,key", [(RECORDS[0], "F"), (LOCK, "name"), (PACKAGE, "build"), (MANIFEST, "tx_hash")])
 def test_duplicate_nested_key_even_if_last_value_would_pass(repo, filename, key):
     path = repo / filename
     text = path.read_text()
     path.write_text(text.replace(f'"{key}":', f'"{key}": null, "{key}":', 1))
-    failure(repo, filename)
+    failure(repo, filename, "duplicate JSON key")
 
 
 @pytest.mark.parametrize(
-    "change",
+    "change,error",
     [
-        {"chain_id": 421614},
-        {"chain_id": 11155111.0},
-        {"canonical": 0},
-        {"manifest_schema": "other"},
-        {"tx_hashes": {"X": "0x" + "aa" * 32}},
-        {"verified_codehashes": {}},
-        {"addresses": None},
+        ({"chain_id": 421614}, "wrong chain_id"),
+        ({"chain_id": 11155111.0}, "wrong chain_id"),
+        ({"canonical": 0}, "expected pre-canonical deployment"),
+        ({"manifest_schema": "other"}, "unexpected manifest_schema"),
+        ({"tx_hashes": {"X": "0x" + "aa" * 32}}, "invalid tx_hashes roles"),
+        ({"tx_hashes": {}}, "empty tx_hashes"),
+        ({"tx_hashes": {"E": "0x" + "aa" * 32}}, "incomplete tx_hashes"),
+        ({"verified_codehashes": {}}, "incomplete verified_codehashes"),
+        ({"addresses": None}, "invalid addresses roles"),
     ],
 )
-def test_record_schema(repo, change):
+def test_record_schema(repo, change, error):
     path = repo / RECORDS[0]
     write(path, read(path) | change)
-    failure(repo, RECORDS[0])
+    failure(repo, RECORDS[0], error)
 
 
 @pytest.mark.parametrize("bad", ["missing", "extra", "duplicate", "0x" + "00" * 20, "0x1234", "0x" + "gg" * 20, None])
@@ -165,7 +286,12 @@ def test_equal_but_invalid_addresses(repo, bad):
         else:
             addresses["C"] = addresses["R"].lower() if bad == "duplicate" else bad
         write(repo / filename, record)
-    failure(repo, RECORDS[0])
+    errors = {
+        "missing": "incomplete addresses",
+        "extra": "invalid addresses roles",
+        "duplicate": "duplicate core address",
+    }
+    failure(repo, RECORDS[0], errors.get(bad, "invalid addresses.C"))
 
 
 @pytest.mark.parametrize("name", sorted(CONTRACTS))
@@ -173,7 +299,7 @@ def test_each_core_contract_required(repo, name):
     lock = read(repo / LOCK)
     lock["contracts"] = [c for c in lock["contracts"] if c["name"] != name]
     write(repo / LOCK, lock)
-    failure(repo, LOCK)
+    failure(repo, LOCK, f"missing {name}")
 
 
 @pytest.mark.parametrize("field", ["runtime_keccak", "initcode_keccak"])
@@ -182,43 +308,84 @@ def test_lock_hashes(repo, field, value):
     lock = read(repo / LOCK)
     next(c for c in lock["contracts"] if c["name"] == "GlauxAccount")[field] = value
     write(repo / LOCK, lock)
-    failure(repo, LOCK)
+    failure(repo, LOCK, f"invalid GlauxAccount.{field}")
+
+
+@pytest.mark.parametrize("name", sorted(CONTRACTS))
+@pytest.mark.parametrize("field", ["runtime_keccak", "initcode_keccak"])
+def test_tampered_lock_template(repo, name, field):
+    lock = read(repo / LOCK)
+    next(c for c in lock["contracts"] if c["name"] == name)[field] = "0x" + "aa" * 32
+    write(repo / LOCK, lock)
+    source = "release pin" if name == "GlauxEntry" else "manifest"
+    failure(repo, LOCK, f"{name}.{field} differs from {source}")
+
+
+@pytest.mark.parametrize("name", sorted(CONTRACTS))
+def test_canonical_core_lock_rejected(repo, name):
+    lock = read(repo / LOCK)
+    next(c for c in lock["contracts"] if c["name"] == name)["canonical"] = True
+    write(repo / LOCK, lock)
+    failure(repo, LOCK, f"expected {name}.canonical to be false")
 
 
 def test_duplicate_contract(repo):
     lock = read(repo / LOCK)
     lock["contracts"].append(next(c for c in lock["contracts"] if c["name"] == "GlauxCold"))
     write(repo / LOCK, lock)
-    failure(repo, LOCK)
-
-
-@pytest.mark.parametrize("change", [{"solc": ""}, {"via_ir": 1}, {"canonical": None}, {"name": []}])
-def test_invalid_lock_metadata(repo, change):
-    lock = read(repo / LOCK)
-    next(c for c in lock["contracts"] if c["name"] == "GlauxEntry").update(change)
-    write(repo / LOCK, lock)
-    failure(repo, LOCK)
+    failure(repo, LOCK, "duplicate contract name")
 
 
 @pytest.mark.parametrize(
-    "change",
+    "change,error",
     [
-        {"private": True},
-        {"private": "false"},
-        {"unpublished": True},
-        {"publishConfig": {"access": "restricted"}},
-        {"publishConfig": {"access": "public", "private": True}},
-        {"publishConfig": None},
-        {"version": ""},
-        {"version": 12},
-        {"scripts": []},
-        {"scripts": {"test": "test"}},
-        {"scripts": {"build": "build", "test": "  "}},
+        ({"solc": ""}, "invalid GlauxEntry.solc"),
+        ({"via_ir": 1}, "invalid GlauxEntry.via_ir"),
+        ({"canonical": None}, "invalid GlauxEntry.canonical"),
+        ({"name": []}, "invalid contract name"),
     ],
 )
-def test_sdk_publishability(repo, change):
+def test_invalid_lock_metadata(repo, change, error):
+    lock = read(repo / LOCK)
+    next(c for c in lock["contracts"] if c["name"] == "GlauxEntry").update(change)
+    write(repo / LOCK, lock)
+    failure(repo, LOCK, error)
+
+
+@pytest.mark.parametrize(
+    "change,error",
+    [
+        ({"private": True}, "private or unpublished SDK"),
+        ({"private": "false"}, "private or unpublished SDK"),
+        ({"unpublished": True}, "private or unpublished SDK"),
+        ({"publishConfig": {"access": "restricted"}}, "expected public publishConfig.access"),
+        ({"publishConfig": {"access": "public", "private": False}}, "unexpected publishConfig key"),
+        ({"publishConfig": {"access": "public", "registry": "https://example.org"}}, "unexpected publishConfig key"),
+        ({"publishConfig": {"access": "public", "tag": None}}, "invalid publishConfig.tag"),
+        ({"publishConfig": None}, "expected public publishConfig.access"),
+        ({"version": ""}, "invalid SDK version"),
+        ({"version": 12}, "invalid SDK version"),
+        ({"scripts": []}, "expected scripts object"),
+        ({"scripts": {"test": "test"}}, "missing scripts.build"),
+        ({"scripts": {"build": "build", "test": "  "}}, "missing scripts.test"),
+    ],
+)
+def test_sdk_publishability(repo, change, error):
     write(repo / PACKAGE, read(repo / PACKAGE) | change)
-    failure(repo, PACKAGE)
+    failure(repo, PACKAGE, error)
+
+
+def test_optional_tag_and_no_script_disclosure(repo):
+    package = read(repo / PACKAGE)
+    package["publishConfig"] = {"access": "public"}
+    package["scripts"] = {"build": "DO_NOT_ECHO" * 8192, "test": "DO_NOT_ECHO"}
+    write(repo / PACKAGE, package)
+    output = repo / "out.json"
+    result = run("--root", repo, "--json-out", output)
+    assert result.returncode == 0
+    assert "DO_NOT_ECHO" not in result.stdout + result.stderr + output.read_text()
+    assert read(output)["sdk"]["has_build_script"] is True
+    assert read(output)["sdk"]["has_test_script"] is True
 
 
 def test_output_is_deterministic_and_atomically_replaced(repo):
@@ -245,7 +412,7 @@ def test_replace_failure_preserves_existing_report_and_cleans_up(repo, monkeypat
 
     monkeypatch.setattr(os, "replace", fail_replace)
     result = run("--root", repo, "--json-out", output)
-    assert result.returncode == 2 and "untrusted detail" not in result.stderr
+    assert result.returncode == 2 and result.stderr == "Cannot write readiness report.\n"
     assert output.read_bytes() == before
     assert set(repo.iterdir()) == files - {repo / LOCK}
 
@@ -254,14 +421,16 @@ def test_replace_failure_preserves_existing_report_and_cleans_up(repo, monkeypat
 def test_output_cannot_replace_input(repo, filename):
     target = repo / "sdk" / ".." / filename
     before = target.read_bytes()
-    assert run("--root", repo, "--json-out", target).returncode == 2
+    invalid_cli("--root", repo, "--json-out", target)
     assert target.read_bytes() == before
 
 
-def test_output_cannot_create_missing_input(repo):
-    target = repo / RECORDS[0]
+@pytest.mark.parametrize("filename", [*RECORDS, LOCK, PACKAGE, *REQUIRED])
+def test_output_cannot_create_missing_input(repo, filename):
+    target = repo / filename
     target.unlink()
-    assert run("--root", repo, "--json-out", target).returncode == 2
+    invalid_cli("--root", repo, "--json-out", target)
+    invalid_cli("--root", repo, "--json-out", target.with_name(target.name.upper()))
     assert not target.exists()
 
 
@@ -269,20 +438,46 @@ def test_unrelated_output_preserved(repo):
     path = repo / "other.json"
     write(path, {"schema": "some-other-tool/1"})
     before = path.read_bytes()
-    assert run("--root", repo, "--json-out", path).returncode == 2
+    invalid_cli("--root", repo, "--json-out", path)
     assert path.read_bytes() == before
 
 
 def test_input_size_limit(repo):
     path = repo / RECORDS[0]
     path.write_bytes(path.read_bytes() + b" " * (4 * 1024 * 1024))
-    failure(repo, RECORDS[0])
+    failure(repo, RECORDS[0], "JSON exceeds 4 MiB")
 
 
-@pytest.mark.parametrize("kind", ["symlink", "dangling", "hardlink", "parent", "directory", "absent-parent"])
+@pytest.mark.parametrize("folder", ["docs", "deploy", "sdk", "scripts"])
+def test_output_refuses_protected_trees_even_with_aliases(repo, folder):
+    protected = repo / folder
+    alias = repo / "alias"
+    alias.symlink_to(protected, target_is_directory=True)
+    mixed = repo / folder.upper()
+    mixed.mkdir(exist_ok=True)
+    for parent in (protected, alias, mixed):
+        target = parent / "unused.json"
+        invalid_cli("--root", repo, "--json-out", target)
+        assert not target.exists()
+
+
+def test_symlinked_temporary_parent_allowed(repo):
+    private = repo / "private" / "tmp"
+    private.mkdir(parents=True)
+    link = repo / "tmp"
+    link.symlink_to(private, target_is_directory=True)
+    output = link / "report.json"
+    assert run("--root", repo, "--json-out", output).returncode == 0
+    assert read(private / "report.json")["offline_ok"] is True
+    assert run("--root", repo, "--json-out", output).returncode == 0
+
+
+@pytest.mark.parametrize("kind", ["symlink", "dangling", "hardlink", "parent", "directory", "fifo", "absent-parent"])
 def test_unsafe_output(repo, kind):
     target = repo / "target"
-    original = repo / LOCK
+    # A prior report would otherwise be eligible for replacement.
+    original = repo / "prior.json"
+    assert run("--root", repo, "--json-out", original).returncode == 0
     before = original.read_bytes()
     if kind == "symlink":
         target.symlink_to(original)
@@ -295,14 +490,24 @@ def test_unsafe_output(repo, kind):
         target = target / "result"
     elif kind == "directory":
         target.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(target)
     else:
         target = target / "result"
-    assert run("--root", repo, "--json-out", target).returncode == 2
+    invalid_cli("--root", repo, "--json-out", target)
     assert original.read_bytes() == before
     if kind in ("symlink", "dangling"):
         assert target.is_symlink() and not (repo / "missing").exists()
     if kind in ("parent", "absent-parent"):
         assert not target.exists()
+
+
+def test_previous_report_used_as_evidence_cannot_be_overwritten(repo):
+    output = repo / "prior.json"
+    assert run("--root", repo, "--json-out", output).returncode == 0
+    before = output.read_bytes()
+    invalid_cli("--root", repo, "--evidence", f"3={output}", "--json-out", output)
+    assert output.read_bytes() == before
 
 
 def test_evidence_attached_to_one_issue_without_claiming_live_success(repo):
@@ -316,15 +521,46 @@ def test_evidence_attached_to_one_issue_without_claiming_live_success(repo):
     assert checks["#46"]["sha256"] == hashlib.sha256(evidence.read_bytes()).hexdigest()
     assert all(c["status"] == "operator-live-pending" for key, c in checks.items() if key != "#46")
     assert "operator-only" not in output.read_text() + result.stdout
-    assert run("--root", repo, "--evidence", f"46={evidence}", "--json-out", evidence).returncode == 2
+    invalid_cli("--root", repo, "--evidence", f"46={evidence}", "--json-out", evidence)
     assert read(evidence)["note"] == "operator-only"
 
 
-@pytest.mark.parametrize("bad", [b'{"ok":false,"ok":true}', b"{}", b"null", b"{"])
-def test_malformed_evidence_fails_offline(repo, bad):
+@pytest.mark.parametrize(
+    "bad,error",
+    [
+        (b'{"ok":false,"ok":true}', "duplicate JSON key"),
+        (b"{}", "empty evidence report"),
+        (b"null", "expected a JSON object"),
+        (b"{", "invalid JSON"),
+    ],
+)
+def test_malformed_evidence_fails_offline(repo, bad, error):
     evidence = repo / "evidence.json"
     evidence.write_bytes(bad)
-    assert run("--root", repo, "--evidence", f"3={evidence}").returncode == 1
+    failure(repo, "#3 evidence", error, "--evidence", f"3={evidence}")
+
+
+def test_evidence_reuse_rejected_even_by_hardlink(repo):
+    evidence = repo / "evidence.json"
+    write(evidence, {"ok": True})
+    alias = repo / "another.json"
+    alias.hardlink_to(evidence)
+    for other in (evidence, alias):
+        invalid_cli("--root", repo, "--evidence", f"3={evidence}", "--evidence", f"4={other}")
+
+
+def test_require_evidence_checks_every_issue_without_claiming_success(repo):
+    args = ["--require-evidence"]
+    issues = (3, 4, 46, 47, 5)
+    for issue in issues:
+        _, report = failure(repo, f"#{issue} evidence", "missing required report", *args)
+        assert len(report["errors"]) == len(issues) - issues.index(issue)
+        path = repo / f"report-{issue}.json"
+        write(path, {"issue": issue})
+        args.extend(("--evidence", f"{issue}={path}"))
+    result = run("--root", repo, *args)
+    assert result.returncode == 0
+    assert result.stdout.count("evidence-supplied-unverified") == 5
 
 
 def test_invalid_arguments_and_paths_are_bounded(repo):
@@ -337,16 +573,16 @@ def test_invalid_arguments_and_paths_are_bounded(repo):
         ["--evidence", f"3={repo / PACKAGE}", "--evidence", f"3={repo / LOCK}"],
         ["--unknown" + "X" * 8000],
     ):
-        result = run(*args)
-        assert result.returncode == 2 and 0 < len(result.stderr) < 256
+        invalid_cli(*args)
 
 
 def test_bounded_deterministic_diagnostics(repo):
     key = "DO_NOT_ECHO" * 8192
     (repo / PACKAGE).write_text(f'{{"{key}":1,"{key}":2}}')
-    (repo / LOCK).write_text("[" * 4000 + "]" * 4000)
-    result, report = failure(repo, PACKAGE)
-    again, second = failure(repo, LOCK)
+    # Truncate the outer array so even parsers that accept this depth reject it.
+    (repo / LOCK).write_text("[" * 4000 + "]" * 3999)
+    result, report = failure(repo, PACKAGE, "duplicate JSON key")
+    again, second = failure(repo, LOCK, "invalid JSON")
     assert report == second and result.stderr == again.stderr
     assert len(report["errors"]) == 2 and len(result.stderr) < 1024
     assert "DO_NOT_ECHO" not in result.stderr + result.stdout + json.dumps(report)

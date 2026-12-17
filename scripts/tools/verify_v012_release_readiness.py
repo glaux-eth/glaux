@@ -1,8 +1,9 @@
 """Check v0.12.0 repository inputs offline. Exit 0 means only the offline gates passed.
 
 Use --evidence 46=report.json (repeat for issues 3, 4, 46, 47 or 5) to inventory
-local JSON objects by SHA-256. The input limit is 4 MiB per file. Report contents
-and live outcomes remain unverified. SDK scripts are reported without execution.
+local JSON objects by SHA-256. Use --require-evidence to require all five reports.
+The input limit is 4 MiB per file. Report contents and live outcomes remain
+unverified. SDK scripts are checked for presence only.
 Exit 1 indicates failed checks, exit 2 invalid arguments or CLI paths.
 """
 
@@ -15,10 +16,16 @@ import re
 import sys
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = "glaux-release-readiness/1"
-CHAINS = (11155111, 421614, 84532, 11155420)
+CHAINS = {
+    11155111: "ethereum-sepolia",
+    421614: "arbitrum-sepolia",
+    84532: "base-sepolia",
+    11155420: "op-sepolia",
+}
 RECORDS = {chain: f"deploy/chains/{chain}.json" for chain in CHAINS}
 CORE = {
     "F": "P256Verifier",
@@ -30,7 +37,17 @@ CORE = {
 }
 LOCK = "codehash.lock"
 PACKAGE = "sdk/package.json"
+MANIFEST = "deploy/glaux-k1-testnet-candidate.json"
+MANIFEST_SCHEMA = "create2-dag-manifest/1"
+PINS = {"F": "P256_SOFT_HASH", "V": "SLH_VERIFIER_HASH", "C": "CHECKS_HASH", "R": "COLD_HASH"}
+# checks_hash.contracts omits GlauxEntry. Freeze its template hashes from e42a6e3
+# separately from the constructor-specific initcode and runtime in nick_dag.
+ENTRY_TEMPLATE = {
+    "runtime_keccak": "0x4bfd32739a578ff22e29670b076565bbbccd0f96e8d11503d7cd0fc63d0c7fbe",
+    "initcode_keccak": "0xe2e75ea54bc57bad7809de07d3adff006324188867126f8a1fb8da0a485ceaf0",
+}
 REQUIRED = (
+    MANIFEST,
     "docs/device-probe/index.html",
     "docs/adr-pre-canonical-v1.md",
     "docs/add-a-chain.md",
@@ -49,6 +66,12 @@ MAX_BYTES = 4 * 1024 * 1024
 
 class Finding(Exception):
     """Fixed diagnostic safe to include in a report."""
+
+
+class Candidate(NamedTuple):
+    nodes: dict[str, dict]
+    transactions: dict[int, dict[str, str]]
+    templates: dict[str, dict]
 
 
 def require(condition, message):
@@ -102,22 +125,137 @@ def check_record(record, chain):
     fields = {"chain_id", "manifest_schema", "canonical", "addresses", "verified_codehashes", "tx_hashes"}
     require(record.keys() == fields, "invalid chain record fields")
     require(type(record["chain_id"]) is int and record["chain_id"] == chain, "wrong chain_id")
-    require(record["manifest_schema"] == "create2-dag-manifest/1", "unexpected manifest_schema")
+    require(record["manifest_schema"] == MANIFEST_SCHEMA, "unexpected manifest_schema")
     require(record["canonical"] is False, "expected pre-canonical deployment")
     for field, size in (("addresses", 20), ("verified_codehashes", 32), ("tx_hashes", 32)):
         values = record[field]
         require(isinstance(values, dict) and values.keys() <= CORE.keys(), f"invalid {field} roles")
-        # A broadcast only records transactions for roles deployed during that run.
-        if field != "tx_hashes":
+        if field == "tx_hashes":
+            # Only OP recorded both verifiers in this broadcast.
+            required = CORE.keys() if chain == 11155420 else {"C", "R", "I", "E"}
+            require(values, "empty tx_hashes")
+            require(required <= values.keys(), "incomplete tx_hashes")
+        else:
             require(values.keys() == CORE.keys(), f"incomplete {field}")
         for role, value in values.items():
             require(nonzero_hex(value, size), f"invalid {field}.{role}")
     addresses = record["addresses"]
     require(len({addr.lower() for addr in addresses.values()}) == len(CORE), "duplicate core address")
-    return addresses
 
 
-def check_lock(lock):
+def object_field(obj, key):
+    value = obj.get(key)
+    require(isinstance(value, dict), f"expected {key} object")
+    return value
+
+
+def by_role(items, label):
+    require(isinstance(items, list) and len(items) == len(CORE), f"invalid {label}")
+    roles = {}
+    for item in items:
+        require(isinstance(item, dict), f"invalid {label} item")
+        role = item.get("role")
+        if role == "Entry":
+            role = "E"
+        require(isinstance(role, str) and role in CORE and role not in roles, f"invalid {label} roles")
+        require(item.get("contract") == CORE[role], f"wrong {label} contract for {role}")
+        require(nonzero_hex(item.get("address"), 20), f"invalid {label} address for {role}")
+        require(nonzero_hex(item.get("runtime_codehash"), 32), f"invalid {label} runtime_codehash for {role}")
+        roles[role] = item
+    return roles
+
+
+def check_steps(steps, nodes, label):
+    indexed = by_role(steps, label)
+    for role, step in indexed.items():
+        node = nodes[role]
+        require(step["address"].lower() == node["address"].lower(), f"{label} address differs from DAG for {role}")
+        require(step["runtime_codehash"] == node["runtime_codehash"], f"{label} runtime differs from DAG for {role}")
+    return indexed
+
+
+def check_pins(checks, pins, nodes):
+    contracts = object_field(checks, "contracts")
+    require(set(contracts) == set(CORE.values()) - {"GlauxEntry"}, "unexpected checks_hash.contracts")
+    for name in contracts:
+        template = object_field(contracts, name)
+        for field in ("runtime_keccak", "initcode_keccak"):
+            require(nonzero_hex(template.get(field), 32), f"invalid {name}.{field}")
+    addresses = object_field(checks, "addresses")
+    values = object_field(checks, "pins")
+    require(addresses.keys() == PINS.keys(), "unexpected checks_hash.addresses")
+    require(pins.keys() == values.keys() == set(PINS.values()), "unexpected manifest pins")
+    for role, key in PINS.items():
+        node = nodes[role]
+        address = addresses.get(role)
+        require(
+            nonzero_hex(address, 20) and address.lower() == node["address"].lower(), f"wrong checks_hash address {role}"
+        )
+        require(values.get(key) == node["runtime_codehash"], f"checks_hash.pins.{key} differs from DAG")
+        require(object_field(pins, key).get("value") == node["runtime_codehash"], f"pins.{key} differs from DAG")
+        template = contracts[CORE[role]]
+        # F/V are deployed as built. C/R have immutable addresses patched in.
+        field = "runtime_keccak" if role in ("F", "V") else "materialized_runtime_keccak"
+        require(template.get(field) == node["runtime_codehash"], f"{CORE[role]}.{field} differs from DAG")
+        if role in ("F", "V"):
+            require(
+                template.get("initcode_keccak") == node["initcode_keccak"], f"{CORE[role]} initcode differs from DAG"
+            )
+    # I/E have no materialized pin in checks_hash. Their deployed hashes are in the DAG.
+    return {**contracts, "GlauxEntry": ENTRY_TEMPLATE}
+
+
+def check_manifest(manifest):
+    require(manifest.get("schema") == MANIFEST_SCHEMA, "unexpected manifest schema")
+    require(manifest.get("canonical") is False, "expected pre-canonical deployment")
+    require(manifest.get("deployable") is True, "expected deployable candidate")
+    nodes = by_role(object_field(manifest, "nick_dag").get("nodes"), "nick_dag.nodes")
+    steps = check_steps(manifest.get("steps"), nodes, "steps")
+    addresses = object_field(manifest, "addresses")
+    require(addresses.keys() == (CORE.keys() - {"E"}) | {"Entry"}, "unexpected manifest addresses")
+    for role, node in nodes.items():
+        address = addresses.get("Entry" if role == "E" else role)
+        require(nonzero_hex(address, 20) and address.lower() == node["address"].lower(), f"wrong address for {role}")
+        require(nonzero_hex(node.get("initcode_keccak"), 32), f"invalid DAG initcode for {role}")
+        require(
+            steps[role].get("initcode_keccak") == node["initcode_keccak"], f"steps initcode differs from DAG for {role}"
+        )
+
+    checks = object_field(manifest, "checks_hash")
+    require(type(checks.get("version")) is int and checks["version"] == 2, "wrong checks_hash version")
+    require(checks.get("mode") == "pre-canonical", "wrong checks_hash mode")
+    templates = check_pins(checks, object_field(manifest, "pins"), nodes)
+    chains = object_field(manifest, "chains")
+    require(set(chains) == set(CHAINS.values()), "unexpected Tier 1 chains")
+    transactions = {}
+    seen = set()
+    for chain, name in CHAINS.items():
+        entry = object_field(chains, name)
+        require(type(entry.get("chain_id")) is int and entry["chain_id"] == chain, f"wrong chain_id for {name}")
+        steps = check_steps(entry.get("steps"), nodes, f"{name} steps")
+        transactions[chain] = {}
+        for role, step in steps.items():
+            tx = step.get("tx_hash")
+            require(nonzero_hex(tx, 32), f"invalid {name} tx_hash for {role}")
+            require(tx.lower() not in seen, "duplicate manifest tx_hash")
+            seen.add(tx.lower())
+            transactions[chain][role] = tx
+    return Candidate(nodes, transactions, templates)
+
+
+def bind_record(record, candidate):
+    for role, node in candidate.nodes.items():
+        require(record["addresses"][role].lower() == node["address"].lower(), f"addresses.{role} differs from manifest")
+        require(
+            record["verified_codehashes"][role] == node["runtime_codehash"],
+            f"verified_codehashes.{role} differs from manifest",
+        )
+    transactions = candidate.transactions[record["chain_id"]]
+    for role, tx in record["tx_hashes"].items():
+        require(tx == transactions[role], f"tx_hashes.{role} differs from manifest")
+
+
+def check_lock(lock, templates):
     # Mirror the v1 lock format without importing the build tool's eth_utils dependency.
     require(lock.keys() == {"version", "contracts"}, "invalid lock fields")
     require(type(lock["version"]) is int and lock["version"] == 1, "invalid lock version")
@@ -135,8 +273,13 @@ def check_lock(lock):
         require(isinstance(entry["solc"], str) and entry["solc"].strip(), f"invalid {label}.solc")
         for field in ("via_ir", "canonical"):
             require(type(entry[field]) is bool, f"invalid {label}.{field}")
+        if name in CORE.values():
+            require(entry["canonical"] is False, f"expected {label}.canonical to be false")
         for field in ("runtime_keccak", "initcode_keccak"):
             require(nonzero_hex(entry[field], 32), f"invalid {label}.{field}")
+            if templates and name in templates:
+                source = "release pin" if name == "GlauxEntry" else "manifest"
+                require(entry[field] == templates[name].get(field), f"{label}.{field} differs from {source}")
     for name in CORE.values():
         require(name in names, f"missing {name}")
 
@@ -152,42 +295,54 @@ def check_sdk(package):
     )
     publish = package.get("publishConfig")
     require(isinstance(publish, dict) and publish.get("access") == "public", "expected public publishConfig.access")
-    for obj in (package, publish):
-        require(obj.get("private", False) is False and "unpublished" not in obj, "private or unpublished SDK")
+    require(publish.keys() <= {"access", "tag"}, "unexpected publishConfig key")
+    if "tag" in publish:
+        require(isinstance(publish["tag"], str) and publish["tag"].strip(), "invalid publishConfig.tag")
+    require(package.get("private", False) is False and "unpublished" not in package, "private or unpublished SDK")
     scripts = package.get("scripts")
     require(isinstance(scripts, dict), "expected scripts object")
-    commands = {}
     for key in ("build", "test"):
         command = scripts.get(key)
         require(isinstance(command, str) and command.strip(), f"missing scripts.{key}")
-        commands[key] = command
-    return {"version": version, "scripts": commands, "forbidden_fields": 0}
+    return {"version": version, "has_build_script": True, "has_test_script": True, "forbidden_fields": 0}
 
 
-def verify(root, evidence):
+def verify(root, evidence, require_evidence=False):
     errors = []
+    candidate = None
+    try:
+        manifest, _ = read_object(root / MANIFEST)
+        candidate = check_manifest(manifest)
+    except Finding as exc:
+        errors.append(f"{MANIFEST}: {exc}")
+
     records = {}
     for chain, filename in RECORDS.items():
         try:
             record, _ = read_object(root / filename)
-            records[chain] = check_record(record, chain)
+            check_record(record, chain)
+            records[chain] = record
+            if candidate is not None:
+                bind_record(record, candidate)
         except Finding as exc:
             errors.append(f"{filename}: {exc}")
 
     shared = {}
     if records:
         first = next(iter(records))
-        for chain, addresses in records.items():
-            mismatches = [role for role in CORE if addresses[role] != records[first][role]]
-            if mismatches:
-                errors.append(f"{RECORDS[chain]}: CREATE2 addresses differ from {first} for {', '.join(mismatches)}")
+        for chain, record in records.items():
+            for role in CORE:
+                if record["addresses"][role].lower() != records[first]["addresses"][role].lower():
+                    errors.append(f"{RECORDS[chain]}: addresses.{role} differs from {first}")
+                if record["verified_codehashes"][role] != records[first]["verified_codehashes"][role]:
+                    errors.append(f"{RECORDS[chain]}: verified_codehashes.{role} differs from {first}")
         if not errors:
-            shared = records[first]
+            shared = records[first]["addresses"]
 
     sdk = None
     try:
         lock, _ = read_object(root / LOCK)
-        check_lock(lock)
+        check_lock(lock, candidate.templates if candidate else None)
     except Finding as exc:
         errors.append(f"{LOCK}: {exc}")
     try:
@@ -197,6 +352,8 @@ def verify(root, evidence):
         errors.append(f"{PACKAGE}: {exc}")
 
     for filename in REQUIRED:
+        if filename == MANIFEST:
+            continue  # Already read and validated above.
         path = root / filename
         try:
             present = path.is_file() and not path.is_symlink() and path.stat().st_size > 0
@@ -215,6 +372,8 @@ def verify(root, evidence):
                 check.update(status="evidence-supplied-unverified", sha256=hashlib.sha256(raw).hexdigest())
             except Finding as exc:
                 errors.append(f"{issue} evidence: {exc}")
+        elif require_evidence:
+            errors.append(f"{issue} evidence: missing required report")
         checks[issue] = check
 
     return {
@@ -231,24 +390,50 @@ def verify(root, evidence):
     }
 
 
+def identity(path):
+    info = path.stat()
+    return info.st_dev, info.st_ino
+
+
+def folded(path):
+    return Path(str(path).casefold())
+
+
 def output_path(path, root, evidence):
-    # Check before resolving, including dangling links and linked directories.
-    if any(part.is_symlink() for part in (path, *path.parents)) or not path.parent.is_dir():
+    # Resolve the existing parent (including macOS /tmp), never follow a leaf link.
+    if path.is_symlink() or not path.parent.is_dir():
         raise ValueError
-    path = path.resolve()
+    parent = path.parent.resolve(strict=True)
+    target = parent / path.name
+    ancestors = {identity(directory) for directory in (parent, *parent.parents)}
+    for name in ("docs", "deploy", "sdk", "scripts"):
+        protected = root / name
+        if (
+            folded(target).is_relative_to(folded(protected.resolve()))
+            or folded(os.path.abspath(path)).is_relative_to(folded(os.path.abspath(protected)))
+            or (protected.is_dir() and identity(protected) in ancestors)
+        ):
+            raise ValueError
+
     inputs = [root / name for name in (*RECORDS.values(), LOCK, PACKAGE, *REQUIRED)]
     inputs.extend(evidence.values())
     inputs.append(Path(__file__))
-    if any(path == item.resolve() for item in inputs):
-        raise ValueError
-    if path.exists():
-        if not path.is_file() or path.stat().st_nlink != 1:
+    for item in inputs:
+        if folded(target) == folded(item.resolve()):
+            raise ValueError
+        # A missing leaf has no inode. Compare its parent and case-folded name too.
+        if target.name.casefold() == item.name.casefold() and item.parent.is_dir() and parent.samefile(item.parent):
+            raise ValueError
+    if target.exists():
+        if not target.is_file() or target.stat().st_nlink != 1:
+            raise ValueError
+        if any(item.exists() and target.samefile(item) for item in inputs):
             raise ValueError
         # Allow rerunning into our own report, never overwrite unrelated files.
-        previous, _ = read_object(path)
+        previous, _ = read_object(target)
         if previous.get("schema") != SCHEMA:
             raise ValueError
-    return path
+    return target
 
 
 def write_report(path, report):
@@ -289,25 +474,31 @@ def main(argv=None):
     parser.add_argument("--root", "--repo-root", default=str(ROOT), help="repository root (default: script checkout)")
     parser.add_argument("--json-out", metavar="FILE", help="atomically create or update a readiness report")
     parser.add_argument("--evidence", action="append", default=[], metavar="ISSUE=FILE", help="local JSON report")
+    parser.add_argument("--require-evidence", action="store_true", help="require reports for all five issues")
     try:
         args = parser.parse_args(argv)
         root = Path(args.root)
         if not args.root or not root.is_dir() or args.json_out == "":
             raise ValueError
         evidence = {}
+        seen = set()
         for spec in args.evidence:
             key, _, filename = spec.partition("=")
             issue = "#" + key.removeprefix("#")
             path = Path(filename)
             if issue not in ISSUES or issue in evidence or path.is_symlink() or not path.is_file():
                 raise ValueError
+            file_id = identity(path)
+            if file_id in seen:
+                raise ValueError
+            seen.add(file_id)
             evidence[issue] = path
         output = output_path(Path(args.json_out), root, evidence) if args.json_out else None
     except (ValueError, OSError, RuntimeError, Finding):
         print("Invalid arguments, input path or unsafe output path. See --help.", file=sys.stderr)
         return 2
 
-    report = verify(root, evidence)
+    report = verify(root, evidence, args.require_evidence)
     if output:
         try:
             write_report(output, report)
