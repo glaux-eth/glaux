@@ -10,7 +10,10 @@ import io
 import json
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from scripts.tools import run_mutation_campaign as campaign
 
@@ -67,7 +70,18 @@ class FakeRunner:
 
 class CatalogTest(unittest.TestCase):
     def test_catalog_is_valid_against_the_tree(self) -> None:
-        self.assertEqual(campaign.validate_catalog(campaign.cli.REPO_ROOT, campaign.CATALOG), [])
+        self.assertEqual(len(campaign.CATALOG), 83)
+        self.assertEqual(campaign.ALL_MUTANTS, (*campaign.CATALOG, *campaign.CORE_CATALOG, *campaign.UPGRADE_CATALOG))
+        for scope in ("modules", "core", "upgrades", "all"):
+            with self.subTest(scope=scope):
+                mutants = campaign.catalog_for_scope(scope)
+                self.assertEqual(campaign.validate_catalog(campaign.cli.REPO_ROOT, mutants), [])
+                self.assertEqual(
+                    campaign.validate_catalog(
+                        campaign.cli.REPO_ROOT, mutants, allowed_roots=campaign._SCOPE_ROOTS[scope]
+                    ),
+                    [],
+                )
 
     def test_catalog_covers_the_required_guards_and_every_module(self) -> None:
         ids = [m.mutant_id for m in campaign.CATALOG]
@@ -78,10 +92,36 @@ class CatalogTest(unittest.TestCase):
             for path in (campaign.cli.REPO_ROOT / "src" / "modules").glob("*.sol")
         }
         self.assertTrue(modules)
+        self.assertEqual(len(modules), 19)
         self.assertLessEqual(modules, {m.path for m in campaign.CATALOG})
 
+    def test_core_and_upgrade_coverage(self) -> None:
+        root = campaign.cli.REPO_ROOT
+        core = Counter(m.path for m in campaign.CORE_CATALOG)
+        core_paths = {
+            path.relative_to(root).as_posix()
+            for directory in ("src", "src/lib")
+            for path in (root / directory).glob("*.sol")
+        }
+        self.assertEqual(set(core), core_paths)
+        self.assertIn(len(campaign.CORE_CATALOG), range(25, 31))
+        for path, minimum in {
+            "src/GlauxAccount.sol": 6,
+            "src/GlauxCold.sol": 5,
+            "src/GlauxChecks.sol": 5,
+            "src/GlauxEntry.sol": 2,
+            "src/GlauxSlhVerifier.sol": 2,
+            "src/lib/GlauxVerify.sol": 3,
+        }.items():
+            self.assertGreaterEqual(core[path], minimum, path)
+        self.assertGreaterEqual(core["src/lib/GlauxState.sol"] + core["src/lib/GlauxCommit.sol"], 2)
+        self.assertGreaterEqual(len(campaign.UPGRADE_CATALOG), 6)
+        self.assertEqual({m.path for m in campaign.UPGRADE_CATALOG}, {"src/upgrades/GlauxCoreReplacementV2.sol"})
+
     def test_every_mutant_changes_exactly_one_line(self) -> None:
-        for m in campaign.CATALOG:
+        ids = {m.mutant_id for m in campaign.ALL_MUTANTS}
+        self.assertEqual(len(ids), len(campaign.ALL_MUTANTS))
+        for m in campaign.ALL_MUTANTS:
             source = (campaign.cli.REPO_ROOT / m.path).read_text(encoding="utf-8")
             mutated = campaign.apply_mutant(source, m)
             before, after = source.split("\n"), mutated.split("\n")
@@ -95,7 +135,6 @@ class CatalogTest(unittest.TestCase):
             self.assertEqual(campaign.validate_catalog(root, [good]), [])
             bad = [
                 dataclasses.replace(good, mutant_id="Bad_Id"),
-                dataclasses.replace(good, path="src/Guard.sol"),
                 dataclasses.replace(good, path="src/modules/../Guard.sol"),
                 dataclasses.replace(good, original="        missing line;"),
                 dataclasses.replace(good, replacement="if (x == 1) revert();"),
@@ -107,6 +146,44 @@ class CatalogTest(unittest.TestCase):
             for m in bad:
                 self.assertTrue(campaign.validate_catalog(root, [m]), m)
             self.assertTrue(campaign.validate_catalog(root, [good, good]))
+
+    def test_source_paths_are_limited_to_scope_and_reject_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, good = _fake_repo(Path(tmp))
+            for path, scope in (
+                ("src/Guard.sol", "core"),
+                ("src/lib/Guard.sol", "core"),
+                ("src/modules/Guard.sol", "modules"),
+                ("src/upgrades/Guard.sol", "upgrades"),
+                ("src/other/Guard.sol", None),
+                ("src/modules/nested/Guard.sol", None),
+                ("src/modules/../Guard.sol", None),
+                ("test/Guard.sol", None),
+                ("docs/Guard.sol", None),
+                ("scripts/Guard.sol", None),
+            ):
+                with self.subTest(path=path):
+                    source = root / path
+                    source.parent.mkdir(parents=True, exist_ok=True)
+                    source.write_text(MODULE, encoding="utf-8")
+                    mutant = dataclasses.replace(good, path=path)
+                    self.assertEqual(bool(campaign.validate_catalog(root, [mutant])), scope is None)
+                    for selected, allowed_roots in campaign._SCOPE_ROOTS.items():
+                        self.assertEqual(
+                            campaign.validate_catalog(root, [mutant], allowed_roots=allowed_roots) == [],
+                            scope is not None and selected in (scope, "all"),
+                            selected,
+                        )
+
+    def test_source_symlink_cannot_escape_the_allowed_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, good = _fake_repo(Path(tmp))
+            outside = root / "test" / "Guard.sol"
+            outside.write_text(MODULE, encoding="utf-8")
+            source = root / good.path
+            source.unlink()
+            source.symlink_to(outside)
+            self.assertIn("is a symlink", campaign.validate_catalog(root, [good])[0])
 
     def test_apply_rejects_missing_and_ambiguous_lines(self) -> None:
         m = campaign.CATALOG[0]
@@ -216,6 +293,67 @@ class CampaignTest(unittest.TestCase):
         campaign.run_campaign(root, [mutant], runner, workdir_parent=tmp)
         self.assertEqual(commands, ["build", "test", "test"])
 
+    def test_artifact_only_harness_is_built_for_baseline_and_mutant(self) -> None:
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root, mutant = _fake_repo(tmp)
+        mutant = dataclasses.replace(mutant, test_path="test/unit/GlauxCommit.t.sol")
+        tests = root / mutant.test_path
+        tests.parent.mkdir()
+        tests.write_text(TESTS, encoding="utf-8")
+        inner = FakeRunner("kill")
+        calls = []
+
+        def runner(args, cwd):
+            mutated = GUARD_LINE not in (cwd / mutant.path).read_text(encoding="utf-8")
+            calls.append((args[0], mutated))
+            if args[0] == "build":
+                self.assertIn("test/harness/LibHarness.sol", args)
+                return 0, "Compiler run successful"
+            return inner(args, cwd)
+
+        outcomes = campaign.run_campaign(root, [mutant], runner, workdir_parent=tmp)
+        self.assertEqual(calls, [("build", False), ("test", False), ("build", True), ("test", True)])
+        self.assertEqual(outcomes[0].status, "killed")
+
+    def test_checks_runtime_pin_is_rebound_and_restored_in_the_copy(self) -> None:
+        copy = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        mutant = next(m for m in campaign.CORE_CATALOG if m.mutant_id == "checks-pq-module-trailing")
+        target = copy / mutant.path
+        target.parent.mkdir()
+        source = mutant.original + "\n"
+        target.write_text(source, encoding="utf-8")
+        cold = copy / "src/GlauxCold.sol"
+        pin = "bytes32 constant CHECKS_HASH = 0x{};\n"
+        cold.write_text(pin.format("a" * 64), encoding="utf-8")
+        helper = {
+            "parse_config": lambda *_: SimpleNamespace(immutables={"GlauxChecks": {}}, addresses={"pre_canonical": {}}),
+            "read_json": lambda *_: {},
+            "Build": lambda *_: SimpleNamespace(artifact=lambda name: name),
+            "resolve_immutables": lambda *_: {},
+            "materialize": lambda *_: b"runtime",
+            "hex0x": lambda value: "0x" + value.hex(),
+            "keccak256": lambda _: bytes.fromhex("b" * 64),
+        }
+        calls = []
+
+        def runner(args, cwd):
+            self.assertEqual(cwd, copy)
+            self.assertEqual(target.read_text(encoding="utf-8"), "\n")
+            calls.append(args[0])
+            if args[0] == "build":
+                self.assertIn(mutant.path, args)
+                self.assertEqual(cold.read_text(encoding="utf-8"), pin.format("a" * 64))
+                return 0, "Compiler run successful"
+            self.assertEqual(cold.read_text(encoding="utf-8"), pin.format("b" * 64))
+            return 1, f"[FAIL: assertion failed] {mutant.test_names[0]}() (gas: 1)"
+
+        with patch.object(campaign.runpy, "run_path", return_value=helper):
+            outcome = campaign._run_one(copy, mutant, runner, None)
+        self.assertEqual(outcome.status, "killed")
+        self.assertEqual(calls, ["build", "test"])
+        self.assertEqual(target.read_text(encoding="utf-8"), source)
+        self.assertEqual(cold.read_text(encoding="utf-8"), pin.format("a" * 64))
+
     def test_workdir_inside_the_tree_is_refused(self) -> None:
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         root, mutant = _fake_repo(tmp)
@@ -242,6 +380,8 @@ class CampaignTest(unittest.TestCase):
         a = json.dumps(campaign.report(first), sort_keys=True)
         self.assertEqual(a, json.dumps(campaign.report(second), sort_keys=True))
         self.assertEqual(campaign.report(first)["kill_rate"], "1/1")
+        self.assertNotIn("scope", campaign.report(first))
+        self.assertEqual(campaign.report(first, scope="core")["scope"], "core")
 
 
 class CliTest(unittest.TestCase):
@@ -255,6 +395,42 @@ class CliTest(unittest.TestCase):
         code, out, _ = self._main(["--check-catalog"])
         self.assertEqual(code, 0)
         self.assertIn(f"OK {len(campaign.CATALOG)} mutants in catalog", out)
+
+    def test_check_catalog_scopes_and_only(self) -> None:
+        for scope, mutants in (
+            ("modules", campaign.CATALOG),
+            ("core", campaign.CORE_CATALOG),
+            ("upgrades", campaign.UPGRADE_CATALOG),
+            ("all", campaign.ALL_MUTANTS),
+        ):
+            with self.subTest(scope=scope):
+                self.assertIs(campaign.catalog_for_scope(scope), mutants)
+                args = ["--check-catalog", "--scope", scope]
+                code, out, err = self._main(args)
+                self.assertEqual((code, out, err), (0, f"{campaign.TOOL}: OK {len(mutants)} mutants in catalog\n", ""))
+                for catalog in (campaign.CATALOG, campaign.CORE_CATALOG, campaign.UPGRADE_CATALOG):
+                    with self.subTest(scope=scope, mutant=catalog[0].mutant_id):
+                        mutant = catalog[0]
+                        code, out, err = self._main([*args, "--only", mutant.mutant_id])
+                        if mutant in mutants:
+                            self.assertEqual((code, out, err), (0, f"{campaign.TOOL}: OK 1 mutants in catalog\n", ""))
+                        else:
+                            self.assertEqual(code, 2)
+                            self.assertIn("UNKNOWN_MUTANT", err)
+
+    def test_check_catalog_rejects_bad_scope_and_source_paths(self) -> None:
+        code, _, err = self._main(["--check-catalog", "--scope", "other"])
+        self.assertEqual(code, 2)
+        self.assertIn("USAGE", err)
+        with self.assertRaises(campaign.cli.ToolError):
+            campaign.catalog_for_scope("other")
+        for path in ("src/other/Guard.sol", "src/modules/../Guard.sol", "test/Guard.sol", campaign.CATALOG[0].path):
+            with self.subTest(path=path):
+                mutant = dataclasses.replace(campaign.CATALOG[0], path=path)
+                with patch.object(campaign, "catalog_for_scope", return_value=(mutant,)):
+                    code, _, err = self._main(["--check-catalog", "--scope", "core"])
+                self.assertEqual(code, 1)
+                self.assertIn(f"path {path} is outside the allowed Solidity source directories", err)
 
     def test_unknown_mutant_and_bad_arguments(self) -> None:
         code, _, err = self._main(["--check-catalog", "--only", "no-such-mutant"])
