@@ -182,7 +182,7 @@ Any controlled mainnet experiment requires a separately documented scope and its
 
 Constructors are network independent. The manifest for the frozen `v0.6.0` contract baseline records deterministic salts, constructor pins, and the four testnets that passed live core checks. Full per-network release qualification, end-to-end multi-testnet demonstrations, and the post-audit canonical ceremony remain open. [Candidate and deployment evidence](evidence.md#v060-pre-canonical-candidate)
 
-No network is declared qualified yet, and no canonical deployment exists. Account creation is planned on Ethereum, Base, and Arbitrum; the final set of networks depends on deployment and support.
+No network is declared qualified yet, and no canonical deployment exists. Account creation is planned on Ethereum, Base, Optimism, and Arbitrum. The final set of networks depends on deployment and support.
 
 Before any network is declared qualified and before canonical contracts are deployed there, per-network qualification must verify:
 
