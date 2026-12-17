@@ -82,6 +82,8 @@ export const EIP7702_DELEGATION_PREFIX = "0xef0100";
 export const EIP7851_DELEGATION_PREFIX = "0xef0101";
 /** Either designator is a three-byte prefix followed by an address. */
 export const DELEGATION_DESIGNATOR_LENGTH = 3 + ADDRESS_LENGTH;
+/** EIP-7708 emits native ETH transfer logs from this address. */
+export const EIP7708_SYSTEM_ADDRESS: Address = "0xfffffffffffffffffffffffffffffffffffffffe";
 
 const TRANSFER_TOPIC = hashText("Transfer(address,address,uint256)");
 const TRANSFER_SINGLE_TOPIC = hashText("TransferSingle(address,address,address,uint256,uint256)");
@@ -93,6 +95,7 @@ const SENTINEL_ADDRESSES: ReadonlyMap<string, string> = new Map([
   [`0x${"0".repeat(36)}dead`, "the conventional 0x...dead burn address"],
   [`0xdead${"0".repeat(16)}42069420694206942069`, "a well-known burn address"],
   [`0x${"f".repeat(40)}`, "the all-ones sentinel address"],
+  [EIP7708_SYSTEM_ADDRESS, "the EIP-7708 system address"],
   [`0x${"e".repeat(40)}`, "the native-asset placeholder used by token routers, not an account"],
   [`0x7702${"0".repeat(36)}`, "the ERC-4337 EIP-7702 initCode marker, not an account"],
 ]);
@@ -631,6 +634,14 @@ function readNative(value: unknown, name: string): NativeExpectation {
   };
 }
 
+function requireSweepAddress(value: unknown, name: string): Address {
+  const address = requireAddress(value, name);
+  if (address === EIP7708_SYSTEM_ADDRESS) {
+    throw new CodecError(`${name} must not be the EIP-7708 system address`);
+  }
+  return address;
+}
+
 function readTokenExpectations(value: unknown, name: string): Map<Address, bigint> {
   const out = new Map<Address, bigint>();
   if (value === undefined) {
@@ -639,7 +650,7 @@ function readTokenExpectations(value: unknown, name: string): Map<Address, bigin
   readPlainArray(value, name, MAX_TOKEN_EXPECTATIONS).forEach((item, index) => {
     const label = `${name}[${index}]`;
     const record = readPlainObject(item, TOKEN_FIELDS, label, "an ERC-20 sweep expectation");
-    const token = requireAddress(record["token"], `${label}.token`);
+    const token = requireSweepAddress(record["token"], `${label}.token`);
     if (out.has(token)) {
       throw new CodecError(`${label}.token ${token} is listed twice`);
     }
@@ -736,8 +747,8 @@ function parseTransfer({ topics, data }: ReadLog): Transfer | string | undefined
  */
 export function checkPostSweepState(params: PostSweepStateParams): PostSweepVerdict {
   const record = readPlainObject(params, SWEEP_FIELDS, "params", "post-sweep state parameters");
-  const account = requireAddress(record["account"], "params.account");
-  const recipient = requireAddress(record["recipient"], "params.recipient");
+  const account = requireSweepAddress(record["account"], "params.account");
+  const recipient = requireSweepAddress(record["recipient"], "params.recipient");
   if (account === recipient) {
     throw new CodecError("params.recipient must differ from params.account");
   }
@@ -801,6 +812,10 @@ export function checkPostSweepState(params: PostSweepStateParams): PostSweepVerd
     const label = `receipt log ${index}`;
     if (log.removed) {
       reasons.push(`${label} was removed by a chain reorganization`);
+      return;
+    }
+    // readLog normalizes the emitter address. Native ETH is verified using the supplied balances.
+    if (log.address === EIP7708_SYSTEM_ADDRESS && log.topics[0] === TRANSFER_TOPIC) {
       return;
     }
     const transfer = parseTransfer(log);

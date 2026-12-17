@@ -8,6 +8,7 @@ import { keccak_256 } from "@noble/hashes/sha3";
 
 import { type Address, type Hex, type Hex32, bytesToHex, hexToBytes, utf8ToBytes } from "../src/bytes.js";
 import { checkModuleCode, hasDelegationPrefix } from "../src/commitment.js";
+import { entryPointAddress } from "../src/constants.js";
 import { checksumAddress } from "../src/deployments.js";
 import { CodecError, CommitmentError, GlauxError } from "../src/errors.js";
 import {
@@ -17,6 +18,7 @@ import {
   type SafeDestinationParams,
   DEFAULT_POISONING_PREFIX_NIBBLES,
   DEFAULT_POISONING_SUFFIX_NIBBLES,
+  EIP7708_SYSTEM_ADDRESS,
   L1_TO_L2_ALIAS_OFFSET,
   applyL1ToL2Alias,
   assertNotPoisonedAddress,
@@ -38,6 +40,7 @@ import {
 
 const ZERO: Address = `0x${"0".repeat(40)}`;
 const ALL_ONES: Address = `0x${"f".repeat(40)}`;
+const NATIVE_TRANSFER_EMITTER: Address = "0xfffffffffffffffffffffffffffffffffffffffe";
 const REAL: Address = "0x1234567890abcdef1234567890abcdef12345678";
 /** Shares the first four and last four hex digits of `REAL`. */
 const POISON: Address = `0x1234${"0".repeat(32)}5678`;
@@ -227,7 +230,7 @@ test("poisoning: invalid nibble widths are refused", () => {
 });
 
 test("poisoning: zero and sentinel candidates are refused; sentinel references are ignored", () => {
-  for (const sentinel of [ZERO, ALL_ONES, addressOf(0xdeadn), addressOf(1n), addressOf(0x100n)]) {
+  for (const sentinel of [ZERO, ALL_ONES, NATIVE_TRANSFER_EMITTER, addressOf(0xdeadn), addressOf(1n), addressOf(0x100n)]) {
     const verdict = checkAddressPoisoning({ candidate: sentinel });
     assert.equal(verdict.safe, false, sentinel);
     assert.equal(verdict.reasons.length, 1, sentinel);
@@ -266,11 +269,13 @@ test("destination: the precompile range is 0x01 through 0x100 inclusive", () => 
   }
 });
 
-test("destination: burn, all-ones, placeholder and EIP-7702 marker addresses are refused", () => {
+test("destination: burn, placeholder and system addresses are refused", () => {
+  assert.equal(EIP7708_SYSTEM_ADDRESS, NATIVE_TRANSFER_EMITTER);
   const sentinels: readonly Address[] = [
     addressOf(0xdeadn),
     `0xdead${"0".repeat(16)}42069420694206942069`,
     ALL_ONES,
+    NATIVE_TRANSFER_EMITTER,
     `0x${"e".repeat(40)}`,
     `0x7702${"0".repeat(36)}`,
   ];
@@ -612,6 +617,54 @@ test("post-sweep: a complete sweep passes, with a frozen report", () => {
   assert.equal("nativeDelta" in tokenVerdict, false);
 });
 
+test("post-sweep: EIP-7708 transfers to the recipient and EntryPoint are accepted", () => {
+  const toRecipient = transferLog(NATIVE_TRANSFER_EMITTER, ACCOUNT, VAULT, 5_000n);
+  const uppercaseEmitter: Address = `0x${NATIVE_TRANSFER_EMITTER.slice(2).toUpperCase()}`;
+  const toEntryPoint = transferLog(uppercaseEmitter, ACCOUNT, entryPointAddress("0.8"), 200n);
+  assert.deepEqual(sweep(withLogs(toRecipient, toEntryPoint)), sweep(baseSweep()));
+});
+
+test("post-sweep: ERC-20 outflows are refused alongside EIP-7708 transfers", () => {
+  const entryPoint = entryPointAddress("0.8");
+  const verdict = sweep(withLogs(
+    transferLog(NATIVE_TRANSFER_EMITTER, ACCOUNT, entryPoint, 200n),
+    transferLog(TOKEN2, ACCOUNT, entryPoint, 200n),
+  ));
+  assert.equal(verdict.safe, false);
+  assert.deepEqual(verdict.reasons, [
+    `receipt log 2 moves assets from the account to ${entryPoint}, not to the recipient ${VAULT}`,
+  ]);
+});
+
+test("post-sweep: EIP-7708 logs do not satisfy native balance or ERC-20 expectations", () => {
+  const params = {
+    ...baseSweep(),
+    receipt: { status: 1, logs: [transferLog(NATIVE_TRANSFER_EMITTER, ACCOUNT, VAULT, AMOUNT)] },
+    native: {
+      recipientBalanceBefore: 10n,
+      recipientBalanceAfter: 10n,
+      minAmount: 5_000n,
+      accountBalanceAfter: 11n,
+      maxAccountResidual: 10n,
+    },
+  };
+  assert.deepEqual(sweep(params).reasons, [
+    "recipient native balance rose by 0 wei, below the minimum 5000",
+    "account keeps 11 wei, above the allowed residual 10: the sweep is partial",
+    `the receipt has no Transfer of ${TOKEN} from the account to the recipient`,
+  ]);
+});
+
+test("post-sweep: the EIP-7708 system address is refused as an account, recipient or token", () => {
+  const systemAddress = checksumAddress(NATIVE_TRANSFER_EMITTER);
+  assert.throws(() => sweep({ ...baseSweep(), account: systemAddress }), /params\.account.*EIP-7708/);
+  assert.throws(() => sweep({ ...baseSweep(), recipient: systemAddress }), /params\.recipient.*EIP-7708/);
+  assert.throws(
+    () => sweep({ ...baseSweep(), erc20: [{ token: systemAddress, minAmount: 1n }] }),
+    /params\.erc20\[0\]\.token.*EIP-7708/,
+  );
+});
+
 test("post-sweep: receipt status 0 is refused", () => {
   assertRefused({ ...baseSweep(), receipt: { status: 0, logs: [] } }, /status is 0/);
   assertRefused({ ...baseSweep(), receipt: { status: 0n, logs: [transferLog(TOKEN, ACCOUNT, VAULT, AMOUNT)] } }, /reverted/);
@@ -684,6 +737,9 @@ test("post-sweep: Transfer logs from another contract are not counted", () => {
 });
 
 test("post-sweep: removed, non-canonical and malformed transfer logs are refused", () => {
+  assertRefused(withLogs({
+    ...transferLog(NATIVE_TRANSFER_EMITTER, ACCOUNT, VAULT, 5_000n), removed: true,
+  }), /removed by a chain reorganization/);
   const removed = { ...transferLog(TOKEN, ACCOUNT, VAULT, AMOUNT), removed: true };
   const removedParams = { ...baseSweep(), receipt: { status: 1, logs: [removed] } };
   assertRefused(removedParams, /removed by a chain reorganization/);
