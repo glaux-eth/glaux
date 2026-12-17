@@ -35,6 +35,7 @@ The walkthrough uses Path A. [Path B](#path-b-glauxclassicalpolicyvalidator-erc-
 5. **A module freeze does not freeze the core.** Two current classical keys can always spend through the core, with or without the pocket. Keep every core key, and especially the independent exit pair, off the agent host. See [custody profiles](../client-guidance.md#custody-profiles).
 6. **Per-network scope.** Installation, keys, caps, queue, freeze, and token allowances apply only on the network where they were delivered. A lagging network keeps its previous module record until the configuration change arrives there ([Specification §7.4](../spec/spec-part-03.md#74-key-replacement-and-deferred-delivery)).
 7. **A pre-`MIGRA` pocket.** `GlauxClassicalPolicyModule` requires `ANCHORED | ROTATED` set and `MODE_PQ | UPGRADED` clear, so it never runs after `MIGRA` or on a native `n = 0` account. On either path, `MIGRA` writes its own module record and bumps the module epoch, and a later `OP_SET_MODULE` bumps it too. Each bump drops every pocket key, rule, window, queued spend, and freeze. ERC-20 allowances remain on the token contracts.
+8. **Path A allows uncapped delayed transfers.** The agent key alone can use `proposeLargeSpend` to queue a transfer of the full balance of any asset with a configured row to any payee, including unlisted payees. The agent can execute it after `DELAY` (at least one hour). Freeze the pocket or cancel the queued transfer before execution to stop it.
 
 ## Path A walkthrough
 

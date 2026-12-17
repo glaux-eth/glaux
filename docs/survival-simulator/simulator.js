@@ -243,9 +243,8 @@
 
   function isContested(c) {
     if (!c.verdict.startsWith("RECOVERABLE")) return false;
-    const pqQuorum = c.m >= 2 && c.exposedP.length >= 2;
     const classicalQuorum = c.mode === "hybrid" && c.exposedC.length >= 2;
-    return pqQuorum || classicalQuorum;
+    return c.pqQuorumExposed || classicalQuorum;
   }
 
   function locateStep(c) {
@@ -261,13 +260,12 @@
   }
 
   function pqSigners(c) {
-    const unexposedP = c.usableP.filter((id) => !c.exposedP.includes(id));
-    return unexposedP.length >= 2 ? unexposedP : c.usableP;
+    return c.unexposedP.length >= 2 ? c.unexposedP : c.usableP;
   }
 
   function pqRotationStep(c) {
     const stale = [...new Set(c.lostP.concat(c.exposedP))].sort();
-    if (!stale.length || c.up < 2) return null;
+    if (!stale.length || c.up < 2 || c.pqQuorumIrremovable) return null;
     return "Rotate reserve " + (stale.length === 1 ? "seat " : "seats ") + listIds(stale) +
       " with a certificate (SEL_PQ_CERT, pqCert) signed by two usable reserve keys (" + listIds(pqSigners(c)) +
       ") plus a possession proof from each incoming key.";
@@ -275,17 +273,27 @@
 
   function classicalSteps(c) {
     const steps = [locateStep(c)];
+    if (c.pqQuorumIrremovable) return steps;
+
+    const rotation = pqRotationStep(c);
+    if (rotation && c.pqQuorumExposed) steps.push(rotation);
+    const unexposed = c.usableC.filter((id) => !c.exposedC.includes(id));
+    const signers = unexposed.length >= 2 ? unexposed
+      : unexposed.concat(c.usableC.filter((id) => c.exposedC.includes(id))).slice(0, 2).sort();
+    const replacementRank = (id) => signers.includes(id) ? 2 : Number(!c.exposedC.includes(id));
     const stale = c.s.classical.filter((x) => x.state !== "usable" || c.exposedC.includes(x.id))
       .map((x) => x.id)
-      .sort((a, b) => Number(c.exposedC.includes(b)) - Number(c.exposedC.includes(a)));
+      .sort((a, b) => replacementRank(a) - replacementRank(b));
     const k = stale.length;
     if (k > 0) {
-      const unexposed = c.usableC.filter((id) => !c.exposedC.includes(id));
-      const signers = unexposed.length >= 2 ? unexposed : c.usableC;
+      const replaceBothVoters = signers.every((id) => stale.includes(id));
       steps.push("Sign " + plural(k, "sequential REPLACE block") + " (OP_REPLACE = 1) for " +
         (k === 1 ? "seat " : "seats ") + listIds(stale) + ", in that order. Each block carries two votes from " +
-        "surviving classical keys (" + listIds(signers) + ") and the incoming key's possession proof over " +
-        "GlauxConfig, at updateNonce u+1" + (k > 1 ? " to u+" + k : "") + ".");
+        (replaceBothVoters ? "the current keys in seats " : "surviving classical keys ") +
+        "(" + listIds(signers) + ") and the incoming key's possession proof over " +
+        "GlauxConfig, at updateNonce u+1" + (k > 1 ? " to u+" + k : "") + "." + (replaceBothVoters
+          ? " Once a voting seat is replaced, use its incoming key for later votes."
+          : ""));
       steps.push("Deliver each block on every funded network through SEL_CONFIG (config), or atomically through " +
         "SEL_UPDATE_SPEND (updateAndSpend: 1 to 255 ordered blocks followed by a spend)." +
         (c.exposedC.length > 0 ? " Deliver replacements for exposed seats immediately." : ""));
@@ -294,8 +302,7 @@
           "the ordered signed REPLACE blocks through config or updateAndSpend. Retired keys are never needed.");
       }
     }
-    const rotation = pqRotationStep(c);
-    if (rotation) steps.push(rotation);
+    if (rotation && !c.pqQuorumExposed) steps.push(rotation);
     if (c.m < 2) {
       steps.push("Add reserve fingerprints with INIT_RESERVE, signed by two classical keys while m < 2. " +
         (c.m === 1
@@ -313,7 +320,7 @@
 
   function migraSteps(c) {
     const steps = [locateStep(c)];
-    const stale = [...new Set(c.lostP.concat(c.exposedP))].sort();
+    const stale = c.pqQuorumIrremovable ? [] : [...new Set(c.lostP.concat(c.exposedP))].sort();
     const signers = pqSigners(c).slice(0, 2);
     const tailSigners = signers.some((id) => stale.includes(id))
       ? "After the rotation certificate, two surviving or incoming reserve keys"
@@ -334,10 +341,11 @@
   function pqSteps(c) {
     const steps = [locateStep(c)];
     if (c.mode === "native") steps.push("No MIGRA: SEL_MIGRA reverts with BadState on a native n = 0 account.");
+    const rotation = pqRotationStep(c);
+    if (rotation && c.pqQuorumExposed) steps.push(rotation);
     steps.push("Spend through SEL_PQ_SPEND (pqSpend) with two usable reserve keys (" +
       listIds(pqSigners(c).slice(0, 2)) + ").");
-    const rotation = pqRotationStep(c);
-    if (rotation) steps.push(rotation);
+    if (rotation && !c.pqQuorumExposed) steps.push(rotation);
     if (c.s.networks.untouched) {
       steps.push(c.mode === "native"
         ? "On an untouched network, replay the BirthSegment through GlauxEntry (native path), then the ordered " +
@@ -346,6 +354,20 @@
           "SEL_MIGRA, so classical keys never become active on that copy.");
     }
     return steps;
+  }
+
+  function evacuationStep(c) {
+    if (c.verdict === "LOCKOUT") {
+      return "Stop depositing. The adversary holds a reserve quorum, and the holder has no spending quorum on the " +
+        "active network.";
+    }
+    const spend = c.verdict === "RECOVERABLE_CLASSICAL"
+      ? "with classical spends on every network before MIGRA lands"
+      : c.verdict === "RECOVERABLE_MIGRA"
+        ? "on every network through MIGRA followed immediately by pqSpend"
+        : "on every network with the spending keys still active there";
+    return "Evacuate now. Move all funds out immediately " + spend + ". Stop depositing. The holder lacks two " +
+      "unexposed reserve keys for pqCert, and INIT_RESERVE is closed.";
   }
 
   function lockoutSteps(c) {
@@ -365,7 +387,7 @@
     const threats = [];
     const m = c.m;
     const criticalClassical = c.mode === "hybrid" && c.exposedC.length >= 2;
-    const criticalPq = m >= 2 && c.exposedP.length >= 2;
+    const criticalPq = c.pqQuorumExposed;
     if (criticalClassical) {
       threats.push({
         id: "CRITICAL_CLASSICAL_QUORUM",
@@ -377,7 +399,7 @@
           "creation lands on any network." + (m < 2
           ? " With m = " + m + ", they can also add their own fingerprints through INIT_RESERVE and take over or " +
             "block post-quantum authority."
-          : c.up >= 2
+          : c.up >= 2 && !c.pqQuorumIrremovable
             ? " The holder's strongest counter is MIGRA with two usable reserve keys, which retires classical keys " +
               "wherever it lands."
             : "")
@@ -402,10 +424,13 @@
       threats.push({
         id: "BOUNDED",
         severity: "bounded",
+        tone: isModule && guardian !== "usable" ? "bad" : "warn",
         title: "BOUNDED: agent key compromised",
         text: (isModule
-          ? "The agent key is limited to the rolling 24-hour asset and counterparty caps (16 debits per row), " +
-            "transfers and zero-first approvals only, and the delay queue for larger transfers. Freeze with an " +
+          ? "Immediate transfers and zero-first approvals use rolling 24-hour asset and counterparty caps " +
+            "(16 debits per row). The agent key alone can queue an uncapped transfer of the full balance of any " +
+            "asset with a configured row to any payee. It can execute after the delay of at least one hour unless " +
+            "the pocket is frozen or the transfer is cancelled. Freeze with an " +
             "emergencyFreeze UserOperation from the guardian or a core self-call, cancel queued transfers with " +
             "cancelLargeSpend, rotate with setPolicyKeys, or revoke the module with OP_SET_MODULE = 5."
           : "The agent key is limited to the rolling 24-hour rule rows (8 debits per row, at most 32 rows), " +
@@ -564,7 +589,7 @@
             "fallback. Prefer three or more."
       });
     }
-    if (c.mode === "hybrid" && m >= 2 && c.up < 2 && c.uc >= 2) {
+    if (c.mode === "hybrid" && m >= 2 && c.up < 2 && c.uc >= 2 && !c.pqQuorumIrremovable) {
       warnings.push({
         id: "PQ_AUTHORITY_LOST",
         severity: "warn",
@@ -678,7 +703,13 @@
     if (verdict === "INVALID") {
       funded = {tone: "bad", status: "Invalid configuration", detail: "Fix the configuration errors first."};
     } else if (verdict === "LOCKOUT") {
-      funded = {tone: "bad", status: "Locked: no two-key group", detail: lockoutSteps(c)[0]};
+      funded = {tone: "bad", status: "Locked: no two-key group",
+        detail: c.pqQuorumIrremovable ? evacuationStep(c) : lockoutSteps(c)[0]};
+    } else if (c.pqQuorumIrremovable) {
+      funded = {tone: "bad", status: "Evacuate now", detail: evacuationStep(c)};
+    } else if (c.pqQuorumExposed && verdict !== "RECOVERABLE_MIGRA") {
+      funded = {tone: "bad", status: "Rotate the reserve now",
+        detail: "Deliver pqCert before other changes. The adversary can act until the rotation lands here."};
     } else if (verdict === "RECOVERABLE_CLASSICAL") {
       const k = new Set(c.lostC.concat(exposedC)).size;
       funded = k
@@ -756,7 +787,7 @@
       let untouched;
       if (verdict === "INVALID" || verdict === "LOCKOUT") {
         untouched = {tone: "bad", status: verdict === "LOCKOUT" ? "Locked: no two-key group" : "Invalid configuration",
-          detail: "No copy can be created and operated without a two-key group."};
+          detail: "The holder needs a two-key group to create and operate this copy."};
       } else if (!c.locate.birthRecoverable) {
         untouched = {tone: "bad", status: "Blocked: BirthSegment unavailable",
           detail: "Deposits at the counterfactual address cannot be reached without the BirthSegment, unless every " +
@@ -776,11 +807,18 @@
             "SEL_MIGRA calldata, zero value). It exceeds the ERC-7562 limits (8,192 bytes, 500,000 verification gas), " +
             "so it cannot travel as a UserOperation."};
       }
-      if (c.mode !== "native" && exposedC.length >= 2 && verdict !== "LOCKOUT" && verdict !== "INVALID") {
+      const classicalQuorum = c.mode !== "native" && exposedC.length >= 2;
+      if (classicalQuorum || c.pqQuorumExposed) {
         untouched.tone = "bad";
         untouched.status = "Race: " + untouched.status;
-        untouched.detail += " The adversary can create this copy from the public BirthSegment and spend " +
-          "classically first.";
+        if (classicalQuorum) {
+          untouched.detail += " The adversary can create this copy from the public BirthSegment and spend " +
+            "classically first.";
+        }
+        if (c.pqQuorumExposed) {
+          untouched.detail += " The adversary can create this copy from the public BirthSegment and " +
+            (c.mode === "native" ? "spend through pqSpend first." : "deliver SEL_MIGRA first.");
+        }
       }
       networks.push(Object.assign({id: "untouched", label: "Untouched receive-only network"}, untouched));
     }
@@ -799,7 +837,7 @@
     const hot = new Set(everySeat.filter((x) => x.state === "compromised" && x.domain !== "")
       .map((x) => domainKey(x.domain)));
     const isExposed = (x) => x.state === "compromised" ||
-      (x.state === "usable" && x.domain !== "" && hot.has(domainKey(x.domain)));
+      (x.domain !== "" && hot.has(domainKey(x.domain)));
     const ids = (list, predicate) => list.filter(predicate).map((x) => x.id);
     const c = {
       s, n, m, mode,
@@ -814,6 +852,9 @@
     };
     c.uc = c.usableC.length;
     c.up = c.usableP.length;
+    c.unexposedP = c.usableP.filter((id) => !c.exposedP.includes(id));
+    c.pqQuorumExposed = m >= 2 && c.exposedP.length >= 2;
+    c.pqQuorumIrremovable = c.pqQuorumExposed && c.unexposedP.length < 2;
     c.verdict = errors.length ? "INVALID" : verdictFor(mode, c.uc, c.up);
     c.policyActive = s.policy.type !== "none" && mode === "hybrid";
     c.locate = locateState(c);
@@ -825,6 +866,7 @@
     else if (c.verdict === "RECOVERABLE_MIGRA") steps = migraSteps(c);
     else if (c.verdict === "RECOVERABLE_PQ") steps = pqSteps(c);
     else steps = lockoutSteps(c);
+    if (c.pqQuorumIrremovable && c.verdict !== "INVALID") steps.unshift(evacuationStep(c));
 
     const threats = c.verdict === "INVALID"
       ? [{id: "NONE", severity: "none", title: "Not evaluated", text: "Fix the configuration errors first."}]
@@ -850,7 +892,7 @@
         verdict: c.verdict,
         recoverable: c.verdict.startsWith("RECOVERABLE"),
         contested: c.contested,
-        title: info.title,
+        title: c.pqQuorumIrremovable && c.contested ? "Evacuate now" : info.title,
         tone: c.contested ? "bad" : info.tone,
         note: c.contested
           ? "Contested: the adversary also holds a quorum, so every network becomes a race. Act first on funded " +
@@ -906,12 +948,12 @@
           break;
         }
         for (const x of s.classical.concat(s.pq)) {
-          if (x === phone || (x.state === "usable" && sameDomain(x, phone))) {
-            x.state = "compromised";
+          if (x === phone || sameDomain(x, phone)) {
+            if (x === phone || x.state === "usable") x.state = "compromised";
             changed.push(x.id);
           }
         }
-        message = "Compromised " + listIds(changed) + (phone.domain ? " (domain \"" + phone.domain + "\")." : ".");
+        message = "Exposed " + listIds(changed) + (phone.domain ? " (domain \"" + phone.domain + "\")." : ".");
         break;
       }
       case "phone-cloud-vanished": {
@@ -1126,7 +1168,7 @@
         list.append(el("li", {className: "hint", text: emptyText}));
         return;
       }
-      for (const item of items) list.append(finding(item, tones[item.severity] || "info"));
+      for (const item of items) list.append(finding(item, item.tone || tones[item.severity] || "info"));
     }
 
     function renderResults(result) {

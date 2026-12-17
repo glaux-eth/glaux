@@ -215,7 +215,7 @@ test("adversary verdicts", () => {
     classical: ["compromised", "compromised", "usable", "usable"] })), ["CLASSICAL_INERT"]);
   assert.deepEqual(threatIds(scenario({ n: 4, m: 3 })), ["NONE"]);
 
-  // One compromised seat exposes every usable seat that shares its compromise domain.
+  // One compromised seat exposes every seat that shares its compromise domain.
   const correlated = withStates(S.presetScenario("everyday-exit"), { A: "compromised" });
   const result = S.evaluate(correlated);
   assert.equal(result.threat, "CRITICAL_CLASSICAL_QUORUM");
@@ -351,14 +351,16 @@ test("a compromised reserve key can expose a usable classical seat", () => {
 });
 
 test("pqCert rotates out domain-exposed and lost reserve seats", () => {
-  const input = scenario({ n: 0, m: 4, pq: [
+  const input = scenario({ n: 4, m: 4, classical: [
+    { device: "phone-se", domain: "Shared backup", state: "compromised" }, "usable", "usable", "usable",
+  ], pq: [
     { domain: "Shared backup", state: "usable" },
     "lost",
-    { domain: "Shared backup", state: "compromised" },
+    "usable",
     "usable",
   ] });
   const steps = S.evaluate(input).survival.steps.join("\n");
-  assert.match(steps, /Rotate reserve seats P0, P1, P2 with a certificate \(SEL_PQ_CERT, pqCert\)/);
+  assert.match(steps, /Rotate reserve seats P0, P1 with a certificate \(SEL_PQ_CERT, pqCert\)/);
 });
 
 test("PQ spending and rotation prefer unexposed reserve keys", () => {
@@ -426,6 +428,97 @@ test("a lagging copy with only a classical quorum must evacuate funds before MIG
   assert.equal(lagging.tone, "warn");
   assert.doesNotMatch(lagging.status + "\n" + lagging.detail, /Deliver SEL_MIGRA/);
   assert.match(lagging.detail, /Evacuate funds on this lagging network with two classical keys before any MIGRA reaches it\./);
+});
+
+test("Stage 3: lost seats remain exposed through a compromised domain", () => {
+  const reserve = withStates(S.presetScenario("everyday-exit"), { P0: "compromised", P1: "lost" });
+  reserve.pq[0].domain = reserve.pq[1].domain = "Backup";
+  const pq = S.evaluate(reserve);
+  assert.equal(pq.threat, "CRITICAL_PQ_QUORUM");
+  assert.equal(pq.counts.exposed_pq, 2);
+  assert.equal(pq.counts.usable_pq, 1);
+  assert.equal(pq.survival.verdict, "RECOVERABLE_CLASSICAL");
+  assert.equal(pq.survival.contested, true);
+
+  const classical = withStates(S.presetScenario("everyday-exit"), { A: "compromised", B: "lost" });
+  const result = S.evaluate(classical);
+  assert.equal(result.threat, "CRITICAL_CLASSICAL_QUORUM");
+  assert.equal(result.counts.exposed_classical, 2);
+  assert.equal(result.counts.usable_classical, 2);
+  assert.equal(result.survival.verdict, "RECOVERABLE_CLASSICAL");
+
+  const stolen = S.applyScenario(withStates(S.presetScenario("everyday-exit"), { B: "lost" }), "phone-stolen");
+  assert.match(stolen.message, /A, B/);
+  assert.equal(stolen.scenario.classical[1].state, "lost");
+  assert.equal(S.evaluate(stolen.scenario).threat, "CRITICAL_CLASSICAL_QUORUM");
+});
+
+test("Stage 3: an exposed reserve quorum requires evacuation or rotation before classical replacement", () => {
+  const input = withStates(S.presetScenario("everyday-exit"), { P0: "compromised", P1: "compromised" });
+  const result = S.evaluate(input);
+  assert.match(result.survival.steps[0], /^Evacuate now/);
+  assert.match(result.survival.steps[0], /classical spends on every network/);
+  assert.match(result.survival.steps[0], /Stop depositing/);
+  assert.doesNotMatch(result.survival.steps.join("\n"), /Classical recovery still works/);
+  const funded = result.networks.find((item) => item.id === "funded");
+  assert.equal(funded.tone, "bad");
+  assert.match(funded.status, /Evacuate now/);
+  assert.doesNotMatch(funded.status, /Operational/);
+
+  const native = S.evaluate(scenario({ n: 0, m: 4, pq: [
+    { domain: "Shared backup", state: "usable" }, "lost",
+    { domain: "Shared backup", state: "compromised" }, "usable",
+  ] }));
+  assert.equal(native.survival.verdict, "RECOVERABLE_PQ");
+  assert.match(native.survival.steps[0], /^Evacuate now/);
+  assert.doesNotMatch(native.survival.steps.join("\n"), /Rotate reserve/);
+  assert.match(native.networks.find((item) => item.id === "funded").status, /Evacuate now/);
+
+  const rotatable = S.evaluate(scenario({ n: 4, m: 4, classical: ["lost", "usable", "usable", "usable"],
+    pq: ["compromised", "compromised", "usable", "usable"] }));
+  const rotation = rotatable.survival.steps.findIndex((step) => step.startsWith("Rotate reserve"));
+  const replace = rotatable.survival.steps.findIndex((step) => step.includes("REPLACE"));
+  assert.ok(rotation >= 0 && replace > rotation, rotatable.survival.steps.join("\n"));
+  assert.match(rotatable.survival.steps[rotation], /signed by two usable reserve keys \(P2, P3\)/);
+  assert.match(rotatable.networks.find((item) => item.id === "funded").status, /Rotate the reserve/);
+});
+
+test("Stage 3: sequential replacements keep a voting key active through its last vote", () => {
+  const input = withStates(S.presetScenario("everyday-exit"), { A: "compromised", C: "lost" });
+  const plan = S.evaluate(input).survival.steps.find((step) => step.startsWith("Sign 3 sequential REPLACE"));
+  assert.match(plan, /for seats A, C, B, in that order/);
+  assert.match(plan, /two votes from surviving classical keys \(B, D\)/);
+
+  input.classical[3].domain = "Phone + Cloud";
+  const twoStaleVoters = S.evaluate(input).survival.steps.find((step) => step.startsWith("Sign 4 sequential REPLACE"));
+  assert.match(twoStaleVoters, /for seats A, C, B, D, in that order/);
+  assert.match(twoStaleVoters, /use its incoming key for later votes/);
+});
+
+test("Stage 3: exposed reserve quorums put untouched networks in a race in every mode", () => {
+  for (const [preset, migrated, route] of [
+    ["everyday-exit", false, "SEL_MIGRA"],
+    ["everyday-exit", true, "SEL_MIGRA"],
+    ["native-pq", false, "pqSpend"],
+  ]) {
+    const input = withStates(S.presetScenario(preset), { P0: "compromised", P1: "compromised" });
+    input.migrated = migrated;
+    input.networks.untouched = true;
+    const untouched = S.evaluate(input).networks.find((item) => item.id === "untouched");
+    assert.match(untouched.status, /^Race: /);
+    assert.equal(untouched.tone, "bad");
+    assert.ok(untouched.detail.includes(route));
+  }
+});
+
+test("Stage 3: Path A warns of a delayed full-balance transfer to any payee", () => {
+  for (const guardian of ["none", "lost", "compromised", "usable"]) {
+    const result = S.evaluate(scenario({ n: 4, m: 3, policy: { type: "module", operating: "compromised", guardian } }));
+    const bounded = result.threats.find((item) => item.id === "BOUNDED");
+    assert.match(bounded.text, /any payee/i);
+    assert.match(bounded.text, /full balance/i);
+    assert.equal(bounded.tone, guardian === "usable" ? "warn" : "bad");
+  }
 });
 
 test("one-click scenarios", () => {
