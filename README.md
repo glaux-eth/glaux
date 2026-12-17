@@ -178,6 +178,8 @@ These are local test-bench results. Each figure applies to the scope named.
 | Targeted mutation catalog | 83 mutants across 19 module sources |
 | Strict Osaka size suite (`GlauxSize`) | 39/39 tests |
 
+The mutation catalog expanded to 119 targets after `v0.11.0`, with local Foundry runs killing 29/29 core targets and 7/7 `GlauxCoreReplacementV2` upgrade targets.
+
 See [evidence](docs/evidence.md) for the full matrix and the open qualification work.
 
 See the [architecture walkthrough](docs/overview.md), [mechanism catalogue](docs/primitives.md) and [protocol specification](docs/spec/README.md).
