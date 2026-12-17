@@ -21,6 +21,7 @@ RECORDS = [f"deploy/chains/{chain}.json" for chain in CHAINS]
 LOCK = "codehash.lock"
 PACKAGE = "sdk/package.json"
 MANIFEST = "deploy/glaux-k1-testnet-candidate.json"
+PROTECTED = ("docs", "deploy", "sdk", "scripts", "src", ".github", "lib")
 REQUIRED = (
     MANIFEST,
     "docs/device-probe/index.html",
@@ -172,15 +173,84 @@ def test_wrong_chain_transaction(repo):
 
 
 @pytest.mark.parametrize(
+    "field,record_field,size",
+    [("address", "addresses", 20), ("runtime_codehash", "verified_codehashes", 32)],
+)
+def test_consistent_entry_forgery(repo, field, record_field, size):
+    forged = "0x" + "12" * size
+    manifest = read(repo / MANIFEST)
+    if field == "address":
+        manifest["addresses"]["Entry"] = forged
+    manifest["nick_dag"]["nodes"][5][field] = forged
+    manifest["steps"][5][field] = forged
+    for chain in manifest["chains"].values():
+        chain["steps"][5][field] = forged
+    write(repo / MANIFEST, manifest)
+    for filename in RECORDS:
+        record = read(repo / filename)
+        record[record_field]["E"] = forged
+        write(repo / filename, record)
+    failure(repo, MANIFEST, f"E {field} differs from release pin")
+
+
+@pytest.mark.parametrize("index,role", list(enumerate("FVCRIE")))
+def test_one_byte_calldata_change(repo, index, role):
+    manifest = read(repo / MANIFEST)
+    step = manifest["steps"][index]
+    data = bytearray.fromhex(step["calldata"][2:])
+    data[-1] ^= 1
+    step["calldata"] = "0x" + data.hex()
+    write(repo / MANIFEST, manifest)
+    failure(repo, MANIFEST, f"{role} calldata differs from release pin")
+
+
+@pytest.mark.parametrize(
+    "node_field,step_field,value,error",
+    [
+        ("salt", "salt", "0x" + "12" * 32, "E salt differs from release pin"),
+        ("initcode_keccak", "initcode_keccak", "0x" + "12" * 32, "E initcode_keccak differs from release pin"),
+        ("args", "constructor_args", ["0x" + "12" * 20], "wrong constructor arguments for E"),
+    ],
+)
+def test_matching_node_and_step_cannot_override_release(repo, node_field, step_field, value, error):
+    manifest = read(repo / MANIFEST)
+    manifest["nick_dag"]["nodes"][5][node_field] = manifest["steps"][5][step_field] = value
+    write(repo / MANIFEST, manifest)
+    failure(repo, MANIFEST, error)
+
+
+@pytest.mark.parametrize(
     "keys,value,error",
     [
         (("schema",), "other", "unexpected manifest schema"),
         (("canonical",), True, "expected pre-canonical deployment"),
+        (("deployable",), False, "expected deployable candidate"),
+        (("deployer",), "0x" + "12" * 20, "wrong manifest deployer"),
+        (("addresses",), {}, "unexpected manifest addresses"),
+        (("addresses", "Entry"), "0x" + "12" * 20, "wrong address for E"),
         (("nick_dag",), [], "expected nick_dag object"),
+        (("nick_dag", "deployer"), "0x" + "12" * 20, "wrong nick_dag deployer"),
         (("nick_dag", "nodes"), [], "invalid nick_dag.nodes"),
         (("nick_dag", "nodes", 1, "role"), "F", "invalid nick_dag.nodes roles"),
         (("nick_dag", "nodes", 0, "address"), "0x" + "12" * 20, "steps address differs from DAG for F"),
         (("nick_dag", "nodes", 5, "runtime_codehash"), "0x" + "12" * 32, "steps runtime differs from DAG for E"),
+        (("nick_dag", "nodes", 1, "initcode_keccak"), None, "invalid DAG initcode for V"),
+        (("nick_dag", "nodes", 2, "salt"), "0x" + "12" * 32, "C salt differs from release pin"),
+        (("nick_dag", "nodes", 2, "args"), [], "wrong constructor arguments for C"),
+        (("steps", 2, "initcode_keccak"), "0x" + "12" * 32, "steps initcode differs from DAG for C"),
+        (("steps", 3, "salt"), "0x" + "12" * 32, "R salt differs from release pin"),
+        (("steps", 4, "to"), "0x" + "12" * 20, "wrong steps recipient for I"),
+        (("steps", 5, "constructor_args"), [], "wrong constructor arguments for E"),
+        (("steps", 5, "calldata"), None, "invalid calldata for E"),
+        (("steps", 5, "calldata"), "0xabc", "invalid calldata for E"),
+        (("steps", 5, "calldata"), "0xgg", "invalid calldata for E"),
+        (("chains",), {}, "unexpected Tier 1 chains"),
+        (("chains", "base-sepolia", "nick"), "0x" + "12" * 20, "wrong base-sepolia deployer"),
+        (
+            ("chains", "base-sepolia", "steps", 5, "tx_hash"),
+            read(ROOT / MANIFEST)["chains"]["ethereum-sepolia"]["steps"][0]["tx_hash"],
+            "duplicate manifest tx_hash",
+        ),
         (("chains", "base-sepolia", "chain_id"), 421614, "wrong chain_id for base-sepolia"),
         (("chains", "base-sepolia", "chain_id"), 84532.0, "wrong chain_id for base-sepolia"),
         (("chains", "base-sepolia", "steps"), [], "invalid base-sepolia steps"),
@@ -197,6 +267,21 @@ def test_wrong_chain_transaction(repo):
         ),
         (("checks_hash", "contracts"), {}, "unexpected checks_hash.contracts"),
         (("checks_hash", "version"), 2.0, "wrong checks_hash version"),
+        (("checks_hash", "mode"), "canonical", "wrong checks_hash mode"),
+        (("checks_hash", "addresses"), {}, "unexpected checks_hash.addresses"),
+        (("checks_hash", "addresses", "R"), "0x" + "12" * 20, "wrong checks_hash address R"),
+        (("pins",), {}, "unexpected manifest pins"),
+        (("checks_hash", "pins"), {}, "unexpected manifest pins"),
+        (
+            ("checks_hash", "contracts", "P256Verifier", "initcode_keccak"),
+            "0x" + "12" * 32,
+            "P256Verifier initcode differs from DAG",
+        ),
+        (
+            ("checks_hash", "contracts", "GlauxSlhVerifier", "initcode_keccak"),
+            "0x" + "12" * 32,
+            "GlauxSlhVerifier initcode differs from DAG",
+        ),
         (("checks_hash", "contracts", "GlauxAccount", "runtime_keccak"), None, "invalid GlauxAccount.runtime_keccak"),
         (
             ("checks_hash", "contracts", "GlauxCold", "materialized_runtime_keccak"),
@@ -319,6 +404,16 @@ def test_tampered_lock_template(repo, name, field):
     write(repo / LOCK, lock)
     source = "release pin" if name == "GlauxEntry" else "manifest"
     failure(repo, LOCK, f"{name}.{field} differs from {source}")
+
+
+@pytest.mark.parametrize("field", ["runtime_keccak", "initcode_keccak"])
+def test_entry_template_checked_even_with_invalid_manifest(repo, field):
+    (repo / MANIFEST).write_bytes(b"{")
+    lock = read(repo / LOCK)
+    next(c for c in lock["contracts"] if c["name"] == "GlauxEntry")[field] = "0x" + "aa" * 32
+    write(repo / LOCK, lock)
+    _, report = failure(repo, LOCK, f"GlauxEntry.{field} differs from release pin")
+    assert f"{MANIFEST}: invalid JSON" in report["errors"]
 
 
 @pytest.mark.parametrize("name", sorted(CONTRACTS))
@@ -448,9 +543,10 @@ def test_input_size_limit(repo):
     failure(repo, RECORDS[0], "JSON exceeds 4 MiB")
 
 
-@pytest.mark.parametrize("folder", ["docs", "deploy", "sdk", "scripts"])
-def test_output_refuses_protected_trees_even_with_aliases(repo, folder):
+@pytest.mark.parametrize("folder", PROTECTED)
+def test_output_and_evidence_refuse_protected_trees_even_with_aliases(repo, folder):
     protected = repo / folder
+    protected.mkdir(exist_ok=True)
     alias = repo / "alias"
     alias.symlink_to(protected, target_is_directory=True)
     mixed = repo / folder.upper()
@@ -459,6 +555,9 @@ def test_output_refuses_protected_trees_even_with_aliases(repo, folder):
         target = parent / "unused.json"
         invalid_cli("--root", repo, "--json-out", target)
         assert not target.exists()
+        evidence = parent / "report.json"
+        write(evidence, {"issue": 3, "release": "v0.12.0"})
+        invalid_cli("--root", repo, "--require-evidence", "--evidence", f"3={evidence}")
 
 
 def test_symlinked_temporary_parent_allowed(repo):
@@ -510,9 +609,19 @@ def test_previous_report_used_as_evidence_cannot_be_overwritten(repo):
     assert output.read_bytes() == before
 
 
+@pytest.mark.parametrize("filename", [*RECORDS, PACKAGE, LOCK, *REQUIRED, SCRIPT])
+def test_evidence_cannot_be_gate_input(repo, filename):
+    path = repo / filename
+    invalid_cli("--root", repo, "--evidence", f"3={path}")
+    if path != SCRIPT:
+        alias = repo / "alias.json"
+        alias.hardlink_to(path)
+        invalid_cli("--root", repo, "--evidence", f"3={alias}")
+
+
 def test_evidence_attached_to_one_issue_without_claiming_live_success(repo):
     evidence = repo / "evidence.json"
-    write(evidence, {"ok": True, "mode": "rpc", "note": "operator-only"})
+    write(evidence, {"issue": "46", "release": "v0.12.0", "ok": True, "mode": "rpc", "note": "operator-only"})
     output = repo / "report.json"
     result = run("--root", repo, "--evidence", f"#46={evidence}", "--json-out", output)
     assert result.returncode == 0
@@ -540,6 +649,31 @@ def test_malformed_evidence_fails_offline(repo, bad, error):
     failure(repo, "#3 evidence", error, "--evidence", f"3={evidence}")
 
 
+@pytest.mark.parametrize(
+    "change,error",
+    [
+        ({"schema": gate.SCHEMA}, "readiness report is not evidence"),
+        ({"issue": None}, "wrong evidence issue"),
+        ({"issue": 4}, "wrong evidence issue"),
+        ({"issue": "4"}, "wrong evidence issue"),
+        ({"issue": 3.0}, "wrong evidence issue"),
+        ({"release": None}, "wrong evidence release"),
+        ({"release": "v0.11.0"}, "wrong evidence release"),
+        ({"ok": False}, "evidence reports failure"),
+        *[
+            ({"status": status}, "evidence reports failure")
+            for status in ("fail", "failed", "error", "pending", " FAIL ")
+        ],
+    ],
+)
+def test_evidence_envelope_rejected(repo, change, error):
+    path = repo / "evidence.json"
+    envelope = {"issue": 3, "release": "v0.12.0"} | change
+    write(path, {key: value for key, value in envelope.items() if value is not None})
+    _, report = failure(repo, "#3 evidence", error, "--require-evidence", "--evidence", f"3={path}")
+    assert "sha256" not in report["operator_checks"]["#3"]
+
+
 def test_evidence_reuse_rejected_even_by_hardlink(repo):
     evidence = repo / "evidence.json"
     write(evidence, {"ok": True})
@@ -556,7 +690,7 @@ def test_require_evidence_checks_every_issue_without_claiming_success(repo):
         _, report = failure(repo, f"#{issue} evidence", "missing required report", *args)
         assert len(report["errors"]) == len(issues) - issues.index(issue)
         path = repo / f"report-{issue}.json"
-        write(path, {"issue": issue})
+        write(path, {"issue": issue, "release": "v0.12.0"})
         args.extend(("--evidence", f"{issue}={path}"))
     result = run("--root", repo, *args)
     assert result.returncode == 0

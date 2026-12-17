@@ -1,9 +1,10 @@
 """Check v0.12.0 repository inputs offline. Exit 0 means only the offline gates passed.
 
 Use --evidence 46=report.json (repeat for issues 3, 4, 46, 47 or 5) to inventory
-local JSON objects by SHA-256. Use --require-evidence to require all five reports.
-The input limit is 4 MiB per file. Report contents and live outcomes remain
-unverified. SDK scripts are checked for presence only.
+local reports by SHA-256. Each must identify its issue (e.g. 46 or "46") and
+release ("v0.12.0"). Use --require-evidence to require all five reports.
+The input limit is 4 MiB per file. Live outcomes remain unverified.
+SDK scripts are checked for presence only.
 Exit 1 indicates failed checks, exit 2 invalid arguments or CLI paths.
 """
 
@@ -20,6 +21,8 @@ from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = "glaux-release-readiness/1"
+RELEASE = "v0.12.0"
+PROTECTED_DIRS = ("docs", "deploy", "sdk", "scripts", "src", ".github", "lib")
 CHAINS = {
     11155111: "ethereum-sepolia",
     421614: "arbitrum-sepolia",
@@ -45,6 +48,53 @@ PINS = {"F": "P256_SOFT_HASH", "V": "SLH_VERIFIER_HASH", "C": "CHECKS_HASH", "R"
 ENTRY_TEMPLATE = {
     "runtime_keccak": "0x4bfd32739a578ff22e29670b076565bbbccd0f96e8d11503d7cd0fc63d0c7fbe",
     "initcode_keccak": "0xe2e75ea54bc57bad7809de07d3adff006324188867126f8a1fb8da0a485ceaf0",
+}
+NICK = "0x4e59b44847b379578588920ca78fbf26c0b4956c"
+DEPENDENCIES = {"F": (), "V": (), "C": ("F", "V"), "R": ("F", "C"), "I": ("F", "R", "C"), "E": ("I",)}
+# Frozen v0.12.0 candidate at 7550b4e. SHA-256 covers the raw calldata (salt || initcode).
+RELEASE_PIN = {
+    "F": {
+        "address": "0xA8Aa7d6525aB427D1A4a51cE2a4b2ad7D97d6EF3",
+        "runtime_codehash": "0x861fcab33b8882c3e9d109fdeaf29d2c8b62a06079561b1c0b106c1ce04575f4",
+        "initcode_keccak": "0xefb84c361c4fae246070238bddd318903e0f473a390f5a70f672ec16631e5a9c",
+        "salt": "0x83d22f6b5c5e9c371e2ca7c73bccdb546d8efd2a387853838f2675af6a98f045",
+        "calldata_sha256": "f7b55887246f1db2c85ff1992dc89eb82d4d89bdb531a5c0ad5397581a685287",
+    },
+    "V": {
+        "address": "0x8E54Ce06A80620061bf0c54251F5F888b800CAf9",
+        "runtime_codehash": "0xe12f569992d5fe0c2c122e12f661ee1af45c14df882f3c4f37258f42b4207039",
+        "initcode_keccak": "0x5dd33a37df505e72331e54c5802107c09b5c865840d23e89fcf3ec75cd8b228c",
+        "salt": "0x1aa2b000491f5f1013239542b3ca591eccc590984e1d545669a326a54828e3b3",
+        "calldata_sha256": "5aeed3c602e137c93f97082a7417daf31e1f8d602a060aa77dc3de923a3e9df0",
+    },
+    "C": {
+        "address": "0xD09dfd9DAEF8A1c6b89b54c759351913917D3a2d",
+        "runtime_codehash": "0xb08ebf8c79fb1ce79dd4013face5b96bc148674ab6a6b3a09df7d916bb5ec351",
+        "initcode_keccak": "0x91ddf32f3f464e1e196d61c6e762f90722e65748327877f9a6942d52db1b45a9",
+        "salt": "0x295d6e24f1790d815f06c198b8a1a2851ba66b0ccf9c390e5244fd4b730c1186",
+        "calldata_sha256": "98dc9de0298c843aca4d6cfecb95ee7fb14d794013262daca4fa00ece7937ab6",
+    },
+    "R": {
+        "address": "0x3b7A0Ba150d21F5081Ad382E325D26a9536882da",
+        "runtime_codehash": "0x52d43c7c23cb019b86bef9188ba50fcb8cdc098f630e9a5214e6647b273a4cba",
+        "initcode_keccak": "0xff4dae1eb45685c3ad91a17cf7adda15cb766d0597c14ac742d468620e1dfdc8",
+        "salt": "0xe31bfa7a173b8318e6c1bbfd21575c530509ca82cb19f5cecef364ac3c706655",
+        "calldata_sha256": "d863930b46a0f2c916796e5c1ad4f60a8c607b4598d49c384cce99d040dba581",
+    },
+    "I": {
+        "address": "0x91cc8B13A3860F6b35DDb2E6860825E833b0dC06",
+        "runtime_codehash": "0x7364195c6178a99525a138d906bbf7b0b4d26da643dd40de376b0a082d5193ad",
+        "initcode_keccak": "0x9df921c0e38113402e3b4ddab15ba3aa39de892fe13f8c603e5d8e3bc82e9467",
+        "salt": "0x002cb8d0084e0d49330ce00246cd1a4436188f30d1bad61877c317ef788bf201",
+        "calldata_sha256": "717453b88417036c34bfe43e8dd4615a4b15520429db8f589f467a86751368af",
+    },
+    "E": {
+        "address": "0x1338667649bBfb818ee6d9F938CF34C3f722b79f",
+        "runtime_codehash": "0x21be2ac762724605878b58a633263d6a82656e4e6b310c70b08dd41fc37233a7",
+        "initcode_keccak": "0x2e32595a298149dddcf64cae6cee197283bad96a17be83d4ce3394c46a0537e0",
+        "salt": "0x7f11ddee9fc75786582c07bb58ed27dc6b005e362fb9f8433e9fc52c8503f66e",
+        "calldata_sha256": "d9a23f4ae1d72d699923eba1281fd9ba05dbec880d3c07d60e398d50db448278",
+    },
 }
 REQUIRED = (
     MANIFEST,
@@ -202,14 +252,41 @@ def check_pins(checks, pins, nodes):
                 template.get("initcode_keccak") == node["initcode_keccak"], f"{CORE[role]} initcode differs from DAG"
             )
     # I/E have no materialized pin in checks_hash. Their deployed hashes are in the DAG.
-    return {**contracts, "GlauxEntry": ENTRY_TEMPLATE}
+    return contracts
+
+
+def is_nick(value):
+    return isinstance(value, str) and value.lower() == NICK
+
+
+def check_deployment(role, node, step, nodes):
+    pin = RELEASE_PIN[role]
+    # Address, runtime and initcode have already been matched across both representations.
+    require(node["address"].lower() == pin["address"].lower(), f"{role} address differs from release pin")
+    for field in ("runtime_codehash", "initcode_keccak"):
+        require(node[field] == pin[field], f"{role} {field} differs from release pin")
+    require(node.get("salt") == step.get("salt") == pin["salt"], f"{role} salt differs from release pin")
+    require(is_nick(step.get("to")), f"wrong steps recipient for {role}")
+    args = [nodes[dep]["address"] for dep in DEPENDENCIES[role]]
+    require(node.get("args") == step.get("constructor_args") == args, f"wrong constructor arguments for {role}")
+
+    calldata = step.get("calldata")
+    require(
+        isinstance(calldata, str) and len(calldata) % 2 == 0 and re.fullmatch("0x[0-9a-fA-F]+", calldata),
+        f"invalid calldata for {role}",
+    )
+    digest = hashlib.sha256(bytes.fromhex(calldata[2:])).hexdigest()
+    require(digest == pin["calldata_sha256"], f"{role} calldata differs from release pin")
 
 
 def check_manifest(manifest):
     require(manifest.get("schema") == MANIFEST_SCHEMA, "unexpected manifest schema")
     require(manifest.get("canonical") is False, "expected pre-canonical deployment")
     require(manifest.get("deployable") is True, "expected deployable candidate")
-    nodes = by_role(object_field(manifest, "nick_dag").get("nodes"), "nick_dag.nodes")
+    require(is_nick(manifest.get("deployer")), "wrong manifest deployer")
+    dag = object_field(manifest, "nick_dag")
+    require(is_nick(dag.get("deployer")), "wrong nick_dag deployer")
+    nodes = by_role(dag.get("nodes"), "nick_dag.nodes")
     steps = check_steps(manifest.get("steps"), nodes, "steps")
     addresses = object_field(manifest, "addresses")
     require(addresses.keys() == (CORE.keys() - {"E"}) | {"Entry"}, "unexpected manifest addresses")
@@ -220,6 +297,7 @@ def check_manifest(manifest):
         require(
             steps[role].get("initcode_keccak") == node["initcode_keccak"], f"steps initcode differs from DAG for {role}"
         )
+        check_deployment(role, node, steps[role], nodes)
 
     checks = object_field(manifest, "checks_hash")
     require(type(checks.get("version")) is int and checks["version"] == 2, "wrong checks_hash version")
@@ -232,6 +310,7 @@ def check_manifest(manifest):
     for chain, name in CHAINS.items():
         entry = object_field(chains, name)
         require(type(entry.get("chain_id")) is int and entry["chain_id"] == chain, f"wrong chain_id for {name}")
+        require(is_nick(entry.get("nick")), f"wrong {name} deployer")
         steps = check_steps(entry.get("steps"), nodes, f"{name} steps")
         transactions[chain] = {}
         for role, step in steps.items():
@@ -277,9 +356,10 @@ def check_lock(lock, templates):
             require(entry["canonical"] is False, f"expected {label}.canonical to be false")
         for field in ("runtime_keccak", "initcode_keccak"):
             require(nonzero_hex(entry[field], 32), f"invalid {label}.{field}")
-            if templates and name in templates:
-                source = "release pin" if name == "GlauxEntry" else "manifest"
-                require(entry[field] == templates[name].get(field), f"{label}.{field} differs from {source}")
+            if name == "GlauxEntry":
+                require(entry[field] == ENTRY_TEMPLATE[field], f"{label}.{field} differs from release pin")
+            elif templates and name in templates:
+                require(entry[field] == templates[name].get(field), f"{label}.{field} differs from manifest")
     for name in CORE.values():
         require(name in names, f"missing {name}")
 
@@ -305,6 +385,19 @@ def check_sdk(package):
         command = scripts.get(key)
         require(isinstance(command, str) and command.strip(), f"missing scripts.{key}")
     return {"version": version, "has_build_script": True, "has_test_script": True, "forbidden_fields": 0}
+
+
+def check_evidence(issue, report):
+    require(report, "empty evidence report")
+    require(report.get("schema") != SCHEMA, "readiness report is not evidence")
+    number = issue.removeprefix("#")
+    value = report.get("issue")
+    require(value == number or (type(value) is int and value == int(number)), "wrong evidence issue")
+    require(report.get("release") == RELEASE, "wrong evidence release")
+    require(report.get("ok") is not False, "evidence reports failure")
+    status = report.get("status")
+    if isinstance(status, str):
+        require(status.strip().lower() not in ("fail", "failed", "error", "pending"), "evidence reports failure")
 
 
 def verify(root, evidence, require_evidence=False):
@@ -368,7 +461,7 @@ def verify(root, evidence, require_evidence=False):
         if issue in evidence:
             try:
                 report, raw = read_object(evidence[issue])
-                require(report, "empty evidence report")
+                check_evidence(issue, report)
                 check.update(status="evidence-supplied-unverified", sha256=hashlib.sha256(raw).hexdigest())
             except Finding as exc:
                 errors.append(f"{issue} evidence: {exc}")
@@ -378,7 +471,7 @@ def verify(root, evidence, require_evidence=False):
 
     return {
         "schema": SCHEMA,
-        "release": "v0.12.0",
+        "release": RELEASE,
         "offline_ok": not errors,
         "errors": errors,
         "chain_ids": list(records),
@@ -399,14 +492,14 @@ def folded(path):
     return Path(str(path).casefold())
 
 
-def output_path(path, root, evidence):
+def checked_path(path, root, inputs):
     # Resolve the existing parent (including macOS /tmp), never follow a leaf link.
     if path.is_symlink() or not path.parent.is_dir():
         raise ValueError
     parent = path.parent.resolve(strict=True)
     target = parent / path.name
     ancestors = {identity(directory) for directory in (parent, *parent.parents)}
-    for name in ("docs", "deploy", "sdk", "scripts"):
+    for name in PROTECTED_DIRS:
         protected = root / name
         if (
             folded(target).is_relative_to(folded(protected.resolve()))
@@ -415,19 +508,25 @@ def output_path(path, root, evidence):
         ):
             raise ValueError
 
-    inputs = [root / name for name in (*RECORDS.values(), LOCK, PACKAGE, *REQUIRED)]
-    inputs.extend(evidence.values())
-    inputs.append(Path(__file__))
     for item in inputs:
         if folded(target) == folded(item.resolve()):
             raise ValueError
         # A missing leaf has no inode. Compare its parent and case-folded name too.
         if target.name.casefold() == item.name.casefold() and item.parent.is_dir() and parent.samefile(item.parent):
             raise ValueError
+    if target.exists() and any(item.exists() and target.samefile(item) for item in inputs):
+        raise ValueError
+    return target
+
+
+def gate_inputs(root):
+    return [root / name for name in (*RECORDS.values(), LOCK, PACKAGE, *REQUIRED)] + [Path(__file__)]
+
+
+def output_path(path, root, evidence):
+    target = checked_path(path, root, [*gate_inputs(root), *evidence.values()])
     if target.exists():
         if not target.is_file() or target.stat().st_nlink != 1:
-            raise ValueError
-        if any(item.exists() and target.samefile(item) for item in inputs):
             raise ValueError
         # Allow rerunning into our own report, never overwrite unrelated files.
         previous, _ = read_object(target)
@@ -486,8 +585,9 @@ def main(argv=None):
             key, _, filename = spec.partition("=")
             issue = "#" + key.removeprefix("#")
             path = Path(filename)
-            if issue not in ISSUES or issue in evidence or path.is_symlink() or not path.is_file():
+            if issue not in ISSUES or issue in evidence or not path.is_file():
                 raise ValueError
+            path = checked_path(path, root, gate_inputs(root))
             file_id = identity(path)
             if file_id in seen:
                 raise ValueError
