@@ -36,9 +36,9 @@ def campaign(monkeypatch, tmp_path):
     report = tmp_path / "report.json"
     args = ["--json-out", str(report), "--fuzz-runs", "8", "--fuzz-seed", SEED]
 
-    def run(*responses, arguments=args):
+    def run(*responses, arguments=args, git_response=git):
         command.reset_mock()
-        command.side_effect = [git, *responses]
+        command.side_effect = [git_response, *responses]
         return fuzz.main(arguments)
 
     return run, command, report
@@ -61,7 +61,8 @@ def test_valid_run_count(runs):
 
 
 @pytest.mark.parametrize(
-    "runs", ["", "0", "-1", str(fuzz.MAX_RUNS + 1), "1.5", "1e3", " 8", pytest.param("9" * 5000, id="oversized")],
+    "runs",
+    ["", "0", "00008", "-1", str(fuzz.MAX_RUNS + 1), "1.5", "1e3", " 8", pytest.param("9" * 5000, id="oversized")],
 )
 def test_invalid_run_count(runs):
     with pytest.raises(argparse.ArgumentTypeError):
@@ -156,6 +157,27 @@ def test_missing_or_invalid_results_fail_closed(campaign, output):
     assert json.loads(report.read_bytes())["profiles"]["prague"]["status"] == "error"
 
 
+def test_all_skipped_profile_is_an_error(campaign):
+    run, _, report = campaign
+    skipped = forge_result("Skipped", "Skipped")
+    assert run(BUILD_OK, skipped, BUILD_OK, forge_result("Success")) == 1
+    profiles = json.loads(report.read_bytes())["profiles"]
+    assert profiles["prague"] == {
+        "status": "error", "returncode": 0, "passed": 0, "failed": 0, "skipped": 2, "run_overrides": {},
+    }
+    assert profiles["osaka"]["status"] == "passed"
+
+
+def test_pass_without_fuzz_kind_is_an_error(campaign):
+    run, _, report = campaign
+    output = {SUITE: {"test_results": {"test_example()": {"status": "Success", "kind": {"Standard": 1}}}}}
+    non_fuzz_pass = subprocess.CompletedProcess(["forge"], 0, stdout=json.dumps(output))
+    assert run(BUILD_OK, non_fuzz_pass, BUILD_OK, forge_result("Success")) == 1
+    profiles = json.loads(report.read_bytes())["profiles"]
+    assert profiles["prague"]["status"] == "error"
+    assert profiles["osaka"]["status"] == "passed"
+
+
 def test_build_failure_is_reported_and_other_profile_still_runs(campaign):
     run, command, report = campaign
     build_failed = subprocess.CompletedProcess(["forge", "build"], 3)
@@ -200,6 +222,14 @@ def test_invalid_cli_arguments_exit_two(campaign, args):
         run(arguments=args)
     assert exc.value.code == 2
     command.assert_not_called()
+    assert not report.exists()
+
+
+def test_git_failure_exits_two(campaign):
+    run, command, report = campaign
+    git_failure = subprocess.CalledProcessError(128, ["git", "rev-parse", "--verify", "HEAD"])
+    assert run(git_response=git_failure) == 2
+    command.assert_called_once()
     assert not report.exists()
 
 

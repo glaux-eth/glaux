@@ -33,7 +33,7 @@ def parse_seed(value: str) -> str:
 
 
 def parse_runs(value: str) -> int:
-    if re.fullmatch(r"[0-9]{1,5}", value) and 1 <= int(value) <= MAX_RUNS:
+    if re.fullmatch(r"^(?:[1-9][0-9]{0,3}|10000)$", value):
         return int(value)
     raise argparse.ArgumentTypeError(f"runs must be an integer from 1 through {MAX_RUNS}")
 

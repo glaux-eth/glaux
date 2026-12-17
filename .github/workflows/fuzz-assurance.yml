@@ -17,6 +17,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 defaults:
   run:
     shell: bash
@@ -76,6 +80,7 @@ jobs:
           dependency_tree=a7587c3d8bf7b9c5564e3c8aea2b04e289d05184
           test ! -e "$dependency_path"
           staging_dir=$(mktemp -d lib/.account-abstraction.XXXXXX)
+          trap 'rm -rf -- "$staging_dir"' EXIT
           git init -q "$staging_dir"
           git -C "$staging_dir" -c fetch.fsckObjects=true fetch --depth 1 --no-tags --no-recurse-submodules \
             https://github.com/eth-infinitism/account-abstraction.git "$dependency_commit"
@@ -90,15 +95,18 @@ jobs:
       - name: Run seeded Prague and Osaka fuzz tests offline
         id: fuzz
         env:
-          FUZZ_RUNS: ${{ github.event.inputs.fuzz_runs }}
+          FUZZ_RUNS: ${{ github.event.inputs.fuzz_runs || '1024' }}
           FUZZ_SEED: ${{ github.event.inputs.fuzz_seed }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
         run: |
-          args=(--json-out "$RUNNER_TEMP/seeded-fuzz.json")
-          if [[ -n "$FUZZ_RUNS" ]]; then
-            args+=(--fuzz-runs "$FUZZ_RUNS")
+          if [[ "$GITHUB_EVENT_NAME" == schedule && -z "$FUZZ_SEED" ]]; then
+            digest=$(printf '%s:%s' "$GITHUB_SHA" "$GITHUB_RUN_ID" | sha256sum)
+            FUZZ_SEED="0x${digest%% *}"
           fi
+          args=(--json-out "$RUNNER_TEMP/seeded-fuzz.json" --fuzz-runs="$FUZZ_RUNS")
           if [[ -n "$FUZZ_SEED" ]]; then
-            args+=(--fuzz-seed "$FUZZ_SEED")
+            args+=(--fuzz-seed="$FUZZ_SEED")
           fi
           python -B scripts/tools/run_seeded_fuzz.py "${args[@]}"
 
