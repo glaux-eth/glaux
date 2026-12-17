@@ -22,6 +22,9 @@ bytes32 constant CONFIG_TYPEHASH_V =
     keccak256("GlauxConfig(uint16 updateNonce,uint8 op,uint8 index,bytes32 subject,bytes32 newSalt)");
 
 bytes32 constant CONFIG_VOTE_TYPEHASH = 0x308c1621ac6540424bbe0556029e17580e7a5f79d7b14db51c7a46135b7b1124;
+bytes32 constant MODULE_CONFIG_VOTE_TYPEHASH = keccak256(
+    "GlauxModuleConfigVote(uint16 updateNonce,address module,bytes32 moduleCodeHash,bytes32 initPolicyHash,bytes32 newSalt,uint8 voterIndex,bytes32 voterSlotHash)"
+);
 bytes32 constant RESERVE_CONFIG_VOTE_TYPEHASH = 0x82f8d2031ba97f8480e5af73ca9ea65f12ecc3e63de16a7afd24079b1e35feec;
 bytes32 constant SPEND_VOTE_TYPEHASH = 0xbe80396576c65f0a937fdfdac0e06170da3e306fc77396d31d3e1d0f062d9d7d;
 bytes32 constant USEROP_VOTE_TYPEHASH = 0xdf352cc7244650c110b9fe21b48637320f5a54d1541285ff930496f5e246793e;
@@ -104,6 +107,21 @@ function configVoteBody(uint16 updateNonce, uint8 op, uint8 index, bytes32 subje
     returns (bytes memory)
 {
     return abi.encode(CONFIG_VOTE_TYPEHASH, updateNonce, op, index, subject, newSalt);
+}
+
+/// @notice OP_SET_MODULE (op 5): d_F = wrap(account, GlauxConfig(updateNonce, 5, 0, subject, newSalt)); kind 4
+/// body = (MODULE_CONFIG_VOTE_TYPEHASH, updateNonce, module, moduleCodeHash, initPolicyHash, newSalt).
+function moduleVoteOp(
+    address account,
+    uint16 updateNonce,
+    address module,
+    bytes32 moduleCodeHash,
+    bytes32 initPolicyHash,
+    bytes32 newSalt
+) pure returns (VoteOp memory t) {
+    bytes32 subject = keccak256(abi.encodePacked(module, moduleCodeHash, initPolicyHash));
+    t = configVoteOp(account, updateNonce, 5, 0, subject, newSalt);
+    t.voteBody = abi.encode(MODULE_CONFIG_VOTE_TYPEHASH, updateNonce, module, moduleCodeHash, initPolicyHash, newSalt);
 }
 
 /// @notice INIT_RESERVE (op 4): d_F = wrap(account, GlauxConfig(updateNonce, 4, index, newPqRoot, newSalt)); kind 4
