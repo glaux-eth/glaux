@@ -905,6 +905,8 @@ export {
   ERC5564_ANNOUNCE_SELECTOR,
   ERC6538_REGISTRY,
   ERC6538_REGISTER_KEYS_SELECTOR,
+  buildClearStealthMetaAddressCall,
+  encodeClearStealthMetaAddressCalldata,
   encodeErc5564AnnounceCall,
   encodeErc6538RegisterKeysCall,
   parseStealthMetaAddress,

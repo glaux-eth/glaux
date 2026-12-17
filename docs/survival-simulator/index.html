@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="color-scheme" content="light dark">
+  <link rel="icon" href="data:,">
+  <title>Glaux Personal Survival Simulator</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --page: #f3f5f2;
+      --card: #fff;
+      --text: #15241d;
+      --muted: #465a50;
+      --line: #cbd6ce;
+      --primary: #17634a;
+      --on-primary: #fff;
+      --good: #17634a;
+      --warn: #8a5a00;
+      --bad: #a72f30;
+      --info: #465a50;
+      --note: #edf5ef;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --page: #101914;
+        --card: #19241e;
+        --text: #edf5ef;
+        --muted: #b7c8be;
+        --line: #43564a;
+        --primary: #96dfb8;
+        --on-primary: #112319;
+        --good: #96dfb8;
+        --warn: #f2c46d;
+        --bad: #ffaaaa;
+        --info: #b7c8be;
+        --note: #23392d;
+      }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--page); color: var(--text); font: 1rem/1.5 system-ui, sans-serif; }
+    main { max-width: 68rem; padding: 2rem clamp(1rem, 4vw, 2rem) 3rem; margin: auto; }
+    h1 { margin: 0; max-width: 22ch; font-size: clamp(2rem, 6vw, 3.5rem); line-height: 1.05; letter-spacing: -.04em; }
+    h2 { margin: 0 0 .4rem; font-size: 1.25rem; line-height: 1.25; }
+    h3 { margin: 0; font-size: 1rem; }
+    p { margin: .5rem 0 1rem; }
+    header p { max-width: 68ch; margin-top: 1rem; color: var(--muted); }
+    a { color: var(--primary); }
+    .note { background: var(--note); border-radius: .6rem; padding: .8rem 1rem; margin-bottom: 1rem; }
+    .card { min-width: 0; background: var(--card); border: 1px solid var(--line); border-radius: .85rem; padding: 1.1rem; }
+    .grid { display: grid; gap: .85rem; }
+    .fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
+    .seats { grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); }
+    .networks { grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); }
+    fieldset.seat { display: grid; gap: .5rem; min-width: 0; margin: 0; padding: .75rem; border: 1px solid var(--line); border-radius: .6rem; }
+    legend { font-weight: 700; padding: 0 .3rem; }
+    label { display: grid; min-width: 0; gap: .25rem; font-weight: 600; }
+    label.choice { display: flex; align-items: flex-start; gap: .55rem; margin: .6rem 0; font-weight: 500; }
+    .choice input { width: 1.2rem; height: 1.2rem; flex: none; margin: .2rem 0 0; accent-color: var(--primary); }
+    input:not([type=checkbox]), select, textarea {
+      font: inherit; font-weight: 400; background: var(--card); color: var(--text); border: 1px solid var(--line);
+      border-radius: .5rem; padding: .55rem .65rem; width: 100%; min-height: 2.75rem;
+    }
+    input:disabled, select:disabled, option:disabled { opacity: .55; }
+    textarea { font: .9rem/1.45 ui-monospace, monospace; min-height: 16rem; resize: vertical; }
+    button {
+      font: inherit; font-weight: 650; color: var(--on-primary); background: var(--primary);
+      border: 1px solid var(--primary); border-radius: .5rem; padding: .55rem .85rem; min-height: 2.75rem;
+      cursor: pointer;
+    }
+    button.secondary { background: var(--card); color: var(--text); border-color: var(--line); }
+    :focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
+    .actions { display: flex; flex-wrap: wrap; gap: .55rem; margin: .75rem 0; }
+    .result { min-height: 1.5rem; margin: .5rem 0; overflow-wrap: anywhere; }
+    .hint { color: var(--muted); font-size: .92rem; margin: 0; }
+    .verdict { font-size: 1.35rem; font-weight: 750; margin: .25rem 0; }
+    [data-tone="good"] { color: var(--good); }
+    [data-tone="warn"] { color: var(--warn); }
+    [data-tone="bad"] { color: var(--bad); }
+    [data-tone="info"] { color: var(--info); }
+    ul.findings, ol.steps { margin: .4rem 0 0; padding-left: 1.3rem; }
+    ul.findings li, ol.steps li { margin: .45rem 0; overflow-wrap: anywhere; }
+    ul.findings li > span:last-child, ol.steps li { color: var(--text); }
+    .badge {
+      display: inline-block; margin-right: .45rem; padding: 0 .35rem; border: 1px solid currentColor;
+      border-radius: .35rem; font: 650 .75rem/1.5 ui-monospace, monospace; vertical-align: .1em;
+    }
+    .network { min-width: 0; border-top: 4px solid var(--line); padding-top: .6rem; }
+    .network[data-tone="good"] { border-top-color: var(--good); }
+    .network[data-tone="warn"] { border-top-color: var(--warn); }
+    .network[data-tone="bad"] { border-top-color: var(--bad); }
+    .network h3 { color: var(--text); }
+    .status-line { font-weight: 700; margin: .25rem 0; }
+    code { overflow-wrap: anywhere; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Glaux Personal Survival Simulator</h1>
+      <p>Model which keys you keep, lose, or leak on a two-of-three or two-of-four glaux account with an optional post-quantum reserve, and see whether you can still recover, what an adversary can do, and which saved records you need. Everything runs locally in your browser.</p>
+    </header>
+    <p class="note">Educational model of an unaudited, pre-canonical candidate (<code>canonical: false</code>). It holds no keys and makes no network, wallet, or authenticator request. The rules follow <a href="../client-guidance.md#keys-left-and-what-can-be-recovered">Keys left and what can be recovered</a> in the client guidance. Do not treat a result as a safety guarantee.</p>
+
+    <div id="loading" class="note" role="status">Loading the simulator. If this message stays, serve the <code>docs</code> folder over localhost (<code>python3 -m http.server 8000 --bind 127.0.0.1 --directory docs</code>) and open <code>/survival-simulator/</code>: some browsers block local scripts on <code>file://</code> pages under this page’s content security policy.</div>
+    <noscript><p class="note">This simulator needs JavaScript. It runs only the local <code>simulator.js</code> file next to this page.</p></noscript>
+
+    <div id="survival-simulator" class="grid" hidden>
+      <section class="card" aria-labelledby="account-title">
+        <h2 id="account-title">Account</h2>
+        <div class="grid fields">
+          <label>Preset <select id="preset"></select></label>
+        </div>
+        <div class="actions">
+          <button type="button" id="load-preset">Load preset</button>
+        </div>
+        <div class="grid fields">
+          <label>Classical seats (n)
+            <select id="n">
+              <option value="0">0 (native PQ-only)</option>
+              <option value="3">3 (2-of-3)</option>
+              <option value="4">4 (2-of-4)</option>
+            </select>
+          </label>
+          <label>Reserve keys (m)
+            <select id="m">
+              <option value="0">0</option>
+              <option value="1">1</option>
+              <option value="2">2</option>
+              <option value="3">3</option>
+              <option value="4">4</option>
+            </select>
+          </label>
+        </div>
+        <label class="choice"><input id="migrated" type="checkbox"> MIGRA has already landed on the funded network (<code>MODE_PQ</code>).</label>
+      </section>
+
+      <section class="card" aria-labelledby="classical-title">
+        <h2 id="classical-title">Classical seats</h2>
+        <p class="hint">Give two seats the same compromise domain when one unlocked device, sync account, or app session can sign for both.</p>
+        <div id="classical-seats" class="grid seats"></div>
+      </section>
+
+      <section class="card" aria-labelledby="pq-title">
+        <h2 id="pq-title">Post-quantum reserve</h2>
+        <div id="pq-seats" class="grid seats"></div>
+      </section>
+
+      <section class="card" aria-labelledby="policy-title">
+        <h2 id="policy-title">Opt-in policy module</h2>
+        <p class="hint">An Agent Pocket before MIGRA. See the <a href="../recipes/agent-pocket.md">Agent Pocket recipe</a>.</p>
+        <div class="grid fields">
+          <label>Module
+            <select id="policy-type">
+              <option value="none">None</option>
+              <option value="module">GlauxClassicalPolicyModule</option>
+              <option value="validator">GlauxClassicalPolicyValidator</option>
+            </select>
+          </label>
+          <label>Agent (operating) key
+            <select id="policy-operating">
+              <option value="usable">Usable</option>
+              <option value="lost">Lost or unavailable</option>
+              <option value="compromised">Compromised</option>
+            </select>
+          </label>
+          <label>Guardian key
+            <select id="policy-guardian">
+              <option value="none">None</option>
+              <option value="usable">Usable</option>
+              <option value="lost">Lost or unavailable</option>
+              <option value="compromised">Compromised</option>
+            </select>
+          </label>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="artifacts-title">
+        <h2 id="artifacts-title">Records and networks</h2>
+        <fieldset class="seat">
+          <legend>Kept outside the signing devices</legend>
+          <label class="choice"><input id="art-address" type="checkbox"> Account address or recovery descriptor</label>
+          <label class="choice"><input id="art-birth" type="checkbox"> <code>BirthSegment</code></label>
+          <label class="choice"><input id="art-history" type="checkbox"> Signed update and certificate history</label>
+          <label class="choice"><input id="art-archival" type="checkbox"> Historical logs and transactions available (archival RPC)</label>
+        </fieldset>
+        <fieldset class="seat">
+          <legend>Networks besides the active funded network</legend>
+          <label class="choice"><input id="net-lagging" type="checkbox"> Lagging network where old keys are still active</label>
+          <label class="choice"><input id="net-untouched" type="checkbox"> Untouched receive-only network with no account copy yet</label>
+        </fieldset>
+      </section>
+
+      <section class="card" aria-labelledby="scenario-title">
+        <h2 id="scenario-title">Scenarios</h2>
+        <div class="actions">
+          <button type="button" class="secondary" data-scenario="phone-stolen">Phone stolen and unlocked</button>
+          <button type="button" class="secondary" data-scenario="phone-cloud-vanished">Phone, cloud and original app vanished</button>
+          <button type="button" class="secondary" data-scenario="hardware-lost">Hardware wallet lost</button>
+          <button type="button" class="secondary" data-scenario="pq-lost">One reserve key lost</button>
+          <button type="button" class="secondary" data-scenario="rpid-shutdown">Wallet app domain (rpId) shut down</button>
+          <button type="button" class="secondary" data-scenario="agent-leaked">Agent key leaked</button>
+          <button type="button" data-scenario="reset">Reset seats</button>
+        </div>
+        <p id="scenario-result" class="result" role="status"></p>
+      </section>
+
+      <section class="card" aria-labelledby="results-title">
+        <h2 id="results-title">Results</h2>
+        <p id="live-summary" class="result" role="status" aria-live="polite"></p>
+        <div class="grid">
+          <div>
+            <h3>Holder survival</h3>
+            <p id="survival-verdict" class="verdict"></p>
+            <p id="survival-counts" class="hint"></p>
+            <p id="survival-note" class="hint"></p>
+            <ol id="survival-steps" class="steps"></ol>
+          </div>
+          <div>
+            <h3>Adversary</h3>
+            <ul id="threat-list" class="findings"></ul>
+          </div>
+          <div>
+            <h3>Record and transport blockers</h3>
+            <ul id="blocker-list" class="findings"></ul>
+          </div>
+          <div>
+            <h3>Networks</h3>
+            <div id="network-list" class="grid networks"></div>
+          </div>
+          <div>
+            <h3>Setup warnings</h3>
+            <ul id="warning-list" class="findings"></ul>
+          </div>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="export-title">
+        <h2 id="export-title">JSON report</h2>
+        <p class="hint">Deterministic report of the scenario and its result. Domain and rpId tags appear verbatim, so use generic labels before sharing.</p>
+        <label for="report">Report preview</label>
+        <textarea id="report" readonly spellcheck="false"></textarea>
+        <div class="actions">
+          <button id="copy" type="button">Copy JSON</button>
+          <button id="download" type="button" class="secondary">Download JSON</button>
+        </div>
+        <p id="export-result" class="result" role="status"></p>
+      </section>
+    </div>
+  </main>
+  <script src="simulator.js"></script>
+</body>
+</html>
