@@ -19,7 +19,7 @@ admission, on-chain inclusion and all mainnet runs remain `pending-live-run`.
 ## Live Sepolia measurements (2026-12-14)
 
 All three networks used the same `v0.4.0` addresses. The runtime bytecode of
-`F` and `V` remains byte-identical through `v0.9.0`. The birth simulations
+`F` and `V` remains byte-identical through `v0.11.0`. The birth simulations
 cover the deployed `v0.4.0` account and entry contracts only.
 
 | Role | Contract | Deployed address |
@@ -211,7 +211,7 @@ source. Use separate inputs for each release, provider, or run.
 
 | Provenance | Required evidence |
 | --- | --- |
-| `v0.6.0-candidate` | Identifies the frozen `v0.6.0` core contract baseline carried into `v0.7.0`, `v0.8.0` and `v0.9.0`. Use `source: "local-measured"` with a reproducible reference and local measurements, or `source: "live-probe"` with checked-chain probe data once the candidate is deployed. |
+| `v0.6.0-candidate` | Identifies the frozen `v0.6.0` core contract baseline carried forward through `v0.11.0`. Use `source: "local-measured"` with a reproducible reference and local measurements, or `source: "live-probe"` with checked-chain probe data once the candidate is deployed. |
 | `historical-v0.4.0` | The same source rules, with evidence from `v0.4.0`. Historical observations leave candidate coverage pending. |
 | `local-simulation` | `source: "local-measured"` with a bench reference and local measurements. An optional `release` records the tested version. |
 | `pending-live-run` | `status: "pending-live-run"` with optional structural measurements or a dry-run payload list. |

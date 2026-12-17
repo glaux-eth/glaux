@@ -79,7 +79,7 @@ entries in [`codehash.lock`](../codehash.lock):
 | One-transaction migration, two-key reserve (`test_prefixGas`) | `4,112,212` gas, `24.51%` of `16,777,216` |
 | Prague and Osaka bytecode of the five new entries | Identical |
 | Branch coverage of the three new sources | 100% |
-| Targeted mutants (`eip7851-*`, `eip8151-*`) | 16/16 killed |
+| [Same-address migration mutation catalog](../scripts/tools/run_mutation_campaign.py) | 20 targets (12 `eip7851-*` and 8 `eip8151-*`). The earlier local run killed 16/16 targets. |
 | Strict Osaka sizes ([`GlauxSize`](../test/size/GlauxSize.t.sol)) | Shell `127 B`, anchor clone `52 B` |
 
 ## L1→L2 keystore oracles
@@ -131,7 +131,7 @@ All 34 [`codehash.lock`](../codehash.lock) entries have identical Prague and Osa
 
 | Check | Scope |
 |---|---|
-| [Mutation campaign](../scripts/tools/run_mutation_campaign.py) | 65 targeted mutants across 15 module sources, including two constructor scheme checks added in PR #96 |
+| [Mutation campaign](../scripts/tools/run_mutation_campaign.py) | 65 targeted mutants across 15 module sources, including checks that the STARK aggregator and daily validator constructors reject unsupported schemes |
 | [Strict Osaka size suite](../test/size/GlauxSize.t.sol) | 33/33 tests (32 `GlauxSizeTest` and 1 `Glaux7851SizeTest`) |
 | [TypeScript SDK](sdk.md#development) | 1,054 tests passed across 70 suites |
 | [Correlated keys and delayed delivery](../test/assurance/CorrelatedKeyAndDelayedDelivery.t.sol) | Local tests of shared compromise domains and lagging account copies |
@@ -152,7 +152,7 @@ The five opt-in contracts play three different roles. `Glaux7579Adapter`, `Glaux
 | `StarkBatchAggregator` | `test/modules/StarkBatchAggregatorProd.t.sol`, `scripts/tools/test_pq_stark_batch_codec.py` and `sdk/test/cross-language.test.ts` | No transparent STARK verifier, proof program or soundness parameter set is qualified ([qualification before activation](pq-stark-aggregator-spec.md#7-qualification-before-activation)). A separate prover and verifier run end to end in [`glaux-eth/pq-stark-prover`](https://github.com/glaux-eth/pq-stark-prover) ([summary](post-quantum.md#transparent-stark-prover-and-verifier)) |
 | `GlauxPqDailyModule` | `test/modules/GlauxPqDailyModule.t.sol` and `sdk/test/pq-daily.test.ts` | The mock aggregator uses a one-byte signature. Real SLH-DSA daily signers, ERC-7562 validation and production budgets remain open |
 | `GlauxPqPolicyModule` | `test/modules/GlauxPqPolicyModule.t.sol` and `sdk/test/pq-policy.test.ts` | Audit and network qualification remain open |
-| Offline L1→L2 keystore proofs | `scripts/tools/verify_l1_l2_proof.py` with `scripts/tools/test_verify_l1_l2_proof.py` | Offline checks only in `v0.8.0`. The `v0.9.0` anchor and mirror still require independent finality verification ([L1→L2 keystore proofs](l1-l2-keystore-proofs.md)) |
+| L1→L2 keystore proofs | `scripts/tools/verify_l1_l2_proof.py` with `scripts/tools/test_verify_l1_l2_proof.py` | The offline verifier checks inclusion and checkpoint data. In `v0.11.0`, `GlauxOpStackL1StateRootOracle` and `GlauxArbitrumL1StateRootOracle` authenticate an L1 state root through rollup derivation. Wait for the destination L2 block containing the import to reach finality before relying on the checkpoint. [Finality requirements](l1-l2-keystore-proofs.md#5-what-proves-ethereum-finality) |
 
 ### v0.8.0 module sizes
 
@@ -168,7 +168,7 @@ The compiler size report below excludes constructor arguments from both initcode
 
 ## v0.6.0 pre-canonical candidate
 
-The v0.6.0 deployment manifest records the six-node NICK CREATE2 DAG with `canonical: false` and omits `chains`. The SDK supplies `chains: {}` when loading it. The salts are `keccak256("glaux/deploy/v1/" || role)`. The supporting `F` and `V` addresses carry forward from the historical DAG. The other four nodes have new addresses. `Glaux7579Adapter` and `FalconSessionValidator` are optional modules outside the six-node core DAG (see the [v0.8.0 module sizes](#v080-module-sizes) and the `v0.10.0` 33-test strict Osaka size suite in [`test/size/GlauxSize.t.sol`](../test/size/GlauxSize.t.sol), which covers 19 opt-in `codehash.lock` entries: 18 contracts and `Glaux7851ShellCode`). `CompactModule v2` is available as an archived read-only benchmark reference in [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module).
+The v0.6.0 deployment manifest records the six-node NICK CREATE2 DAG with `canonical: false` and omits `chains`. The SDK supplies `chains: {}` when loading it. The salts are `keccak256("glaux/deploy/v1/" || role)`. The supporting `F` and `V` addresses carry forward from the historical DAG. The other four nodes have new addresses. `Glaux7579Adapter` and `FalconSessionValidator` are optional modules outside the six-node core DAG (see the [v0.8.0 module sizes](#v080-module-sizes) and the `v0.11.0` 39-test strict Osaka size suite in [`test/size/GlauxSize.t.sol`](../test/size/GlauxSize.t.sol), which covers 25 non-core `codehash.lock` entries, including `Glaux7851ShellCode` and `GlauxL1Header`). `CompactModule v2` is available as an archived read-only benchmark reference in [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module).
 
 | Role | Contract | Candidate address |
 |---|---|---|

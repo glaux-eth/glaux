@@ -15,6 +15,8 @@ installation path that works under that lock. [Adapter source](../src/modules/Gl
 | Ownable validator (type 1) | Standard lifecycle and validator ABI. The harness covers one EOA with `abi.encode(uint256(1), owners)`. | The client adds the Glaux envelope and selects the validator in the UserOperation nonce. ERC-1271 uses a separate envelope. |
 | Ownable executor (type 2) | Standard lifecycle and `executeFromExecutor` ABI. The harness uses a packed owner address and checks ownership in the executor. | Single and batch `CALL` work. The account rejects itself as a target and rejects calldata starting with `onInstall`, `onUninstall`, or `setInstallContext` selectors. |
 | Cold-storage policy hook (type 4) | Standard hook ABI for one global hook in the current namespace. The reference filters targets before execution and enforces a minimum ETH reserve afterward. | Use the adapter's execution callback inputs. Module lifecycle calls and native compact spends do not pass through these execution hooks. The upstream ColdStorageHook's timelocks, asset rules, and additional module roles need separate integration and verification. |
+| `GlauxClassicalPolicyValidator` (types 1 and 4) | Install as an ERC-7579 validator and hook in `Glaux7579Adapter`. | The hook enforces freezes for adapter-mediated execution. |
+| `GlauxStarkDailyValidator` (type 1) | Install as an ERC-7579 validator with the adapter’s configured aggregator pin. | The validator checks enrolled signer IDs and the threshold before returning the aggregator. |
 | Namespace-aware validator (type 1) | Standard validator ABI plus the Glaux install and live context interfaces. | The same address can be installed again with state and authorization scoped to the current account, namespace, and generation. |
 
 ## Validation and execution envelopes
@@ -37,8 +39,10 @@ installation path that works under that lock. [Adapter source](../src/modules/Gl
   self-call to `setAggregator`. A zero hash revokes the pin. The adapter
   preserves both validity bounds and rechecks authorization when consuming
   the ticket. The [STARK integration test](../test/modules/Glaux7579AdapterAggregator.t.sol)
-  uses a mock validator. The daily and policy account modules use the core
-  route directly and implement neither the ERC-7579 validator nor hook ABI.
+  uses a mock validator. `GlauxStarkDailyValidator` implements the real ERC-7579
+  STARK validator path. The three spending modules `GlauxClassicalPolicyModule`,
+  `GlauxPqDailyModule` and `GlauxPqPolicyModule` occupy `MODULE_SLOT` and use the
+  core dispatch route directly, bypassing the adapter’s validator and hook routing.
 - **ERC-1271 signature** — `validator[20] || innerSignature`. The adapter
   resolves the validator in the live namespace and relays the authenticated
   caller to `isValidSignatureWithSender`. The in-repository OwnableValidator

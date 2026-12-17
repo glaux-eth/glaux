@@ -24,7 +24,7 @@ The complete creation data of an account: the creation opening plus one creation
 
 ### Built-in post-quantum spend
 
-The spend with two SLH-DSA signatures that is always available in `MODE_PQ`: after MIGRA on a hybrid account, or from birth on a native `n = 0` account ([Specification §6.5](spec/spec-part-02.md#65-spending-after-migra), [Specification §7.8](spec/spec-part-03.md#78-migra-spending-and-module-replacement)).
+The spend with two SLH-DSA signatures that is available in `MODE_PQ` while `UPGRADED` is clear: after MIGRA on a hybrid account, or from birth on a native `n = 0` account ([Specification §6.5](spec/spec-part-02.md#65-spending-after-migra), [Specification §7.8](spec/spec-part-03.md#78-migra-spending-and-module-replacement)).
 
 ## C
 
@@ -102,7 +102,7 @@ The key type (`SECP256K1_EIP712`) whose signer signs a flat, readable EIP-712 st
 
 ### EIP-7702 delegation designator
 
-The 23-byte code `0xef0100 ‖ address` that EIP-7702 places on a delegated account. The account never forwards to a module whose code starts with `0xef0100`, and clients refuse such a target before signing `OP_SET_MODULE`, MIGRA, or `pqSetModule` ([Specification §5.10](spec/spec-part-02.md#510-dispatch-and-standard-interfaces), [Client guidance](client-guidance.md#11-check-module-code-before-signing-op_set_module-migra-or-pqsetmodule)).
+The 23-byte code `0xef0100 ‖ address` that EIP-7702 places on a delegated account. The account never forwards to a module whose code starts with `0xef0100`, and client preflight covers all `0xef01` prefixes and EOF magic `0xef00` before signing `OP_SET_MODULE`, MIGRA, or `pqSetModule` ([Specification §5.10](spec/spec-part-02.md#510-dispatch-and-standard-interfaces), [Client guidance](client-guidance.md#11-check-module-code-before-signing-op_set_module-migra-or-pqsetmodule)).
 
 ### Entry contract
 
@@ -156,17 +156,57 @@ An optional classical key registered at creation (`n = 4`) or added later to a t
 
 An optional singleton (`1.1.0`, in `src/modules/`) that connects glaux to ERC-7579 validator, executor, and hook interfaces. The account installs it in its module slot and reaches it by `DELEGATECALL`. Its instance namespace binds the account mode, module epoch, and initialization policy hash. See the [adapter specification](spec/spec-part-02.md#sender-aware-adapter-and-bootstrap).
 
+### Glaux7851AccountFactsLens
+
+A reader for migrated EIP-7851 EOAs that report account facts through the trusted vouch module. It returns `NotStated` for upgraded, unanchored or untrusted-module shells.
+
+### Glaux7851Migration
+
+The EIP-7851 migration logic called by the shell in the EOA’s storage. It binds the account to a post-quantum reserve and runs a canary spend before self-delegation.
+
+### Glaux7851Shell and Glaux7851ShellCode
+
+The EIP-7702 bootstrap target and the library that constructs its runtime. The shell finishes with `SETSELFDELEGATE` to an ordinary glaux clone. [Same-address migration](eip7851-migration.md)
+
+### Glaux8151VouchModule
+
+An optional `MODULE_SLOT` module that authorizes call-scoped and relayable EIP-8151 ecRecover vouches. The relay interface is `IRelayableVouches`. Its `isValidSignature` returns `0xffffffff`.
+
+### GlauxArbitrumL1BlockHashPusher
+
+An Ethereum helper that sends a recent L1 block hash through the Arbitrum Inbox.
+
+### GlauxArbitrumL1StateRootOracle
+
+The Arbitrum oracle that authenticates a supplied L1 execution header against the block hash delivered by the aliased L1 pusher. [Finality requirements](l1-l2-keystore-proofs.md#5-what-proves-ethereum-finality)
+
 ### GlauxClassicalPolicyModule
 
 An opt-in, pre-`MIGRA` policy for a hybrid account. It limits immediate module spending over 24 hours and delays queued transfers. A freeze leaves core spending available. See [custody profiles](client-guidance.md#custody-profiles).
+
+### GlauxClassicalPolicyValidator
+
+A dual ERC-7579 validator and hook installed inside `Glaux7579Adapter`. The hook enforces freezes for adapter-mediated execution.
+
+### GlauxCoreReplacementV2
+
+An opt-in `SEL_UPGRADE` target with a pluggable `IPqCoreVerifier`. [Core upgrade channel](post-quantum.md#core-upgrade-channel)
 
 ### GlauxKeystoreAnchor
 
 An L1 contract that records a chain of [post-quantum checkpoints](l1-l2-keystore-proofs.md) for each enrolled account. Two reserve signatures authorize each change.
 
+### GlauxL1Header
+
+A shared library that checks RLP-encoded L1 execution headers and extracts the state root, block number and timestamp.
+
 ### GlauxL2KeystoreAdapter
 
-An L2 mirror of the [L1 anchor](#glauxkeystoreanchor). It verifies account and storage inclusion against a finalized L1 state root supplied by a separate oracle.
+An L2 mirror of the [L1 anchor](#glauxkeystoreanchor). It verifies account and storage inclusion against the root supplied by `IL1StateRootOracle`. The OP Stack and Arbitrum oracles authenticate an L1 state root through rollup derivation. Wait for the destination L2 block containing the import to reach finality before relying on the checkpoint. [Finality requirements](l1-l2-keystore-proofs.md#5-what-proves-ethereum-finality)
+
+### GlauxOpStackL1StateRootOracle
+
+The OP Stack oracle that authenticates a supplied L1 execution header against the current L1 origin exposed by the `L1Block` predeploy. [Finality requirements](l1-l2-keystore-proofs.md#5-what-proves-ethereum-finality)
 
 ### GlauxPqAccountFactsLens
 
@@ -244,7 +284,7 @@ The state-word flag (bit 56) that switches a copy to post-quantum authority. MIG
 
 ### Module (post-quantum)
 
-Optional code that the account reaches by `DELEGATECALL` from its module slot, for example to add a cheaper everyday post-quantum scheme. It is never an EIP-7702 delegation designator. Four routes install it: native `n = 0` birth, two classical keys through [`OP_SET_MODULE`](#op_set_module) while `MODE_PQ` is clear, MIGRA, and `pqSetModule` by two post-quantum keys. The opt-in modules in `src/modules/` are [`Glaux7579Adapter`](#glaux7579adapter), [`GlauxClassicalPolicyModule`](#glauxclassicalpolicymodule), [`GlauxPqDailyModule`](#glauxpqdailymodule) and [`GlauxPqPolicyModule`](#glauxpqpolicymodule) ([Specification §6.4](spec/spec-part-02.md#64-migra), [Specification §6.5](spec/spec-part-02.md#65-spending-after-migra), [Specification §7.8](spec/spec-part-03.md#78-migra-spending-and-module-replacement)).
+Optional code that the account reaches by `DELEGATECALL` from its module slot, for example to add a cheaper everyday post-quantum scheme. It is never an EIP-7702 delegation designator. Four routes install it: native `n = 0` birth, two classical keys through [`OP_SET_MODULE`](#op_set_module) while `MODE_PQ` is clear, MIGRA, and `pqSetModule` by two post-quantum keys. The opt-in modules in `src/modules/` are [`Glaux7579Adapter`](#glaux7579adapter), [`GlauxClassicalPolicyModule`](#glauxclassicalpolicymodule), [`GlauxPqDailyModule`](#glauxpqdailymodule), [`GlauxPqPolicyModule`](#glauxpqpolicymodule) and [`Glaux8151VouchModule`](#glaux8151vouchmodule) ([Specification §6.4](spec/spec-part-02.md#64-migra), [Specification §6.5](spec/spec-part-02.md#65-spending-after-migra), [Specification §7.8](spec/spec-part-03.md#78-migra-spending-and-module-replacement)).
 
 ### MODULE_SLOT
 
@@ -283,6 +323,10 @@ The network-provided P-256 verifier at address `0x100` (EIP-7951 on Ethereum, RI
 ### Passkey
 
 A WebAuthn credential, usually P-256, stored in a device or a password manager ([Specification §5.2](spec/spec-part-02.md#52-key-types), [Specification §9](spec/spec-part-03.md#9-device-compatibility)).
+
+### Poseidon2DeepFriBatchVerifier
+
+A standalone experimental verifier for a Poseidon2 preimage proof using DEEP-FRI. It does not authenticate SLH-DSA signatures. [Design and measurements](poseidon2-deep-fri.md)
 
 ### Possession proof
 

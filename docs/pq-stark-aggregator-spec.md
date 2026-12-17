@@ -301,8 +301,10 @@ on the core account. It uses a mock proof verifier, so it exercises signer
 enrollment, threshold and batch membership, never proof soundness.
 
 The [DEEP-FRI integration test](../test/modules/Poseidon2DeepFriIntegration.t.sol)
-pins the deployed preimage verifier's runtime code hash, its `PROGRAM_ID` and
-the adapter's 60-byte prefix. A rejected proof leaves the batch empty. A valid
+pins the runtime code hash of the test-only `DeepFriVerifierMock` bridge that
+wraps `Poseidon2DeepFriBatchVerifier`. It also pins the program ID and checks
+the adapter’s 60-byte prefix. The tests reject direct batch registration with
+raw experimental verifiers. A rejected proof leaves the batch empty. A valid
 proof registers a two-operation header, then EntryPoint v0.7 executes both
 operations through `handleAggregatedOps`. The three parameter sets use the same
 header and separate proofs. This exercises the wiring only. The signature

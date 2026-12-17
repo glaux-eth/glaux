@@ -23,7 +23,7 @@ import {CHECKS_HASH} from "../GlauxCold.sol";
 import {GlauxSlhVerifier} from "../GlauxSlhVerifier.sol";
 import {PackedUserOperation} from "../interfaces/PackedUserOperation.sol";
 
-/// @notice External stateless PQ verifier (e.g., SLH-DSA-SHA2-192s) called via STATICCALL (exempt under §553).
+/// @notice External stateless PQ verifier (e.g., SLH-DSA-SHA2-192s) called via STATICCALL.
 interface IPqCoreVerifier {
     /// @return bytes4(this.verifyCoreSpend.selector) on valid quorum proof; bytes4(0) on invalid proof.
     function verifyCoreSpend(uint8 schemeId, bytes32 digest, bytes32 extKeysRoot, uint8 threshold, bytes calldata proof)

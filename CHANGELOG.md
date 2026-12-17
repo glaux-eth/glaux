@@ -8,16 +8,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.11.0] - 2026-12-16
 
-**Unaudited, unbroadcast reference release for testing.** The six-contract core and candidate manifest remain frozen at `v0.6.0` (`d7dfcb46`, `canonical: false`). All core contracts, opt-in modules, `GlauxCoreReplacementV2`, and the companion `v0.3.0` Mainnet demo are unaudited; the opt-in contracts are experimental R&D and ship off by default. Do not use this release to hold real funds. [Release status](README.md#status)
+**Unbroadcast reference release for testing.** The six-contract core and candidate manifest remain frozen at `v0.6.0` (`d7dfcb46`, `canonical: false`). The opt-in contracts are experimental and ship off by default. See the [release status](README.md#status) and [security policy](SECURITY.md).
 
 ### Added
 
 - `GlauxClassicalPolicyValidator` serves as both ERC-7579 validator and hook inside `Glaux7579Adapter`. Validation uses neither `TIMESTAMP` nor `TSTORE`. Its runtime is `24,466 B` on Prague and Osaka.
 - `GlauxCoreReplacementV2` provides an opt-in `SEL_UPGRADE` target with a pluggable `IPqCoreVerifier`. Its runtime is `17,989 B` on both profiles. CI checks the validation opcode trace at `-vvv`.
 - `Glaux8151VouchModule` adds relayable EIP-8151 vouches (`vouch`, `isVouched`, `vouchAuthorizationHash`) alongside call-scoped `vouchAndCall`. `supportsInterface` advertises `IRelayableVouches`. Solidity and SDK tests consume all nine [EIP-7851 detector cases](test/vectors/eip7851/detector-cases.json).
-- `GlauxOpStackL1StateRootOracle` and `GlauxArbitrumL1StateRootOracle` authenticate L1 roots through `GlauxL1Header`. Enrollment checks the live L1 clone, PQ mode and reserve root when the account exists. `effectiveStateWithBlock` exposes the mirror checkpoint’s L1 block number. [Keystore proofs](docs/l1-l2-keystore-proofs.md#5-what-proves-ethereum-finality)
+- `GlauxOpStackL1StateRootOracle` and `GlauxArbitrumL1StateRootOracle` authenticate L1 roots through `GlauxL1Header`. Enrollment checks the runtime of a deployed L1 clone. An initialized clone must also match the birth opening, including its PQ mode and reserve root. `effectiveStateWithBlock` exposes the mirror checkpoint’s L1 block number. [Keystore proofs](docs/l1-l2-keystore-proofs.md#5-what-proves-ethereum-finality)
 - `@glaux-eth/sdk` `0.11.0` adds stealth-receive calldata and sweep planning for ERC-5564, ERC-6538 and ERC-8441, validates ephemeral keys and distinguishes `0xef0100` from `0xef0101`. The multichain planner supports eager `migra` and `upgrade` delivery.
-- The SDK and recovery CLI guard against conflicting signatures across journal formats. They reserve before cross-checking, use account-scoped defaults and check for single-link files with `lstat`. With `--rpc`, the CLI rejects `SET_MODULE` code starting with `0xef01` or `0xef00`, and descriptor writes sync the parent directory with `fsync`. SDK `checkModuleCode` also rejects `SELFDESTRUCT` and unpinned `DELEGATECALL`.
+- The recovery CLI defaults to an account-scoped XDG journal and checks a separate SDK journal when given `--sdk-journal`. Node callers choose a `FileJournalStore` path and [explicitly check the recovery journal before signing](docs/sdk.md#cross-format-journal-checks). Both procedures reserve the intent before cross-checking. The file readers use `lstat` and require single-link files. With `--rpc`, the CLI rejects `SET_MODULE` code starting with `0xef01` or `0xef00`. Descriptor writes sync the parent directory with `fsync`. SDK `checkModuleCode` also rejects `SELFDESTRUCT`, `CALLCODE` and unpinned `DELEGATECALL`.
 
 ### Changed
 
@@ -61,7 +61,7 @@ All [modules](src/modules/) are unaudited and off by default.
 
 - `GlauxPqDailyModule` and `GlauxPqPolicyModule` accept SafeERC20-style empty returns from tokens such as USDT and bind ERC-4337 paymaster sponsorship data to the signature. The policy module reserves a separate fee ring for freezes and cancellations.
 - `GlauxClassicalPolicyModule` adds a pre-`MIGRA` anti-theft policy for module operations. It supports rolling 24-hour caps, a 1-hour to 30-day transfer delay, `emergencyFreeze`, guardian cancellation, USDT-style empty returns and paymasters. `EMERGENCY_FEE_RING_TAG` isolates defensive fees. Core spends bypass the policy.
-- `GlauxKeystoreAnchor` records PQ-authorized checkpoints on L1. `GlauxL2KeystoreAdapter` mirrors them through account and storage Merkle Patricia proofs against a finalized L1 state root.
+- `GlauxKeystoreAnchor` records PQ-authorized checkpoints on L1. `GlauxL2KeystoreAdapter` mirrors them through account and storage Merkle Patricia proofs against a supplied L1 state root. Consumers must establish finality separately.
 - `GlauxStarkDailyValidator` binds an ERC-7579 account’s enrolled keys and threshold to `StarkBatchAggregator`.
 - `TransparentFriBatchVerifier` checks Goldilocks FRI proximity and boundary openings with configurable proof-of-work grinding. [`scripts/stark/`](scripts/stark/) provides a Python reference prover and a calibrated gas benchmark. The verifier alone cannot authenticate SLH-DSA signatures.
 - `GlauxPqAccountFactsLens`, `GlauxPqAccountFactsShim` and `GlauxPqAccountFactsAdapter` provide stateless introspection based on the proposed `IPostQuantumAccount` interface ([ethereum/ERCs PR #2327](https://github.com/ethereum/ERCs/pull/2327)).
