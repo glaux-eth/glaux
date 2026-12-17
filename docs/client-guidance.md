@@ -264,6 +264,8 @@ flowchart TD
 
 ## Gas budgets and receipts
 
+Under Glamsterdam, a plain ETH transfer that first funds a fresh counterfactual `CREATE2` address or sweeps ETH to a fresh EOA uses 204,600 gas, an increase of 183,600 gas over the 21,000-gas baseline. Wallets and callers must use `eth_estimateGas` for the actual transaction and never hardcode a `gasLimit` of 21,000.
+
 Every spend—native classical, ERC-4337, or built-in post-quantum—binds a positive `minCallGas` (`uint32` in `[1, 2^32 - 1]`) for every call in the batch ([Specification §5.6](spec/spec-part-02.md#56-compact-calldata-format), [Specification §7.1](spec/spec-part-03.md#71-native-spending)). Before executing each `CALL`, the account checks that the remaining gas, after subtracting the fixed overhead bound in [Specification §7.1](spec/spec-part-03.md#71-native-spending) and applying the EVM 63/64 forwarding rule, still supplies at least `minCallGas`; otherwise the whole spend reverts with `BadState` ([Specification §7.1](spec/spec-part-03.md#71-native-spending)).
 
 Sign a gas budget for each call. For ERC-4337, derive callGasLimit from the signed budgets; do not rely on a bundler estimate alone. A successful batch supplies each call with its signed gas budget. A target may still report success after an internal failure. A transfer to an address without code may also succeed. Check the intended effect from the receipt and target events.
