@@ -331,21 +331,39 @@ test("honest mixed receipt agrees with the underlying guard, including split tra
   assert.ok(verdict.safe);
 });
 
-test("sponsored sweep accepts EIP-7708 transfers to the recipient and EntryPoint", () => {
+test("only self-funded sweeps allow an EIP-7708 prefund to the planned EntryPoint", () => {
+  const plan = planSponsoredVaultSweep(tokens);
+  const prefund = transfer(200n, plan.entryPoint, checksumAddress(EIP7708_SYSTEM_ADDRESS) as Address);
+  const verify = (...logs: PostSweepLog[]) => verifySponsoredSweepReceipt(plan, {
+    userOpHash: plan.userOpHash, success: true, finalAccountCode: "0x",
+    receipt: { status: 1, logs: [transfer(1000n), prefund, ...logs] },
+  });
+  assert.ok(verify().safe);
+  for (const to of [other, entryPointAddress("0.7")]) {
+    assert.throws(() => verify(transfer(9n * 10n ** 18n, to, EIP7708_SYSTEM_ADDRESS)), /unauthorized native outflow/);
+  }
+  assert.throws(() => verify(transfer(1n, plan.entryPoint)), /moves assets/);
+});
+
+test("paymaster-funded sweeps accept native delivery but no prefund from the account", () => {
   const plan = planSponsoredVaultSweep(sponsored);
   const proof = withLogs(plan, opEvent(plan),
     transfer(20_000_000n, vault, EIP7708_SYSTEM_ADDRESS),
-    transfer(200n, plan.entryPoint, checksumAddress(EIP7708_SYSTEM_ADDRESS) as Address),
+    transfer(200n, plan.entryPoint, EIP7708_SYSTEM_ADDRESS, paymaster),
   );
   assert.deepEqual(verifySponsoredSweepReceipt(plan, proof), {
     safe: true, reasons: [], tokensReceived: [{ token, amount: 950n }], nativeDelta: 20_000_000n,
   });
+  for (const to of [other, plan.entryPoint]) {
+    const logs = withLogs(plan, opEvent(plan), transfer(200n, to, EIP7708_SYSTEM_ADDRESS));
+    assert.throws(() => verifySponsoredSweepReceipt(plan, logs), /unauthorized native outflow/);
+  }
 });
 
 test("sponsored sweep rejects an ERC-20 outflow alongside an EIP-7708 transfer", () => {
   const plan = planSponsoredVaultSweep(sponsored);
   const proof = withLogs(plan, opEvent(plan),
-    transfer(200n, plan.entryPoint, EIP7708_SYSTEM_ADDRESS),
+    transfer(200n, vault, EIP7708_SYSTEM_ADDRESS),
     transfer(200n, plan.entryPoint),
   );
   assert.throws(() => verifySponsoredSweepReceipt(plan, proof), {
