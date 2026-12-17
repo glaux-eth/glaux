@@ -1,0 +1,357 @@
+"""Tests for the offline Glaux, EOA and Safe receipt comparison."""
+
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from scripts.tools import compare_glaux_safe_eoa as comparator
+
+ETHEREUM = 11155111
+ARBITRUM = 421614
+BASE = 84532
+OP = 11155420
+SCRIPT = Path(comparator.__file__).resolve()
+
+
+def _receipt(wallet: str = "glaux", operation: str = "spend", **fields: object) -> dict[str, object]:
+    return {
+        "wallet": wallet,
+        "operation": operation,
+        "tx_hash": "0x" + "ab" * 32,
+        "block_number": 129,
+        "gas_used": 21_000,
+        "effective_gas_price_wei": 11,
+        "calldata_bytes": 64,
+        **fields,
+    }
+
+
+def _chain(
+    chain_id: int, *receipts: dict[str, object], fork: str | None = None
+) -> dict[str, object]:
+    chain: dict[str, object] = {"chain_id": chain_id, "receipts": list(receipts)}
+    if fork is not None:
+        chain["execution_fork"] = fork
+    return chain
+
+
+def _bundle(*chains: dict[str, object]) -> dict[str, object]:
+    return {"chains": list(chains)}
+
+
+def _run(*args: object, cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), *(str(arg) for arg in args)],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.fixture
+def bundle_path(tmp_path: Path) -> Path:
+    path = tmp_path / "receipts.json"
+    path.write_text(json.dumps(_bundle(_chain(ETHEREUM, _receipt(), fork="osaka"))), encoding="utf-8")
+    return path
+
+
+def test_four_chain_report() -> None:
+    operations = ("deploy", "spend", "key_rotation", "recovery_replace", "pq_migra")
+    wallets = ("glaux", "eoa", "safe_2of3")
+    rows = [
+        _receipt(wallet, operation, tx_hash=f"0x{index + 1:064x}")
+        for index, (operation, wallet) in enumerate((op, wallet) for op in operations for wallet in wallets)
+    ]
+    report = comparator.compare(_bundle(
+        _chain(ETHEREUM, *rows, fork="osaka"),
+        _chain(ARBITRUM, *(dict(row, l1_fee_wei=31) for row in rows), fork="osaka"),
+        _chain(BASE, *(dict(row, l1_fee_wei=32) for row in rows), fork="glamsterdam"),
+        _chain(OP, *(dict(row, l1_fee_wei=33) for row in rows)),
+    ))
+
+    assert report["glaux_version"] == "v0.6.0"
+    assert [chain["chain_id"] for chain in report["chains"]] == [BASE, ARBITRUM, ETHEREUM, OP]
+    assert [chain["execution_fork"] for chain in report["chains"]] == ["glamsterdam", "osaka", "osaka", None]
+    for chain, l1_fee in zip(report["chains"], (32, 31, 0, 33), strict=True):
+        assert [row["operation"] for row in chain["comparisons"]] == list(operations)
+        assert len(chain["receipts"]) == 15
+        assert all(row["l1_fee_wei"] == l1_fee for row in chain["receipts"])
+        assert all(row["total_fee_wei"] == 231_000 + l1_fee for row in chain["receipts"])
+        assert all(not row["l1_fee_assumed_zero"] for row in chain["receipts"])
+    table = comparator.markdown(report)
+    for name in ("Ethereum Sepolia", "Arbitrum Sepolia", "Base Sepolia", "OP Sepolia"):
+        assert f"## {name} (" in table
+    assert "Glamsterdam." in table
+    assert "Osaka." in table
+    assert "| Spend | 231,032 | 231,032 | 231,032 | 1/1 | 1/1 |" in table
+    assert "0x" + "0" * 63 + "1" in table
+
+
+def test_fees_preserve_integer_precision_and_can_exceed_uint64() -> None:
+    maximum = 2**64 - 1
+    report = comparator.compare(_bundle(_chain(BASE, _receipt(
+        gas_used=maximum, effective_gas_price_wei=maximum, l1_fee_wei=maximum,
+    ))))
+    row = report["chains"][0]["receipts"][0]
+    assert type(row["l2_exec_fee_wei"]) is int
+    assert row["l2_exec_fee_wei"] == 340_282_366_920_938_463_426_481_119_284_349_108_225
+    assert type(row["total_fee_wei"]) is int
+    assert row["total_fee_wei"] == 340_282_366_920_938_463_444_927_863_358_058_659_840
+
+
+def test_ratios_use_total_fee_within_each_network_and_operation() -> None:
+    spend = [
+        _receipt("glaux", gas_used=21_000, effective_gas_price_wei=11, l1_fee_wei=3),
+        _receipt("eoa", gas_used=21_000, effective_gas_price_wei=7, l1_fee_wei=5),
+        _receipt("safe_2of3", gas_used=42_000, effective_gas_price_wei=11, l1_fee_wei=6),
+    ]
+    other_operation = _receipt("eoa", "deploy", l1_fee_wei=1)
+    other_chain = _receipt("glaux", l1_fee_wei=1)
+    report = comparator.compare(_bundle(_chain(BASE, *spend, other_operation), _chain(ARBITRUM, other_chain)))
+    deploy, spend_comparison = report["chains"][0]["comparisons"]
+    assert deploy["glaux_over_eoa"] is None
+    assert spend_comparison["glaux_over_eoa"] == {"numerator": 231_003, "denominator": 147_005}
+    assert spend_comparison["glaux_over_safe_2of3"] == {"numerator": 1, "denominator": 2}
+    assert report["chains"][1]["comparisons"][0]["glaux_over_eoa"] is None
+
+
+def test_zero_baseline_and_zero_glaux_fee() -> None:
+    report = comparator.compare(_bundle(_chain(
+        ETHEREUM, _receipt("glaux", gas_used=0), _receipt("eoa", effective_gas_price_wei=0), _receipt("safe_2of3"),
+    )))
+    comparison = report["chains"][0]["comparisons"][0]
+    assert comparison["glaux_over_eoa"] is None
+    assert comparison["glaux_over_safe_2of3"] == {"numerator": 0, "denominator": 1}
+    assert "| Spend | 0 | 0 | 231,000 | — | 0/1 |" in comparator.markdown(report)
+
+
+def test_glamsterdam_fresh_eoa_delta() -> None:
+    bundle = _bundle(_chain(ETHEREUM, _receipt("eoa", "key_rotation"), fork="osaka"))
+    measured = comparator.compare(bundle)
+    modeled = comparator.compare(bundle, glamsterdam_fresh_eoa=True)
+    assert "glamsterdam_fresh_eoa_rotation" not in measured
+    assert modeled["glamsterdam_fresh_eoa_rotation"] == {
+        "osaka_gas": 21_000, "glamsterdam_gas": 204_600, "delta_gas": 183_600,
+    }
+    assert modeled["chains"] == measured["chains"]
+    assert modeled["bundle_sha256"] == measured["bundle_sha256"]
+    assert "| Fresh-EOA rotation | 21,000 | 204,600 | +183,600 |" in comparator.markdown(modeled)
+
+
+def test_digest_matches_canonical_bytes() -> None:
+    canonical = (
+        b'{"chains":[{"chain_id":11155111,"receipts":[{"block_number":129,"calldata_bytes":64,'
+        b'"effective_gas_price_wei":11,"gas_used":21000,"l1_fee_wei":0,"operation":"spend","tx_hash":"0x'
+        + b"ab" * 32 + b'","wallet":"glaux"}]}]}'
+    )
+    report = comparator.compare(_bundle(_chain(ETHEREUM, _receipt())))
+    assert report["bundle_sha256"] == hashlib.sha256(canonical).hexdigest()
+
+
+def test_normalized_hash_and_report_ignore_input_order_and_equivalent_l1_default() -> None:
+    glaux = _receipt()
+    eoa = _receipt("eoa")
+    safe = _receipt("safe_2of3", l1_fee_wei=7)
+    first = _bundle(_chain(ETHEREUM, glaux, eoa), _chain(OP, safe))
+    explicit = dict(reversed(list(dict(glaux, tx_hash="0x" + "AB" * 32, l1_fee_wei=0).items())))
+    second = _bundle(_chain(OP, safe), _chain(ETHEREUM, eoa, explicit))
+    report = comparator.compare(first)
+    assert comparator.compare(json.loads(json.dumps(second, indent=4))) == report
+    changed = _bundle(_chain(ETHEREUM, dict(glaux, block_number=130), eoa), _chain(OP, safe))
+    assert comparator.compare(changed)["bundle_sha256"] != report["bundle_sha256"]
+
+
+def test_duplicate_entry_rejected_even_with_different_hash() -> None:
+    rows = _receipt(), _receipt(tx_hash="0x" + "cd" * 32)
+    with pytest.raises(ValueError, match="duplicate receipt"):
+        comparator.compare(_bundle(_chain(ETHEREUM, *rows)))
+
+
+def test_duplicate_chain_rejected_even_when_operations_differ() -> None:
+    with pytest.raises(ValueError, match="duplicate chain_id"):
+        comparator.compare(_bundle(_chain(ETHEREUM, _receipt()), _chain(ETHEREUM, _receipt(operation="deploy"))))
+
+
+@pytest.mark.parametrize("tx_hash", [
+    "0x" + "a" * 63,
+    "0x" + "a" * 65,
+    "0x" + "g" * 64,
+    "0X" + "a" * 64,
+    "0x" + "a" * 64 + "\n",
+    "a" * 66,
+    123,
+])
+def test_invalid_transaction_hash(tx_hash: object) -> None:
+    with pytest.raises(ValueError, match="tx_hash"):
+        comparator.compare(_bundle(_chain(ETHEREUM, _receipt(tx_hash=tx_hash))))
+
+
+@pytest.mark.parametrize(
+    "field", ["block_number", "gas_used", "effective_gas_price_wei", "calldata_bytes", "l1_fee_wei"]
+)
+@pytest.mark.parametrize("value", [-1, True, 1.0, 2**64, "1", None])
+def test_invalid_integer_fields(field: str, value: object) -> None:
+    fields = {"l1_fee_wei": 1, field: value}
+    with pytest.raises(ValueError, match=field):
+        comparator.compare(_bundle(_chain(BASE, _receipt(**fields))), allow_zero_l1_fee=True)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"), [("wallet", "safe"), ("wallet", []), ("operation", "rotate"), ("operation", {})]
+)
+def test_unknown_wallet_or_operation(field: str, value: object) -> None:
+    row = _receipt()
+    row[field] = value
+    with pytest.raises(ValueError, match=f"unknown {field}"):
+        comparator.compare(_bundle(_chain(ETHEREUM, row)))
+
+
+@pytest.mark.parametrize("chain_id", [1, True, -1, 2**64, 11155111.0, "11155111"])
+def test_invalid_or_unsupported_chain_id(chain_id: object) -> None:
+    with pytest.raises(ValueError, match="chain_id"):
+        comparator.compare(_bundle({"chain_id": chain_id, "receipts": [_receipt()]}))
+
+
+@pytest.mark.parametrize("bundle", [
+    [],
+    {},
+    {"chains": [], "extra": False},
+    _bundle(),
+    _bundle(_chain(ETHEREUM)),
+    _bundle({"chain_id": ETHEREUM, "receipts": {}}),
+    _bundle(_chain(ETHEREUM, {"wallet": "eoa"})),
+    _bundle(_chain(ETHEREUM, _receipt(extra=0))),
+])
+def test_invalid_bundle_shapes(bundle: object) -> None:
+    with pytest.raises(ValueError, match="missing or unexpected fields|nonempty array"):
+        comparator.compare(bundle)
+
+
+def test_unknown_execution_fork_rejected() -> None:
+    with pytest.raises(ValueError, match="execution_fork"):
+        comparator.compare(_bundle(_chain(ETHEREUM, _receipt(), fork="unknown")))
+
+
+@pytest.mark.parametrize("chain_id", [ARBITRUM, BASE, OP])
+def test_missing_l2_l1_fee_is_fail_closed(chain_id: int) -> None:
+    with pytest.raises(ValueError, match="l1_fee_wei is required on L2"):
+        comparator.compare(_bundle(_chain(chain_id, _receipt())))
+
+
+def test_l2_fee_override_preserves_provenance_and_distinguishes_explicit_zero() -> None:
+    missing = comparator.compare(_bundle(_chain(OP, _receipt())), allow_zero_l1_fee=True)
+    explicit = comparator.compare(_bundle(_chain(OP, _receipt(l1_fee_wei=0))))
+    missing_row = missing["chains"][0]["receipts"][0]
+    explicit_row = explicit["chains"][0]["receipts"][0]
+    assert missing_row["l1_fee_wei"] == explicit_row["l1_fee_wei"] == 0
+    assert missing_row["total_fee_wei"] == explicit_row["total_fee_wei"]
+    assert missing_row["l1_fee_assumed_zero"] is True
+    assert explicit_row["l1_fee_assumed_zero"] is False
+    assert missing["bundle_sha256"] != explicit["bundle_sha256"]
+    assert "0 (assumed)" in comparator.markdown(missing)
+    assert "0 (assumed)" not in comparator.markdown(explicit)
+
+
+def test_markdown_cells_escape_delimiters_markup_and_line_breaks() -> None:
+    row = comparator._table_row("a|b\\c\r\nnext", "<tag>& `x` *y* [_z_] ~w~", 9)
+    assert row == (
+        "| a&#124;b&#92;c next | &lt;tag&gt;&amp; &#96;x&#96; &#42;y&#42; "
+        "&#91;&#95;z&#95;&#93; &#126;w&#126; | 9 |"
+    )
+    assert row.count("|") == 4
+    assert "\n" not in row and "\r" not in row
+
+
+def test_cli_default_markdown_stdout(bundle_path: Path, tmp_path: Path) -> None:
+    result = _run("--input", bundle_path, cwd=tmp_path)
+    assert result.returncode == 0
+    assert result.stderr == ""
+    assert result.stdout.startswith("# Live receipt costs")
+    assert result.stdout.endswith("\n")
+
+
+def test_cli_writes_deterministic_reports_and_check_passes(bundle_path: Path, tmp_path: Path) -> None:
+    json_out, md_out = tmp_path / "report.json", tmp_path / "report.md"
+    args = ("--input", bundle_path, "--json-out", json_out, "--md-out", md_out, "--glamsterdam-fresh-eoa")
+    generated = _run(*args, cwd=tmp_path)
+    assert (generated.returncode, generated.stdout, generated.stderr) == (0, "", "")
+    json_bytes, md_bytes = json_out.read_bytes(), md_out.read_bytes()
+    assert json_bytes.endswith(b"\n")
+    assert b"+183,600" in md_bytes
+    assert json.loads(json_bytes)["glamsterdam_fresh_eoa_rotation"]["delta_gas"] == 183_600
+    bundle_path.write_text(json.dumps(json.loads(bundle_path.read_bytes()), indent=4), encoding="utf-8")
+    checked = _run(*args, "--check", cwd=tmp_path)
+    assert (checked.returncode, checked.stdout, checked.stderr) == (0, "", "")
+    assert (json_out.read_bytes(), md_out.read_bytes()) == (json_bytes, md_bytes)
+
+
+@pytest.mark.parametrize("format_flag", ["--json-out", "--md-out"])
+def test_cli_check_detects_byte_drift_without_rewriting(
+    format_flag: str, bundle_path: Path, tmp_path: Path
+) -> None:
+    report = tmp_path / "report"
+    args = ("--input", bundle_path, format_flag, report)
+    assert _run(*args, cwd=tmp_path).returncode == 0
+    drift = report.read_bytes().replace(b"\n", b"\r\n")
+    report.write_bytes(drift)
+    result = _run(*args, "--check", cwd=tmp_path)
+    assert result.returncode == 1
+    assert "report differs" in result.stderr
+    assert report.read_bytes() == drift
+
+
+@pytest.mark.parametrize(("contents", "message"), [
+    ('{"chains":[],"chains":[]}', "duplicate key"),
+    ('{"chains":[{"chain_id":11155111,"receipts":[{"gas_used":1,"gas_used":2}]}]}', "duplicate key"),
+    ('{"chains":[{"chain_id":NaN}]}', "invalid constant"),
+    ('{"chains":[', "Expecting value"),
+])
+def test_cli_invalid_json_exits_two_without_output(tmp_path: Path, contents: str, message: str) -> None:
+    bundle_path = tmp_path / "bundle.json"
+    bundle_path.write_text(contents, encoding="utf-8")
+    output = tmp_path / "report.json"
+    result = _run("--input", bundle_path, "--json-out", output, cwd=tmp_path)
+    assert result.returncode == 2
+    assert message in result.stderr
+    assert "Traceback" not in result.stderr
+    assert not output.exists()
+
+
+def test_cli_check_requires_report_path(bundle_path: Path, tmp_path: Path) -> None:
+    result = _run("--input", bundle_path, "--check", cwd=tmp_path)
+    assert result.returncode == 2
+    assert "--check requires" in result.stderr
+
+
+def test_cli_check_requires_existing_report(bundle_path: Path, tmp_path: Path) -> None:
+    output = tmp_path / "missing.md"
+    result = _run("--input", bundle_path, "--check", "--md-out", output, cwd=tmp_path)
+    assert result.returncode == 2
+    assert "missing.md" in result.stderr
+    assert not output.exists()
+
+
+def test_cli_rejects_output_alias_of_input(bundle_path: Path, tmp_path: Path) -> None:
+    original = bundle_path.read_bytes()
+    alias = tmp_path / "alias"
+    alias.symlink_to(bundle_path)
+    result = _run("--input", bundle_path, "--json-out", alias, cwd=tmp_path)
+    assert result.returncode == 2
+    assert "paths must be distinct" in result.stderr
+    assert bundle_path.read_bytes() == original
+
+
+def test_cli_l2_fee_override(tmp_path: Path) -> None:
+    bundle_path = tmp_path / "l2.json"
+    bundle_path.write_text(json.dumps(_bundle(_chain(BASE, _receipt()))), encoding="utf-8")
+    strict = _run("--input", bundle_path, cwd=tmp_path)
+    assert strict.returncode == 2
+    assert "--allow-zero-l1-fee" in strict.stderr
+    allowed = _run("--input", bundle_path, "--allow-zero-l1-fee", cwd=tmp_path)
+    assert allowed.returncode == 0
+    assert "0 (assumed)" in allowed.stdout
