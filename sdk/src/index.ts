@@ -682,6 +682,16 @@ export {
 } from "./eip5792.js";
 
 export {
+  type Eip8141FrameReceipt,
+  type Eip8141FrameStatus,
+  type Eip8141ReceiptExpectations,
+  type Eip8141ReceiptSummary,
+  type Eip8141TransactionReceipt,
+  parseFrameStatus,
+  verifyEip8141FrameReceipt,
+} from "./eip8141.js";
+
+export {
   type EoaSweepCloneStatus,
   type EoaSweepPlan,
   type EoaSweepTransaction,
