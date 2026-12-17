@@ -408,11 +408,8 @@ test("MIGRA uses the updated reserve when fewer than two clean keys survive rota
 });
 
 test("a PQ quorum exposed through one domain puts the lagging copy at risk after MIGRA", () => {
-  const input = scenario({ n: 4, m: 3, migrated: true, networks: { lagging: true }, pq: [
-    { domain: "Shared backup", state: "compromised" },
-    { domain: "Shared backup", state: "usable" },
-    "usable",
-  ] });
+  const input = scenario({ n: 4, m: 3, migrated: true, networks: { lagging: true },
+    classical: ["lost", "lost", "usable", "usable"], pq: irremovableReserve() });
   const result = S.evaluate(input);
   assert.equal(result.survival.verdict, "RECOVERABLE_PQ");
   const lagging = result.networks.find((item) => item.id === "lagging");
@@ -426,21 +423,24 @@ test("a PQ quorum exposed through one domain puts the lagging copy at risk after
   assert.match(lagging.detail, /Do not send SEL_MIGRA here/);
 });
 
-test("an irremovable reserve quorum never advises MIGRA delivery on a migrated account's lagging copy", () => {
+test("lagging hybrid and migrated copies race through MIGRA when fewer than two classical keys remain", () => {
   const laggingOf = (input) => network(S.evaluate(input), "lagging");
+  const networks = { lagging: true };
+  const classical = ["lost", "lost", "lost", "usable"];
 
-  // Fewer than two usable classical keys: no evacuation path on the copy, and still no delivery advice.
-  const stranded = laggingOf(scenario({ n: 4, m: 3, migrated: true, networks: { lagging: true },
-    classical: ["lost", "lost", "lost", "usable"], pq: irremovableReserve() }));
-  assert.equal(stranded.tone, "bad");
-  assert.equal(stranded.status, "Exposed: no classical exit");
-  assert.doesNotMatch(stranded.status + "\n" + stranded.detail, /Deliver SEL_MIGRA/);
-  assert.doesNotMatch(stranded.detail, /with two classical keys/);
-  assert.match(stranded.detail, /No classical evacuation path remains on this copy/);
-  assert.match(stranded.detail, /Do not send SEL_MIGRA here/);
+  for (const migrated of [false, true]) {
+    const result = S.evaluate(scenario({ n: 4, m: 3, migrated, networks, classical, pq: irremovableReserve() }));
+    assert.equal(result.survival.verdict, migrated ? "RECOVERABLE_PQ" : "RECOVERABLE_MIGRA");
+    const lagging = network(result, "lagging");
+    assert.equal(lagging.tone, "bad", result.mode);
+    assert.equal(lagging.status, "Evacuate now", result.mode);
+    assert.match(lagging.detail,
+      /race the adversary by sending the holder's own SEL_MIGRA followed immediately by pqSpend/, result.mode);
+    assert.doesNotMatch(lagging.detail, /Deliver SEL_MIGRA|Do not send SEL_MIGRA|Deliver pending updates/, result.mode);
+  }
 
   // A quorum that the holder can rotate out keeps the ordinary delivery advice.
-  const rotatable = laggingOf(scenario({ n: 4, m: 4, migrated: true, networks: { lagging: true },
+  const rotatable = laggingOf(scenario({ n: 4, m: 4, migrated: true, networks,
     pq: ROTATABLE_RESERVE }));
   assert.equal(rotatable.tone, "bad");
   assert.equal(rotatable.status, "MIGRA pending here");
@@ -456,19 +456,12 @@ test("an irremovable reserve quorum replaces delivery advice with evacuation on 
   const classical = laggingOf(preset);
   assert.equal(classical.tone, "bad");
   assert.equal(classical.status, "Evacuate now");
-  assert.doesNotMatch(classical.detail, /Deliver pending updates/);
+  assert.doesNotMatch(classical.status + "\n" + classical.detail, /Deliver pending updates|Deliver SEL_MIGRA/);
   assert.match(classical.detail, /No update is pending for this copy\./);
   assert.match(classical.detail,
     /Evacuate its funds immediately with two classical keys, before any SEL_MIGRA reaches this copy\./);
 
   const oneClassical = ["lost", "lost", "lost", "usable"];
-  const migra = S.evaluate(scenario({ n: 4, m: 3, networks, classical: oneClassical, pq: irremovableReserve() }));
-  assert.equal(migra.survival.verdict, "RECOVERABLE_MIGRA");
-  const migraLagging = network(migra, "lagging");
-  assert.equal(migraLagging.status, "Evacuate now");
-  assert.doesNotMatch(migraLagging.detail, /Deliver pending updates/);
-  assert.match(migraLagging.detail, /before the adversary's SEL_MIGRA reaches this copy/);
-
   const locked = laggingOf(scenario({ n: 4, m: 3, networks, classical: oneClassical,
     pq: ["compromised", "compromised", "usable"] }));
   assert.equal(locked.tone, "bad");
@@ -482,28 +475,30 @@ test("an irremovable reserve quorum replaces delivery advice with evacuation on 
   assert.match(rotatable.detail, /Deliver pending updates in updateNonce order/);
 });
 
-test("an irremovable reserve quorum blocks creating or migrating the untouched copy", () => {
+test("an irremovable reserve quorum gives the same untouched-copy sweep advice in every recoverable mode", () => {
   const networks = { lagging: false, untouched: true };
-  for (const [migrated, classical, verdict] of [
-    [true, ["usable", "usable", "usable", "usable"], "RECOVERABLE_PQ"],
-    [false, ["lost", "lost", "lost", "usable"], "RECOVERABLE_MIGRA"],
+  const advice = "Do not fund the untouched network copy. If deposits are already at the counterfactual address, " +
+    "sweep them immediately as a race and move to a fresh account.";
+  for (const [options, mode, verdict] of [
+    [{ n: 4 }, "hybrid", "RECOVERABLE_CLASSICAL"],
+    [{ n: 4, classical: ["lost", "lost", "lost", "usable"] }, "hybrid", "RECOVERABLE_MIGRA"],
+    [{ n: 4, migrated: true }, "migrated", "RECOVERABLE_PQ"],
+    [{ n: 0 }, "native", "RECOVERABLE_PQ"],
   ]) {
-    const result = S.evaluate(scenario({ n: 4, m: 3, migrated, networks, classical, pq: irremovableReserve() }));
-    assert.equal(result.survival.verdict, verdict);
-    const steps = result.survival.steps.join("\n");
-    assert.match(steps, /^Evacuate now/, verdict);
-    assert.doesNotMatch(steps, /BirthSegment \|\| SEL_MIGRA/, verdict);
-    assert.doesNotMatch(steps, /create and migrate atomically/, verdict);
-    assert.match(steps, /Do not deploy or fund the untouched network copy/, verdict);
-    assert.match(steps, /move to a fresh account/, verdict);
+    const result = S.evaluate(scenario({ ...options, m: 3, networks, pq: irremovableReserve() }));
+    const label = mode + " " + verdict;
+    assert.equal(result.mode, mode, label);
+    assert.equal(result.survival.verdict, verdict, label);
+    const steps = result.survival.steps;
+    assert.match(steps[0], /^Evacuate now/, label);
+    assert.ok(steps.includes(advice), label);
+    assert.doesNotMatch(steps.join("\n"), /BirthSegment \|\| SEL_MIGRA|replay the BirthSegment/i, label);
 
     const untouched = network(result, "untouched");
-    assert.equal(untouched.status, "Do not deploy or fund", verdict);
-    assert.equal(untouched.tone, "bad", verdict);
-    assert.doesNotMatch(untouched.status + "\n" + untouched.detail, /BirthSegment \|\| SEL_MIGRA/, verdict);
-    assert.doesNotMatch(untouched.detail, /Create and migrate/, verdict);
-    assert.match(untouched.detail, /Do not deploy or fund the untouched network copy/, verdict);
-    assert.match(untouched.detail, /P0, P1/, verdict);
+    assert.equal(untouched.status, "Race: Sweep existing deposits", label);
+    assert.equal(untouched.tone, "bad", label);
+    assert.ok(untouched.detail.startsWith(advice), label);
+    assert.doesNotMatch(untouched.detail, /Create and migrate|Submit the BirthSegment/i, label);
   }
 
   // A quorum that the holder can rotate out keeps the atomic create-and-migrate path, as a race.
@@ -527,6 +522,7 @@ test("a locked-out holder is not shown a race on the untouched copy", () => {
     const untouched = network(result, "untouched");
     assert.equal(untouched.status, "Locked: no two-key group", result.mode);
     assert.equal(untouched.tone, "bad", result.mode);
+    assert.doesNotMatch(result.survival.steps.join("\n") + untouched.detail, /sweep them immediately/, result.mode);
     assert.match(untouched.detail, /The adversary can create this copy from the public BirthSegment/, result.mode);
     // Same rule as the funded card: a race needs a holder who can act.
     assert.equal(network(result, "funded").status, "Locked: no two-key group", result.mode);
@@ -550,6 +546,23 @@ test("a locked-out holder is not shown a race on the untouched copy", () => {
   assert.equal(native.status, "Race: Create on demand");
   assert.equal(native.tone, "bad");
   assert.match(native.detail, /spend through pqSpend first/);
+});
+
+test("an irremovable reserve quorum gives no sweep advice for an invalid account or unavailable BirthSegment", () => {
+  const networks = { lagging: false, untouched: true };
+  const pq = irremovableReserve();
+  const missingBirth = { address: true, birthSegment: false, history: true, archivalRpc: false };
+  for (const [input, verdict, status] of [
+    [scenario({ n: 2, m: 3, networks, pq }), "INVALID", "Invalid configuration"],
+    [scenario({ n: 0, m: 3, networks, pq, artifacts: missingBirth }),
+      "RECOVERABLE_PQ", "Blocked: BirthSegment unavailable"],
+  ]) {
+    const result = S.evaluate(input);
+    assert.equal(result.survival.verdict, verdict);
+    const untouched = network(result, "untouched");
+    assert.equal(untouched.status, status);
+    assert.doesNotMatch(result.survival.steps.join("\n") + untouched.detail, /sweep them immediately/);
+  }
 });
 
 test("a lagging copy is locked when neither group has two usable keys after MIGRA", () => {
@@ -641,7 +654,7 @@ test("Stage 3: sequential replacements keep a voting key active through its last
 test("Stage 3: exposed reserve quorums put untouched networks at risk in every mode", () => {
   // With one usable reserve key left, only the hybrid holder (two classical keys) can still act and race.
   for (const [preset, migrated, route, status] of [
-    ["everyday-exit", false, "SEL_MIGRA", "Race: Create on demand"],
+    ["everyday-exit", false, "SEL_MIGRA", "Race: Sweep existing deposits"],
     ["everyday-exit", true, "SEL_MIGRA", "Locked: no two-key group"],
     ["native-pq", false, "pqSpend", "Locked: no two-key group"],
   ]) {

@@ -272,10 +272,9 @@
   }
 
   /** Advice for an untouched network while the adversary holds a reserve quorum the holder cannot rotate out. */
-  function untouchedHoldStep(c) {
-    return "Do not deploy or fund the untouched network copy: the exposed reserve seats " + listIds(c.exposedP) +
-      " would form a quorum there too, and the holder cannot rotate them out. Evacuate the existing copies and " +
-      "move to a fresh account.";
+  function untouchedHoldStep() {
+    return "Do not fund the untouched network copy. If deposits are already at the counterfactual address, " +
+      "sweep them immediately as a race and move to a fresh account.";
   }
 
   function classicalSteps(c) {
@@ -337,7 +336,7 @@
       (stale.length ? " Include a certificate that rotates out " + listIds(stale) + "." : ""));
     const untouched = c.s.networks.untouched;
     steps.push("Deliver SEL_MIGRA on each network" + (untouched && c.pqQuorumIrremovable
-      ? " that already holds a copy. " + untouchedHoldStep(c)
+      ? " that already holds a copy."
       : untouched
         ? ". On an untouched network, send one native GlauxEntry transaction carrying BirthSegment || SEL_MIGRA; " +
           "it exceeds the ERC-7562 limits (8,192 bytes, 500,000 verification gas) and cannot travel as a " +
@@ -357,14 +356,12 @@
     steps.push("Spend through SEL_PQ_SPEND (pqSpend) with two usable reserve keys (" +
       listIds(pqSigners(c).slice(0, 2)) + ").");
     if (rotation && !c.pqQuorumExposed) steps.push(rotation);
-    if (c.s.networks.untouched) {
+    if (c.s.networks.untouched && !c.pqQuorumIrremovable) {
       steps.push(c.mode === "native"
         ? "On an untouched network, replay the BirthSegment through GlauxEntry (native path), then the ordered " +
           "pqCert certificates and SEL_PQ_MODULE changes."
-        : c.pqQuorumIrremovable
-          ? untouchedHoldStep(c)
-          : "On an untouched network, create and migrate atomically with GlauxEntry carrying BirthSegment || " +
-            "SEL_MIGRA, so classical keys never become active on that copy.");
+        : "On an untouched network, create and migrate atomically with GlauxEntry carrying BirthSegment || " +
+          "SEL_MIGRA, so classical keys never become active on that copy.");
     }
     return steps;
   }
@@ -743,6 +740,8 @@
     networks.push(Object.assign({id: "funded", label: "Active funded network"}, funded));
 
     if (c.s.networks.lagging) {
+      const migraRace = "Evacuate its funds immediately. With fewer than two usable classical keys, race the " +
+        "adversary by sending the holder's own SEL_MIGRA followed immediately by pqSpend.";
       let lagging;
       if (verdict === "INVALID") {
         lagging = {tone: "bad", status: "Invalid configuration", detail: "Fix the configuration errors first."};
@@ -759,9 +758,7 @@
             ? "The holder has no two-key group to move funds first. Stop depositing to this copy."
             : "No update is pending for this copy. " + (c.uc >= 2
               ? "Evacuate its funds immediately with two classical keys, before any SEL_MIGRA reaches this copy."
-              : "Evacuate its funds immediately, before the adversary's SEL_MIGRA reaches this copy: with fewer " +
-                "than two usable classical keys, the only exit is the holder's own MIGRA followed immediately by " +
-                "pqSpend."));
+              : migraRace));
         }
         lagging = {
           tone: exposed ? "bad" : "warn",
@@ -776,7 +773,7 @@
       } else if (c.mode === "migrated") {
         const pqQuorumExposed = c.exposedP.length >= 2;
         const locked = verdict === "LOCKOUT" && c.uc < 2;
-        // MIGRA would hand this copy to a reserve whose exposed quorum the holder cannot rotate out.
+        // The exposed reserve can authorize MIGRA even if the holder holds it back.
         const hold = c.pqQuorumIrremovable && verdict !== "LOCKOUT";
         let recovery;
         if (locked) {
@@ -789,16 +786,14 @@
             "on this copy. Do not send SEL_MIGRA here: it would retire those keys and leave the copy to a reserve " +
             "in which the adversary holds a quorum.";
         } else if (hold) {
-          recovery = " No classical evacuation path remains on this copy: the holder has fewer than two usable " +
-            "classical keys. Do not send SEL_MIGRA here as a recovery step: once it lands, the exposed reserve " +
-            "quorum can spend through pqSpend, so any balance on this copy is contested. Stop depositing to it.";
+          recovery = " " + migraRace;
         } else {
           recovery = (c.uc >= 2
             ? " The holder can still move funds here with two classical keys before MIGRA lands."
             : "") + " Deliver SEL_MIGRA with pending certificates at its head (0 to 4; earlier ones through pqCert).";
         }
         const pending = !hold ? "MIGRA pending here"
-          : c.uc >= 2 ? "Evacuate before MIGRA lands" : "Exposed: no classical exit";
+          : c.uc >= 2 ? "Evacuate before MIGRA lands" : "Evacuate now";
         lagging = {
           tone: exposedC.length >= 2 || pqQuorumExposed || locked ? "bad" : "warn",
           status: locked ? "Locked: no two-key group" : pending,
@@ -837,6 +832,9 @@
         untouched = {tone: "bad", status: "Blocked: BirthSegment unavailable",
           detail: "Deposits at the counterfactual address cannot be reached without the BirthSegment, unless every " +
             "original birth signer can re-sign the creation proofs."};
+      } else if (c.pqQuorumIrremovable) {
+        actionable = true;
+        untouched = {tone: "bad", status: "Sweep existing deposits", detail: untouchedHoldStep()};
       } else if (c.mode === "native") {
         actionable = true;
         untouched = {tone: "good", status: "Create on demand",
@@ -848,8 +846,6 @@
           detail: "No copy exists yet. Submit the BirthSegment through GlauxEntry, then replay the ordered signed " +
             "updates through config or updateAndSpend." +
             (c.m >= 1 ? " With reserve fingerprints (m >= 1), creation uses the native GlauxEntry path only." : "")};
-      } else if (c.pqQuorumIrremovable) {
-        untouched = {tone: "bad", status: "Do not deploy or fund", detail: untouchedHoldStep(c)};
       } else {
         actionable = true;
         untouched = {tone: "warn", status: "Atomic BirthSegment || SEL_MIGRA",
@@ -916,7 +912,12 @@
     else if (c.verdict === "RECOVERABLE_MIGRA") steps = migraSteps(c);
     else if (c.verdict === "RECOVERABLE_PQ") steps = pqSteps(c);
     else steps = lockoutSteps(c);
-    if (c.pqQuorumIrremovable && c.verdict !== "INVALID") steps.unshift(evacuationStep(c));
+    if (c.pqQuorumIrremovable && c.verdict !== "INVALID") {
+      steps.unshift(evacuationStep(c));
+      if (c.verdict !== "LOCKOUT" && s.networks.untouched && c.locate.birthRecoverable) {
+        steps.push(untouchedHoldStep());
+      }
+    }
 
     const threats = c.verdict === "INVALID"
       ? [{id: "NONE", severity: "none", title: "Not evaluated", text: "Fix the configuration errors first."}]
