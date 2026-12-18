@@ -179,10 +179,9 @@ These are local test-bench results. Each figure applies to the scope named.
 |---|---|
 | Lock entries with identical Prague and Osaka bytecode | 41/41 |
 | Prague LCOV branch coverage outside inline assembly | 100.00% across all 31 executable `src/` files (1,217/1,217 branches) |
-| Targeted mutation catalog (definitions only) | 83 mutants across 19 module sources |
 | Strict Osaka size suite (`GlauxSize`) | 39/39 tests |
 
-The mutation catalog expanded to 119 targets after `v0.11.0`, with local Foundry runs killing 29/29 core targets and 7/7 `GlauxCoreReplacementV2` upgrade targets.
+After `v0.11.0`, the targeted mutation catalog grew from 83 module mutants to 119 targets by adding 29 core and 7 `GlauxCoreReplacementV2` upgrade targets. Local Foundry runs killed 29/29 core targets and 7/7 upgrade targets.
 
 See [evidence](docs/evidence.md) for the full matrix and the open qualification work.
 
