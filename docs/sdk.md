@@ -4,7 +4,9 @@ This page is the technical reference for `@glaux-eth/sdk`, the TypeScript client
 
 ## Package
 
-The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.11.0` (an earlier alpha was published to npm under the `alpha` tag for `v0.4.0`). The examples and addresses on this page describe the `0.11.0` SDK interface over the frozen `v0.6.0` core contract baseline and the opt-in `src/modules/` suite of `v0.11.0`. See the [specification](spec/README.md) for the candidate wire formats. See [Development](#development).
+The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.12.0`. It targets the frozen `v0.6.0` core and supports the opt-in `src/modules/` suite shipped through `v0.11.0`. The [specification](spec/README.md) defines the core wire formats.
+
+The npm `alpha` channel first carried the SDK in `v0.4.0`. Publication of `0.12.0` to that channel is [pending](milestones.md#v0120-testnet-milestone). Once published, install the exact version with `npm install @glaux-eth/sdk@0.12.0`. To build from this checkout, use the commands below.
 
 ```bash
 npm --prefix sdk ci --ignore-scripts
@@ -13,7 +15,7 @@ npm --prefix sdk run build
 
 | Property | Value |
 | --- | --- |
-| Name and version | `@glaux-eth/sdk` `0.11.0` (MIT) |
+| Name and version | `@glaux-eth/sdk` `0.12.0` (MIT) |
 | Runtime | Node.js 20 or later, or any modern bundler. ESM (`dist/esm`), CommonJS (`dist/cjs`), and declarations (`dist/types`). `sideEffects: false`. |
 | Runtime dependencies | `@noble/hashes` and `@noble/curves` only |
 | Compiler settings | `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `verbatimModuleSyntax`, target ES2022, `NodeNext` modules |
@@ -209,7 +211,7 @@ Each reservation takes an exclusive `<path>.lock`, reloads the file and replays 
 
 The store commits records and upgrade checkpoints atomically and durably. It writes them together to a private temporary file in the same directory, syncs the file, renames it over the journal and syncs the directory. An identical retry also syncs the directory in case a previous sync failed after rename. A failed signature leaves its reservation intact. `get(key)` and `highestUpgradeEpoch(account)` reload the last published snapshot.
 
-Only a missing journal starts empty. Malformed records, duplicate reservations, inconsistent checkpoints and checksum failures stop signing. The checksum detects accidental damage. Protect the file against deletion, tampering and rollback separately. Contention fails immediately. After a crash, stop all writers, verify the journal and remove only the abandoned lock before retrying. The lock records a PID for diagnosis. Its age or PID alone cannot prove the writer has stopped.
+A new journal can start empty on first use. Once the store has loaded or written a journal, it refuses to sign if the file disappears. When reopening an established journal after a restart, use `new FileJournalStore(path, { requireExisting: true })` so a missing file fails closed from the first read. Malformed records, duplicate reservations, inconsistent checkpoints and checksum failures stop signing. The checksum detects accidental damage. Protect the file against deletion, tampering and rollback separately. Contention fails immediately. After a crash, stop all writers, verify the journal and remove only the abandoned lock before retrying. The lock records a PID for diagnosis. Its age or PID alone cannot prove the writer has stopped.
 
 ### Cross-format journal checks
 
@@ -418,7 +420,9 @@ Exit `0` prints the build, including `gasHash` and `maxOperationFeeWei`. Exit `1
 
 `encodeErc6538RegisterKeysCall` builds registration calldata and `encodeErc5564AnnounceCall` validates the ephemeral key before encoding an announcement. `planStealthReceiveSweep` distinguishes EIP-7702 (`0xef0100`) from draft EIP-7851 (`0xef0101`) when planning an ERC-8441 sweep. `planMultichainFanout` supports eager delivery of `migra` and `upgrade` actions.
 
-The `0.11.0` package exports these helpers from `@glaux-eth/sdk`. The associated contracts are off by default and outside the frozen core manifest.
+Use `buildClearStealthMetaAddressCall` to prepare an empty ERC-6538 registration for the scheme being retired. For Scheme 3 keys, parsing and registration validate the encoded ML-KEM-768 coefficients against the FIPS 203 bound.
+
+The `0.12.0` package exports these helpers from `@glaux-eth/sdk`. The associated contracts are off by default and outside the frozen core manifest.
 
 | Contract | Client workflow |
 |---|---|
@@ -431,7 +435,9 @@ The `0.11.0` package exports these helpers from `@glaux-eth/sdk`. The associated
 | `TransparentFriBatchVerifier` | `starkBatch` computes the public-input hash. The [reference prover](../scripts/stark/fri_batch_prover.py) runs in Python. Its FRI proof alone cannot verify SLH-DSA signatures. |
 | `GlauxPqAccountFactsLens` | [`pqAccountFacts`](../sdk/src/pqAccountFacts.ts) encodes lens queries, decodes responses from the lens, shim or adapter and classifies core state with `classifyPqAccountFacts`. |
 
-[`preflightGuards`](../sdk/src/preflightGuards.ts) checks destinations for lookalike addresses, verifies EIP-7702 delegate pins and checks post-sweep state. [`sponsoredSweep`](../sdk/src/sponsoredSweep.ts) provides `planSponsoredVaultSweep` and `verifySponsoredSweepReceipt`.
+[`preflightGuards`](../sdk/src/preflightGuards.ts) checks destinations for lookalike addresses, verifies EIP-7702 delegate pins and checks post-sweep state. [`sponsoredSweep`](../sdk/src/sponsoredSweep.ts) provides `planSponsoredVaultSweep` and `verifySponsoredSweepReceipt`. Sweep checks recognize EIP-7708 native transfers from the system emitter with the expected event layout and exclude them from token-transfer accounting.
+
+The repository-only [EOA sweep example](../sdk/examples/eoa-sweep-demo.ts) uses simulated balances and receipt data. Run it from `sdk/` with `node --import tsx examples/eoa-sweep-demo.ts --dry-run`.
 
 ## Multi-testnet example
 
@@ -462,7 +468,7 @@ The `sdk` job in `.github/workflows/ci.yml` uses Node.js 22, runs SDK commands f
 2. `npm ci --ignore-scripts`, then `npm run typecheck`, which runs `tsc` on the library and on the library plus tests.
 3. It type-checks both multi-testnet examples with the SDK compiler settings and Node.js types.
 4. `npm run build` produces the ESM, CommonJS, and declaration outputs.
-5. `npm test` runs `node --import tsx --test test/*.test.ts`. The SDK has 1,099 tests across 71 suites. It covers the codecs against `test/vectors/codec/`, constants and deployment parity against the Solidity sources and the candidate manifest, the built ESM and CommonJS exports, signers and SLH-DSA vectors, ERC-4337, ERC-1271, ERC-6492, the journal, EIP-5792, `GlauxPqPolicyModule` and `StarkBatchAggregator` codecs and both scheme IDs, Poseidon2 DEEP-FRI proof parity, and recovery (descriptors, chain reconstruction, and discovery). `sdk/test/cross-language.test.ts` compares TypeScript encodings with the Python oracle, recovery and STARK batch codecs and checks both EIP-712 type hashes against the Solidity sources. It finds the interpreter through `GLAUX_PYTHON`, which the job points at `.venv`. A missing Python dependency fails the test.
+5. `npm test` runs `node --import tsx --test test/*.test.ts`. The suite covers the codecs against `test/vectors/codec/`, constants and deployment parity against the Solidity sources and the candidate manifest, the built ESM and CommonJS exports, signers and SLH-DSA vectors, ERC-4337, ERC-1271, ERC-6492, the journal, EIP-5792, `GlauxPqPolicyModule` and `StarkBatchAggregator` codecs and both scheme IDs, Poseidon2 DEEP-FRI proof parity, and recovery (descriptors, chain reconstruction, and discovery). `sdk/test/cross-language.test.ts` compares TypeScript encodings with the Python oracle, recovery and STARK batch codecs and checks both EIP-712 type hashes against the Solidity sources. It finds the interpreter through `GLAUX_PYTHON`, which the job points at `.venv`. A missing Python dependency fails the test.
 6. It runs both multi-testnet examples offline with simulated providers.
 7. It uses `npm pack --offline` to rebuild and pack the SDK, checks the tarball contents, and exercises the CLI and the ESM and CommonJS exports from an external consumer directory.
 

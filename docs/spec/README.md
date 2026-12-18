@@ -1,6 +1,6 @@
 # glaux specification
 
-Normative English specification for the **glaux** smart account (`v0.11.0` candidate, core contracts frozen at `v0.6.0`). The raw `deploy/glaux-k1-testnet-candidate.json` sets `canonical: false` and records [four live Tier 1 testnets](../multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false).
+Normative English specification for the **glaux** smart account (`v0.12.0` candidate, core contracts frozen at `v0.6.0`). The raw `deploy/glaux-k1-testnet-candidate.json` sets `canonical: false` and records [four live Tier 1 testnets](../multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false).
 
 ## Scope and conventions
 

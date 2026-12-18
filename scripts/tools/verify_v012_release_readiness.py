@@ -373,6 +373,8 @@ def check_sdk(package):
         and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[\w.-]+)?(?:\+[\w.-]+)?", version, re.ASCII),
         "invalid SDK version",
     )
+    expected_version = RELEASE.removeprefix("v")
+    require(version == expected_version, f"SDK version must match release {expected_version}")
     publish = package.get("publishConfig")
     require(isinstance(publish, dict) and publish.get("access") == "public", "expected public publishConfig.access")
     require(publish.keys() <= {"access", "tag"}, "unexpected publishConfig key")

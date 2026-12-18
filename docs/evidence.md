@@ -2,13 +2,15 @@
 
 This page tracks what is specified, what has been exercised in the local test bench, and which real-world demonstrations and measurements are still required before claiming production readiness.
 
-Release `v0.11.0` (2026-12-16) uses the frozen `v0.6.0` core (`d7dfcb46`). The core went live on [four Tier 1 testnets](multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false) on 2026-12-17 with `canonical: false`. Full release qualification remains open. See the [historical deployment record](#public-testnet-candidate-deployment-canonical-false) for the 2026-12-10 broadcasts of `v0.4.0`.
+Release `v0.12.0` (2026-12-18) uses the frozen `v0.6.0` core (`d7dfcb46`). The core went live on [four Tier 1 testnets](multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false) on 2026-12-17 with `canonical: false`. Full release qualification and SDK publication remain open. [Operator acceptance and publication items](milestones.md#v0120-testnet-milestone)
+
+See the [historical deployment record](#public-testnet-candidate-deployment-canonical-false) for the 2026-12-10 broadcasts of `v0.4.0`.
 
 ## Evidence levels
 
 | Level | Meaning |
 |---|---|
-| **Specified** | Defined in the normative [Specification](spec/README.md) for the `v0.11.0` candidate with its frozen `v0.6.0` core. |
+| **Specified** | Defined in the normative [Specification](spec/README.md) for the `v0.12.0` candidate with its frozen `v0.6.0` core. |
 | **Exercised in local test bench** | Compiled and tested in Foundry/Python with constructor pins that bind the deterministic NICK CREATE2 addresses of a testnet-qualification candidate (`deploy/glaux-k1-testnet-candidate.json`; `codehash.lock` records `canonical: false`; this is not a canonical deployment), subject to documented CI exclusions. |
 | **Reproduced independently** | Demonstrated end to end from a clean environment by a separately implemented client or external comparison fixture with pinned commit and inputs. |
 | **Qualified on real devices/networks** | Measured and verified on real commercial signing hardware, public networks, and bundlers under the release qualification criteria ([Specification §4.4](spec/spec-part-01.md#44-network-and-release-qualification), [§9](spec/spec-part-03.md#9-device-compatibility)). |

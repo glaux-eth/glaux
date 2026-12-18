@@ -14,12 +14,13 @@ python3 -I -S -c 'import hashlib, sys
 for path in sys.argv[1:]:
     with open(path, "rb") as f:
         print(hashlib.file_digest(f, "sha256").hexdigest(), path)' proof.json birth.json
-python3 -I -S scripts/tools/verify_recovery_proof.py --bundle proof.json --offline
+python3 -I -S scripts/tools/verify_recovery_proof.py --bundle proof.json \
+  --manifest "$MANIFEST" --offline
 python3 -I -S scripts/tools/verify_address.py --proofs all --json \
   --manifest "$MANIFEST" --allow-non-canonical birth.json
 ```
 
-- **[Recovery](../scripts/tools/verify_recovery_proof.py)** exits 0 for `ok: true`. Require `mode: offline`, `canonical: false`, the reported `signer_class`, one `account` and `chain_pair: [11155111,421614]` in that order. The script accepts other declared pairs. Compare all six bundle addresses and runtime hashes with the release manifest. The verifier checks CREATE2, distinct key material, classical signatures, calls, exact history replay, commitments, reserve root, counters, ordered account logs, evidence hashes and recorded rejection probes. Exit 1 reports the first failed `check` on stderr. Exit 2 means invalid arguments, mode or URL.
+- **[Recovery](../scripts/tools/verify_recovery_proof.py)** exits 0 for `ok: true`. Require `mode: offline`, `deployment_pinned: true`, `canonical: false`, the reported `signer_class`, one `account` and `chain_pair: [11155111,421614]` in that order. The script accepts other declared pairs. The trusted release manifest pins all six bundle addresses and runtime hashes. The verifier checks CREATE2, distinct key material, classical signatures, calls, exact history replay, commitments, reserve root, counters, ordered account logs, evidence hashes and recorded rejection probes. Exit 1 reports the first failed `check` on stderr. Exit 2 means invalid arguments, mode or URL.
 - **[Address](../scripts/tools/verify_address.py)** checks birth only. Require `scope: birth`, `proofs: all`, `n: 4`, `m: 0` and `proofs_checked: 4` for the software procedure below. Match `address` to both accounts, `init_hash` to both manifest chains, and `commitment` and `pqRoot` to `origin.birth.after`. Compare the ordered `curveKeys` and `slotHashes`. The descriptor's `birth.segment_bytes` must equal the bytes after the 32-byte commitment and two-byte big-endian length in `origin.birth.input`.
 - **Address verdicts** include `VERIFIED` and `PARTIAL_VERIFIED` on exit 0. Expect `PARTIAL_VERIFIED` with the candidate alone. Read `unverified` and `limitations`. Exit 1 means `FAILED` (verification finding). Exit 2 means `ERROR` (input or file error) or CLI usage error.
 
@@ -37,10 +38,10 @@ cat address.json
 
 ```bash
 python3 -I -S scripts/tools/verify_recovery_proof.py --bundle proof.json \
-  --rpc-origin "$ETH_SEPOLIA_RPC_URL" --rpc-lagging "$ARB_SEPOLIA_RPC_URL"
+  --manifest "$MANIFEST" --rpc-origin "$ETH_SEPOLIA_RPC_URL" --rpc-lagging "$ARB_SEPOLIA_RPC_URL"
 ```
 
-Require exit 0 and the same verdict with `mode: rpc`. This read-only mode reruns offline checks, then checks chain IDs, parent-block code and balances, transaction inputs, targets, block identities, recorded receipt fields and logs, six runtime hashes, exact 52-byte clone, packed `state()` and `pqRoot()` at each receipt block. It repeats both negative calls. Missing history or revert data fails verification. There is no offline fallback.
+Require exit 0, `mode: rpc` and `deployment_pinned: true`. This read-only mode reruns offline checks, then checks chain IDs, parent-block code and balances, transaction inputs, targets, block identities, recorded receipt fields and logs, six runtime hashes, exact 52-byte clone, packed `state()` and `pqRoot()` at each receipt block. It repeats both negative calls. Missing history or revert data fails verification. There is no offline fallback.
 
 ## Operator procedure
 

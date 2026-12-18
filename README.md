@@ -10,10 +10,10 @@
 
 ## Status
 
-glaux `v0.11.0` is a reference implementation for testing. An independent external security audit and network qualification are pending. Do not use this candidate to hold real funds. The [security policy](SECURITY.md) covers disclosure, and [evidence](docs/evidence.md) records deployment and verification results.
+glaux `v0.12.0` is a pre-canonical reference release for testnets. An independent external security audit and network qualification are pending. Do not use this candidate to hold real funds. The [security policy](SECURITY.md) covers disclosure, and [evidence](docs/evidence.md) records deployment and verification results.
 
 - **Audit-ready core (`v0.6.0` `d7dfcb46` + [`slh-dsa-verifier`](https://github.com/glaux-eth/slh-dsa-verifier) `v0.1.0`).** Six frozen `CREATE2` contracts (`GlauxAccount`, `GlauxCold`, `GlauxChecks`, `GlauxEntry`, `GlauxSlhVerifier`, `P256Verifier`) and the [candidate manifest](deploy/glaux-k1-testnet-candidate.json) (`canonical: false`) are ready for independent external audit.
-- **New in [`v0.11.0`](CHANGELOG.md#0110---2026-12-16).** The [opt-in contracts](#opt-in-contracts-experimental-rd-off-by-default) add an ERC-7579 policy validator and hook, a replacement core and relayable EIP-8151 vouches. The trustless L1→L2 keystore path adds `GlauxL1Header`, `GlauxOpStackL1StateRootOracle`, `GlauxArbitrumL1StateRootOracle` and `GlauxArbitrumL1BlockHashPusher`. These experiments ship off by default, outside the core audit scope. [`@glaux-eth/sdk` `0.11.0`](docs/sdk.md) adds stealth-receive sweeps and eager multichain migration and upgrade planning. The separate [`pq-stark-prover` Mainnet demo](docs/post-quantum.md#transparent-stark-prover-and-verifier) verified a four-layer recursive STARK using synthetic operation hashes.
+- **New in [`v0.12.0`](CHANGELOG.md#0120---2026-12-18).** The release records OP Sepolia alongside three other Tier 1 testnets and adds deployment qualification tools, device probes, and offline recovery and interoperability tools. The [TypeScript SDK](docs/sdk.md) adds stealth meta-address retirement and stricter ML-KEM key validation, sweep preflight and journal handling.
 
 Physical device testing, live bundler acceptance and formal [quantum random oracle model (QROM) analysis](docs/post-quantum.md) remain open.
 
@@ -28,7 +28,7 @@ All six frozen core contracts are live at identical CREATE2 addresses on these f
 | Base Sepolia | 84532 | [84532.json](deploy/chains/84532.json) |
 | OP Sepolia | 11155420 | [11155420.json](deploy/chains/11155420.json) |
 
-See the [shared addresses, transaction hashes, and verification commands](docs/multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false). [Planned `v0.12.0` work](docs/milestones.md#v0120-testnet-milestone) includes full end-to-end testing, live recovery, cost benchmarks, bundler interoperability, and npm publication.
+See the [shared addresses, transaction hashes, and verification commands](docs/multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false). [Operator acceptance](docs/milestones.md#v0120-testnet-milestone) still requires live evidence for per-network costs (#3), ERC-4337 bundler testing (#4), recovery (#46) and interoperability (#47). SDK npm publication (#5) remains pending on the `alpha` channel.
 
 ## Why glaux exists
 
@@ -142,7 +142,7 @@ Constructors check dependency code hashes (`CHECKS_HASH`, `COLD_HASH`, `P256_SOF
 
 ### Opt-in contracts (experimental R&D, off by default)
 
-All contracts below ship in `v0.11.0` outside the frozen core audit scope. Each is pinned in `codehash.lock` with `canonical: false` and needs its own audit and qualification before use. [Module evidence](docs/evidence.md#v0110-module-and-client-evidence)
+The contracts below shipped by `v0.11.0` and are outside the frozen core audit scope. Each is pinned in `codehash.lock` with `canonical: false` and needs its own audit and qualification before use. [Module evidence](docs/evidence.md#v0110-module-and-client-evidence)
 
 | Contract | Role and limits |
 |---|---|
@@ -174,7 +174,7 @@ All contracts below ship in `v0.11.0` outside the frozen core audit scope. Each 
 
 ### TypeScript SDK for wallet builders
 
-[`@glaux-eth/sdk` `0.11.0`](docs/sdk.md) has two runtime dependencies, `@noble/curves` and `@noble/hashes`. All 1,099 tests across 71 [SDK suites](docs/sdk.md#development) passed. The SDK supports three wallet workflows.
+[`@glaux-eth/sdk` `0.12.0`](docs/sdk.md) has two runtime dependencies, `@noble/curves` and `@noble/hashes`. The SDK supports three wallet workflows.
 
 1. **Verify before funding.** Check a counterfactual address and every classical and `SLH-DSA` birth proof offline, either with the SDK CLI (`glaux-sdk verify-address`) or independently with the standard-library-only Python [`verify_address.py --proofs all`](scripts/tools/verify_address.py). `preflightGuards` checks destinations for lookalike addresses and EIP-7702 delegate pins, and `auditPasskeyRpIds` flags passkeys that share a relying party ID before two seats end up in one failure domain. [Address verification](docs/client-guidance.md#14-verify-counterfactual-addresses-and-all-birth-proofs-offline-before-funding)
 2. **Recover and resume without a vendor server.** Discover accounts and rebuild state from published chain history, restore and resume a `GlauxVault`, and plan a multichain fan-out that reports diverging copies. Recovery descriptors export as AES-256-GCM encrypted backups (`glaux.encrypted-backup.v1`) that any client can open with the secret. An [independent intent verifier](sdk/src/intent/verifier.ts) decodes account calldata and flags risks such as unlimited approvals before signing. The SDK supports EIP-5792 wallet calls and EntryPoint v0.7 operations with v0.8 and v0.9 hashing. [Recovery](docs/sdk.md#recovery)
@@ -258,7 +258,7 @@ The English normative specification lives in [docs/spec/](docs/spec/README.md).
 - [docs/eip7851-migration.md](docs/eip7851-migration.md) — same-address migration of an existing EOA to a post-quantum-only account under draft EIP-7851 and EIP-8151: design, local simulation results, per-chain limits, and notes for implementers.
 - [docs/threat-model.md](docs/threat-model.md) — assets, adversaries, guarantees, declared limits, and open proof obligations.
 - [docs/client-guidance.md](docs/client-guidance.md) — safeguards, optional Independent Exit Profile, recovery descriptor, opt-in ERC-7579, `n = 0` PQ birth, offline address verification, and operational rules for wallets integrating glaux.
-- [docs/sdk.md](docs/sdk.md) — technical reference for the TypeScript client SDK `@glaux-eth/sdk` (`0.11.0`, [`sdk/`](sdk/README.md)).
+- [docs/sdk.md](docs/sdk.md) — technical reference for the TypeScript client SDK `@glaux-eth/sdk` (`0.12.0`, [`sdk/`](sdk/README.md)).
 - [docs/pq-daily-aggregation.md](docs/pq-daily-aggregation.md) — stateless post-quantum daily authorization with the opt-in `GlauxPqDailyModule` and `GlauxPqPolicyModule`.
 - [docs/pq-stark-aggregator-spec.md](docs/pq-stark-aggregator-spec.md) — experimental batch aggregation with `StarkBatchAggregator` and the limits of FRI verification.
 - [docs/poseidon2-deep-fri.md](docs/poseidon2-deep-fri.md) — the experimental Poseidon2 DEEP-ALI and Merkle FRI verifier: statement, transcript, proof layout and local gas measurements.
@@ -298,5 +298,3 @@ The repository is [`github.com/glaux-eth/glaux`](https://github.com/glaux-eth/gl
 ---
 
 Author: Samuele Martinalli ([@bernalli](https://github.com/bernalli))
-
-AI tools assisted with implementation and review.

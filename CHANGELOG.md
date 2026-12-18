@@ -6,6 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-18
+
+**Pre-canonical testnet reference release.** The six-contract core stays frozen at `v0.6.0` (`d7dfcb46`). Ethereum, Arbitrum, Base and OP Sepolia share the six CREATE2 addresses and are recorded with `canonical: false`. An independent audit and full network qualification remain pending. [Release status](README.md#status)
+
+### SDK
+
+- Add ERC-8441 stealth meta-address retirement and Scheme 3 parity coverage (#121). Check packed ML-KEM-768 key coefficients against the FIPS 203 bound when parsing or registering Scheme 3 keys (#132).
+- Keep EIP-7708 native transfers out of token accounting and require the expected event layout in sweep receipt checks (#115, #127). Fail closed if an opened `FileJournalStore` disappears (#127). Add a fail-closed EIP-8141 Type 6 per-frame receipt verifier (#133).
+- Add a self-contained, offline EOA-to-glaux sweep example and tests (#128). The SDK's planned npm channel is `alpha`. [SDK installation and release notes](docs/sdk.md)
+
+### Testnet and operator tooling
+
+- Document settled pre-canonical v1 decisions and test the ERC-777/ERC-1820 boundary (#111). Add self-service chain qualification and an idempotent CREATE2 DAG deployer (#112), and record the OP Sepolia deployment (#114).
+- Add a zero-backend WebAuthn and chainless EIP-712 device probe, a hardware qualification matrix, and the Agent Pocket recovery recipe and simulator (#113, #117, #124).
+- Add Glamsterdam cost-mode guidance, a pruned-RPC `Discover(slotHash)` benchmark, a read-only ERC-4337/ERC-6492 probe and a four-chain receipt cost comparator (#118, #119, #120, #122).
+- Add nightly and on-demand seeded fuzzing (#123). Update the multichain recovery runbook and verify reserve proofs, pin trusted deployment manifests and redact RPC URLs from recovery proof output (#126, #129).
+- Add the offline release-readiness verifier and PQ-AA matrix aggregator (#130, #131). The aggregator supersedes #125 and summarizes read-only estimates and signature verification. Admission and inclusion require live evidence. Refresh the four-Sepolia and external prover documentation (#116).
+
+### Operator acceptance
+
+- Pending live evidence covers [per-network cost measurements (#3)](https://github.com/glaux-eth/glaux/issues/3), [ERC-4337 bundler testing (#4)](https://github.com/glaux-eth/glaux/issues/4), [recovery (#46)](https://github.com/glaux-eth/glaux/issues/46) and [interoperability (#47)](https://github.com/glaux-eth/glaux/issues/47). [SDK npm publication (#5)](https://github.com/glaux-eth/glaux/issues/5) remains a publication-stage item. [Acceptance criteria](docs/milestones.md#v0120-testnet-milestone)
+
 ## [0.11.0] - 2026-12-16
 
 **Unbroadcast reference release for testing.** The six-contract core and candidate manifest remain frozen at `v0.6.0` (`d7dfcb46`, `canonical: false`). The opt-in contracts are experimental and ship off by default. See the [release status](README.md#status) and [security policy](SECURITY.md).
@@ -44,7 +66,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - **Immutable STARK scheme selection.** `StarkBatchAggregator` pins `SCHEME_ID` in its constructor, and `GlauxStarkDailyValidator` reads and pins the same value at deployment. The Poseidon2 integration fixture uses scheme `1` (`0x01`, the SLH-DSA-SHA2-128s identifier). Scheme `3` (`0x03`) selects the companion prover's experimental `P2SPX-C-GL8-128s` signature scheme. The Python batch codec and SDK support both identifiers (`STARK_SCHEME_P2SPX_C_GL8_128S = 3` in the SDK). [Scheme selection](docs/pq-stark-aggregator-spec.md#experimental-daily-scheme)
 - **Companion evidence.** The post-quantum guide records the end-to-end Rust prover and EVM verifier measurements from `glaux-eth/pq-stark-prover`. `P2SpxBatchVerifier` uses `14,264 B` of runtime and direct proof verification costs `6.22M` to `6.90M` gas. The guide also records ERC-4337 flow costs and soundness bounds. `glaux-eth/pq-compact-module` is an archived read-only Falcon-512 benchmark reference. [Companion measurements](docs/post-quantum.md#transparent-stark-prover-and-verifier)
-- **Public documentation.** The README consolidates release status, distinguishes the audit-ready core from experimental R&D, and explains how native post-quantum calls fit alongside optional ERC-4337. The guides align custody instructions and qualification limits, and the README carries the project attribution and AI assistance disclosure.
+- **Public documentation.** The README consolidates release status, distinguishes the audit-ready core from experimental R&D, and explains how native post-quantum calls fit alongside optional ERC-4337. The guides align custody instructions and qualification limits, and the README carries the project attribution.
 
 ### Verification
 
@@ -349,7 +371,8 @@ First pre-release of the glaux reference implementation. **Unaudited; runs in th
 - Specific device compatibility, runtime ERC-4337 bundler acceptance of P-256 validation, and end-to-end ERC-6492 checks are not yet verified.
 - Formal post-quantum proofs and quorum-independence proof obligations for correlated or third-party keys remain declared work in [docs/milestones.md](docs/milestones.md).
 
-[Unreleased]: https://github.com/glaux-eth/glaux/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/glaux-eth/glaux/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/glaux-eth/glaux/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/glaux-eth/glaux/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/glaux-eth/glaux/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/glaux-eth/glaux/compare/v0.8.0...v0.9.0

@@ -231,4 +231,4 @@ The frozen v0.6.0 core lets two distinct current SLH-DSA reserve keys authorize 
 - [Client guidance](client-guidance.md) — safeguards for wallets integrating glaux.
 - [Glossary](glossary.md) — alphabetical definitions of public terms.
 - [Milestones](milestones.md) — release status, phases, and public roadmap.
-- [Specification](spec/README.md) — normative specification (v0.11.0 candidate, frozen v0.6.0 core).
+- [Specification](spec/README.md) — normative specification (v0.12.0 candidate, frozen v0.6.0 core).
