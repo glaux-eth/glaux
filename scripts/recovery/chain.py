@@ -13,8 +13,11 @@ import eth_abi
 import requests
 from eth_abi.exceptions import DecodingError
 from eth_utils import keccak, to_checksum_address
+from requests.exceptions import InvalidSchema, InvalidURL, MissingSchema
 from web3 import Web3
 from web3.exceptions import TransactionNotFound, Web3Exception
+
+from scripts.tools.rpc_url import PLACEHOLDER, redact
 
 from . import codec, crypto, descriptor
 
@@ -364,9 +367,19 @@ def _is_pruned_message(message: str) -> bool:
     return any(marker.search(lowered) is not None for marker in _PRUNED_MARKERS)
 
 
-def _translate_rpc_error(exc: Exception, action: str) -> ChainError:
-    msg = str(exc)
-    if _is_pruned_message(msg):
+def rpc_error_text(exc: Exception) -> str:
+    """Omit malformed URLs that the HTTP(S) redactor cannot parse. Other messages still need redaction."""
+    if isinstance(exc, (InvalidSchema, MissingSchema, InvalidURL)):
+        return f"invalid RPC URL: {PLACEHOLDER}"
+    return str(exc)
+
+
+def _translate_rpc_error(exc: Exception, action: str, rpc_url: str = "") -> ChainError:
+    message = rpc_error_text(exc)
+    request_url = getattr(getattr(exc, "request", None), "url", "")
+    response_url = getattr(getattr(exc, "response", None), "url", "")
+    msg = redact(message, rpc_url, request_url, response_url)
+    if _is_pruned_message(message):
         return PrunedHistoryError(f"{action} failed due to pruned/missing history: {msg}")
     return ChainError(f"{action} failed: {msg}")
 
@@ -412,6 +425,7 @@ class Web3RpcClient:
         if type(backoff_seconds) not in (int, float) or not math.isfinite(backoff_seconds) or backoff_seconds < 0:
             raise ValueError(f"backoff_seconds must be a finite number >= 0, got {backoff_seconds!r}")
         self._w3 = web3
+        self._rpc_url = getattr(getattr(web3, "provider", None), "endpoint_uri", "")
         self._sleep = sleep
         self._max_attempts = max_attempts
         self._backoff_seconds = backoff_seconds
@@ -442,13 +456,13 @@ class Web3RpcClient:
         try:
             return int(self._with_retry(lambda: self._w3.eth.chain_id))
         except (Web3Exception, OSError, ValueError, TypeError) as exc:
-            raise _translate_rpc_error(exc, "eth_chainId") from exc
+            raise _translate_rpc_error(exc, "eth_chainId", self._rpc_url) from None
 
     def latest_block(self) -> tuple[int, bytes]:
         try:
             block = self._with_retry(lambda: self._w3.eth.get_block("latest"))
         except (Web3Exception, OSError, ValueError, TypeError) as exc:
-            raise _translate_rpc_error(exc, "eth_getBlockByNumber") from exc
+            raise _translate_rpc_error(exc, "eth_getBlockByNumber", self._rpc_url) from None
         return int(block["number"]), _to_bytes(block["hash"], "block.hash", crypto.WORD_LEN)
 
     def get_block(self, block_number: int) -> tuple[int, bytes]:
@@ -457,7 +471,7 @@ class Web3RpcClient:
         try:
             block = self._with_retry(lambda: self._w3.eth.get_block(block_number))
         except (Web3Exception, OSError, ValueError, TypeError) as exc:
-            raise _translate_rpc_error(exc, "eth_getBlockByNumber") from exc
+            raise _translate_rpc_error(exc, "eth_getBlockByNumber", self._rpc_url) from None
         number = int(block["number"])
         if number != block_number:
             raise ChainError(f"eth_getBlockByNumber returned block {number} for requested block {block_number}")
@@ -469,7 +483,7 @@ class Web3RpcClient:
                 lambda: self._w3.eth.get_storage_at(to_checksum_address(address), slot, block_number)
             )
         except (Web3Exception, OSError, ValueError, TypeError) as exc:
-            raise _translate_rpc_error(exc, "eth_getStorageAt") from exc
+            raise _translate_rpc_error(exc, "eth_getStorageAt", self._rpc_url) from None
         return _to_bytes(raw, "storage", 32)
 
     def get_code(self, address: bytes, *, block_number: int | None = None) -> bytes:
@@ -482,7 +496,7 @@ class Web3RpcClient:
                 )
             )
         except (Web3Exception, OSError, ValueError, TypeError) as exc:
-            raise _translate_rpc_error(exc, "eth_getCode") from exc
+            raise _translate_rpc_error(exc, "eth_getCode", self._rpc_url) from None
         return bytes(code)
 
     def eth_call(self, to: bytes, data: bytes, *, block_number: int | None = None) -> bytes:
@@ -496,7 +510,7 @@ class Web3RpcClient:
                 )
             )
         except (Web3Exception, OSError, ValueError, TypeError) as exc:
-            raise _translate_rpc_error(exc, "eth_call") from exc
+            raise _translate_rpc_error(exc, "eth_call", self._rpc_url) from None
         return bytes(out)
 
     def get_logs(
@@ -520,7 +534,7 @@ class Web3RpcClient:
         try:
             raw_logs = self._with_retry(lambda: self._w3.eth.get_logs(filter_params))  # type: ignore[arg-type]
         except (Web3Exception, OSError, ValueError, TypeError) as exc:
-            raise _translate_rpc_error(exc, "eth_getLogs") from exc
+            raise _translate_rpc_error(exc, "eth_getLogs", self._rpc_url) from None
         logs = [
             RpcLog(
                 address=_to_bytes(entry["address"], "log.address", crypto.ADDRESS_LEN),
@@ -544,7 +558,7 @@ class Web3RpcClient:
             return None
         except (Web3Exception, OSError, ValueError, TypeError) as exc:
             # Transport and node failures are not a missing transaction: never collapse them into `None`.
-            raise _translate_rpc_error(exc, "eth_getTransactionByHash") from exc
+            raise _translate_rpc_error(exc, "eth_getTransactionByHash", self._rpc_url) from None
         if tx is None:
             return None
         raw_to = tx.get("to")

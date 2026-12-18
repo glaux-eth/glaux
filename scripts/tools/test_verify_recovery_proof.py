@@ -20,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
+from scripts.oracle.glaux_oracle import slh as oracle_slh
 from scripts.tools import verify_recovery_proof as proof
 from scripts.tools.verify_recovery_proof import K1, P256, ZERO, hx, keccak, tag, word
 
@@ -27,7 +28,6 @@ ROOT = Path(__file__).resolve().parents[2]
 VECTORS = ROOT / "test" / "vectors"
 RUNTIMES = {role: bytes.fromhex("602a60005260206000f3") + role.encode() for role in proof.ROLES}
 SLH_SIG_LEN = 7856
-RESERVE = {0: tag("synthetic reserve key 0"), 2: tag("synthetic reserve key 2")}
 
 # Encodings are restated here rather than imported, so the fixture does not reuse the verifier's constants.
 PARAMS = {
@@ -35,6 +35,7 @@ PARAMS = {
     "Spend": "uint256 chainId,uint64 nonce,uint40 validUntil,bytes32 callsHash",
 }
 BIRTH = tag("GlauxBirth(bytes32 config,uint8 index,bytes32 subject)")
+BIRTH_PQ = tag("GlauxBirthPq(bytes32 config,uint8 index,bytes32 subject)")
 VOTE = tag("GlauxVote(bytes32 operationDigest,uint8 voterIndex,bytes32 voterSlotHash)")
 CALL = tag("GlauxCall(address to,uint256 value,uint32 minCallGas,bytes32 dataHash)")
 EIP712_DOMAIN = tag("EIP712Domain(string name,string version,address verifyingContract)")
@@ -129,13 +130,18 @@ def mixed_signers():
     }
 
 
-def pq_proofs(reserve, order=None, length=SLH_SIG_LEN):
-    """Reserve proofs: index, 32-byte public key and a nonzero placeholder signature of `length` bytes."""
-    indices = sorted(reserve) if order is None else order
-    return b"".join(bytes([i]) + reserve[i] + bytes([i + 1]) * length for i in indices)
+@functools.cache
+def reserve_key(index):
+    return oracle_slh.keypair(bytes([index + 1]) * 48)
 
 
-def fixture(signers=None, *, account=None, reserve=None, tail=None, epoch=None):
+@functools.cache
+def reserve_proof(index, digest):
+    secret, public = reserve_key(index)
+    return bytes([index]) + public + oracle_slh.sign(secret, digest)
+
+
+def fixture(signers=None, *, account=None, reserve=None, tail=None, epoch=None, manifest=None):
     """Build compact calldata and logs from disposable test keys.
 
     `account` replaces the CREATE2 address and every signature is made for it. `reserve` maps seat indices to
@@ -143,7 +149,7 @@ def fixture(signers=None, *, account=None, reserve=None, tail=None, epoch=None):
     """
     signers = signers or k1_signers()
     reserve = reserve or {}
-    manifest = {
+    manifest = manifest or {
         role: {"address": hx(tag("synthetic node " + role)[12:]), "runtime_codehash": hx(keccak(code))}
         for role, code in RUNTIMES.items()
     }
@@ -234,7 +240,11 @@ def fixture(signers=None, *, account=None, reserve=None, tail=None, epoch=None):
     for i, n in enumerate(seats):
         struct = keccak(BIRTH + initial + word(i) + keccak(keys[n]))
         segment += keys[n] + sign(n, wrap(struct), struct, "birth")
-    segment += pq_proofs(reserve) if tail is None else tail
+    if tail is None:
+        for i in sorted(reserve):
+            segment += reserve_proof(i, wrap(keccak(BIRTH_PQ + initial + word(i) + ids[i])))
+    else:
+        segment += tail
     entry = initial + len(segment).to_bytes(2, "big") + segment
     configured = word(4) + slots(seats) + word(epoch) + b"".join(ids) + ZERO
     events = [log([proof.CONFIGURED], configured), *map(discover, seats)]
@@ -324,7 +334,7 @@ class RecoveryTests(unittest.TestCase):
         self.origin = bundle["origin"]
         self.lagging = bundle["lagging"]
 
-    def check_cli(self, failure=None, *, live=False, data=None):
+    def check_cli(self, failure=None, *, live=False, data=None, manifest=None):
         args = ["--offline"]
         if live:
             args = ["--rpc-origin", "http://127.0.0.1/origin", "--rpc-lagging", "http://127.0.0.1/lagging"]
@@ -332,12 +342,19 @@ class RecoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "bundle.json"
             path.write_bytes(data if data is not None else json.dumps(self.bundle).encode())
+            if manifest is not None:
+                pins = Path(directory) / "manifest.json"
+                pins.write_bytes(manifest if isinstance(manifest, bytes) else json.dumps(manifest).encode())
+                args.extend(["--manifest", str(pins)])
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 status = proof.main(["--bundle", str(path), *args])
         if failure is None:
             self.assertEqual(status, 0, err.getvalue())
-            self.assertTrue(json.loads(out.getvalue())["ok"])
-            self.assertEqual(json.loads(out.getvalue())["mode"], "rpc" if live else "offline")
+            result = json.loads(out.getvalue())
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["mode"], "rpc" if live else "offline")
+            self.assertEqual(result["manifest"], self.bundle["manifest"])
+            self.assertIs(result["deployment_pinned"], manifest is not None)
         else:
             self.assertEqual(status, 1)
             self.assertEqual(out.getvalue(), "")
@@ -346,6 +363,39 @@ class RecoveryTests(unittest.TestCase):
     def test_offline(self):
         with patch("urllib.request.build_opener", side_effect=AssertionError):
             self.check_cli()
+
+    def test_manifest_pins_every_address_and_hash_before_rpc(self):
+        self.check_cli(manifest=self.bundle["manifest"])
+        with patch("urllib.request.build_opener", side_effect=AssertionError):
+            for role in proof.ROLES:
+                for field, size in (("address", 20), ("runtime_codehash", 32)):
+                    with self.subTest(role=role, field=field):
+                        pins = copy.deepcopy(self.bundle["manifest"])
+                        pins[role][field] = hx(tag("different pin")[:size])
+                        self.check_cli(f"manifest.{role}.{field}", manifest=pins, live=True)
+
+    def test_release_manifest(self):
+        release = json.loads((ROOT / "deploy/glaux-k1-testnet-candidate.json").read_bytes())
+        pins = {
+            "Entry" if node["role"] == "E" else node["role"]: {
+                "address": node["address"].lower(),
+                "runtime_codehash": node["runtime_codehash"],
+            }
+            for node in release["nick_dag"]["nodes"]
+        }
+        self.use(fixture(manifest=pins))
+        self.check_cli(manifest=release)
+        release["addresses"]["Entry"] = hx(tag("other entry")[12:])
+        self.check_cli("manifest.release", manifest=release)
+
+    def test_invalid_manifest(self):
+        pins = copy.deepcopy(self.bundle["manifest"])
+        del pins["I"]["runtime_codehash"]
+        self.check_cli("manifest.pins.I.runtime_codehash", manifest=pins)
+        del pins["I"]
+        self.check_cli("manifest.pins.I", manifest=pins)
+        self.check_cli("manifest.json.duplicate", manifest=b'{"I":{},"I":{}}')
+        self.check_cli("manifest.json", manifest=b"")
 
     def test_ethereum_hash_vectors(self):
         self.assertEqual(hx(keccak(b"")), "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470")
@@ -422,32 +472,39 @@ class RecoveryTests(unittest.TestCase):
                 self.check_cli(check)
 
     def test_reserve_birth(self):
-        self.use(fixture(reserve=RESERVE))
+        reserve = {i: reserve_key(i)[1] for i in (0, 2)}
+        self.use(fixture(reserve=reserve))
         self.check_cli()
-        ids = b"".join(keccak(RESERVE[i]) if i in RESERVE else ZERO for i in range(4))
+        ids = b"".join(keccak(reserve[i]) if i in reserve else ZERO for i in range(4))
         root = hx(keccak(b"\x12" + (1).to_bytes(4, "big") + ids))
         for side, step in (("origin", "birth"), ("origin", "spend"), ("lagging", "delivery")):
             self.assertEqual(self.bundle[side][step]["after"]["pqRoot"], root)
 
     def test_reserve_rejections(self):
-        short = pq_proofs({0: RESERVE[0]}) + pq_proofs({2: RESERVE[2]}, length=SLH_SIG_LEN - 1)
-        empty = bytes([0]) + RESERVE[0] + bytes(SLH_SIG_LEN) + pq_proofs({2: RESERVE[2]})
+        reserve = {i: reserve_key(i)[1] for i in (0, 2)}
+        genuine = fixture(reserve=reserve)
+        size = 1 + 32 + SLH_SIG_LEN
+        tail = data(genuine["origin"]["birth"]["input"])[-2 * size :]
+        first, second = tail[:size], tail[size:]
+        forged = b"\x01" + bytes(SLH_SIG_LEN - 1)
         cases = (
-            ({"tail": pq_proofs(RESERVE, order=(2, 0))}, "birth.fingerprint"),
-            ({"tail": pq_proofs(RESERVE | {0: tag("unrelated reserve key")})}, "birth.fingerprint"),
-            ({"tail": short}, "birth.length"),
-            ({"tail": pq_proofs({0: RESERVE[0]})}, "birth.length"),
-            ({"tail": pq_proofs(RESERVE) + b"\0"}, "birth.trailing"),
-            ({"tail": empty}, "birth.reserve_proof"),
-            ({"epoch": 2}, "birth.reserve"),
+            ({"tail": second + first}, "birth.fingerprint"),
+            ({"tail": b"\0" + tag("unrelated reserve key") + tail[33:]}, "birth.fingerprint"),
+            ({"tail": tail[:-1]}, "birth.length"),
+            ({"tail": first}, "birth.length"),
+            ({"tail": tail + b"\0"}, "birth.trailing"),
+            ({"tail": first[:33] + bytes(SLH_SIG_LEN) + second}, "birth.reserve_proof"),
+            ({"tail": first[:33] + forged + second}, "birth.reserve_proof"),
+            ({"tail": first + second[:33] + forged}, "birth.reserve_proof"),
+            ({"epoch": 2, "tail": tail}, "birth.reserve"),
         )
         for case, (changes, check) in enumerate(cases):
             with self.subTest(case=case, check=check):
-                self.use(fixture(reserve=RESERVE, **changes))
+                self.use(fixture(reserve=reserve, **changes))
                 self.check_cli(check)
-        self.use(fixture(reserve={0: RESERVE[0], 1: RESERVE[0]}))
+        self.use(fixture(reserve={0: reserve[0], 1: reserve[0]}, tail=tail))
         self.check_cli("birth.reserve")
-        self.use(fixture(reserve=RESERVE))
+        self.use(genuine)
         self.origin["birth"]["after"]["pqRoot"] = hx(ZERO)
         self.check_cli("origin.birth.after.pqRoot")
 
