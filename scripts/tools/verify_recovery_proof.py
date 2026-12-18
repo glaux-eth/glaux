@@ -1,4 +1,4 @@
-"""Verify a glaux recovery demonstration with Python 3.11+ and no dependencies.
+"""Verify a glaux recovery demonstration with Python 3.11+ and the adjacent verify_address.py.
 
 See docs/recovery-proof-runbook.md for the evidence format and trust boundaries.
 Offline checks run before any RPC request. Only fixed check IDs enter diagnostics.
@@ -17,6 +17,13 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+
+if __package__:
+    from . import verify_address
+else:
+    # Direct script invocation, including isolated Python (-I).
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import verify_address
 
 SCHEMA = "glaux.recovery-proof.v1"
 NETWORKS = (11155111, 421614)
@@ -388,14 +395,19 @@ def birth(data: bytes, account: bytes) -> tuple[Config, list[Event]]:
         proofs.append((key, cur.signature(key)))
     config = Config(tuple(key for key, _ in proofs), root, ZERO, 0)
     require(config.slots() == slots, "birth.slots")
+    commitment = config.commitment()
     for i, (key, sig) in enumerate(proofs):
-        struct = keccak(BIRTH_TYPEHASH + config.commitment() + word(i) + keccak(key))
+        struct = keccak(BIRTH_TYPEHASH + commitment + word(i) + keccak(key))
         authenticate(account, key, sig, wrap(account, struct), struct, f"birth.slot{i}")
     # One proof per nonzero fingerprint in ascending seat order: index, public key, fixed-length signature.
     for i, fingerprint in enumerate(ids):
         if fingerprint != ZERO:
-            require(cur.number(1) == i and keccak(cur.take(32)) == fingerprint, "birth.fingerprint")
-            require(any(cur.take(7856)), "birth.reserve_proof")
+            require(cur.number(1) == i, "birth.fingerprint")
+            public_key = cur.take(verify_address.PK_LEN)
+            require(keccak(public_key) == fingerprint, "birth.fingerprint")
+            signature = cur.take(verify_address.SIG_LEN)
+            struct = keccak(verify_address.BIRTHPQ + commitment + word(i) + fingerprint)
+            require(verify_address.slh_verify(public_key, wrap(account, struct), signature), "birth.reserve_proof")
     cur.end()
     events = [([CONFIGURED], word(4) + slots + word(epoch) + b"".join(ids) + ZERO)]
     events.extend(([DISCOVER, keccak(key)], b"") for key in config.keys)
@@ -559,6 +571,32 @@ def declarations(bundle: dict) -> dict[str, bytes]:
         require(negative["input"] == bundle["origin"]["initial_spend"]["input"], side + ".negative.input")
         require(negative["revertData"] == BAD_CONFIG, side + ".negative.revertData")
     return addresses
+
+
+def check_manifest(path: Path, manifest: dict) -> None:
+    """Pin all six roles to a release DAG or an independently supplied six-role map."""
+    try:
+        data = path.read_bytes()
+    except (OSError, ValueError) as exc:
+        raise Failure("manifest.read") from exc
+    pins = strict_json(data, "manifest.json")
+    require(isinstance(pins, dict), "manifest.pins")
+    if "nick_dag" in pins or "schema" in pins:
+        # Validate the full release, including repeated addresses and hashes, before projecting its nodes.
+        require(pins.get("schema") == "create2-dag-manifest/1", "manifest.schema")
+        try:
+            verify_address.read_manifest(data, verify_address.Bindings(), allow_noncanonical=True)
+        except (ValueError, KeyError, RecursionError) as exc:
+            raise Failure("manifest.release") from exc
+        pins = {verify_address.ADDRESS_ROLE[node["role"]]: node for node in pins["nick_dag"]["nodes"]}
+    else:
+        fields(pins, ROLES, "manifest.pins")
+        for role in ROLES:
+            fields(pins[role], ("address", "runtime_codehash"), "manifest.pins." + role)
+    for role in ROLES:
+        for field in ("address", "runtime_codehash"):
+            value = pins[role][field]
+            require(isinstance(value, str) and value.lower() == manifest[role][field], f"manifest.{role}.{field}")
 
 
 def check_step(tx: dict, account: bytes, config: Config, nonce: int, events: list[Event], check: str) -> None:
@@ -749,6 +787,12 @@ class Parser(argparse.ArgumentParser):
 def main(argv: list[str] | None = None) -> int:
     parser = Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--bundle", type=Path, required=True)
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        action=verify_address.Once,
+        help="Pin addresses and runtime hashes to a trusted release manifest or six-role map.",
+    )
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--rpc-origin")
     parser.add_argument("--rpc-lagging")
@@ -766,6 +810,8 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError) as exc:
             raise Failure("bundle.read") from exc
         verify(bundle)
+        if args.manifest is not None:
+            check_manifest(args.manifest, bundle["manifest"])
         if not args.offline:
             live(bundle, "origin", urls[0])
             live(bundle, "lagging", urls[1])
@@ -778,6 +824,8 @@ def main(argv: list[str] | None = None) -> int:
                 "ok": True,
                 "mode": "offline" if args.offline else "rpc",
                 "canonical": False,
+                "manifest": bundle["manifest"],
+                "deployment_pinned": args.manifest is not None,
                 "signer_class": bundle["signer_class"],
                 "account": bundle["origin"]["account"],
                 "chain_pair": [bundle[s]["chainId"] for s in ("origin", "lagging")],

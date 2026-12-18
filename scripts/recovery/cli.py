@@ -11,6 +11,8 @@ import tempfile
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
+from scripts.tools.rpc_url import redact
+
 from . import chain, codec, crypto, descriptor, journal, signers
 
 RpcFactory = Callable[[str], chain.RpcClient]
@@ -754,13 +756,15 @@ def main(argv: Sequence[str] | None = None, *, rpc_factory: RpcFactory | None = 
     except (
         descriptor.DescriptorError,
         chain.ChainError,
+        chain.Web3Exception,
         codec.CodecError,
         signers.SignerError,
         ValueError,
         TypeError,
         OSError,
     ) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        message = redact(chain.rpc_error_text(exc), getattr(args, "rpc", ""))
+        print(f"error: {message}", file=sys.stderr)
         return 2
     return 1
 
