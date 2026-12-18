@@ -39,6 +39,42 @@ Use `isGlauxErrorLike(error)` to recognize the following `GlauxError` subclasses
 
 For signature checks, `verifyErc1271Onchain` and `verifyErc6492Offchain` return a result with `valid` and an optional `reason`, while signature predicates (`verifyCurveSig`, `verifyPqSig`, `verifyPqPair`, and the per-kind `verify*` functions) return `false`.
 
+## Built-in client safeguards
+
+These checks run in the client. The wallet chooses when to call them and supplies the trusted inputs.
+
+### Before accepting an account or module
+
+**Check a recovery record before using it.** [`parseRecoveryDescriptor`](../sdk/src/recovery/descriptor.ts) scans the text without `JSON.parse`, rejects duplicate fields and preserves large integers exactly. Follow it with [`validateRecoveryDescriptor`](#recovery) to replay the signed history. [`loadDeploymentManifest`](../sdk/src/deployments.ts) independently derives all six `CREATE2` addresses and compares all four code-hash pins with the corresponding runtime hashes in the manifest. Authenticate the manifest and check deployed code separately. [Deployment manifests](#deployment-manifests)
+
+**Inspect the code you are about to authorize.** [`checkModuleCode`](../sdk/src/commitment.ts) disassembles EVM bytecode, skipping `PUSH` data, and returns the hash of the full runtime. It rejects empty code, the entire `0xef01` delegation prefix, EOF magic `0xef00`, `SELFDESTRUCT`, `CALLCODE` and, by default, `DELEGATECALL`.
+
+To allow a pinned `DELEGATECALL`, set `allowPinnedDelegatecall: true` and supply `pinnedDelegatecallTargets`. The scanner tracks an allowlisted `PUSH20` literal through up to eight stack operations, including `DUP`, `SWAP` and `POP`. The target must still occupy the second stack slot at the call, just below the gas argument. Loads and control flow discard the pin. Supply both `deployedAtBlock` and `currentBlock` to enforce `currentBlock > deployedAtBlock` for EIP-6780. Omitting both skips the deployment check.
+
+### Before signing
+
+**Find passkeys that could fail together.** [`auditPasskeyRpIds`](../sdk/src/guards/rpId.ts) groups slots sharing a relying-party ID hash. Use the [passkey audit](#passkey-relying-party-audit) to spot two credentials that depend on the same domain.
+
+**Test a reserve key without authorizing a spend.** Generate a fresh 32-byte challenge with `createPqHealthcheckChallenge()`, call [`signPqHealthcheck`](../sdk/src/signers/pqCustody.ts) and check `verifyPqHealthcheck` against the expected public key. The [signer](../sdk/src/signers/slhDsa.ts) uses the FIPS 205 context `glaux.healthcheck.v1`. The [on-chain verifier path](../src/GlauxChecks.sol) uses an empty context, so it rejects the health-check signature even for the same digest. The check counts toward the [signing budget](#slh-dsa-sha2-128s) and consumes no journal position.
+
+**Detect address poisoning before sending funds.** [`checkAddressPoisoning`](../sdk/src/preflightGuards.ts) compares the first and last four hex digits by default against supplied references. Pass `expected` for an exact match. `checkSafeDestination` rejects L1-to-L2 aliases of zero and known L1 contracts using offset `0x1111000000000000000000000000000000001111`. With `destinationCode`, it refuses EIP-7702 (`0xef0100`) by default and requires separate verification for draft EIP-7851 (`0xef0101`). Use `verifyEip7702DelegatePin` to check an intended delegate.
+
+**Check what the signature will authorize.** On an independent device, [`verifyClearSigningIntent`](../sdk/src/intent/verifier.ts) decodes calldata and rebuilds the digest from trusted context. Its ten risk classes cover unlimited, nonzero, operator and Permit2 approvals, blind calldata, self-calls, deferred configuration changes, PQ migration, PQ module changes and core upgrades. [Clear-signing inputs and results](#independent-clear-signing)
+
+**Prevent conflicting changes across chains.** [`guardBeforeSign`](../sdk/src/journal.ts) reserves the account’s update nonce or other authorization position before invoking the signer. Conflicting payloads raise `EquivocationError`. On one host, the [Node file store](../sdk/src/node/fileJournal.ts) uses an exclusive lock, file `fsync`, atomic rename and directory `fsync`. All signers must share the same journal. [Retries and upgrade renewals](#anti-equivocation-journal)
+
+### Receiving and verifying results
+
+**Catch malformed hybrid stealth keys before publishing them.** [`stealth.ts`](../sdk/src/stealth.ts) checks that each ML-KEM-768 public-key coefficient is below 3,329 when parsing or registering an ERC-8441 Scheme 3 meta-address through ERC-6538. For ERC-5564 announcements it checks the compressed secp256k1 point, the 1,088-byte ciphertext length for Scheme 3 and the presence of a view tag.
+
+**Distinguish native ETH from token transfers after a sweep.** [`checkPostSweepState`](../sdk/src/preflightGuards.ts) recognizes EIP-7708 native transfers by system emitter and event layout, requiring three topics and one value word. It checks outgoing ETH against the intended recipient and allowed sinks, keeping those logs out of token accounting.
+
+**Check which changes survived a batch rollback.** For draft EIP-8141 frame transactions, [`verifyEip8141FrameReceipt`](../sdk/src/eip8141.ts) checks the receipt and groups persisted, rolled-back, failed and skipped frames. Supply `expectedFrameCount` to catch missing trailing frames. Require `persistedCount === frameCount` when every frame must take effect.
+
+**Verify an L1 checkpoint before importing it on L2.** [`verifyMptProof` and `verifyL1KeystoreProof`](../sdk/src/l1L2Keystore.ts) verify Merkle Patricia trie inclusion in TypeScript. The latter checks the anchor account and its checkpoint storage against a supplied L1 state root. Authenticate that root independently and wait for [destination L2 finality](l1-l2-keystore-proofs.md#5-what-proves-ethereum-finality) after import.
+
+The [main SDK exports](../sdk/src/index.ts) have just two [runtime dependencies](../sdk/package.json), `@noble/curves` and `@noble/hashes`. Import the filesystem adapter separately from `@glaux-eth/sdk/node`.
+
 ## Deployment manifests
 
 A manifest is a JSON document of schema `create2-dag-manifest/1` (`DEPLOYMENT_MANIFEST_SCHEMA`) that lists the six contracts of one deployment, created in order by the deterministic deployment proxy `NICK`:
@@ -52,7 +88,7 @@ A manifest is a JSON document of schema `create2-dag-manifest/1` (`DEPLOYMENT_MA
 | `I` | `GlauxAccount` | `0x91cc8B13A3860F6b35DDb2E6860825E833b0dC06` |
 | `Entry` | `GlauxEntry` | `0x1338667649bBfb818ee6d9F938CF34C3f722b79f` |
 
-`loadDeploymentManifest(raw, options)` accepts JSON text or a parsed value. It does not trust the document. It re-derives each node address from its salt and creation-code hash under `NICK`, checks constructor arguments against earlier nodes, checks the four code-hash pins (`CHECKS_HASH`, `COLD_HASH`, `P256_SOFT_HASH`, `SLH_VERIFIER_HASH`) against the runtime code hashes, checks every per-network `init_hash` against `initHash(addresses.I)`, and checks any creation calldata it carries. The `chains` member is optional: a manifest without it, or with an empty object, records no deployed network. `nick_dag.salt_scheme` is optional and kept only when present. Addresses are accepted in lowercase or valid EIP-55 form and returned in lowercase. The result is deeply frozen.
+`loadDeploymentManifest(raw, options)` accepts JSON text or a parsed value. Alongside the [address and code-hash checks](#before-accepting-an-account-or-module), it checks constructor arguments against earlier nodes, every per-network `init_hash` against `initHash(addresses.I)` and any creation calldata supplied. The `chains` member is optional: a manifest without it, or with an empty object, records no deployed network. `nick_dag.salt_scheme` is optional and kept only when present. Addresses are accepted in lowercase or valid EIP-55 form and returned in lowercase. The result is deeply frozen.
 
 The two outcomes have distinct static types. A call without options returns `CanonicalDeploymentManifest` and throws `NonCanonicalManifestError` for a test deployment. A call with `{ allowNonCanonical: true }` returns `DeploymentManifest`, whose `canonical` member must be checked before its addresses are treated as canonical.
 
@@ -74,7 +110,7 @@ const account = create2Address(c, deploymentInitHash(manifest)); // deployer def
 - `slotHashes` are the per-slot key commitments that every signer exposes as `signer.slotHash` (`slotHash(kind, key)`).
 - `keyIds` are the four post-quantum reserve positions. `keyId(pk)` fingerprints an SLH-DSA public key, and `ZERO_WORD` marks an empty position. `pqEpoch` must be `0` exactly when all four are empty.
 - `commitX`, `commitC`, `pqRoot`, `cloneInitCode`, `cloneRuntime`, and `initHash` expose the individual steps. `decodeStateWord` splits the 32-byte `STATE_SLOT` word into `nonce`, `updateNonce`, the flags `modePq`, `lock`, `rotated`, `upgraded`, and `anchored`, the `reserved` bits, and `commitmentHigh`.
-- `checkPqVector` enforces the epoch rule of a reserve vector. `checkModuleCode` rejects empty code, every `0xef01` prefix (including malformed designators), EOF magic (`0xef00`), `SELFDESTRUCT` and unpinned `DELEGATECALL`. It returns the code hash that MIGRA and `pqSetModule` sign.
+- `checkPqVector` enforces the epoch rule of a reserve vector.
 
 The `BirthSegment` of an account is its opening plus one proof of possession per curve key (`birthDigest`, or the readable `GlauxBirth` struct for kind 4) and one SLH-DSA proof per non-empty reserve position (`birthpqDigest`). Do not show the address for receiving until every proof exists ([Specification §5.8](spec/spec-part-02.md#58-atomic-creation-with-full-proofs)).
 
@@ -150,7 +186,7 @@ WebCrypto encrypts the seed with AES-256-GCM, a fresh 12-byte IV and a 16-byte t
 | `rekeyPqSeedEnvelope(envelope, oldKey, newFactor, newKey)` | Opens the envelope and seals the same seed under the replacement factor with fresh randomness. An unusable replacement credential is refused before decryption, and the new envelope must keep the same public key and fingerprint. Persist the returned envelope. Previously saved copies still open with their original credentials. |
 | `openCustodiedSlhSigner(envelope, key, counterStore)` | Returns a verified `LocalSlhSigner` using the supplied `SlhCounterStore`. Match the authenticated account, slot and fingerprint against the wallet's expected reserve before using the signer. |
 
-For a periodic integrity check, generate a fresh 32-byte challenge with `createPqHealthcheckChallenge()`, call `await signPqHealthcheck(signer, challenge)`, and check `verifyPqHealthcheck(pk, challenge, signature)` against the expected public key. The wallet schedules the check. The signer persists its signature count and uses the fixed FIPS 205 context `PQ_HEALTHCHECK_CONTEXT` (`glaux.healthcheck.v1`). The context changes the signed message prefix, so the account's empty-context verifier rejects the signature even for the same digest. Health checks reserve no operational journal positions. For operational authorizations, `new SlhAuthorizationJournal(journalStore).sign(record, signer)` reserves the position through `guardBeforeSign` and signs the record's payload hash. Supply the actual operation digest and a durable shared journal store.
+Schedule [reserve health checks](#before-signing) in the wallet. For operational authorizations, `new SlhAuthorizationJournal(journalStore).sign(record, signer)` reserves the position through `guardBeforeSign` and signs the record's payload hash. Supply the actual operation digest and a durable shared journal store.
 
 `validatePqReserveCustody(slots, 2)` accepts two to four active slots and throws for an invalid policy. Each entry supplies `slotIndex`, a nonzero 32-byte `fingerprint`, `factorKind`, `provider` and a boolean `everyday`. Use a stable lowercase ASCII provider or location identifier (letters, digits, dots, underscores or hyphens, beginning with a letter or digit). Assign the same identifier to factors that depend on the same recovery account or storage location, including across factor kinds. Positions, fingerprints and providers must each be unique. At least two slots must be accessible in everyday use. The wallet supplies these custody facts.
 
@@ -369,7 +405,7 @@ The result includes `displayLines`, `risks`, the ordered `digests`, and `callsHa
 
 These helpers build the off-chain commitments for the opt-in `src/modules/` daily modules of `v0.11.0`. They sign nothing, send nothing, and read no chain state. The modules themselves need their own audit and qualification.
 
-`GlauxPqDailyModule`, `GlauxPqPolicyModule`, `GlauxClassicalPolicyModule`, `Glaux8151VouchModule` and `Glaux7579Adapter` occupy the account's `MODULE_SLOT` (one at a time) and run by `DELEGATECALL`. `FalconSessionValidator` is an ERC-7579 validator installed inside the adapter. `StarkBatchAggregator` is an external ERC-7766 aggregator. From `policy.ts`, `compute7579BootstrapPolicyHash` computes the adapter's bootstrap `initPolicyHash` for a module triple, and `compute7579Namespace` derives its active namespace from the account mode, module epoch, and policy hash. `computeCompactPolicyHash` and `encodeCompactEnrollment` encode the policy of the external `CompactModule v2`. `checkModuleCode` returns the code hash to sign for any module route. [Daily aggregation](pq-daily-aggregation.md), [STARK aggregator](pq-stark-aggregator-spec.md)
+`GlauxPqDailyModule`, `GlauxPqPolicyModule`, `GlauxClassicalPolicyModule`, `Glaux8151VouchModule` and `Glaux7579Adapter` occupy the account's `MODULE_SLOT` (one at a time) and run by `DELEGATECALL`. `FalconSessionValidator` is an ERC-7579 validator installed inside the adapter. `StarkBatchAggregator` is an external ERC-7766 aggregator. From `policy.ts`, `compute7579BootstrapPolicyHash` computes the adapter's bootstrap `initPolicyHash` for a module triple, and `compute7579Namespace` derives its active namespace from the account mode, module epoch, and policy hash. `computeCompactPolicyHash` and `encodeCompactEnrollment` encode the policy of the external `CompactModule v2`. Use [`checkModuleCode`](#before-accepting-an-account-or-module) to obtain the code hash to sign for any module route. [Daily aggregation](pq-daily-aggregation.md), [STARK aggregator](pq-stark-aggregator-spec.md)
 
 ### Daily authorization
 
@@ -420,9 +456,7 @@ Exit `0` prints the build, including `gasHash` and `maxOperationFeeWei`. Exit `1
 
 ## Opt-in contracts and client checks
 
-`encodeErc6538RegisterKeysCall` builds registration calldata and `encodeErc5564AnnounceCall` validates the ephemeral key before encoding an announcement. `planStealthReceiveSweep` distinguishes EIP-7702 (`0xef0100`) from draft EIP-7851 (`0xef0101`) when planning an ERC-8441 sweep. `planMultichainFanout` supports eager delivery of `migra` and `upgrade` actions.
-
-Use `buildClearStealthMetaAddressCall` to prepare an empty ERC-6538 registration for the scheme being retired. For Scheme 3 keys, parsing and registration validate the encoded ML-KEM-768 coefficients against the FIPS 203 bound.
+Use `encodeErc6538RegisterKeysCall` for registration, `encodeErc5564AnnounceCall` for announcements and `buildClearStealthMetaAddressCall` to retire a scheme with an empty registration. [Stealth key checks](#receiving-and-verifying-results)
 
 The `0.12.0` package exports these helpers from `@glaux-eth/sdk`. The associated contracts are off by default and outside the frozen core manifest.
 
@@ -432,12 +466,12 @@ The `0.12.0` package exports these helpers from `@glaux-eth/sdk`. The associated
 | `GlauxKeystoreAnchor` | [`l1L2Keystore`](../sdk/src/l1L2Keystore.ts) encodes enrollment and checkpoint publication with `encodeKeystoreEnrollCalldata` and `encodeKeystorePublishCheckpointCalldata`. |
 | `GlauxL2KeystoreAdapter` | `verifyL1KeystoreProof` checks inclusion against a supplied root. Prepare the import with `encodeKeystoreApplyL1CheckpointProofCalldata` and wait for destination L2 block finality before relying on it. [Finality requirements](l1-l2-keystore-proofs.md#5-what-proves-ethereum-finality) |
 | `GlauxOpStackL1StateRootOracle`, `GlauxArbitrumL1StateRootOracle` and `GlauxArbitrumL1BlockHashPusher` | `l1L2Keystore` provides `decodeL1ExecutionHeader`, `verifyL1KeystoreProofWithHeader` and calldata builders `encodeCacheL1OriginCalldata`, `encodeCacheL1HeaderCalldata`, `encodeReceiveL1BlockHashCalldata` and `encodePushL1BlockHashCalldata`. |
-| Stealth receive | [`stealth`](../sdk/src/stealth.ts) parses stealth meta-addresses, encodes ERC-6538 registration and ERC-5564 announcements, and plans ERC-8441-compatible sweeps with `planStealthReceiveSweep`. |
+| Stealth receive | [`stealth`](../sdk/src/stealth.ts) parses stealth meta-addresses, encodes ERC-6538 registration and ERC-5564 announcements, and plans ERC-8441-compatible sweeps with `planStealthReceiveSweep`. The source must have empty code. The planner distinguishes EIP-7702 delegation from retired ECDSA authority under draft EIP-7851. |
 | `GlauxStarkDailyValidator` | [`starkDailyValidator`](../sdk/src/starkDailyValidator.ts) builds the signer configuration and wraps a per-operation proof with `buildStarkDailyUserOpSignature` for the adapter and `StarkBatchAggregator`. |
 | `TransparentFriBatchVerifier` | `starkBatch` computes the public-input hash. The [reference prover](../scripts/stark/fri_batch_prover.py) runs in Python. Its FRI proof alone cannot verify SLH-DSA signatures. |
 | `GlauxPqAccountFactsLens` | [`pqAccountFacts`](../sdk/src/pqAccountFacts.ts) encodes lens queries, decodes responses from the lens, shim or adapter and classifies core state with `classifyPqAccountFacts`. |
 
-[`preflightGuards`](../sdk/src/preflightGuards.ts) checks destinations for lookalike addresses, verifies EIP-7702 delegate pins and checks post-sweep state. [`sponsoredSweep`](../sdk/src/sponsoredSweep.ts) provides `planSponsoredVaultSweep` and `verifySponsoredSweepReceipt`. Sweep checks recognize EIP-7708 native transfers from the system emitter with the expected event layout and exclude them from token-transfer accounting.
+[`sponsoredSweep`](../sdk/src/sponsoredSweep.ts) provides `planSponsoredVaultSweep` and `verifySponsoredSweepReceipt`. See [destination checks](#before-signing) and [post-sweep accounting](#receiving-and-verifying-results).
 
 The repository-only [EOA sweep example](../sdk/examples/eoa-sweep-demo.ts) uses simulated balances and receipt data. Run it from `sdk/` with `node --import tsx examples/eoa-sweep-demo.ts --dry-run`.
 
