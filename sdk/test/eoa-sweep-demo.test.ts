@@ -12,7 +12,7 @@ import {
   encodeBirthSegment, packAccountGasLimits, planSponsoredVaultSweep, verifyAddressClaim,
   verifySponsoredSweepReceipt,
 } from "../src/index.js";
-import { EIP7708_SYSTEM_ADDRESS } from "../src/preflightGuards.js";
+import { EIP7708_SYSTEM_ADDRESS, verifyPostSweepState } from "../src/preflightGuards.js";
 
 const source: Address = `0x${"ea".repeat(20)}`;
 const destination: Address = "0x9aa6a46a0ed45dfcc7e2af171d15a617c4b15b16";
@@ -106,12 +106,31 @@ test("the guard distinguishes a system ETH log from an ERC-20 outflow to the Ent
   const { plan, simulatedReceipt: proof } = buildSweepDemo();
   const { logs } = proof.receipt;
   const [signature, sender] = logs[0]!.topics;
-  const topics: Hex[] = [signature!, sender!, `0x${word(plan.entryPoint)}`];
-  const check = (address: Address) => verifySponsoredSweepReceipt(plan, {
+  const toEntryPoint: Hex[] = [signature!, sender!, `0x${word(plan.entryPoint)}`];
+  const toRecipient: Hex[] = [signature!, sender!, `0x${word(destination)}`];
+  const checkSponsored = (address: Address, topics: Hex[] = toEntryPoint) => verifySponsoredSweepReceipt(plan, {
     ...proof, receipt: { status: 1, logs: [...logs, { address, topics, data: `0x${word(1)}` }] },
   });
-  assert.ok(check(EIP7708_SYSTEM_ADDRESS).safe);
-  assert.throws(() => check(tokens[0].token), /moves assets/);
+  // On a sponsored sweep, the EOA pays no native prefund to the EntryPoint.
+  assert.throws(() => checkSponsored(EIP7708_SYSTEM_ADDRESS), /unauthorized native outflow/);
+  assert.ok(checkSponsored(EIP7708_SYSTEM_ADDRESS, toRecipient).safe);
+  assert.throws(() => checkSponsored(tokens[0].token), /moves assets/);
+  // When the EntryPoint is an allowed native sink (self-funded regime), native ETH is accepted while ERC-20 is rejected.
+  const checkSelfFunded = (address: Address) => verifyPostSweepState({
+    account: plan.postSweepExpectations.account,
+    recipient: plan.postSweepExpectations.recipient,
+    erc20: plan.postSweepExpectations.erc20,
+    allowedNativeSinks: [plan.entryPoint],
+    receipt: { status: 1, logs: [...logs, { address, topics: toEntryPoint, data: `0x${word(1)}` }] },
+    finalAccountCode: proof.finalAccountCode,
+    native: {
+      minAmount: plan.postSweepExpectations.native!.minAmount,
+      recipientBalanceBefore: proof.recipientBalanceBefore!,
+      recipientBalanceAfter: proof.recipientBalanceAfter!,
+    },
+  });
+  assert.ok(checkSelfFunded(EIP7708_SYSTEM_ADDRESS).safe);
+  assert.throws(() => checkSelfFunded(tokens[0].token), /moves assets/);
 });
 
 test("sponsorship still enforces the full gas ceiling and priority fee limit", () => {
