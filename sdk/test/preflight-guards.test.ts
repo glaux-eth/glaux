@@ -41,6 +41,7 @@ import {
 const ZERO: Address = `0x${"0".repeat(40)}`;
 const ALL_ONES: Address = `0x${"f".repeat(40)}`;
 const NATIVE_TRANSFER_EMITTER: Address = "0xfffffffffffffffffffffffffffffffffffffffe";
+const ZERO_PADDED_EMITTER: Address = "0x000000000000000000000000000000000000fffe";
 const REAL: Address = "0x1234567890abcdef1234567890abcdef12345678";
 /** Shares the first four and last four hex digits of `REAL`. */
 const POISON: Address = `0x1234${"0".repeat(32)}5678`;
@@ -617,19 +618,45 @@ test("post-sweep: a complete sweep passes, with a frozen report", () => {
   assert.equal("nativeDelta" in tokenVerdict, false);
 });
 
-test("post-sweep: EIP-7708 transfers to the recipient and EntryPoint are accepted", () => {
-  const toRecipient = transferLog(NATIVE_TRANSFER_EMITTER, ACCOUNT, VAULT, 5_000n);
-  const uppercaseEmitter: Address = `0x${NATIVE_TRANSFER_EMITTER.slice(2).toUpperCase()}`;
-  const toEntryPoint = transferLog(uppercaseEmitter, ACCOUNT, entryPointAddress("0.8"), 200n);
-  assert.deepEqual(sweep(withLogs(toRecipient, toEntryPoint)), sweep(baseSweep()));
+test("post-sweep: native outflows are checked even without residual or native expectations", () => {
+  for (const emitter of [NATIVE_TRANSFER_EMITTER, ZERO_PADDED_EMITTER]) {
+    const logs = withLogs(transferLog(emitter, ACCOUNT, ATTACKER, 9n * 10n ** 18n));
+    const reason = new RegExp(`unauthorized native outflow.*${ATTACKER}`);
+    assertRefused({ ...logs, native: undefined }, reason);
+    assertRefused({
+      ...logs, native: { recipientBalanceBefore: 0n, recipientBalanceAfter: 5000n, minAmount: 5000n },
+      allowedNativeSinks: [entryPointAddress("0.8")],
+    }, reason);
+  }
+});
+
+test("post-sweep: only the recipient and explicit native sinks may receive ETH from the account", () => {
+  const entryPoint = entryPointAddress("0.8");
+  for (const emitter of [NATIVE_TRANSFER_EMITTER, ZERO_PADDED_EMITTER]) {
+    const toRecipient = transferLog(emitter, ACCOUNT, VAULT, 5_000n);
+    const unrelated = transferLog(emitter, OTHER, ATTACKER, 1n);
+    assert.deepEqual(sweep(withLogs(toRecipient, unrelated)), sweep(baseSweep()));
+    const uppercaseEmitter: Address = `0x${emitter.slice(2).toUpperCase()}`;
+    const params = withLogs(toRecipient, transferLog(uppercaseEmitter, ACCOUNT, entryPoint, 200n));
+    assertRefused(params, /unauthorized native outflow/);
+    assert.deepEqual(sweep({ ...params, allowedNativeSinks: [checksumAddress(entryPoint)] }), sweep(baseSweep()));
+    assert.throws(() => sweep({ ...params, allowedNativeSinks: ["0x1234"] }), CodecError);
+  }
+});
+
+test("post-sweep: EIP-7708 requires two canonical indexed addresses and one value word", () => {
+  const log = transferLog(NATIVE_TRANSFER_EMITTER, ACCOUNT, VAULT, 5_000n);
+  assertRefused(withLogs({ ...log, data: "0x" }), /EIP-7708/);
+  assertRefused(withLogs({ ...log, topics: [TRANSFER, addressTopic(ACCOUNT), addressTopic(VAULT), ZERO_WORD], data: "0x" }), /EIP-7708/);
+  assertRefused(withLogs({ ...log, topics: [TRANSFER, uintWord(1n << 160n), addressTopic(VAULT)] }), /non-canonical/);
 });
 
 test("post-sweep: ERC-20 outflows are refused alongside EIP-7708 transfers", () => {
   const entryPoint = entryPointAddress("0.8");
-  const verdict = sweep(withLogs(
-    transferLog(NATIVE_TRANSFER_EMITTER, ACCOUNT, entryPoint, 200n),
-    transferLog(TOKEN2, ACCOUNT, entryPoint, 200n),
-  ));
+  const verdict = sweep({
+    ...withLogs(transferLog(NATIVE_TRANSFER_EMITTER, ACCOUNT, entryPoint, 200n), transferLog(TOKEN2, ACCOUNT, entryPoint, 200n)),
+    allowedNativeSinks: [entryPoint],
+  });
   assert.equal(verdict.safe, false);
   assert.deepEqual(verdict.reasons, [
     `receipt log 2 moves assets from the account to ${entryPoint}, not to the recipient ${VAULT}`,
