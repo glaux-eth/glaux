@@ -231,6 +231,32 @@ test("meta-address parser identifies the two-key ERC-5564 and hybrid ERC-8441 fo
   }
 });
 
+test("scheme 3 accepts ML-KEM-768 coefficients 0 and 3328 in both positions and an all-0xff rho", () => {
+  // Alternate (3328, 0) and (0, 3328) across all 384 triplets.
+  const hybrid: Hex = `${META}${"000d000000d0".repeat(192)}${"ff".repeat(32)}`;
+  assert.deepEqual(parseStealthMetaAddress(hybrid), { schemeId: 3n, stealthMetaAddress: hybrid });
+  const { data } = encodeErc6538RegisterKeysCall(3, hybrid);
+  assert.equal(bytesToHex(hexToBytes(data).subarray(100, 100 + 1250)), hybrid);
+});
+
+for (const [coefficient, triplet] of [
+  ["c0 = 3329", [0x01, 0x0d, 0x00]],
+  ["c0 = 3330", [0x02, 0x0d, 0x00]],
+  ["c1 = 3329", [0x00, 0x10, 0xd0]],
+  ["c1 = 4095", [0x00, 0xf0, 0xff]],
+] as const) {
+  for (const offset of [0, 576, 1149]) {
+    test(`scheme 3 rejects ML-KEM-768 ${coefficient} at encapsulation key byte ${offset}`, () => {
+      const hybrid = hexToBytes(HYBRID);
+      hybrid.set(triplet, 66 + offset);
+      const error = { code: "CODEC", message: /ML-KEM-768.*3329/ };
+      assert.throws(() => parseStealthMetaAddress(hybrid), error);
+      assert.throws(() => parseStealthMetaAddress(`st:eth:${bytesToHex(hybrid)}`, 3), error);
+      assert.throws(() => encodeErc6538RegisterKeysCall(3, hybrid), error);
+    });
+  }
+}
+
 test("meta-address parser rejects malformed inputs, invalid points and wrong known-scheme lengths", () => {
   for (const input of ["", "st:eth:", "st:eth:0x", "st:arb:0xabc0", "0xabc", "0xzz", new Uint8Array(0),
     SPENDING, `${META}ff`, `0x04${META.slice(4)}`, `0x02${"ff".repeat(32)}${VIEWING.slice(2)}`]) {

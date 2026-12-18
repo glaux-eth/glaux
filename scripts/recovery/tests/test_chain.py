@@ -10,6 +10,7 @@ from pathlib import Path
 
 import eth_abi
 import pytest
+import requests
 from web3.exceptions import TransactionNotFound
 
 from scripts.oracle.glaux_oracle import slh as oracle_slh
@@ -1990,8 +1991,41 @@ class _StubEth:
 
 
 class _StubWeb3:
-    def __init__(self, error: Exception) -> None:
+    def __init__(self, error: Exception, url: str = "") -> None:
         self.eth = _StubEth(error)
+        self.provider = chain.Web3.HTTPProvider(url) if url else None
+
+
+@pytest.mark.parametrize(
+    "error_type, template",
+    [
+        (requests.HTTPError, "401 Unauthorized for url: {url}"),
+        (requests.HTTPError, "429 Too Many Requests for url: {url}"),
+        (requests.ConnectionError, "HTTPSConnectionPool(host='sepolia.infura.io'): /v3/SECRETTOKEN123?api_key=XYZ"),
+        (requests.exceptions.InvalidSchema, "No connection adapters were found for '{url}'"),
+        (requests.exceptions.InvalidSchema, "No connection adapters were found for 'bad://other.invalid/private'"),
+    ],
+)
+def test_rpc_errors_redacted_in_client_and_cli(
+    error_type: type[Exception], template: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    url = "https://sepolia.infura.io/v3/SECRETTOKEN123?api_key=XYZ"
+    message = template.format(url=url) + " (provider echoed SECRETTOKEN123 and XYZ)"
+    web3 = _StubWeb3(error_type(message), url)
+    client = chain.Web3RpcClient(web3, max_attempts=1)  # type: ignore[arg-type]
+    with pytest.raises(chain.ChainError) as caught:
+        client.get_tx(bytes(32))
+
+    # A failure during client construction reaches the CLI without going through the translator.
+    def failing_factory(endpoint: str) -> chain.RpcClient:
+        assert endpoint == url
+        raise error_type(message)
+
+    assert cli.main(["inspect", "--rpc", url], rpc_factory=failing_factory) == 2
+    for diagnostic in (str(caught.value), capsys.readouterr().err):
+        assert "<redacted>" in diagnostic
+        for secret in (url, "sepolia.infura.io", "SECRETTOKEN123", "XYZ", "other.invalid", "private"):
+            assert secret not in diagnostic
 
 
 def test_web3_get_tx_separates_missing_transaction_from_transport_failure() -> None:

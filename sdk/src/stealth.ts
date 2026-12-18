@@ -23,8 +23,10 @@ export const ERC5564_ANNOUNCE_SELECTOR = selectorOf("announce(uint256,address,by
 const META_ADDRESS_PREFIX = "st:eth:";
 const SECP256K1_KEY_LENGTH = 33;
 const ML_KEM_768_CIPHERTEXT_LENGTH = 1088;
+const ML_KEM_768_COEFFICIENTS_LENGTH = 1152;
+const ML_KEM_Q = 3329;
 const ERC5564_META_ADDRESS_LENGTH = 2 * SECP256K1_KEY_LENGTH;
-const ERC8441_META_ADDRESS_LENGTH = ERC5564_META_ADDRESS_LENGTH + 1184;
+const ERC8441_META_ADDRESS_LENGTH = ERC5564_META_ADDRESS_LENGTH + ML_KEM_768_COEFFICIENTS_LENGTH + 32;
 
 export interface StealthMetaAddress {
   readonly schemeId: bigint;
@@ -61,6 +63,18 @@ function validateMetaAddress(bytes: Uint8Array, schemeId: bigint): void {
     secp256k1.Point.fromBytes(bytes.subarray(SECP256K1_KEY_LENGTH, ERC5564_META_ADDRESS_LENGTH));
   } catch (cause) {
     throw new CodecError("stealthMetaAddress must contain two valid compressed secp256k1 public keys", { cause });
+  }
+  if (schemeId === 3n) {
+    // FIPS 203 §7.2 checks the packed 12-bit coefficients. The trailing 32-byte rho seed is unrestricted.
+    const key = bytes.subarray(ERC5564_META_ADDRESS_LENGTH);
+    for (let i = 0; i < ML_KEM_768_COEFFICIENTS_LENGTH; i += 3) {
+      const b1 = key[i + 1]!;
+      const c0 = key[i]! | ((b1 & 0x0f) << 8);
+      const c1 = (b1 >> 4) | (key[i + 2]! << 4);
+      if (c0 >= ML_KEM_Q || c1 >= ML_KEM_Q) {
+        throw new CodecError(`stealthMetaAddress ML-KEM-768 encapsulation key coefficients must be less than ${ML_KEM_Q}`);
+      }
+    }
   }
 }
 
