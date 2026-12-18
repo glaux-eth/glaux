@@ -460,6 +460,8 @@ def test_invalid_lock_metadata(repo, change, error):
         ({"publishConfig": None}, "expected public publishConfig.access"),
         ({"version": ""}, "invalid SDK version"),
         ({"version": 12}, "invalid SDK version"),
+        ({"version": "0.11.0"}, "SDK version must match release 0.12.0"),
+        ({"version": "0.12.0-alpha.1"}, "SDK version must match release 0.12.0"),
         ({"scripts": []}, "expected scripts object"),
         ({"scripts": {"test": "test"}}, "missing scripts.build"),
         ({"scripts": {"build": "build", "test": "  "}}, "missing scripts.test"),

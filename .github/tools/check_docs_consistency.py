@@ -780,8 +780,6 @@ def _check_leaks(repo_root: Path, md_files: list[Path]) -> list[Finding]:
     for path in scan_paths:
         rel = path.relative_to(repo_root).as_posix()
         for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-            if rel == "README.md" and line == ATTRIBUTION:
-                continue
             if path.suffix in (".md", ".yml", ".yaml") and PROSE_LEAK_RE.search(line):
                 findings.append(Finding("FORBIDDEN_INTERNAL_LEAK", rel, line_no, "private path or review reference"))
             for label, pattern in LEAK_PATTERNS:
@@ -860,8 +858,6 @@ def _check_factual_regressions(repo_root: Path) -> list[Finding]:
     if readme.is_file():
         r_text = readme.read_text(encoding="utf-8")
         r_lower = r_text.lower()
-        if r_text.splitlines().count(ATTRIBUTION) != 1:
-            findings.append(Finding("README_MANDATORY_DISCLOSURE", "README.md", 1, "expected one attribution line"))
         if "immediately" not in r_lower or "updateandspend" not in r_lower:
             findings.append(
                 Finding(

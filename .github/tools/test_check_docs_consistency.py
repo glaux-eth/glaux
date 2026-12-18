@@ -106,7 +106,6 @@ def _write_clean_fixture(root: Path) -> None:
         "- [docs/faq.md](docs/faq.md)",
         "",
         "Contact: glaux-eth@protonmail.com — Author: [@bernalli](https://github.com/bernalli)",
-        gate.ATTRIBUTION,
     ]
     (root / "README.md").write_text("\n".join(readme_lines) + "\n", encoding="utf-8")
     (root / "SECURITY.md").write_text(SECURITY_TEXT, encoding="utf-8")
@@ -519,20 +518,16 @@ class DocsConsistencyGateTests(unittest.TestCase):
                         self.assertEqual([(f.path, f.code) for f in findings], [(rel, "FACTUAL_REGRESSION")])
                 page.write_text(original)
 
-    def test_attribution_is_allowed_once_and_only_in_readme(self) -> None:
+    def test_review_attribution_is_rejected_in_public_docs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _write_clean_fixture(root)
-            readme = root / "README.md"
-            clean = readme.read_text()
-            credit = gate.ATTRIBUTION
-            for content in (clean + credit, clean.replace(credit, "")):
-                readme.write_text(content)
-                self.assertTrue(any(f.path == "README.md" for f in gate.check_repo(root)))
-            readme.write_text(clean)
-            other = root / "CHANGELOG.md"
-            other.write_text(other.read_text() + credit)
-            self.assertTrue(gate._check_leaks(root, [other]))
+            for rel in ("README.md", "CHANGELOG.md"):
+                with self.subTest(path=rel):
+                    page = root / rel
+                    page.write_text(page.read_text() + "\n" + gate.ATTRIBUTION + "\n")
+                    findings = gate._check_leaks(root, [page])
+                    self.assertEqual([(f.path, f.code) for f in findings], [(rel, "FORBIDDEN_INTERNAL_LEAK")])
 
     def test_glossary_requires_letter_sections_and_unique_matching_terms(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

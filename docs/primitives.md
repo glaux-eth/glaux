@@ -26,7 +26,7 @@ The status line of each entry names what remains open for that mechanism. The au
 | 6 | [Configuration commitment with hash openings](#6-configuration-commitment-with-hash-openings) | Implemented since `v0.1.0` | Not assessed |
 | 7 | [Proof of possession for every new key](#7-proof-of-possession-for-every-new-key) | Implemented since `v0.1.0` | Known technique: glaux uses it |
 | 8 | [Key changes signed once and delivered to every network (lazy delivery)](#8-key-changes-signed-once-and-delivered-to-every-network-lazy-delivery) | Implemented since `v0.1.0` | Known technique: glaux uses it |
-| 9 | [Recovery from the chain, without a project server](#9-recovery-from-the-chain-without-a-project-server) | Implemented since `v0.1.0`; TypeScript SDK recovery modules in `@glaux-eth/sdk` `0.11.0` (since `v0.4.0`) | Known technique: glaux uses it |
+| 9 | [Recovery from the chain, without a project server](#9-recovery-from-the-chain-without-a-project-server) | Implemented since `v0.1.0`; TypeScript SDK recovery modules in `@glaux-eth/sdk` `0.12.0` (since `v0.4.0`) | Known technique: glaux uses it |
 | 10 | [Post-quantum ready from day one: fingerprints in the address](#10-post-quantum-ready-from-day-one-fingerprints-in-the-address) | Implemented since `v0.1.0`; formal cryptographic qualification pending | Combination of known elements: glaux combines them |
 | 11 | [A post-quantum reserve with its own governance](#11-a-post-quantum-reserve-with-its-own-governance) | Implemented since `v0.1.0`; formal cryptographic qualification pending | Combination of known elements: glaux combines them |
 | 12 | [MIGRA: a post-quantum migration the user decides](#12-migra-a-post-quantum-migration-the-user-decides) | Implemented since `v0.1.0`; formal cryptographic qualification pending | Combination of known elements: glaux combines them |
@@ -39,7 +39,7 @@ The status line of each entry names what remains open for that mechanism. The au
 | 19 | [An immutable core with no administrator](#19-an-immutable-core-with-no-administrator) | Implemented across three immutable core contracts | Not assessed |
 | 20 | [P-256 on any EVM network: precompile first, software fallback](#20-p-256-on-any-evm-network-precompile-first-software-fallback) | Implemented since `v0.1.0`; non-precompile network qualification on roadmap | Not assessed (standard precompile interface) |
 | 21 | [Core upgrade channel](#21-core-upgrade-channel) | Implemented on the frozen `v0.6.0` core (since `v0.5.0`); replacement module qualification remains open | Not assessed |
-| 22 | [Client safeguards](#22-client-safeguards) | Specified in client guidance; partly implemented in `@glaux-eth/sdk` `0.11.0` (since `v0.4.0`) | Known technique: glaux uses it |
+| 22 | [Client safeguards](#22-client-safeguards) | Specified in client guidance; partly implemented in `@glaux-eth/sdk` `0.12.0` (since `v0.4.0`) | Known technique: glaux uses it |
 
 ---
 
@@ -323,7 +323,7 @@ The status line of each entry names what remains open for that mechanism. The au
 - Native `n = 0` accounts cannot publish a classical opening. `ROTATED` stays clear, so `publishConfig` reverts even before the first certificate.
 - After a post-quantum certificate is applied inside MIGRA or in post-quantum mode, `publishConfig` fails with `BadConfig` because the classical commitment is no longer updated; post-quantum state is read via `pqRoot()` and events instead ([Specification §7.9](spec/spec-part-03.md#79-recovery)).
 
-**Status.** On-chain recovery paths (`publishConfig`, events and calldata replay) are implemented in `v0.1.0`. The alpha TypeScript client SDK `@glaux-eth/sdk` (`0.11.0`, [TypeScript SDK](sdk.md#recovery)) was introduced in `v0.4.0` with recovery descriptors, chain reconstruction, and authenticated discovery; the SDK now offers offline multichain planning through `planMultichainFanout` and the Python recovery CLI offers `plan-exit`. A full end-user recovery UI remains on the roadmap ([milestones](milestones.md)).
+**Status.** On-chain recovery paths (`publishConfig`, events and calldata replay) are implemented in `v0.1.0`. The alpha TypeScript client SDK `@glaux-eth/sdk` (`0.12.0`, [TypeScript SDK](sdk.md#recovery)) was introduced in `v0.4.0` with recovery descriptors, chain reconstruction, and authenticated discovery; the SDK now offers offline multichain planning through `planMultichainFanout` and the Python recovery CLI offers `plan-exit`. A full end-user recovery UI remains on the roadmap ([milestones](milestones.md)).
 
 **Cost.** Comparable-operation measurements pending publication ([cost comparison](comparison.md#cost-comparison)).
 
@@ -457,7 +457,7 @@ The status line of each entry names what remains open for that mechanism. The au
 - No everyday post-quantum module is qualified today; future everyday schemes are planned roadmap work ([milestones](milestones.md)).
 - A certificate delivered ahead of an in-flight built-in post-quantum spend changes `PQ_ROOT_SLOT` and invalidates that spend, requiring a fresh signature ([Specification §10.4](spec/spec-part-04.md#104-limits-and-qualification-gates)).
 
-**Status.** Built-in post-quantum spending and optional module management are implemented since `v0.1.0`. Opt-in daily PQ modules exist in `src/modules/` for the local test bench, with builders in `@glaux-eth/sdk` `0.11.0`. Qualification of a production everyday post-quantum scheme remains open ([milestones](milestones.md)).
+**Status.** Built-in post-quantum spending and optional module management are implemented since `v0.1.0`. Opt-in daily PQ modules exist in `src/modules/` for the local test bench, with builders in `@glaux-eth/sdk` `0.12.0`. Qualification of a production everyday post-quantum scheme remains open ([milestones](milestones.md)).
 
 **Cost.** Comparable-operation measurements pending publication ([cost comparison](comparison.md#cost-comparison)).
 
@@ -714,7 +714,7 @@ The v0.6.0 candidate runtimes are `GlauxAccount` 22,956 B, `GlauxChecks` 21,687 
 - Client safeguards hold only to the extent that the wallet software implements them.
 - The alpha TypeScript client SDK `@glaux-eth/sdk` implements write-before-sign journaling, per-call gas budgets, and strict decoders ([TypeScript SDK](sdk.md)). An earlier version is available on npm under the `alpha` tag, and no full end-user wallet client ships ([milestones](milestones.md)).
 
-**Status.** Specified in the governing specification and [client guidance](client-guidance.md). Client SDK: alpha `@glaux-eth/sdk` `0.11.0` in [`sdk/`](../sdk/README.md); a full end-user wallet client is planned on the public roadmap ([milestones](milestones.md)).
+**Status.** Specified in the governing specification and [client guidance](client-guidance.md). Client SDK: alpha `@glaux-eth/sdk` `0.12.0` in [`sdk/`](../sdk/README.md); a full end-user wallet client is planned on the public roadmap ([milestones](milestones.md)).
 
 **Cost.** Not applicable.
 
@@ -736,6 +736,6 @@ The v0.6.0 candidate runtimes are `GlauxAccount` 22,956 B, `GlauxChecks` 21,687 
 
 **Positioning against the reviewed market.** The [comparison](comparison.md) gives the reviewed accounts, sources, and conditions for both positioning claims. Post-quantum multisignatures have precedents outside the EVM. QRL has supported them since 2020 ([QRL multisignature wallets](https://www.theqrl.org/blog/post-quantum-secure-multisignature-wallets/), [QRL Bromine hard fork](https://www.theqrl.org/blog/the-qrl-bromine-hardfork-a-look-inside), both accessed 2026-11-24).
 
-glaux has no canonical deployment yet. Release `v0.11.0` includes the TypeScript client SDK `@glaux-eth/sdk` `0.11.0`, uses the frozen `v0.6.0` core contract baseline, and expands the [opt-in contracts](overview.md#opt-in-contracts). A full end-user wallet client remains open. Runtime ERC-4337 bundler acceptance of P-256 verification through `0x100` remains unverified ([milestones](milestones.md)). See the [comparison](comparison.md) for adoption, tooling and policy differences.
+glaux has no canonical deployment yet. Release `v0.12.0` includes the TypeScript client SDK `@glaux-eth/sdk` `0.12.0` and uses the frozen `v0.6.0` core contract baseline. The [opt-in contracts](overview.md#opt-in-contracts) are off by default. A full end-user wallet client remains open. Runtime ERC-4337 bundler acceptance of P-256 verification through `0x100` remains unverified ([milestones](milestones.md)). See the [comparison](comparison.md) for adoption, tooling and policy differences.
 
 **Patents.** No patent has been filed for glaux. No patent review has been performed; this is not legal advice.
