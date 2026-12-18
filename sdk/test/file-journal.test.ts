@@ -136,6 +136,35 @@ test("independent instances reload all position kinds and refuse conflicting sig
   assert.deepEqual(readFileSync(path), bytes);
 });
 
+test("a vanished journal blocks conflicting updates on both the writer and a prior reader", async t => {
+  const path = journalPath(t);
+  const writer = new FileJournalStore(path);
+  const { key } = writer.reserveOrVerify(update);
+  const reader = new FileJournalStore(path);
+  assert.equal(reader.get(key), payloadHash);
+  unlinkSync(path);
+
+  const conflict = { ...update, payloadHash: pqRoot };
+  const missing = /journal not found, refusing to sign/;
+  for (const store of [writer, reader, new FileJournalStore(path, { requireExisting: true })]) {
+    assert.throws(() => store.reserveOrVerify(conflict), missing);
+    assert.throws(() => store.get(key), missing);
+    assert.throws(() => store.highestUpgradeEpoch(account), missing);
+    await assert.rejects(guardBeforeSign(store, conflict, () => assert.fail("signed without a journal")), missing);
+    assert.deepEqual(readdirSync(join(path, "..")), []);
+  }
+});
+
+test("requireExisting refuses first use until the journal is initialized", t => {
+  const path = journalPath(t);
+  const store = new FileJournalStore(path, { requireExisting: true });
+  assert.throws(() => store.reserveOrVerify(update), /journal not found, refusing to sign/);
+  assert.equal(existsSync(path), false);
+  new FileJournalStore(path).reserveOrVerify(update);
+  assert.equal(store.reserveOrVerify(update).status, "existing");
+  assert.equal(store.reserveOrVerify({ ...update, updateNonce: 2 }).status, "reserved");
+});
+
 test("atomic replacement preserves the previous open snapshot and cleans up the lock", t => {
   const path = journalPath(t);
   const store = new FileJournalStore(path);

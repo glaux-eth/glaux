@@ -10,7 +10,7 @@ import {
   INITCODE_EIP7702_MARKER, computeUserOpHash, unpackAccountGasLimits, unpackGasFees, userOpHashV08,
 } from "../src/erc4337.js";
 import { CodecError, CommitmentError } from "../src/errors.js";
-import { type PostSweepLog, applyL1ToL2Alias, verifyPostSweepState } from "../src/preflightGuards.js";
+import { type PostSweepLog, EIP7708_SYSTEM_ADDRESS, applyL1ToL2Alias, verifyPostSweepState } from "../src/preflightGuards.js";
 import {
   type PlanSponsoredVaultSweepParams, type SponsoredSweepPlan, type SponsoredSweepReceiptParams,
   planSponsoredVaultSweep, verifySponsoredSweepReceipt,
@@ -207,6 +207,7 @@ test("a poisoned address is refused even when it also appears as an exact refere
 for (const [label, address] of [
   ["zero", ZERO_ADDRESS], ["burn", `0x${"0".repeat(36)}dead`], ["precompile", `0x${"0".repeat(37)}100`],
   ["L2 alias", applyL1ToL2Alias(other)], ["self-sweep", checksumAddress(source)],
+  ["reserved EIP-7708", checksumAddress(EIP7708_SYSTEM_ADDRESS)],
 ] as const) {
   test(`rejects a ${label} destination`, () => {
     reject({ ...native, destination: address, expectedDestination: address, knownL1Contracts: [other] }, CommitmentError);
@@ -328,6 +329,47 @@ test("honest mixed receipt agrees with the underlying guard, including split tra
   assert.deepEqual(verdict.tokensReceived, [{ token, amount: 950n }]);
   assert.equal(verdict.nativeDelta, 20_000_000n);
   assert.ok(verdict.safe);
+});
+
+test("only self-funded sweeps allow an EIP-7708 prefund to the planned EntryPoint", () => {
+  const plan = planSponsoredVaultSweep(tokens);
+  const prefund = transfer(200n, plan.entryPoint, checksumAddress(EIP7708_SYSTEM_ADDRESS) as Address);
+  const verify = (...logs: PostSweepLog[]) => verifySponsoredSweepReceipt(plan, {
+    userOpHash: plan.userOpHash, success: true, finalAccountCode: "0x",
+    receipt: { status: 1, logs: [transfer(1000n), prefund, ...logs] },
+  });
+  assert.ok(verify().safe);
+  for (const to of [other, entryPointAddress("0.7")]) {
+    assert.throws(() => verify(transfer(9n * 10n ** 18n, to, EIP7708_SYSTEM_ADDRESS)), /unauthorized native outflow/);
+  }
+  assert.throws(() => verify(transfer(1n, plan.entryPoint)), /moves assets/);
+});
+
+test("paymaster-funded sweeps accept native delivery but no prefund from the account", () => {
+  const plan = planSponsoredVaultSweep(sponsored);
+  const proof = withLogs(plan, opEvent(plan),
+    transfer(20_000_000n, vault, EIP7708_SYSTEM_ADDRESS),
+    transfer(200n, plan.entryPoint, EIP7708_SYSTEM_ADDRESS, paymaster),
+  );
+  assert.deepEqual(verifySponsoredSweepReceipt(plan, proof), {
+    safe: true, reasons: [], tokensReceived: [{ token, amount: 950n }], nativeDelta: 20_000_000n,
+  });
+  for (const to of [other, plan.entryPoint]) {
+    const logs = withLogs(plan, opEvent(plan), transfer(200n, to, EIP7708_SYSTEM_ADDRESS));
+    assert.throws(() => verifySponsoredSweepReceipt(plan, logs), /unauthorized native outflow/);
+  }
+});
+
+test("sponsored sweep rejects an ERC-20 outflow alongside an EIP-7708 transfer", () => {
+  const plan = planSponsoredVaultSweep(sponsored);
+  const proof = withLogs(plan, opEvent(plan),
+    transfer(200n, vault, EIP7708_SYSTEM_ADDRESS),
+    transfer(200n, plan.entryPoint),
+  );
+  assert.throws(() => verifySponsoredSweepReceipt(plan, proof), {
+    name: "CommitmentError",
+    message: /^post-sweep state check failed: receipt log 3 moves assets/,
+  });
 });
 
 test("every token must arrive regardless of log order", () => {

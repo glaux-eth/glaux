@@ -82,6 +82,12 @@ export const EIP7702_DELEGATION_PREFIX = "0xef0100";
 export const EIP7851_DELEGATION_PREFIX = "0xef0101";
 /** Either designator is a three-byte prefix followed by an address. */
 export const DELEGATION_DESIGNATOR_LENGTH = 3 + ADDRESS_LENGTH;
+/** EIP-7708 emits native ETH transfer logs from this address. */
+export const EIP7708_SYSTEM_ADDRESS: Address = "0xfffffffffffffffffffffffffffffffffffffffe";
+// Apply the same native outflow checks to the zero-padded 0xfffe emitter.
+const NATIVE_TRANSFER_EMITTERS = new Set<Address>([
+  EIP7708_SYSTEM_ADDRESS, "0x000000000000000000000000000000000000fffe",
+]);
 
 const TRANSFER_TOPIC = hashText("Transfer(address,address,uint256)");
 const TRANSFER_SINGLE_TOPIC = hashText("TransferSingle(address,address,address,uint256,uint256)");
@@ -93,6 +99,7 @@ const SENTINEL_ADDRESSES: ReadonlyMap<string, string> = new Map([
   [`0x${"0".repeat(36)}dead`, "the conventional 0x...dead burn address"],
   [`0xdead${"0".repeat(16)}42069420694206942069`, "a well-known burn address"],
   [`0x${"f".repeat(40)}`, "the all-ones sentinel address"],
+  [EIP7708_SYSTEM_ADDRESS, "the EIP-7708 system address"],
   [`0x${"e".repeat(40)}`, "the native-asset placeholder used by token routers, not an account"],
   [`0x7702${"0".repeat(36)}`, "the ERC-4337 EIP-7702 initCode marker, not an account"],
 ]);
@@ -532,6 +539,8 @@ export interface PostSweepStateParams {
   readonly finalAccountCode: BytesLike;
   /** The delegate the account must still name after the sweep. When absent, the delegation must be cleared. */
   readonly expectedFinalDelegate?: Address;
+  /** Additional destinations for native ETH from the account, such as a self-funded EntryPoint prefund. */
+  readonly allowedNativeSinks?: readonly Address[];
   readonly native?: PostSweepNativeExpectation;
   readonly erc20?: readonly PostSweepTokenExpectation[];
 }
@@ -559,6 +568,7 @@ const SWEEP_FIELDS: readonly string[] = [
   "recipient",
   "finalAccountCode",
   "expectedFinalDelegate",
+  "allowedNativeSinks",
   "native",
   "erc20",
 ];
@@ -631,6 +641,14 @@ function readNative(value: unknown, name: string): NativeExpectation {
   };
 }
 
+function requireSweepAddress(value: unknown, name: string): Address {
+  const address = requireAddress(value, name);
+  if (NATIVE_TRANSFER_EMITTERS.has(address)) {
+    throw new CodecError(`${name} must not be the EIP-7708 system address`);
+  }
+  return address;
+}
+
 function readTokenExpectations(value: unknown, name: string): Map<Address, bigint> {
   const out = new Map<Address, bigint>();
   if (value === undefined) {
@@ -639,7 +657,7 @@ function readTokenExpectations(value: unknown, name: string): Map<Address, bigin
   readPlainArray(value, name, MAX_TOKEN_EXPECTATIONS).forEach((item, index) => {
     const label = `${name}[${index}]`;
     const record = readPlainObject(item, TOKEN_FIELDS, label, "an ERC-20 sweep expectation");
-    const token = requireAddress(record["token"], `${label}.token`);
+    const token = requireSweepAddress(record["token"], `${label}.token`);
     if (out.has(token)) {
       throw new CodecError(`${label}.token ${token} is listed twice`);
     }
@@ -669,16 +687,21 @@ function topicAddress(topic: Hex32): Address | undefined {
 interface Transfer {
   readonly from: Address;
   readonly to: Address;
-  readonly erc20: boolean;
+  readonly kind: "native" | "erc20" | "erc721" | "erc1155";
 }
 
 /** Unrelated logs return undefined. A recognized but malformed transfer returns a refusal reason. */
-function parseTransfer({ topics, data }: ReadLog): Transfer | string | undefined {
+function parseTransfer({ address, topics, data }: ReadLog): Transfer | string | undefined {
   const [signature, first, second, third] = topics;
   let from: Address | undefined;
   let to: Address | undefined;
+  let kind: Transfer["kind"];
   const badAddress = "is a transfer event with a non-canonical address topic";
   if (signature === TRANSFER_TOPIC) {
+    const native = NATIVE_TRANSFER_EMITTERS.has(address);
+    if (native && (topics.length !== 3 || data.length !== WORD_LENGTH)) {
+      return "is an EIP-7708 Transfer that requires three topics and one value word";
+    }
     if (first === undefined || second === undefined) {
       return "is a Transfer that requires three or four topics";
     }
@@ -689,6 +712,7 @@ function parseTransfer({ topics, data }: ReadLog): Transfer | string | undefined
     if (third !== undefined && data.length !== 0) {
       return "is an ERC-721 Transfer with non-empty data";
     }
+    kind = native ? "native" : third === undefined ? "erc20" : "erc721";
     from = topicAddress(first);
     to = topicAddress(second);
   } else if (signature === TRANSFER_SINGLE_TOPIC || signature === TRANSFER_BATCH_TOPIC) {
@@ -704,6 +728,7 @@ function parseTransfer({ topics, data }: ReadLog): Transfer | string | undefined
     if (signature === TRANSFER_BATCH_TOPIC && !isCanonicalTransferBatch(data)) {
       return "is an ERC-1155 TransferBatch with non-canonical data";
     }
+    kind = "erc1155";
     from = topicAddress(second);
     to = topicAddress(third);
   } else {
@@ -712,7 +737,7 @@ function parseTransfer({ topics, data }: ReadLog): Transfer | string | undefined
   if (from === undefined || to === undefined) {
     return badAddress;
   }
-  return { from, to, erc20: topics.length === 3 };
+  return { from, to, kind };
 }
 
 /**
@@ -727,6 +752,8 @@ function parseTransfer({ topics, data }: ReadLog): Transfer | string | undefined
  * - the recipient balance rose by less than `native.minAmount`, or fell;
  * - the account keeps more than `native.maxAccountResidual`;
  * - a log was removed by a reorganization;
+ * - an EIP-7708 Transfer moves ETH from the account to neither the recipient nor an allowed native sink,
+ *   even on a token-only sweep;
  * - an ERC-20, ERC-721 or ERC-1155 transfer event moves assets from the account to any address but the recipient,
  *   or a recognized transfer signature has malformed topics or data;
  * - the ERC-20 `Transfer` logs emitted by an expected token from the account to the recipient total less than its
@@ -736,8 +763,8 @@ function parseTransfer({ topics, data }: ReadLog): Transfer | string | undefined
  */
 export function checkPostSweepState(params: PostSweepStateParams): PostSweepVerdict {
   const record = readPlainObject(params, SWEEP_FIELDS, "params", "post-sweep state parameters");
-  const account = requireAddress(record["account"], "params.account");
-  const recipient = requireAddress(record["recipient"], "params.recipient");
+  const account = requireSweepAddress(record["account"], "params.account");
+  const recipient = requireSweepAddress(record["recipient"], "params.recipient");
   if (account === recipient) {
     throw new CodecError("params.recipient must differ from params.account");
   }
@@ -751,6 +778,8 @@ export function checkPostSweepState(params: PostSweepStateParams): PostSweepVerd
   );
   const finalCode = requireBytes(record["finalAccountCode"], "params.finalAccountCode");
   const expectedFinalDelegate = optionalAddress(record["expectedFinalDelegate"], "params.expectedFinalDelegate");
+  const allowedNativeSinks = new Set(readAddressList(record["allowedNativeSinks"], "params.allowedNativeSinks"));
+  allowedNativeSinks.add(recipient);
   const native = record["native"] === undefined ? undefined : readNative(record["native"], "params.native");
   const tokens = readTokenExpectations(record["erc20"], "params.erc20");
   if (native === undefined && tokens.size === 0) {
@@ -814,11 +843,18 @@ export function checkPostSweepState(params: PostSweepStateParams): PostSweepVerd
     if (transfer.from !== account) {
       return;
     }
+    if (transfer.kind === "native") {
+      // Only the supplied balance delta proves receipt of ETH.
+      if (!allowedNativeSinks.has(transfer.to)) {
+        reasons.push(`${label} shows an unauthorized native outflow of ${bytesToUint(log.data)} wei to ${transfer.to}`);
+      }
+      return;
+    }
     if (transfer.to !== recipient) {
       reasons.push(`${label} moves assets from the account to ${transfer.to}, not to the recipient ${recipient}`);
       return;
     }
-    if (!transfer.erc20 || !tokens.has(log.address)) {
+    if (transfer.kind !== "erc20" || !tokens.has(log.address)) {
       return;
     }
     received.set(log.address, (received.get(log.address) ?? 0n) + bytesToUint(log.data));

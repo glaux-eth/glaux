@@ -421,6 +421,7 @@ export function verifySponsoredSweepReceipt(
   }
   return verifyPostSweepState({
     account, recipient, erc20,
+    allowedNativeSinks: plan.userOp.paymasterAndData === "0x" ? [plan.entryPoint] : [],
     ...(Object.hasOwn(expected, "expectedFinalDelegate") ? { expectedFinalDelegate: expected.expectedFinalDelegate! } : {}),
     receipt,
     finalAccountCode: fields.finalAccountCode as BytesLike,

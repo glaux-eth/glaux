@@ -19,6 +19,7 @@ import {
   type JournalEntryRecord, type JournalReservationResult, type JournalStore,
 } from "../journal.js";
 import { JsonScanner } from "../recovery/descriptor.js";
+import { readPlainObject } from "../strict.js";
 import { requireKnownFields, requireRecord } from "../support.js";
 
 const SCHEMA = "glaux-file-journal/v1";
@@ -116,12 +117,8 @@ class Snapshot {
   }
 }
 
-function load(path: string): Snapshot {
+function decode(raw: string): Snapshot {
   const snapshot = new Snapshot();
-  const stat = lstatSync(path, { throwIfNoEntry: false });
-  if (!stat) return snapshot;
-  if (!stat.isFile() || stat.nlink !== 1) throw new GlauxError("Journal must be a regular file with a single link");
-  const raw = readFileSync(path, "utf8");
   try {
     const doc = requireRecord(JSON.parse(raw), "journal");
     if (doc.schema !== SCHEMA || !Array.isArray(doc.entries)) throw new Error("Invalid schema");
@@ -169,12 +166,35 @@ function syncDirectory(path: string): void {
 /**
  * Synchronous Node reference store for a private directory on a local filesystem with atomic rename
  * and directory fsync. Every signer must use the same path. A stale lock requires offline recovery.
+ * By default the first reservation can create a journal. Pass `{ requireExisting: true }` when
+ * reopening one after a restart. Once this instance sees or creates a file, every operation requires it.
  */
 export class FileJournalStore implements JournalStore {
   readonly #path: string;
+  #requireExisting: boolean;
 
-  constructor(path: string) {
+  constructor(path: string, options: { readonly requireExisting?: boolean } = {}) {
     this.#path = resolve(path);
+    const { requireExisting } = readPlainObject(options, ["requireExisting"], "options", "file journal options");
+    if (requireExisting !== undefined && typeof requireExisting !== "boolean") {
+      throw new CodecError("options.requireExisting must be a boolean");
+    }
+    this.#requireExisting = requireExisting ?? false;
+  }
+
+  #load(): Snapshot {
+    let raw: string;
+    try {
+      const stat = lstatSync(this.#path);
+      this.#requireExisting = true;
+      if (!stat.isFile() || stat.nlink !== 1) throw new GlauxError("Journal must be a regular file with a single link");
+      raw = readFileSync(this.#path, "utf8");
+    } catch (cause) {
+      if (!(cause instanceof Error && "code" in cause && cause.code === "ENOENT")) throw cause;
+      if (this.#requireExisting) throw new GlauxError("journal not found, refusing to sign", { cause });
+      return new Snapshot();
+    }
+    return decode(raw);
   }
 
   reserveOrVerify(record: JournalEntryRecord): JournalReservationResult {
@@ -193,9 +213,12 @@ export class FileJournalStore implements JournalStore {
       } finally {
         closeSync(fd);
       }
-      const snapshot = load(this.#path);
+      const snapshot = this.#load();
       const result = snapshot.reserve(record);
-      if (result.status === "reserved") replace(this.#path, snapshot.encode());
+      if (result.status === "reserved") {
+        replace(this.#path, snapshot.encode());
+        this.#requireExisting = true;
+      }
       // An earlier rename can be visible even if its directory sync failed. Retry that sync on identical calls.
       syncDirectory(this.#path);
       completed = true;
@@ -211,10 +234,10 @@ export class FileJournalStore implements JournalStore {
   }
 
   get(key: string): Hex32 | undefined {
-    return load(this.#path).store.get(key);
+    return this.#load().store.get(key);
   }
 
   highestUpgradeEpoch(account: BytesLike): bigint | undefined {
-    return load(this.#path).store.highestUpgradeEpoch(account);
+    return this.#load().store.highestUpgradeEpoch(account);
   }
 }
