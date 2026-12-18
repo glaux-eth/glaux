@@ -4,7 +4,7 @@
 
 - **No seed phrase, EOA master key, MPC or admin.** The EVM verifies any 2 of 3 or 4 equal keys on-chain — mix phone secure elements, passkeys, YubiKeys and hardware wallets.
 - **Sign each key change once** and apply it on any compatible chain without a waiting period or vendor server.
-- **Recover in one transaction.** On a new L2 with matching contracts, deploy at the same address, replay public chain history and spend with your current keys.
+- **Recover in one transaction.** On a new L2 with matching contracts, deploy at the same address, replay public chain history and spend with your current keys. Local Osaka tests with the P-256 precompile fit 100 key changes and a spend in one transaction; [longer histories take several](docs/replay-cost-curve.md).
 - **Public backup, zero secrets.** Store your address and creation record (`BirthSegment`) anywhere without granting spending power — `0 B` of private backup required.
 - **Build post-quantum protection into your address.** Classical keys can never alter or remove a reserve of two or more FIPS 205 `SLH-DSA` keys.
 - **Stateless `SLH-DSA`** means no signing state to lose and zero PQ verification gas on daily hybrid spends.
