@@ -124,7 +124,7 @@ The [candidate manifest](deploy/glaux-k1-testnet-candidate.json) records the six
 | Base Sepolia | 84532 | [84532.json](deploy/chains/84532.json) |
 | OP Sepolia | 11155420 | [11155420.json](deploy/chains/11155420.json) |
 
-See the [shared addresses and verification commands](docs/multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false). [Operator acceptance](docs/milestones.md#v0120-testnet-milestone) still requires live evidence for per-network costs, ERC-4337 bundlers, recovery and interoperability. [Physical device testing](docs/device-testing.md) and formal [quantum random oracle model analysis](docs/post-quantum.md) remain open.
+See the [shared addresses and verification commands](docs/multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false). Live multi-chain recovery and atomic catch-up delivery across Ethereum Sepolia and a virgin Arbitrum Sepolia account are published in the [Issue #46 proof bundle](docs/proofs/issue-46/) ([runbook](docs/recovery-proof-runbook.md)). [Operator acceptance](docs/milestones.md#v0120-testnet-milestone) still requires live evidence for per-network costs, ERC-4337 bundlers, and interoperability. [Physical device testing](docs/device-testing.md) and formal [quantum random oracle model analysis](docs/post-quantum.md) remain open.
 
 [Release `v0.12.0`](CHANGELOG.md#0120---2026-12-18) adds OP Sepolia records, [chain qualification tools](docs/add-a-chain.md), [device probes](docs/device-probe/README.md) and offline recovery and interoperability tools. The SDK adds stealth meta-address retirement and stricter ML-KEM key validation, sweep checks and journal handling.
 
