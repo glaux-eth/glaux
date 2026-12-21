@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -261,13 +262,14 @@ def test_cli_prints_the_bundle_without_out(tmp_path: Path, capsys: pytest.Captur
     node = FakeNode(ETHEREUM)
     row = _add(node, ETHEREUM)
     manifest_path = _write_json(
-        tmp_path / "manifest.json", {"chains": [{"chain_id": ETHEREUM, "rpc_url": URLS[ETHEREUM], "txs": [row]}]}
+        tmp_path / "manifest.json", {"chains": [{"chain_id": ETHEREUM, "rpc_url": LEAK_URL, "txs": [row]}]}
     )
 
-    status = collector.main(["--manifest", str(manifest_path)], transport_factory=_factory({URLS[ETHEREUM]: node}))
+    status = collector.main(["--manifest", str(manifest_path)], transport_factory=_factory({LEAK_URL: node}))
     captured = capsys.readouterr()
 
     assert status == 0, captured.err
+    _assert_no_secret(captured.out, captured.err)
     bundle = json.loads(captured.out)
     assert bundle == comparator.normalize_bundle(bundle)
     assert bundle["chains"][0]["receipts"][0]["tx_hash"] == row["tx_hash"]
@@ -287,9 +289,9 @@ def test_empty_input_has_zero_calldata_bytes() -> None:
 
 
 def test_gas_price_falls_back_to_the_transaction_only_without_effective_gas_price() -> None:
-    row = _collect_one(ETHEREUM, tx={"gasPrice": hex(7)}, receipt={"effectiveGasPrice": DROP})
+    row = _collect_one(ETHEREUM, tx={"type": "0x0", "gasPrice": hex(7)}, receipt={"effectiveGasPrice": DROP})
     assert row["effective_gas_price_wei"] == 7
-    row = _collect_one(ETHEREUM, tx={"gasPrice": hex(7)})
+    row = _collect_one(ETHEREUM, tx={"type": "0x2", "gasPrice": hex(7), "maxFeePerGas": hex(GAS_PRICE * 2)})
     assert row["effective_gas_price_wei"] == GAS_PRICE
     with pytest.raises(collector.CollectionError, match="gasPrice"):
         _collect_one(ETHEREUM, tx={"gasPrice": DROP}, receipt={"effectiveGasPrice": DROP})
@@ -400,6 +402,18 @@ def test_default_http_transport_failure_is_redacted_and_read_only(
     assert opener.call_args.kwargs["timeout"] == 3.0
 
 
+@pytest.mark.parametrize("source", ["transport", "node"])
+def test_rpc_errors_omit_partial_endpoint_echoes(source: str) -> None:
+    url = f"https://{LEAK_PATH}.example.invalid"
+    message = f"unknown project {LEAK_PATH}"
+    transport = Mock(return_value={"jsonrpc": "2.0", "id": 1, "error": {"message": message}})
+    if source == "transport":
+        transport.side_effect = TransportError(message)
+    with pytest.raises(RpcError, match="eth_chainId") as error:
+        collector.rpc_caller(transport, url)("eth_chainId", [])
+    _assert_no_secret(str(error.value))
+
+
 @pytest.mark.parametrize(
     "argv",
     [
@@ -433,6 +447,23 @@ def test_cli_does_not_echo_unrecognized_arguments(capsys: pytest.CaptureFixture[
     _assert_no_secret(capsys.readouterr().err)
 
 
+@pytest.mark.parametrize("argv", [["--manifest", LEAK_URL], ["--manifest", "m", f"--allow-zero-l1-fee={LEAK_URL}"]])
+def test_cli_does_not_echo_misplaced_urls(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        collector.main(argv)
+    assert exit_info.value.code == 2
+    captured = capsys.readouterr()
+    _assert_no_secret(captured.err, captured.out)
+
+
+def test_cli_handles_transport_setup_error(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = _write_json(tmp_path / "manifest.json", _valid_manifest())
+    factory = Mock(side_effect=OSError(f"failed to open {LEAK_URL}"))
+    assert collector.main(["--manifest", str(path), "--rpc", f"{BASE}={LEAK_URL}"], transport_factory=factory) == 1
+    captured = capsys.readouterr()
+    _assert_no_secret(captured.err, captured.out)
+
+
 # Fail-closed collection.
 
 
@@ -444,12 +475,12 @@ def test_chain_id_mismatch_stops_before_reading_transactions() -> None:
     assert node.methods == ["eth_chainId"]
 
 
-@pytest.mark.parametrize("chain_id_reply", ["0x0", "0xzz", "", None, 11155111])
+@pytest.mark.parametrize("chain_id_reply", ["0x0", "0xzz", "", None, 11155111, f"0x0{ETHEREUM:x}", hex(2**64)])
 def test_malformed_chain_id_fails_closed(chain_id_reply: Any) -> None:
     node = FakeNode(ETHEREUM)
     node.chain_id = chain_id_reply
     row = _add(node, ETHEREUM)
-    with pytest.raises(collector.CollectionError, match="malformed or nonpositive"):
+    with pytest.raises(collector.CollectionError, match="eth_chainId (must be|exceeds)"):
         _collect(ETHEREUM, node, row)
     assert node.methods == ["eth_chainId"]
 
@@ -460,6 +491,8 @@ def test_malformed_chain_id_fails_closed(chain_id_reply: Any) -> None:
         (lambda node, key: node.txs.pop(key), "transaction not found"),
         (lambda node, key: node.txs[key].update(blockNumber=None), "transaction is pending"),
         (lambda node, key: node.txs[key].pop("blockNumber"), "transaction is pending"),
+        (lambda node, key: node.txs[key].update(blockHash=None), "transaction is pending"),
+        (lambda node, key: node.txs[key].pop("blockHash"), "transaction is pending"),
         (lambda node, key: node.receipts.pop(key), "receipt not found"),
         (lambda node, key: node.txs.__setitem__(key, ["not", "an", "object"]), "malformed transaction"),
         (lambda node, key: node.receipts.__setitem__(key, "0x1"), "malformed receipt"),
@@ -490,6 +523,10 @@ def test_unsuccessful_receipt_status_fails_closed(status: Any, message: str) -> 
         (None, {"blockNumber": hex(1)}, "blockNumber differ"),
         ({"blockNumber": hex(2)}, None, "blockNumber differ"),
         (None, {"blockHash": "0x" + "cd" * 32}, "blockHash differ"),
+        (None, {"blockHash": None}, "blockHash"),
+        (None, {"blockHash": DROP}, "blockHash"),
+        ({"blockHash": "0x12"}, {"blockHash": "0x12"}, "blockHash"),
+        ({"blockHash": "0x" + "z" * 64}, {"blockHash": "0x" + "z" * 64}, "blockHash"),
         (None, {"transactionHash": "0x" + "ee" * 32}, "receipt hash does not match"),
         (None, {"transactionHash": DROP}, "receipt hash does not match"),
         ({"hash": "0x" + "ee" * 32}, None, "transaction hash does not match"),
@@ -523,6 +560,8 @@ def test_malformed_calldata_fails_closed(calldata: Any) -> None:
         (ETHEREUM, {"gasUsed": "-0x1"}, "canonical"),
         (ETHEREUM, {"gasUsed": DROP}, "canonical"),
         (OP, {"l1Fee": "0x"}, "canonical"),
+        (BASE, {"l1Fee": "0x00"}, "canonical"),
+        (OP, {"l1Fee": "0x01"}, "canonical"),
         (OP, {"l1Fee": 5}, "canonical"),
     ],
 )
@@ -750,6 +789,74 @@ def test_cli_rejects_bad_output_paths_before_any_request(
     assert json.loads(manifest_path.read_text(encoding="utf-8")) == _valid_manifest()
 
 
+@pytest.mark.parametrize("kind", ["symlink", "dangling", "hardlink"])
+def test_cli_rejects_output_links_before_rpc(tmp_path: Path, kind: str) -> None:
+    manifest = _write_json(tmp_path / "manifest.json", _valid_manifest())
+    alias = tmp_path / "bundle.json"
+    if kind == "hardlink":
+        alias.hardlink_to(manifest)
+    else:
+        alias.symlink_to(manifest if kind == "symlink" else tmp_path / "missing")
+    factory = Mock()
+    assert collector.main(["--manifest", str(manifest), "--out", str(alias)], transport_factory=factory) == 2
+    factory.assert_not_called()
+    assert json.loads(manifest.read_bytes()) == _valid_manifest()
+
+
+def test_new_output_aliases_follow_filesystem_rules(tmp_path: Path) -> None:
+    manifest, nodes = _four_chain_world()
+    source = _write_json(tmp_path / "manifest.json", manifest)
+    bundle, report = tmp_path / "result", tmp_path / "RESULT"
+    bundle.touch()
+    aliases = report.exists()
+    bundle.unlink()
+    argv = ["--manifest", str(source), "--out", str(bundle), "--report-json", str(report)]
+    status = collector.main(argv, transport_factory=_factory(nodes))
+    if aliases:
+        assert status == 2
+        assert list(tmp_path.iterdir()) == [source]
+    else:
+        assert status == 0
+        assert json.loads(report.read_bytes()) == comparator.compare(json.loads(bundle.read_bytes()))
+
+
+def test_staging_failure_removes_temps_before_publishing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manifest, nodes = _four_chain_world()
+    source = _write_json(tmp_path / "manifest.json", manifest)
+    bundle, report = tmp_path / "bundle", tmp_path / "report"
+    bundle.write_bytes(b"old bundle")
+    monkeypatch.setattr(os, "fsync", Mock(side_effect=[None, OSError("flush failed")]))
+    argv = ["--manifest", str(source), "--out", str(bundle), "--report-json", str(report)]
+    assert collector.main(argv, transport_factory=_factory(nodes)) == 2
+    assert bundle.read_bytes() == b"old bundle"
+    assert set(tmp_path.iterdir()) == {source, bundle}
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_last_replace_failure_restores_outputs_and_removes_temps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: bool
+) -> None:
+    manifest, nodes = _four_chain_world()
+    source = _write_json(tmp_path / "manifest.json", manifest)
+    bundle, report, markdown = tmp_path / "bundle", tmp_path / "report", tmp_path / "markdown"
+    if existing:
+        bundle.write_bytes(b"old bundle")
+        report.write_bytes(b"old report")
+    markdown.write_bytes(b"old markdown")
+    before = {path: path.read_bytes() for path in tmp_path.iterdir()}
+    replace = os.replace
+
+    def fail_markdown(src: Path, dst: Path) -> None:
+        if dst == markdown:
+            raise OSError("replacement failed")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_markdown)
+    argv = ["--manifest", str(source), "--out", str(bundle), "--report-json", str(report), "--report-md", str(markdown)]
+    assert collector.main(argv, transport_factory=_factory(nodes)) == 2
+    assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
 # Read-only allowlist.
 
 
@@ -773,7 +880,11 @@ def test_rpc_caller_refuses_methods_outside_the_allowlist(method: str) -> None:
 
 @pytest.mark.parametrize(
     "response",
-    [["not", "an", "object"], {"jsonrpc": "2.0", "id": 1}, {"error": {"code": -1}}, {"error": "boom"}],
+    [
+        ["not", "an", "object"], {"jsonrpc": "2.0", "id": 1}, {"error": {"code": -1}}, {"error": "boom"},
+        {"result": "0x1"}, dict(_result("0x1"), id=2), dict(_result("0x1"), id=True),
+        dict(_result("0x1"), jsonrpc="1.0"), dict(_result("0x1"), error=None),
+    ],
 )
 def test_rpc_caller_rejects_malformed_or_error_responses(response: Any) -> None:
     call = collector.rpc_caller(Mock(return_value=response), URLS[BASE])

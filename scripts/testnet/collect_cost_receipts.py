@@ -37,8 +37,8 @@ then has no `l1_fee_wei`, and the comparison treats the fee as an assumed zero.
 
 The bundle is passed through `compare_glaux_safe_eoa.normalize_bundle` before
 it is written, so its schema matches the comparison tool. No output contains an
-RPC URL. Every error message is scrubbed of URLs and endpoint secrets
-(`scripts.tools.rpc_url.redact`). Each output file is written atomically.
+RPC URL. Errors omit remote messages and are scrubbed of URLs and endpoint
+secrets (`scripts.tools.rpc_url.redact`). Each output file is written atomically.
 
 Usage::
 
@@ -61,6 +61,7 @@ import re
 import sys
 import tempfile
 from collections.abc import Callable, Iterable
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -68,10 +69,10 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.bundler.probe_bundler import Transport, TransportError, http_transport  # noqa: E402
-from scripts.testnet.qualify_network import RpcError, read_chain_id  # noqa: E402
+from scripts.testnet.qualify_network import RpcError  # noqa: E402
 from scripts.tools import compare_glaux_safe_eoa as comparator  # noqa: E402
 from scripts.tools import strict_json  # noqa: E402
-from scripts.tools.rpc_url import redact_and_truncate, validate_rpc_url  # noqa: E402
+from scripts.tools.rpc_url import PLACEHOLDER, redact_and_truncate, validate_rpc_url  # noqa: E402
 
 CHAIN_ID_METHOD = "eth_chainId"
 TX_METHOD = "eth_getTransactionByHash"
@@ -84,6 +85,7 @@ MIN_GAS_USED = 21_000
 UINT64_LIMIT = 2**64
 DEFAULT_TIMEOUT_SECONDS = 20.0
 MESSAGE_LIMIT = 500
+_TRANSPORT_ERRORS = (TransportError, http.client.HTTPException, OSError, ValueError, OverflowError)
 
 MANIFEST_FIELDS = frozenset({"chains"})
 CHAIN_FIELDS = frozenset({"chain_id", "txs"})
@@ -241,15 +243,19 @@ def rpc_caller(transport: Transport, rpc_url: str = "") -> RpcCaller:
             raise RpcError(f"refused to send a method outside the read-only allowlist ({allowed})")
         try:
             response = transport(method, params)
-        except (TransportError, http.client.HTTPException, OSError, ValueError) as exc:
-            raise RpcError(_scrub(f"{method}: transport failure: {exc}", rpc_url)) from None
-        if not isinstance(response, dict):
+        except _TRANSPORT_ERRORS:
+            # A provider may echo just part of a credential, e.g. one hostname label.
+            raise RpcError(_scrub(f"{method}: transport failure: {PLACEHOLDER}", rpc_url)) from None
+        # http_transport sends JSON-RPC 2.0 requests with integer ID 1.
+        if (
+            not isinstance(response, dict)
+            or response.get("jsonrpc") != "2.0"
+            or type(response.get("id")) is not int
+            or response["id"] != 1
+        ):
             raise RpcError(f"{method}: malformed JSON-RPC response")
-        error = response.get("error")
-        if error is not None:
-            message = error.get("message") if isinstance(error, dict) else None
-            detail = message if isinstance(message, str) and message else "error without a message"
-            raise RpcError(_scrub(f"{method}: JSON-RPC error: {detail}", rpc_url))
+        if "error" in response:
+            raise RpcError(_scrub(f"{method}: JSON-RPC error: {PLACEHOLDER}", rpc_url))
         if "result" not in response:
             raise RpcError(f"{method}: malformed JSON-RPC response")
         return response["result"]
@@ -305,7 +311,7 @@ def collect_receipt(
         raise CollectionError(f"{label}: transaction not found")
     if not isinstance(tx, dict):
         raise CollectionError(f"{label}: malformed transaction object")
-    if tx.get("blockNumber") is None:
+    if tx.get("blockNumber") is None or tx.get("blockHash") is None:
         raise CollectionError(f"{label}: transaction is pending")
     receipt = call(RECEIPT_METHOD, [tx_hash])
     if receipt is None:
@@ -328,12 +334,11 @@ def collect_receipt(
     block_number = _quantity(receipt.get("blockNumber"), f"{label}: receipt blockNumber")
     if _quantity(tx["blockNumber"], f"{label}: transaction blockNumber") != block_number:
         raise CollectionError(f"{label}: transaction and receipt blockNumber differ")
-    tx_block_hash, receipt_block_hash = tx.get("blockHash"), receipt.get("blockHash")
-    if tx_block_hash is not None and receipt_block_hash is not None and (
-        not isinstance(tx_block_hash, str)
-        or not isinstance(receipt_block_hash, str)
-        or tx_block_hash.lower() != receipt_block_hash.lower()
-    ):
+    for name, source in (("transaction", tx), ("receipt", receipt)):
+        block_hash = source.get("blockHash")
+        if not isinstance(block_hash, str) or not comparator.TX_HASH.fullmatch(block_hash):
+            raise CollectionError(f"{label}: {name} blockHash must be 0x followed by 64 hex digits")
+    if tx["blockHash"].lower() != receipt["blockHash"].lower():
         raise CollectionError(f"{label}: transaction and receipt blockHash differ")
 
     gas_used = _quantity(receipt.get("gasUsed"), f"{label}: receipt gasUsed")
@@ -362,10 +367,9 @@ def collect_receipt(
 
 
 def _check_chain_id(call: RpcCaller, expected: int) -> None:
-    try:
-        found = read_chain_id(call)
-    except ValueError:
-        raise CollectionError(f"chain {expected}: eth_chainId returned a malformed or nonpositive quantity") from None
+    found = _quantity(call(CHAIN_ID_METHOD, []), f"chain {expected}: eth_chainId")
+    if not found:
+        raise CollectionError(f"chain {expected}: eth_chainId must be positive")
     if found != expected:
         raise CollectionError(f"chain {expected}: eth_chainId returned {found}; refusing to read another chain")
 
@@ -393,8 +397,8 @@ def collect(
         url = rpc_urls[chain_id]
         try:
             transport = transport_factory(url, timeout)
-        except (TransportError, ValueError) as exc:
-            raise RpcError(_scrub(f"chain {chain_id}: cannot open the RPC transport: {exc}", url)) from None
+        except _TRANSPORT_ERRORS:
+            raise RpcError(f"chain {chain_id}: cannot open the RPC transport: {PLACEHOLDER}") from None
         call = rpc_caller(transport, url)
         _check_chain_id(call, chain_id)
         receipts = [
@@ -440,27 +444,39 @@ def _check_output_paths(manifest: Path, outputs: list[Path]) -> None:
         if not path.parent.is_dir():
             raise UsageError(f"output directory does not exist: {path.parent}")
         resolved = path.resolve()
-        if resolved in taken:
+        if resolved in taken or (path.exists() and any(other.exists() and path.samefile(other) for other in taken)):
             raise UsageError("the manifest and every output path must be distinct")
         taken.append(resolved)
 
 
-def _write_atomic(outputs: dict[Path, bytes]) -> None:
-    """Stage every output in a temporary file next to it, then move each into place with `os.replace`."""
+def _write_atomic(manifest: Path, outputs: dict[Path, bytes]) -> None:
+    """Stage complete files and undo earlier replacements if a later output fails."""
     staged: dict[Path, Path] = {}
-    try:
+    with ExitStack() as cleanup, ExitStack() as rollback:
         for path, data in outputs.items():
-            descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-            staged[path] = Path(name)
-            with os.fdopen(descriptor, "wb") as handle:
+            with tempfile.NamedTemporaryFile(dir=path.parent.resolve(), delete=False) as handle:
+                staged[path] = Path(handle.name)
+                cleanup.callback(staged[path].unlink, missing_ok=True)
                 handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
-        for path, temp in staged.items():
+
+        # Recheck after RPC and after each creation. A new file can make a
+        # case or Unicode variant of its name resolve to the same inode.
+        for index, (path, temp) in enumerate(staged.items()):
+            _check_output_paths(manifest, list(staged))
+            backup = None
+            new = not path.exists()
+            if not new and index + 1 < len(staged):
+                directory = cleanup.enter_context(tempfile.TemporaryDirectory(dir=temp.parent))
+                backup = Path(directory) / "original"
+                backup.hardlink_to(path)
             os.replace(temp, path)
-    finally:
-        for temp in staged.values():
-            temp.unlink(missing_ok=True)
+            if new:
+                rollback.callback(path.unlink, missing_ok=True)
+            elif backup is not None:
+                rollback.callback(os.replace, backup, path)
+        rollback.pop_all()
 
 
 def _dump(value: object) -> bytes:
@@ -472,19 +488,32 @@ def _fail(message: str, secrets: list[str], status: int) -> int:
     return status
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        # argparse can echo an unexpected value attached to a flag.
+        super().error(_scrub(message))
+
+
+def _local_path(value: str) -> Path:
+    # Path collapses the double slash, making a misplaced URL harder to redact.
+    if "://" in value:
+        raise argparse.ArgumentTypeError("expected a local file path")
+    return Path(value)
+
+
 def main(argv: list[str] | None = None, *, transport_factory: TransportFactory | None = None) -> int:
     """Run the command line and return the exit status; `transport_factory` replaces the HTTP transport."""
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="collect_cost_receipts", description=__doc__.splitlines()[0], allow_abbrev=False
     )
-    parser.add_argument("--manifest", type=Path, required=True, metavar="PATH", help="transaction manifest JSON")
+    parser.add_argument("--manifest", type=_local_path, required=True, metavar="PATH", help="transaction manifest JSON")
     parser.add_argument(
         "--rpc", action="append", default=[], metavar="CHAIN_ID=URL",
         help="https:// endpoint for one chain; overrides the manifest rpc_url (repeatable)",
     )
-    parser.add_argument("--out", type=Path, metavar="PATH", help="receipt bundle path (default: standard output)")
-    parser.add_argument("--report-json", type=Path, metavar="PATH", help="also write the comparison JSON report")
-    parser.add_argument("--report-md", type=Path, metavar="PATH", help="also write the comparison Markdown report")
+    parser.add_argument("--out", type=_local_path, metavar="PATH", help="receipt bundle (default: standard output)")
+    parser.add_argument("--report-json", type=_local_path, metavar="PATH", help="write the comparison JSON report")
+    parser.add_argument("--report-md", type=_local_path, metavar="PATH", help="write the comparison Markdown report")
     parser.add_argument(
         "--allow-zero-l1-fee", action="store_true",
         help="accept OP Stack receipts without l1Fee and leave l1_fee_wei out (an assumed zero)",
@@ -532,8 +561,8 @@ def main(argv: list[str] | None = None, *, transport_factory: TransportFactory |
         return _fail(str(exc), secrets, 1)
 
     try:
-        _write_atomic(outputs)
-    except OSError as exc:
+        _write_atomic(args.manifest, outputs)
+    except (OSError, UsageError) as exc:
         return _fail(f"cannot write the outputs: {exc}", secrets, 2)
     if args.out is None:
         sys.stdout.write(serialized.decode("utf-8"))
