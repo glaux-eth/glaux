@@ -15,7 +15,18 @@ Every check is a read-only JSON-RPC request. For each requested network:
   number of words (not applicable on an L1);
 - `logs_window`: `eth_getLogs` for the `Discover` topic over the last 1000
   blocks answers, and a deep window either answers consistently or is refused.
-  A refused deep window is reported but does not disqualify the network.
+  A refused deep window is reported but does not disqualify the network;
+- `evm_opcodes`: a read-only creation `eth_call` runs `PUSH0` and `MCOPY` and
+  returns the word one, so a network without either opcode does not pass;
+- `sha256_precompile`: `0x02` returns the SHA-256 digest of the empty input;
+- `block_gas_limit`: the `gasLimit` of the latest block is at least 6,000,000,
+  the minimum to deploy the core and create an account. Below 16,777,216, the
+  capacity of a full 16-signature post-quantum recovery, the network passes with
+  a warning. A transaction gas cap below the block limit is not detected.
+
+With `--core-only` the EntryPoint, Safe and fee oracle checks are reported but
+not required, and an absent `0x100` passes with a warning, as it does with
+`--allow-software-p256`. `--strict-p256` overrides both: an absent `0x100` fails.
 
 With a deployment manifest (`--manifest`), two more read-only checks run right
 after `p256_precompile`:
@@ -74,7 +85,7 @@ Usage::
 
     python -m scripts.testnet.qualify_network --networks arbitrum-sepolia,base-sepolia,ethereum-sepolia
         [--json-out FILE] [--rpc net=url] [--allow-insecure-rpc] [--manifest FILE]
-    python -m scripts.testnet.qualify_network --custom-rpc URL [--chain-id INT] [--core-only]
+    python -m scripts.testnet.qualify_network --custom-rpc URL [--chain-id INT] [--core-only] [--strict-p256]
 
 The return code is 0 when every requested network qualifies, 1 otherwise and 2
 when the arguments are invalid or the manifest cannot be read or is invalid.
@@ -125,6 +136,16 @@ PROBE_VALID = "0x" + PV_H + PV_R + PV_S + PV_X + PV_Y
 PROBE_INVALID = "0x" + PV_H_NEG + PV_R + PV_S + PV_X + PV_Y
 WORD = 32
 ONE = (1).to_bytes(WORD, "big")
+
+#: Creation code of the opcode probe: `PUSH0 PUSH0 PUSH0 MCOPY PUSH1 1 PUSH0 MSTORE PUSH1 0x20 PUSH0 RETURN`.
+EVM_OPCODES_INITCODE = "0x5f5f5f5e60015f5260205ff3"
+SHA256_PRECOMPILE = "0x0000000000000000000000000000000000000002"
+#: SHA-256 digest of the empty input.
+SHA256_EMPTY_DIGEST = "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+#: Smallest block gas limit that fits the core deployment and an account creation.
+MIN_BLOCK_GAS_LIMIT = 6_000_000
+#: Block gas limit that fits a full 16-signature post-quantum recovery; a lower one is a warning.
+FULL_RECOVERY_BLOCK_GAS_LIMIT = 16_777_216
 
 #: topic0 of `event Discover(bytes32 indexed slotHash)`.
 DISCOVER_TOPIC0 = "0x" + keccak(b"Discover(bytes32)").hex()
@@ -391,6 +412,32 @@ def _check_logs(call: Callable[[str, list[Any]], Any], head: list[int]) -> Check
     ok = not deep["accepted"] or deep["logs"] >= recent
     detail = {"topic0": DISCOVER_TOPIC0, "recent_blocks": LOG_WINDOW, "recent_logs": recent}
     return ok, detail | {"deep_blocks": DEEP_LOG_WINDOW, "deep": deep}
+
+
+def _check_evm_opcodes(call: Callable[[str, list[Any]], Any]) -> Check:
+    """Require a creation call that runs `PUSH0` and `MCOPY` to return the word one."""
+    reply = _data(call("eth_call", [{"data": EVM_OPCODES_INITCODE}, "latest"]))
+    return reply == ONE, {"opcodes": ["PUSH0", "MCOPY"], "reply": "0x" + reply.hex()}
+
+
+def _check_sha256(call: Callable[[str, list[Any]], Any]) -> Check:
+    """Require the SHA-256 precompile to return the digest of the empty input."""
+    reply = "0x" + _data(call("eth_call", [{"to": SHA256_PRECOMPILE, "data": "0x"}, "latest"])).hex()
+    detail = {"address": SHA256_PRECOMPILE, "expected": SHA256_EMPTY_DIGEST, "reply": reply}
+    return reply == SHA256_EMPTY_DIGEST, detail
+
+
+def _check_block_gas_limit(call: Callable[[str, list[Any]], Any]) -> Check:
+    """Require the gas limit of the latest block to reach `MIN_BLOCK_GAS_LIMIT`."""
+    block = call("eth_getBlockByNumber", ["latest", False])
+    if not isinstance(block, dict):
+        raise ValueError("malformed block result")
+    gas_limit = _quantity(block.get("gasLimit"))
+    return gas_limit >= MIN_BLOCK_GAS_LIMIT, {
+        "gas_limit": gas_limit,
+        "minimum": MIN_BLOCK_GAS_LIMIT,
+        "full_recovery": FULL_RECOVERY_BLOCK_GAS_LIMIT,
+    }
 
 
 def extract_manifest_nodes(manifest: dict[str, Any]) -> tuple[list[dict[str, str]], str]:
@@ -679,6 +726,7 @@ def qualify_network(
     allow_insecure_rpc: bool = False,
     core_only: bool = False,
     allow_software_p256: bool = False,
+    strict_p256: bool = False,
 ) -> dict:
     """Run every check against one network and return its report entry.
 
@@ -687,7 +735,8 @@ def qualify_network(
     `account_init_hash` follow `p256_precompile`; a manifest whose DAG nodes are invalid raises `ValueError` before
     any request is sent. The check `call_overhead` comes last: it fails when a projected overhead exceeds its bound
     or the probe is unavailable. `core_only` keeps ecosystem checks in the report without requiring them to pass.
-    `allow_software_p256` and `core_only` both accept an empty precompile with a warning.
+    `allow_software_p256` and `core_only` both accept an empty precompile with a warning, unless `strict_p256`
+    requires the native one.
     """
     url = rpc_url or network.rpc
     validate_rpc_url(url, allow_insecure_http=allow_insecure_rpc)
@@ -733,6 +782,9 @@ def qualify_network(
         ("safe_proxy_factory", lambda: _check_code(call, SAFE_PROXY_FACTORY, None)),
         ("fee_oracle", lambda: _check_fee_oracle(call, network.fee_oracle)),
         ("logs_window", lambda: _check_logs(call, head)),
+        ("evm_opcodes", lambda: _check_evm_opcodes(call)),
+        ("sha256_precompile", lambda: _check_sha256(call)),
+        ("block_gas_limit", lambda: _check_block_gas_limit(call)),
     )
     checks = []
     warnings = []
@@ -741,13 +793,18 @@ def qualify_network(
             ok, detail = body()
         except (RpcError, ValueError) as exc:
             ok, detail = False, {"error": redact(str(exc), url)}
-        if name == "p256_precompile":
-            for key in ("valid_reply", "invalid_reply"):
-                if key in detail:
-                    detail[key] = redact(detail[key], url)
-            if detail.get("p256_mode") == "software_fallback" and (allow_software_p256 or core_only):
+        for key in ("valid_reply", "invalid_reply", "reply"):
+            if key in detail:
+                detail[key] = redact(detail[key], url)
+        if name == "p256_precompile" and detail.get("p256_mode") == "software_fallback":
+            if (allow_software_p256 or core_only) and not strict_p256:
                 ok = True
                 warnings.append("p256_precompile: 0x100 returned empty replies, using the Glaux software verifier")
+        if name == "block_gas_limit" and ok and detail["gas_limit"] < FULL_RECOVERY_BLOCK_GAS_LIMIT:
+            warnings.append(
+                f"block_gas_limit: the block gas limit of {detail['gas_limit']} is below "
+                f"{FULL_RECOVERY_BLOCK_GAS_LIMIT}, the capacity of a full 16-signature post-quantum recovery"
+            )
         if core_only and name in OPTIONAL_CHECKS and not ok:
             warnings.append(f"{name}: optional check failed in core-only qualification")
         checks.append({"name": name, "ok": ok, "detail": detail})
@@ -777,6 +834,7 @@ def build_report(
     allow_insecure_rpc: bool = False,
     core_only: bool = False,
     allow_software_p256: bool = False,
+    strict_p256: bool = False,
     custom_network: Network | None = None,
 ) -> dict:
     """Qualify the named networks, each on its default RPC unless `urls` overrides it, and return the report.
@@ -804,6 +862,7 @@ def build_report(
             allow_insecure_rpc=allow_insecure_rpc,
             core_only=core_only,
             allow_software_p256=allow_software_p256,
+            strict_p256=strict_p256,
         )
         for name, network in requested.items()
     }
@@ -823,6 +882,11 @@ def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> in
     parser.add_argument("--fee-oracle", metavar="{none,op,arb}", help="custom network fee oracle (default: none)")
     parser.add_argument("--core-only", action="store_true", help="require only checks for the native core")
     parser.add_argument("--allow-software-p256", action="store_true", help="accept an absent P-256 precompile")
+    parser.add_argument(
+        "--strict-p256",
+        action="store_true",
+        help="require the native P-256 precompile at 0x100, also with --core-only or --allow-software-p256",
+    )
     parser.add_argument("--json-out", type=Path, help="write the JSON report to this file instead of stdout")
     parser.add_argument(
         "--rpc", action="append", default=[], metavar="NET=URL", help="override one network's RPC (https://)"
@@ -898,6 +962,7 @@ def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> in
         allow_insecure_rpc=args.allow_insecure_rpc,
         core_only=args.core_only,
         allow_software_p256=args.allow_software_p256,
+        strict_p256=args.strict_p256,
         custom_network=custom_network,
     )
     text = json.dumps(report, indent=2, sort_keys=True) + "\n"
