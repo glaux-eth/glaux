@@ -1,0 +1,44 @@
+{
+  "bundlers": [
+    {
+      "chain_id": 84532,
+      "entrypoint": "0x0000000071727de22e5e9d8baf0edac6f37da032",
+      "error": null,
+      "gas_estimate": {
+        "callGasLimit": 90464,
+        "paymasterPostOpGasLimit": 0,
+        "paymasterVerificationGasLimit": 0,
+        "preVerificationGas": 62651,
+        "verificationGasLimit": 417542
+      },
+      "latency_ms": 402.674,
+      "name": "pimlico",
+      "ok": true
+    },
+    {
+      "chain_id": 84532,
+      "entrypoint": "0x0000000071727de22e5e9d8baf0edac6f37da032",
+      "error": null,
+      "gas_estimate": {
+        "callGasLimit": 200000,
+        "preVerificationGas": 100000,
+        "verificationGasLimit": 499999
+      },
+      "latency_ms": 336.804,
+      "name": "candide",
+      "ok": true
+    }
+  ],
+  "erc6492": {
+    "chain_id": 84532,
+    "error": null,
+    "is_erc6492_wrapped": true,
+    "latency_ms": 348.21,
+    "mode": "deployless",
+    "ok": true,
+    "valid": true,
+    "validator_address": null
+  },
+  "ok": true,
+  "schema": "bundler-erc6492-probe/1"
+}
