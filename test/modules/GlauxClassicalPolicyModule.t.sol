@@ -1009,9 +1009,6 @@ contract ClassicalPolicySignaturesTest is ClassicalPolicyFixture {
     }
 
     function test_rawP256AndWebAuthnOperatingKeys() public {
-        if (module.P256_BACKEND() == module.P256_VERIFIER()) {
-            vm.expectCall(address(0x100), "", 0);
-        }
         uint256 secret = 301;
         (uint256 x, uint256 y) = vm.publicKeyP256(secret);
         ClassicalKey memory guardian;
@@ -1021,12 +1018,14 @@ contract ClassicalPolicySignaturesTest is ClassicalPolicyFixture {
         (bytes32 r, bytes32 s) = vm.signP256(secret, digest);
         bytes memory prefix = abi.encodePacked(uint8(0), uint48(START), uint48(START));
         op.signature = abi.encodePacked(prefix, r, s);
+        _expectP256(abi.encode(digest, r, s, x, y));
         _handle(op);
 
         _setKeys(ClassicalKey(2, bytes32(x), bytes32(y)), guardian);
         op = _op(abi.encodeCall(Actions.spend, (_native(2))));
         digest = policy.operationDigest(op, uint48(START), uint48(START));
-        (r, s) = vm.signP256(secret, GlauxRef.webauthnMessage(digest, DEFAULT_AUTH_DATA, DEFAULT_CLIENT_FIELDS));
+        digest = GlauxRef.webauthnMessage(digest, DEFAULT_AUTH_DATA, DEFAULT_CLIENT_FIELDS);
+        (r, s) = vm.signP256(secret, digest);
         op.signature = abi.encodePacked(prefix, r, s);
         assertEq(_validateAsEntryPoint(op, 0), 1);
         op.signature = abi.encodePacked(prefix, r, s, uint8(1));
@@ -1041,8 +1040,17 @@ contract ClassicalPolicySignaturesTest is ClassicalPolicyFixture {
         assertEq(_validateAsEntryPoint(op, 0), 1);
         op.signature =
             abi.encodePacked(prefix, r, s, uint8(DEFAULT_AUTH_DATA.length), DEFAULT_AUTH_DATA, DEFAULT_CLIENT_FIELDS);
+        _expectP256(abi.encode(digest, r, s, x, y));
         _handle(op);
         assertEq(PAYEE.balance, 3);
+    }
+
+    function _expectP256(bytes memory input) private {
+        (bool success, bytes memory result) = address(0x100).staticcall(input);
+        assertTrue(success);
+        assertTrue(result.length == 0 || keccak256(result) == keccak256(abi.encode(uint256(1))));
+        vm.expectCall(address(0x100), input, 1);
+        vm.expectCall(module.P256_VERIFIER(), input, result.length == 0 ? 1 : 0);
     }
 
     function test_digestBindsEveryEnvelopeField() public {
@@ -1166,24 +1174,29 @@ contract ClassicalPolicyDeploymentTest is Test {
         assertLe(initcode, 49_152);
     }
 
-    function test_selectsCodeFreeP256PrecompileOnlyWhenItVerifies() public {
-        address native = address(0x100);
-        // Osaka uses the real precompile and Foundry protects it from etching.
-        if (_deploy(config).P256_BACKEND() == native) return;
-        bytes32 x = 0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296;
-        bytes32 y = 0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5;
-        bytes32 s = bytes32(uint256(x) + 1);
-        vm.mockCall(native, abi.encode(uint256(1), x, s, x, y), abi.encode(uint256(1)));
-        vm.mockCall(native, abi.encode(uint256(2), x, s, x, y), abi.encode(uint256(0)));
-        vm.etch(native, "");
-        assertEq(_deploy(config).P256_BACKEND(), native);
+    function test_create2CodehashIndependentOfP256Precompile() public {
+        bytes memory init = _initcode(config);
+        uint256 snapshot = vm.snapshotState();
+        vm.expectCall(address(0x100), "", 0);
+        address first = _deployDeterministic(init);
+        bytes32 runtimeHash = first.codehash;
+        emit log_named_bytes32("CREATE2 runtime hash", runtimeHash);
 
-        vm.mockCall(native, abi.encode(uint256(2), x, s, x, y), abi.encode(uint256(1)));
-        assertEq(_deploy(config).P256_BACKEND(), config.p256Verifier);
+        assertTrue(vm.revertToStateAndDelete(snapshot));
+        vm.chainId(block.chainid + 1);
+        // Toggle the answer at the native address without changing the verifier, deployer or salt.
+        vm.mockCall(address(0x100), bytes(""), abi.encode(uint256(1)));
+        address second = _deployDeterministic(init);
+        assertEq(second, first);
+        assertEq(second.codehash, runtimeHash);
+        assertEq(Policy(second).P256_VERIFIER(), config.p256Verifier);
+    }
 
-        vm.clearMockedCalls();
-        vm.etch(native, hex"00");
-        assertEq(_deploy(config).P256_BACKEND(), config.p256Verifier);
+    function _deployDeterministic(bytes memory init) private returns (address deployed) {
+        assembly ("memory-safe") {
+            deployed := create2(0, add(init, 32), mload(init), 0)
+        }
+        assertGt(deployed.code.length, 0);
     }
 
     function test_constructorRejectsInvalidConfiguration() public {

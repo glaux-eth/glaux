@@ -191,8 +191,11 @@ contract GlauxPqPolicyModule {
     // ------------------------------------------------------------------------------------------ ERC-4337
 
     /// @notice Validate a policy operation. Malformed or frozen operations revert; a failed signature returns 1.
-    /// @dev Signature: validUntil (6 bytes, nonzero) || proof. For a queued execution the EntryPoint checks
-    /// the intersection of the signed validity interval and the queue window.
+    /// @dev Signature: validUntil (6 bytes, nonzero) || proof. The EntryPoint checks the signed expiry,
+    /// intersected with the queue window for queued execution and any fee release time for self-funded ops.
+    /// Validation never reads TIMESTAMP (ERC-7562 OP-011). Execution uses it for the queue and asset caps.
+    /// @return validationData 1 on signature failure, otherwise inclusive validUntil in bits 160..207 and
+    /// validAfter in 208..255. Sign short expiries to release rolling fee capacity promptly.
     function validateUserOp(PackedUserOperation calldata op, bytes32, uint256 missingAccountFunds)
         external
         returns (uint256 validationData)
@@ -327,11 +330,13 @@ contract GlauxPqPolicyModule {
             if (validAfter == 0) revert UnknownSpend();
             uint256 end = validAfter + EXPIRY;
             if (end < validUntil) validUntil = uint48(end);
+            if (validAfter > validUntil) revert NotExecutable();
         }
         if (kind == FREEZE) {
             _setFrozen(epoch, true);
         } else if (maxOpFee != 0) {
-            _debitRing(_feeRing(epoch, kind), MAX_PERIOD_FEE_WEI, maxOpFee, false, true);
+            uint256 release = _debitFee(_feeRing(epoch, kind), maxOpFee, validUntil);
+            if (release > validAfter) validAfter = release;
         }
         _tstore(_ticket(epoch, op.nonce, callDataHash), 1);
         return (validAfter << 208) | (uint256(validUntil) << 160);
@@ -511,11 +516,9 @@ contract GlauxPqPolicyModule {
     function _charge(uint32 epoch, PolicyRule[] memory table, Leg memory leg) private {
         uint256 aggregate = _window(epoch, leg.asset, address(0));
         uint256 pair = _window(epoch, leg.asset, leg.counterparty);
-        uint256 a =
-            _debitRing(aggregate, table[_find(table, leg.asset, address(0))].dailyCap, leg.amount, leg.approval, false);
-        uint256 b = _debitRing(
-            pair, table[_find(table, leg.asset, leg.counterparty)].dailyCap, leg.amount, leg.approval, false
-        );
+        uint256 a = _debitRing(aggregate, table[_find(table, leg.asset, address(0))].dailyCap, leg.amount, leg.approval);
+        uint256 b =
+            _debitRing(pair, table[_find(table, leg.asset, leg.counterparty)].dailyCap, leg.amount, leg.approval);
         // The extra word after the pair ring holds both indices. Zero denotes no reservation.
         if (leg.approval) _store(bytes32(pair + RING), bytes32(1 + a * RING + b));
     }
@@ -538,34 +541,59 @@ contract GlauxPqPolicyModule {
         _store(bytes32(pair + RING), bytes32(0));
     }
 
-    /// @dev Asset rings pack a timestamp and a 192-bit amount. Fees use a second word for each
-    /// timestamp so the full uint256 fee range is preserved. Subtract live entries to avoid overflow.
-    function _debitRing(uint256 base, uint256 remaining, uint256 amount, bool approval, bool fee)
-        private
-        returns (uint256 free)
-    {
+    /// @dev Execution only. Asset rings pack a timestamp and a 192-bit amount.
+    function _debitRing(uint256 base, uint256 remaining, uint256 amount, bool approval) private returns (uint256 free) {
         free = RING;
         for (uint256 i; i < RING; ++i) {
             uint256 entry = uint256(_load(bytes32(base + i)));
-            uint256 timestamp = fee ? uint256(_load(bytes32(base + RING + i))) : entry >> 192;
+            uint256 timestamp = entry >> 192;
             if (entry != 0 && (timestamp == RESERVED_TIMESTAMP || timestamp + WINDOW > block.timestamp)) {
-                remaining -= fee ? entry : uint192(entry);
+                remaining -= uint192(entry);
             } else {
                 free = i;
             }
         }
-        if (amount > remaining) {
-            if (fee) revert FeeCapExceeded();
-            revert WindowCapExceeded();
-        }
+        if (amount > remaining) revert WindowCapExceeded();
         if (free == RING) revert WindowFull();
-        if (fee) {
-            _store(bytes32(base + free), bytes32(amount));
-            _store(bytes32(base + RING + free), bytes32(block.timestamp));
-        } else {
-            uint256 stamp = approval ? RESERVED_TIMESTAMP : block.timestamp;
-            _store(bytes32(base + free), bytes32((stamp << 192) | amount));
+        uint256 stamp = approval ? RESERVED_TIMESTAMP : block.timestamp;
+        _store(bytes32(base + free), bytes32((stamp << 192) | amount));
+    }
+
+    /// @dev Reserve the full uint256 fee through WINDOW after the latest possible inclusion. Reuse an
+    /// occupied slot only if necessary, earliest expiry first. The EntryPoint must enforce the last release
+    /// as a lower bound, so no fee is forgotten early even if deadlines arrive out of order.
+    function _debitFee(uint256 base, uint256 amount, uint256 validUntil) private returns (uint256 release) {
+        uint256 remaining = MAX_PERIOD_FEE_WEI;
+        uint256 free = RING;
+        uint256[RING] memory expires;
+        for (uint256 i; i < RING; ++i) {
+            uint256 fee = uint256(_load(bytes32(base + i)));
+            if (fee == 0) {
+                free = i;
+            } else {
+                remaining -= fee;
+                expires[i] = uint256(_load(bytes32(base + RING + i))) + WINDOW;
+            }
         }
+        while (free == RING || amount > remaining) {
+            uint256 earliest = type(uint256).max;
+            for (uint256 i; i < RING; ++i) {
+                if (expires[i] != 0 && expires[i] < earliest) {
+                    earliest = expires[i];
+                    free = i;
+                }
+            }
+            if (earliest > validUntil) {
+                if (amount > remaining) revert FeeCapExceeded();
+                revert WindowFull();
+            }
+            release = earliest;
+            expires[free] = 0;
+            remaining += uint256(_load(bytes32(base + free)));
+            _store(bytes32(base + free), 0);
+        }
+        _store(bytes32(base + free), bytes32(amount));
+        _store(bytes32(base + RING + free), bytes32(validUntil));
     }
 
     /// @dev The fee ring of an action kind. CANCEL sorts below SPEND and uses the emergency ring, which

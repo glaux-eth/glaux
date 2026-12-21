@@ -2,7 +2,6 @@
 pragma solidity =0.8.28;
 
 import "../lib/GlauxConstants.sol" as G;
-import {GlauxDigest} from "../lib/GlauxDigest.sol";
 import {GlauxState} from "../lib/GlauxState.sol";
 import {GlauxVerify} from "../lib/GlauxVerify.sol";
 import {PackedUserOperation} from "../interfaces/PackedUserOperation.sol";
@@ -67,10 +66,10 @@ interface IClassicalPolicyToken {
 /// freezes, lifts a freeze and cancels, and the core's own spends never reach this module.
 ///
 /// Keys. The operating key signs every action. The optional guardian key signs only `emergencyFreeze` and
-/// `cancelLargeSpend`. A key is a secp256k1 address, a raw P-256 key or a WebAuthn P-256 key. Deployment selects
-/// the P-256 precompile when available or the pinned software verifier. Each key signs the EIP-712 digest of
-/// `ClassicalPolicyOperation`, which binds the chain, the account, this module, the module epoch, the authority
-/// generation, the nonce, the call data, the gas fields, the validity interval and the paymaster data.
+/// `cancelLargeSpend`. A key is a secp256k1 address, a raw P-256 key or a WebAuthn P-256 key. The core verifier probes
+/// the P-256 precompile at validation time and falls back to the pinned software verifier. Each key signs the
+/// EIP-712 digest of `ClassicalPolicyOperation`, which binds the chain, the account, this module, the module epoch,
+/// the authority generation, the nonce, the call data, the gas fields, the validity interval and the paymaster data.
 ///
 /// Rules. `setAssetRule` sets the rolling 24-hour cap of an asset (`address(0)` is native ether) and
 /// `setRecipientAllowlist` the rolling 24-hour cap of one payee or spender of that asset. A cap of zero removes
@@ -125,7 +124,6 @@ contract GlauxClassicalPolicyModule {
 
     uint256 private constant RESERVED_TIMESTAMP = type(uint64).max;
     uint256 private constant PAYMASTER_OFFSET = 52;
-    uint256 private constant P256_ORDER = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551;
     bytes4 private constant TRANSFER = 0xa9059cbb;
     bytes4 private constant APPROVE = 0x095ea7b3;
     uint256 private constant FREEZE = 1;
@@ -149,7 +147,6 @@ contract GlauxClassicalPolicyModule {
 
     bytes32 public immutable POLICY_DOMAIN_SEPARATOR;
     address public immutable P256_VERIFIER;
-    address public immutable P256_BACKEND;
     uint256 public immutable MAX_FEE_WEI;
     uint256 public immutable MAX_PERIOD_FEE_WEI;
     uint256 public immutable DELAY;
@@ -192,7 +189,6 @@ contract GlauxClassicalPolicyModule {
         if (config.expiry == 0 || config.expiry > MAX_DELAY) revert InvalidConfig();
         SELF = address(this);
         P256_VERIFIER = config.p256Verifier;
-        P256_BACKEND = _p256Backend(config.p256Verifier);
         MAX_FEE_WEI = config.maxFeeWei;
         MAX_PERIOD_FEE_WEI = config.maxPeriodFeeWei;
         DELAY = config.delay;
@@ -449,7 +445,7 @@ contract GlauxClassicalPolicyModule {
             return GlauxVerify.secp256k1(digest, r, s, address(uint160(uint256(x))));
         }
         bytes32 y = _load(_recordSlot(keySlot, 2));
-        if (keyKind == G.KIND_P256_RAW) return _p256(P256_BACKEND, digest, r, s, x, y);
+        if (keyKind == G.KIND_P256_RAW) return GlauxVerify.p256(digest, r, s, x, y, P256_VERIFIER);
         return _webauthn(digest, proof[64:], r, s, x, y);
     }
 
@@ -462,43 +458,7 @@ contract GlauxClassicalPolicyModule {
         if (tail.length == 0) return false;
         uint256 split = 1 + uint256(uint8(tail[0]));
         if (tail.length < split) return false;
-        bytes calldata auth = tail[1:split];
-        bytes calldata fields = tail[split:];
-        if (auth.length < G.AD_LEN_MIN || fields.length > G.CF_LEN_MAX) return false;
-        if (uint8(auth[32]) & 5 != 5) return false;
-        return _p256(P256_BACKEND, GlauxDigest.webauthnMessage(digest, auth, fields), r, s, x, y);
-    }
-
-    /// @dev Probe the code-free precompile address at deployment, outside ERC-7562 validation.
-    function _p256Backend(address software) private view returns (address) {
-        address native = address(0x100);
-        if (native.code.length != 0) return software;
-        // The generator is the public key for scalar 1. With signing nonce 1 and digest 1, (r, s) is (x, x + 1).
-        bytes32 x = 0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296;
-        bytes32 y = 0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5;
-        bytes32 s = bytes32(uint256(x) + 1);
-        if (_p256(native, bytes32(uint256(1)), x, s, x, y) && !_p256(native, bytes32(uint256(2)), x, s, x, y)) {
-            return native;
-        }
-        return software;
-    }
-
-    function _p256(address backend, bytes32 digest, bytes32 r, bytes32 s, bytes32 x, bytes32 y)
-        private
-        view
-        returns (bool ok)
-    {
-        assembly ("memory-safe") {
-            let p := mload(0x40)
-            mstore(p, digest)
-            mstore(add(p, 32), r)
-            mstore(add(p, 64), s)
-            mstore(add(p, 96), x)
-            mstore(add(p, 128), y)
-            let success := staticcall(gas(), backend, p, 160, 0, 32)
-            let nonzeroDigest := and(iszero(iszero(digest)), iszero(eq(digest, P256_ORDER)))
-            ok := and(nonzeroDigest, and(success, and(eq(returndatasize(), 32), eq(mload(0), 1))))
-        }
+        return GlauxVerify.webauthn(digest, tail[1:split], tail[split:], r, s, x, y, P256_VERIFIER);
     }
 
     /// @dev The EntryPoint admits the operation only inside the returned interval.
