@@ -200,9 +200,12 @@ class RpcClient:
             if "=" in segment:
                 parts.update(rpc_url._forms(segment.partition("=")[2]))
         for pair in endpoint.query.split("&"):
-            if "+" in pair:
-                parts.update(rpc_url._forms(pair.partition("=")[2]))
-        patterns = [re.escape(part) for part in sorted(parts, key=len, reverse=True)]
+            _, sep, value = pair.partition("=")
+            if sep and "+" in value:
+                parts.update(rpc_url._forms(value))
+        # Guard unanchored substring matching against benign or very short path/query values (e.g. /chain=1).
+        echo_parts = {part for part in parts if len(part) >= 6 and not rpc_url._is_benign(part)}
+        patterns = [re.escape(part) for part in sorted(echo_parts, key=len, reverse=True)]
         self._echo = re.compile("|".join(patterns), re.I) if patterns else None
 
     def _redact(self, text: str) -> str:
@@ -330,7 +333,8 @@ def _run_checks(plan: Iterable[tuple[str, Callable[[], Check]]]) -> list[dict[st
 
 def _check_chain_id(rpc: RpcClient, expected: int) -> Check:
     found = _quantity(rpc.call("eth_chainId", []), "eth_chainId result")
-    rpc.require_public(found)
+    if found != expected:
+        rpc.require_public(found)
     return found == expected, {"expected": expected, "found": found}
 
 

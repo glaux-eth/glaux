@@ -384,6 +384,33 @@ class ProbeLiveTests(RunnerTestCase):
         for value in ("subdomain123", "samplepath", "literal+plus", "93939812"):
             self.assertNotIn(value, result.out + result.err)
 
+    def test_chain_id_subdomain_short_path_and_local_port_do_not_false_nogo(self) -> None:
+        cases = (
+            ("https://705537178.rpc.example.com/v3/secret123", (), ("secret123", "705537178.rpc.example.com")),
+            ("https://rpc.example.com/chain=1?a+b=1&chain=10", (), ("rpc.example.com", "chain=1")),
+            ("http://127.0.0.1:8545", ("--allow-insecure-rpc",), ("127.0.0.1:8545", "127.0.0.1")),
+        )
+        for endpoint, extra, hidden in cases:
+            with self.subTest(endpoint):
+                self.node = FakeNode()
+                self.node.endpoint = endpoint
+                if endpoint.endswith(":8545"):
+                    self.node.bodies["eth_blockNumber"] = json.dumps(
+                        {"jsonrpc": "2.0", "id": 1, "result": hex(8545)}
+                    ).encode()
+                result = self.run_cli(self.node, "probe-live", "--rpc-url", endpoint, *extra)
+                self.assertEqual((result.code, result.report["verdict"]), (0, "GO"), result.err)
+                for secret in hidden:
+                    self.assertNotIn(secret, result.out + result.err)
+        # When found != expected, an echoed subdomain/token must still be rejected as non-public.
+        self.node = FakeNode()
+        self.node.endpoint = "https://705537178.rpc.example.com/v3/secret123"
+        mismatch = self.run_cli(
+            self.node, "probe-live", "--rpc-url", self.node.endpoint, "--chain-id", "1"
+        )
+        self.assertEqual((mismatch.code, mismatch.failed), (1, ["chain_id"]))
+        self.assertNotIn("705537178", mismatch.out + mismatch.err)
+
     def test_invalid_arguments_send_nothing(self) -> None:
         existing = self.write("report.json", "keep")
         cases = {
@@ -520,6 +547,29 @@ class PreflightTests(RunnerTestCase):
         self.assertEqual(result.code, 1)
         self.assertNotIn("delegateTarget", result.report)
 
+    def test_chain_id_subdomain_short_path_and_local_port_do_not_false_nogo(self) -> None:
+        cases = (
+            ("https://705537178.rpc.example.com/v3/secret123", (), ("secret123", "705537178.rpc.example.com")),
+            ("https://rpc.example.com/chain=1?a+b=1&chain=10", (), ("rpc.example.com", "chain=1")),
+            ("http://127.0.0.1:8545", ("--allow-insecure-rpc",), ("127.0.0.1:8545", "127.0.0.1")),
+        )
+        for index, (endpoint, extra, hidden) in enumerate(cases):
+            with self.subTest(endpoint):
+                self.node = FakeNode()
+                self.node.trace = good_trace()
+                self.node.endpoint = endpoint
+                trace = self.dir / f"trace-{index}.json"
+                result = self.run_cli(
+                    self.node, "run-preflight", "--rpc-url", endpoint, *extra,
+                    "--bundle", str(self.bundle), "--preflight-json", str(self.request), "--trace-out", str(trace),
+                )
+                self.assertEqual((result.code, result.report["verdict"]), (0, "GO"), result.err)
+                self.assertEqual(result.report["delegateTarget"], hx(LOGIC))
+                self.assertIs(result.report["trace"]["redacted"], False)
+                combined = result.out + result.err + trace.read_text(encoding="utf-8")
+                for secret in hidden:
+                    self.assertNotIn(secret, combined)
+
     def test_existing_trace_needs_overwrite(self) -> None:
         self.trace.write_text("keep", encoding="utf-8")
         self.assertEqual(self.preflight().code, 2)
@@ -612,7 +662,7 @@ class CaptureProofTests(RunnerTestCase):
         self.node = FakeNode().mine_day0()
         self.out_dir = self.dir / "proof"
 
-    def capture(self, endpoint: str = URL, **changes: str) -> Result:
+    def capture(self, endpoint: str = URL, extra_args: tuple[str, ...] = (), **changes: str) -> Result:
         options = {
             "--bundle": str(self.bundle),
             "--migrate-tx": MIGRATE_TX,
@@ -624,7 +674,7 @@ class CaptureProofTests(RunnerTestCase):
         options.update({"--" + key.replace("_", "-"): value for key, value in changes.items()})
         argv = [item for option in options.items() for item in option]
         self.node.endpoint = endpoint
-        return self.run_cli(self.node, "capture-proof", "--rpc-url", endpoint, *argv)
+        return self.run_cli(self.node, "capture-proof", "--rpc-url", endpoint, *extra_args, *argv)
 
     def assert_fails(self, *names: str) -> Result:
         result = self.capture()
@@ -705,6 +755,23 @@ class CaptureProofTests(RunnerTestCase):
         self.assertEqual(result.code, 1)
         self.assertNotIn(value, result.out + result.err)
         self.assertFalse(self.out_dir.exists())
+
+    def test_chain_id_subdomain_short_path_and_local_port_do_not_false_nogo(self) -> None:
+        cases = (
+            ("https://705537178.rpc.example.com/v3/secret123", (), ("secret123", "705537178.rpc.example.com")),
+            ("https://rpc.example.com/chain=1?a+b=1&chain=10", (), ("rpc.example.com", "chain=1")),
+            ("http://127.0.0.1:8545", ("--allow-insecure-rpc",), ("127.0.0.1:8545", "127.0.0.1")),
+        )
+        for index, (endpoint, extra, hidden) in enumerate(cases):
+            with self.subTest(endpoint):
+                self.node = FakeNode().mine_day0()
+                out_dir = self.dir / f"proof-{index}"
+                result = self.capture(endpoint=endpoint, extra_args=extra, out_dir=str(out_dir))
+                self.assertEqual((result.code, result.report["verdict"]), (0, "PASS"), result.err)
+                proof_text = (out_dir / "receipts.json").read_text(encoding="utf-8")
+                summary_text = (out_dir / "SUMMARY.md").read_text(encoding="utf-8")
+                for secret in hidden:
+                    self.assertNotIn(secret, result.out + result.err + proof_text + summary_text)
 
     def test_swapped_calldata(self) -> None:
         first, second = self.node.txs[MIGRATE_TX], self.node.txs[SPEND_TX]
