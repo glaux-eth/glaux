@@ -4,7 +4,7 @@
  * A small ERC-4337 bundler client over JSON-RPC and `fetch`, for EntryPoint v0.7.
  *
  * The bundler is not trusted: every answer is checked for its shape, and with `chainId` the hash of an operation is
- * compared with the one computed here. No error message holds the URL, which often carries an API key.
+ * compared with the one computed here. Error diagnostics redact the configured endpoint and credentials.
  */
 
 import {
@@ -48,7 +48,7 @@ import {
  *   - `network`: the request did not complete.
  *   - `timeout`: no answer, or no receipt, in time.
  *   - `http`: an HTTP status that is not a success. `status` holds it.
- *   - `rpc`: the bundler answered a JSON-RPC error. `rpcCode` and `rpcData` hold it.
+ *   - `rpc`: the bundler answered a JSON-RPC error. `rpcCode` and redacted `rpcData` describe it.
  *   - `response`: the answer is not what the method answers.
  */
 export type GlauxBundlerErrorKind = "network" | "timeout" | "http" | "rpc" | "response";
@@ -212,6 +212,14 @@ export interface GlauxBundlerClient {
 interface Runtime {
   readonly fetch?: GlauxFetch;
   readonly AbortController: new () => { readonly signal: unknown; abort(): void };
+  readonly URL: new (input: string) => {
+    readonly href: string;
+    readonly username: string;
+    readonly password: string;
+    readonly pathname: string;
+    readonly hash: string;
+    readonly searchParams: { forEach(callback: (value: string) => void): void };
+  };
   setTimeout(handler: () => void, milliseconds: number): unknown;
   clearTimeout(timer: unknown): void;
 }
@@ -312,8 +320,7 @@ function readEstimate(value: unknown): GlauxUserOperationGasEstimate {
   return estimate;
 }
 
-function readUserOperationFields(value: unknown): GlauxViemUserOperation {
-  const fields = requireRecord(value, "userOperation");
+function readUserOperationFields(fields: Fields): GlauxViemUserOperation {
   const operation: Mutable<GlauxViemUserOperation> = {
     sender: data(fields["sender"], "sender", ADDRESS_LENGTH),
     nonce: quantity(fields["nonce"], 256, "nonce"),
@@ -345,8 +352,15 @@ function readUserOperationFields(value: unknown): GlauxViemUserOperation {
 
 function readByHash(value: unknown, hash: Hex32, chainId: bigint | undefined): GlauxUserOperationByHash {
   const fields = requireRecord(value, "the answer");
-  const userOperation = readUserOperationFields(fields["userOperation"]);
-  const packed = packUserOperation(userOperation, "userOperation", "refuse");
+  const rawOperation = requireRecord(fields["userOperation"], "userOperation");
+  const userOperation = readUserOperationFields(rawOperation);
+  const packed = packUserOperation({
+    ...userOperation,
+    accountGasLimits: rawOperation["accountGasLimits"] ?? undefined,
+    gasFees: rawOperation["gasFees"] ?? undefined,
+    initCode: rawOperation["initCode"] ?? undefined,
+    paymasterAndData: rawOperation["paymasterAndData"] ?? undefined,
+  }, "userOperation", "refuse");
   const result: Mutable<GlauxUserOperationByHash> = {
     userOperation,
     entryPoint: requirePinnedEntryPoint(fields["entryPoint"]),
@@ -476,6 +490,54 @@ function optionalRecordOfAny(value: unknown, name: string): Fields {
   return value === undefined ? {} : requireRecord(value, name);
 }
 
+function diagnosticRedactor(url: string, headers: Readonly<Record<string, string>>): (text: string) => string {
+  const endpoint = new runtime.URL(url);
+  const values = new Set([url, endpoint.href]);
+  const add = (value: string): void => {
+    if (value === "") return;
+    values.add(value);
+    try {
+      values.add(decodeURIComponent(value));
+    } catch {
+      // The literal value still needs redaction.
+    }
+  };
+  for (const piece of [endpoint.username, endpoint.password, endpoint.hash.slice(1), ...endpoint.pathname.split("/")]) {
+    add(piece);
+  }
+  endpoint.searchParams.forEach((value) => {
+    add(value);
+    add(encodeURIComponent(value));
+  });
+  for (const [name, value] of Object.entries(headers)) {
+    add(value);
+    if (name === "authorization" || name === "proxy-authorization") {
+      add(value.replace(/^\S+\s+/, ""));
+    }
+  }
+  const alternatives = [...values].sort((a, b) => b.length - a.length)
+    .map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const pattern = new RegExp(alternatives.join("|"), "g");
+  return (value) => value.replace(pattern, "****");
+}
+
+/** JSON-RPC error details are JSON values. Redact both member names and values. */
+function redactRpcData(value: unknown, redact: (text: string) => string): unknown {
+  if (typeof value === "string") return redact(value);
+  if (typeof value === "number") {
+    const text = String(value);
+    const redacted = redact(text);
+    return text === redacted ? value : redacted;
+  }
+  if (Array.isArray(value)) return value.map((item: unknown) => redactRpcData(item, redact));
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).map(([name, item]) => [redact(name), redactRpcData(item, redact)]),
+    );
+  }
+  return value;
+}
+
 /**
  * A bundler client for the EntryPoint v0.7 that the account pins.
  *
@@ -492,50 +554,65 @@ export function createGlauxBundlerClient(options: GlauxBundlerClientOptions): Gl
   const chainId = fields["chainId"] === undefined ? undefined : requireChainId(fields["chainId"], "options.chainId");
   const send = requireFetch(fields["fetch"]);
   const headers = readHeaders(fields["headers"]);
+  let redact: (value: string) => string;
+  try {
+    redact = diagnosticRedactor(url, headers);
+  } catch {
+    throw new CodecError("options.url must be an HTTP or HTTPS URL");
+  }
   const requestTimeout = requireDelay(fields["timeoutMs"], 10_000, "options.timeoutMs");
   let lastId = 0;
 
   const call = async (method: string, params: readonly unknown[], timeoutMs = requestTimeout): Promise<unknown> => {
     const id = ++lastId;
-    const body = JSON.stringify({ jsonrpc: "2.0", id, method, params });
-    let reply: { readonly ok: boolean; readonly status: number; readonly text: string };
+    const safeMethod = redact(method);
+    let body: string;
     try {
-      reply = await withTimeout(
-        timeoutMs,
-        async (signal) => {
+      body = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+    } catch {
+      throw new CodecError("args.params must be JSON serializable");
+    }
+    const reply = await withTimeout(
+      timeoutMs,
+      async (signal) => {
+        try {
           const response = await send(url, { method: "POST", headers: { ...headers }, body, signal });
           return { ok: response.ok, status: response.status, text: await response.text() };
-        },
-        () => new GlauxBundlerError("timeout", method, `${method} got no answer within ${timeoutMs} ms`),
-      );
-    } catch (cause) {
-      if (cause instanceof GlauxBundlerError) {
-        throw cause;
-      }
-      throw new GlauxBundlerError("network", method, `${method} did not reach the bundler`, { cause });
-    }
+        } catch {
+          throw new GlauxBundlerError("network", safeMethod, `${safeMethod} did not reach the bundler`);
+        }
+      },
+      () => new GlauxBundlerError("timeout", safeMethod, `${safeMethod} got no answer within ${timeoutMs} ms`),
+    );
 
     const { status } = reply;
     const answer = parseJsonObject(reply.text);
     const failure = readFailure(answer);
     // Some bundlers answer a JSON-RPC error with a 4xx status. HTTP 408, 429 and 5xx are transport failures whatever their body.
     if (!reply.ok && (failure === undefined || status >= 500 || status === 429 || status === 408)) {
-      throw new GlauxBundlerError("http", method, `${method} got HTTP status ${status}`, { status });
+      throw new GlauxBundlerError("http", safeMethod, `${safeMethod} got HTTP status ${status}`, { status });
     }
     // An error about a request that the server could not read has a null id.
     const answersThis = answer?.["id"] === id || (failure !== undefined && answer?.["id"] === null);
     if (answer === undefined || answer["jsonrpc"] !== "2.0" || !answersThis) {
-      throw new GlauxBundlerError("response", method, `${method} did not get a JSON-RPC answer to its request`, { status });
+      throw new GlauxBundlerError("response", safeMethod, `${safeMethod} did not get a JSON-RPC answer to its request`, { status });
+    }
+    const hasResult = Object.hasOwn(answer, "result");
+    if (hasResult === Object.hasOwn(answer, "error") || (!hasResult && failure === undefined)) {
+      throw new GlauxBundlerError("response", safeMethod, `${safeMethod} got an invalid JSON-RPC result or error`, { status });
     }
     if (failure !== undefined) {
-      throw new GlauxBundlerError("rpc", method, `${method} was refused (${failure.code}): ${failure.message}`, {
+      let rpcData: unknown;
+      try {
+        rpcData = redactRpcData(failure.data, redact);
+      } catch {
+        // A deeply nested error must not prevent the client from reporting the RPC code.
+      }
+      throw new GlauxBundlerError("rpc", safeMethod, `${safeMethod} was refused (${failure.code}): ${redact(failure.message)}`, {
         status,
         rpcCode: failure.code,
-        rpcData: failure.data,
+        rpcData,
       });
-    }
-    if (!isAbsent(answer["error"]) || !Object.hasOwn(answer, "result")) {
-      throw new GlauxBundlerError("response", method, `${method} got neither a result nor a valid error`, { status });
     }
     return answer["result"];
   };

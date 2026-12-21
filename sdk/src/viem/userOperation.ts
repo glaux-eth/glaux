@@ -79,8 +79,16 @@ export function packUserOperation(
     fields[field] === undefined ? "0x" : anyCaseHex(fields[field], `${name}.${field}`);
   const gas = (field: string, bits: number): bigint =>
     fields[field] === undefined && missingGas === "zero" ? 0n : toUint(fields[field], bits, `${name}.${field}`);
-  const paymasterGas = (field: string): Uint8Array =>
-    uintToBytes(fields[field] === undefined ? 0n : toUint(fields[field], 128, `${name}.${field}`), 16);
+  const paymasterGas = (field: string): Uint8Array => {
+    const limit = fields[field] === undefined ? 0n : toUint(fields[field], 128, `${name}.${field}`);
+    if (limit !== 0n && fields["paymaster"] === undefined) {
+      throw new CodecError(`${name}.${field} requires ${name}.paymaster`);
+    }
+    return uintToBytes(limit, 16);
+  };
+  const paymasterLimits = concatBytes(
+    paymasterGas("paymasterVerificationGasLimit"), paymasterGas("paymasterPostOpGasLimit"),
+  );
 
   /** `head(20) || middle || data`, or nothing when the address field is absent. */
   const prefixed = (field: string, dataField: string, middle: () => Uint8Array): Hex => {
@@ -106,9 +114,7 @@ export function packUserOperation(
     accountGasLimits: packAccountGasLimits(gas("verificationGasLimit", 128), gas("callGasLimit", 128)),
     preVerificationGas: gas("preVerificationGas", 256),
     gasFees: packGasFees(gas("maxPriorityFeePerGas", 128), gas("maxFeePerGas", 128)),
-    paymasterAndData: prefixed("paymaster", "paymasterData", () =>
-      concatBytes(paymasterGas("paymasterVerificationGasLimit"), paymasterGas("paymasterPostOpGasLimit")),
-    ),
+    paymasterAndData: prefixed("paymaster", "paymasterData", () => paymasterLimits),
     signature: bytes("signature"),
   };
 }

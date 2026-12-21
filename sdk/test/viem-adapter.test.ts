@@ -274,6 +274,26 @@ describe("toGlauxViemSmartAccount", () => {
     await assert.rejects(sign("uint8", 1, { types: undefined }), CodecError);
   });
 
+  it("checks EIP-712 member types even when arrays are empty", async () => {
+    const account = await open(INITIALIZED);
+    const sign = (type: string, value: unknown) =>
+      account.signTypedData({
+        types: {
+          Item: [{ name: "items", type }],
+          Entry: [{ name: "amount", type: "uint256" }],
+        },
+        primaryType: "Item",
+        message: { items: value },
+      });
+    for (const [type, value] of [
+      ["uint", 1n], ["int", -1n], ["uint08[]", []], ["Unknown[]", []],
+      ["uint8[01][]", []], ["bytes33[][]", [[]]], ["uint7[]", []],
+    ] as const) {
+      await assert.rejects(sign(type, value), CodecError);
+    }
+    assert.match(await sign("Entry[][]", [[]]), /^0x[0-9a-f]+$/);
+  });
+
   it("refuses to sign an operation that the account would not run", async () => {
     const account = await open(INITIALIZED);
     const operation = await prepare(account);
@@ -479,7 +499,24 @@ describe("createGlauxBundlerClient", () => {
       client.request({ method: "eth_blockNumber", params: "bad" as unknown as readonly unknown[] }),
       CodecError,
     );
+    await assert.rejects(client.request({ method: "eth_blockNumber", params: [1n] }), CodecError);
     assert.equal(requests.length, 0);
+  });
+
+  it("refuses orphan paymaster gas limits on both input and bundler answers", async () => {
+    const { paymaster: _paymaster, paymasterData: _paymasterData, ...withoutPaymaster } = OPERATION;
+    const { client, requests } = bundler(() => result(HASH));
+    await assert.rejects(client.estimateUserOperationGas(withoutPaymaster), /requires userOperation.paymaster/);
+    await assert.rejects(client.sendUserOperation(withoutPaymaster), /requires userOperation.paymaster/);
+    assert.equal(requests.length, 0);
+
+    const { paymaster: _rpcPaymaster, paymasterData: _rpcPaymasterData, ...rpcOperation } =
+      encodeUserOpForBundlerRpc(PACKED);
+    const byHash = (userOperation: object) =>
+      bundler(() => result({ userOperation, entryPoint: ENTRYPOINT })).client.getUserOperation({ hash: HASH });
+    await assert.rejects(byHash(rpcOperation), fails("response"));
+    const zeroGas = { ...rpcOperation, paymasterVerificationGasLimit: "0x0", paymasterPostOpGasLimit: "0x0" };
+    assert.equal((await byHash(zeroGas))?.userOperation.paymaster, undefined);
   });
 
   it("reads an operation by hash and refuses one with another hash", async () => {
@@ -502,6 +539,11 @@ describe("createGlauxBundlerClient", () => {
       userOperation: { ...pending.userOperation, factory: null, factoryData: "0xc0de" },
     };
     await assert.rejects(bundler(() => result(orphanFactoryData)).client.getUserOperation({ hash: HASH }), fails("response"));
+    const orphanGasFees = {
+      ...pending,
+      userOperation: { ...pending.userOperation, gasFees: PACKED.gasFees },
+    };
+    await assert.rejects(bundler(() => result(orphanGasFees)).client.getUserOperation({ hash: HASH }), fails("response"));
     assert.equal(await bundler(() => result(null)).client.getUserOperation({ hash: HASH }), undefined);
   });
 
@@ -528,7 +570,29 @@ describe("createGlauxBundlerClient", () => {
     await assert.rejects(send(() => ({ status: 502, text: "<html>" })), fails("http", { status: 502 }));
     await assert.rejects(send(() => ({ status: 401, text: "" })), fails("http", { status: 401 }));
     const cause = new TypeError("fetch failed");
-    await assert.rejects(send(() => { throw cause; }), fails("network", { cause }));
+    await assert.rejects(send(() => { throw cause; }), fails("network", { cause: undefined }));
+  });
+
+  it("redacts credentials from bundler errors and drops raw transport causes", async () => {
+    const bearer = "fixture-header-value";
+    const rpcError = {
+      code: -32500,
+      message: `AA23 reverted at ${URL_WITH_KEY}`,
+      data: { endpoints: [URL_WITH_KEY, { [bearer]: "private-key" }], reason: "0x" },
+    };
+    const options = { headers: { authorization: `Bearer ${bearer}` } };
+    const rpc = bundler(() => ({ json: { error: rpcError } }), options).client;
+    await assert.rejects(rpc.sendUserOperation(OPERATION), (error: unknown) => {
+      fails("rpc", { rpcCode: -32500 })(error);
+      assert.ok(error instanceof GlauxBundlerError);
+      assert.match(error.message, /AA23 reverted at \*\*\*\*/);
+      assert.deepEqual(error.rpcData, { endpoints: ["****", { "****": "****" }], reason: "0x" });
+      return true;
+    });
+    const network = bundler(() => {
+      throw new GlauxBundlerError("network", "eth_sendUserOperation", URL_WITH_KEY, { cause: new Error(bearer) });
+    }, options).client;
+    await assert.rejects(network.sendUserOperation(OPERATION), fails("network", { cause: undefined }));
   });
 
   it("refuses malformed answers", async () => {
@@ -537,6 +601,7 @@ describe("createGlauxBundlerClient", () => {
       { text: "" }, { text: "not json" }, { text: "[]" }, { text: "null" },
       { json: {} }, { json: { result: [ENTRYPOINT], jsonrpc: "1.0" } }, { json: { result: [ENTRYPOINT], id: 99 } },
       { json: { result: [ENTRYPOINT], id: null } }, { json: { error: "failed" } }, { json: { error: { code: "1" } } },
+      { json: { result: [ENTRYPOINT], error: { code: -32500, message: "refused" } } },
       result("0x"), result([1]), result(["0x11"]), result(null),
     ]) {
       await assert.rejects(entryPoints(reply), fails("response"), JSON.stringify(reply));

@@ -58,7 +58,8 @@ const DOMAIN_FIELDS: readonly GlauxTypedDataField[] = [
 ];
 const IDENTIFIER_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const ARRAY_PATTERN = /^(.+)\[(?:([1-9][0-9]*))?\]$/;
-const INTEGER_PATTERN = /^(u?)int(?:([1-9][0-9]*))?$/;
+const ARRAY_SUFFIX_PATTERN = /(?:\[(?:[1-9][0-9]*)?\])+$/;
+const INTEGER_PATTERN = /^(u?)int([1-9][0-9]{0,2})$/;
 const FIXED_BYTES_PATTERN = /^bytes([1-9][0-9]?)$/;
 const INTEGER_TEXT_PATTERN = /^(?:-?[0-9]+|0x[0-9a-fA-F]+)$/;
 
@@ -71,10 +72,27 @@ function isBuiltIn(type: string): boolean {
   );
 }
 
+function baseType(type: string): string {
+  return type.replace(ARRAY_SUFFIX_PATTERN, "");
+}
+
+function isMemberType(type: string, types: StructTypes): boolean {
+  if (types.has(type)) {
+    return true;
+  }
+  const integer = INTEGER_PATTERN.exec(type);
+  if (integer !== null) {
+    const bits = Number(integer[2]);
+    return bits >= 8 && bits <= 256 && bits % 8 === 0;
+  }
+  const fixed = FIXED_BYTES_PATTERN.exec(type);
+  return fixed === null ? isBuiltIn(type) : Number(fixed[1]) <= WORD_LENGTH;
+}
+
 function readTypes(value: unknown, domain: Fields): StructTypes {
   const types = new Map<string, readonly GlauxTypedDataField[]>();
   for (const [name, list] of Object.entries(requireRecord(value, "types"))) {
-    if (!IDENTIFIER_PATTERN.test(name) || isBuiltIn(name) || !Array.isArray(list)) {
+    if (!IDENTIFIER_PATTERN.test(name) || isBuiltIn(name) || name === "uint" || name === "int" || !Array.isArray(list)) {
       throw new CodecError(`types.${name} must be the member list of a struct type`);
     }
     const seen = new Set<string>();
@@ -97,6 +115,13 @@ function readTypes(value: unknown, domain: Fields): StructTypes {
   if (!types.has(DOMAIN_TYPE)) {
     types.set(DOMAIN_TYPE, DOMAIN_FIELDS.filter((field) => domain[field.name] !== undefined));
   }
+  for (const [name, members] of types) {
+    for (const member of members) {
+      if (!isMemberType(baseType(member.type), types)) {
+        throw new CodecError(`types.${name}.${member.name} has an invalid member type`);
+      }
+    }
+  }
   return types;
 }
 
@@ -104,7 +129,7 @@ function readTypes(value: unknown, domain: Fields): StructTypes {
 function encodeType(primary: string, types: StructTypes): string {
   const found = new Set<string>();
   const visit = (type: string): void => {
-    const name = type.replace(/(?:\[[0-9]*\])+$/, "");
+    const name = baseType(type);
     const members = types.get(name);
     if (members === undefined || found.has(name)) {
       return;
@@ -119,11 +144,7 @@ function encodeType(primary: string, types: StructTypes): string {
     .join("");
 }
 
-function integerWord(value: unknown, signed: boolean, sizeText: string, name: string): Uint8Array {
-  const bits = sizeText === "" ? 256 : Number(sizeText);
-  if (bits < 8 || bits > 256 || bits % 8 !== 0) {
-    throw new CodecError(`${name} has an integer type of an invalid width`);
-  }
+function integerWord(value: unknown, signed: boolean, bits: number, name: string): Uint8Array {
   let integer: bigint;
   if (typeof value === "bigint") {
     integer = value;
@@ -175,7 +196,7 @@ function encodeValue(type: string, value: unknown, types: StructTypes, name: str
   }
   const integer = INTEGER_PATTERN.exec(type);
   if (integer !== null) {
-    return integerWord(value, integer[1] === "", integer[2] ?? "", name);
+    return integerWord(value, integer[1] === "", Number(integer[2]), name);
   }
   const fixed = FIXED_BYTES_PATTERN.exec(type);
   if (fixed !== null && Number(fixed[1]) <= WORD_LENGTH) {
