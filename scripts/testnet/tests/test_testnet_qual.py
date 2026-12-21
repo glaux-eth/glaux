@@ -3203,6 +3203,9 @@ EVM_OPCODES_FAILURES = [
     pytest.param("0x", {"opcodes": ["PUSH0", "MCOPY"], "reply": "0x"}, id="empty"),
     pytest.param(ZERO_WORD, {"opcodes": ["PUSH0", "MCOPY"], "reply": ZERO_WORD}, id="zero-word"),
     pytest.param("0x01", {"opcodes": ["PUSH0", "MCOPY"], "reply": "0x01"}, id="unpadded-one"),
+    pytest.param(
+        ONE_WORD + "00", {"opcodes": ["PUSH0", "MCOPY"], "reply": ONE_WORD + "00"}, id="trailing-byte"
+    ),
 ]
 #: Replies of `0x02` to the empty input that must not pass.
 SHA256_FAILURES = [
@@ -3217,6 +3220,12 @@ BLOCK_FAILURES = [
     pytest.param(None, "malformed block result", id="null-result"),
     pytest.param({}, "malformed quantity result", id="no-gas-limit"),
     pytest.param({"gasLimit": 30_000_000}, "malformed quantity result", id="gas-limit-not-a-string"),
+    pytest.param({"gasLimit": "30000000"}, "malformed quantity result", id="missing-prefix"),
+    pytest.param({"gasLimit": "0x"}, "malformed quantity result", id="empty-hex"),
+    pytest.param({"gasLimit": "0x1000000 "}, "malformed quantity result", id="trailing-space"),
+    pytest.param({"gasLimit": "0x01000000"}, "malformed quantity result", id="leading-zero"),
+    pytest.param({"gasLimit": hex(2**64)}, "malformed quantity result", id="uint64-overflow"),
+    pytest.param({"gasLimit": "0x" + "f" * 4000}, "malformed quantity result", id="oversized-quantity"),
 ]
 
 
@@ -3323,7 +3332,7 @@ def test_a_block_gas_limit_below_the_full_recovery_only_warns(
     assert captured.err.splitlines() == ["ethereum-sepolia: QUALIFIED", f"ethereum-sepolia: WARNING {warning}"]
 
 
-@pytest.mark.parametrize("gas_limit", [16_777_216, 2**50])
+@pytest.mark.parametrize("gas_limit", [16_777_216, 2**50, 2**64 - 1])
 def test_a_block_gas_limit_that_fits_the_full_recovery_passes_without_a_warning(gas_limit: int) -> None:
     node = FakeNode()
     node.block = {"gasLimit": hex(gas_limit)}
@@ -3345,12 +3354,14 @@ def test_strict_p256_passes_with_the_native_precompile(flags: list[str], capsys:
     assert _detail(entry, "p256_precompile")["p256_mode"] == "precompile_0x100"
 
 
-@pytest.mark.parametrize("flags", [[], ["--core-only"], ["--allow-software-p256"]])
+@pytest.mark.parametrize(
+    "flags", [[], ["--core-only"], ["--allow-software-p256"], ["--core-only", "--allow-software-p256"]]
+)
 def test_strict_p256_fails_without_the_native_precompile(flags: list[str], capsys: pytest.CaptureFixture[str]) -> None:
     node = FakeNode(ETHEREUM)
     node.p256[qn.PROBE_VALID] = "0x"
 
-    argv = ["--custom-rpc", OVERRIDE_URL, *flags, "--strict-p256"]
+    argv = ["--custom-rpc", OVERRIDE_URL, "--strict-p256", *flags]
     assert qn.main(argv, _transport({OVERRIDE_URL: node})) == 1
     captured = capsys.readouterr()
     entry = json.loads(captured.out)["networks"]["custom"]

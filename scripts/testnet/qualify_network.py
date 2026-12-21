@@ -432,7 +432,11 @@ def _check_block_gas_limit(call: Callable[[str, list[Any]], Any]) -> Check:
     block = call("eth_getBlockByNumber", ["latest", False])
     if not isinstance(block, dict):
         raise ValueError("malformed block result")
-    gas_limit = _quantity(block.get("gasLimit"))
+    # Validate the canonical uint64 header field before converting it for the JSON report.
+    raw = block.get("gasLimit")
+    if not isinstance(raw, str) or re.fullmatch(r"0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,15})", raw) is None:
+        raise ValueError("malformed quantity result")
+    gas_limit = int(raw, 16)
     return gas_limit >= MIN_BLOCK_GAS_LIMIT, {
         "gas_limit": gas_limit,
         "minimum": MIN_BLOCK_GAS_LIMIT,
