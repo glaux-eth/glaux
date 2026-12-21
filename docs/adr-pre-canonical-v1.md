@@ -1,6 +1,6 @@
 # Pre-canonical v1 architecture decisions
 
-These decisions define the client policies and supported v1 configuration for the `v0.12.0` release and core audit.
+These decisions define the client policies and supported v1 configuration for the `v0.12.0` release. The core is unaudited — testnets only.
 
 ## 1. Post-quantum reserve at account creation
 
@@ -20,6 +20,6 @@ Retain the per-operation readable EIP-712 structs introduced in `v0.2.0` for `ki
 
 ## 5. Supported scope and ERC-777 reception
 
-The supported pre-audit v1 configuration consists solely of the six frozen `v0.6.0` contracts `P256Verifier`, `GlauxSlhVerifier`, `GlauxChecks`, `GlauxCold`, `GlauxAccount`, and `GlauxEntry`. All opt-in contracts under `src/modules/` are off by default and outside both the supported v1 configuration and the core audit scope. Core replacement modules require separate qualification. [Specification §5.1](spec/spec-part-02.md#51-components-and-addresses), [§8.6](spec/spec-part-03.md#86-qualification-tests-and-evidence)
+The supported pre-audit v1 configuration consists solely of the six frozen `v0.6.0` contracts `P256Verifier`, `GlauxSlhVerifier`, `GlauxChecks`, `GlauxCold`, `GlauxAccount`, and `GlauxEntry`. All opt-in contracts under `src/modules/` are off by default and outside both the supported v1 configuration and the proposed scope of a core audit. Core replacement modules require separate qualification. [Specification §5.1](spec/spec-part-02.md#51-components-and-addresses), [§8.6](spec/spec-part-03.md#86-qualification-tests-and-evidence)
 
 `GlauxAccount.tokensReceived` (`0x0023de29`) is an empty `pure` hook, and `GlauxAccount` does not implement `IERC1820Implementer.canImplementInterfaceForAddress`. Glaux prohibits ERC-1820 registration on its own paths, so a compliant ERC-777 `send()` to a deployed clone reverts unless the account itself self-registers via a signed user call (`implementer == msg.sender`) or registers a separate implementer contract. Direct zero-value calls to the hook succeed. Standard ERC-20 `transfer` and `transferFrom` are unaffected by the missing registry entry. [Specification §5.9](spec/spec-part-02.md#59-receiving-assets), [ERC-777](https://eips.ethereum.org/EIPS/eip-777), [ERC-1820](https://eips.ethereum.org/EIPS/eip-1820)
