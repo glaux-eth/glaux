@@ -333,6 +333,51 @@ which conflicts with [ERC-7562](https://eips.ethereum.org/EIPS/eip-7562#opcode-r
 `[OP-011]`. Trace the daily module's `EXTCODECOPY(RULES)` access with the
 target bundler as well.
 
+### `StarkBatchAggregatorV2` and the `v2` wire protocol
+
+[`StarkBatchAggregatorV2`](../src/modules/StarkBatchAggregatorV2.sol) is a separate opt-in contract
+that follows the `glaux.stark.op.v2` protocol of
+[`glaux-eth/pq-stark-prover`](https://github.com/glaux-eth/pq-stark-prover) `v0.5.1`.
+`StarkBatchAggregator` keeps the `v1` protocol described above. The two protocols share the header
+fields, `HEADER_TAG`, `SIG_TAG`, the signed `opDigest`, the Merkle node and padding rules, and the
+per-operation signature encoding. They differ as follows.
+
+| Item | `StarkBatchAggregator` | `StarkBatchAggregatorV2` |
+|---|---|---|
+| `HEADER_VERSION` | `1` | `2` |
+| Operation tag | `keccak256("glaux.stark.op.v1")` | `OP_TAG_V2 = keccak256("glaux.stark.op.v2")` |
+| Leaf fields after the tag | `userOpHash, sender, nonce, schemeId, signerCount, keySetHash` | `opDigest, schemeId, signerCount, keySetHash` |
+| `publicInputsHash` | `keccak256(abi.encode(PROGRAM_ID, keccak256(abi.encode(header))))` | `keccak256(abi.encode(header))` |
+| `MAX_BATCH_SIZE` | `65,536` (depth 16) | `128` (depth 7) |
+| `SCHEME_ID` | Immutable, `1` or `3` | Constant `1` |
+| `PROGRAM_ID` | Immutable, any nonzero value | Constant `keccak256("glaux.slh.sha2_128s.stark.v1.scheme1")` |
+| Repeated `submitBatch` | Returns the stored header hash | Reverts with `BatchAlreadySubmitted` |
+
+```text
+opDigest = keccak256(abi.encode(SIG_TAG, userOpHash, keySetHash))
+opLeaf   = keccak256(abi.encode(OP_TAG_V2, opDigest, uint8(1), signerCount, keySetHash))
+```
+
+`userOpHash` already binds the sender and the nonce. Neither contract accepts the other's headers or
+leaves. The prover also limits a batch to 128 signer keys in total and rejects a repeated `userOpHash`,
+so a batch in which every operation has two keys holds at most 64 operations. The contract cannot see
+the key count and relies on the verifier for that limit.
+
+At depth 7 the signature body occupies 544 B for two keys or 512 B for one.
+`GlauxStarkDailyValidator` accepts a `StarkBatchAggregatorV2` deployed with `SIG_PREFIX_LENGTH = 60`,
+because it reads the same `SIG_PREFIX_LENGTH()` and `SCHEME_ID()` views. The validator admits paths of
+up to 16 elements. The aggregator rejects any path longer than 7 with `InvalidPathLength`.
+
+The constructor takes the audited verifier code hash and `submitBatch` checks it again. The pin covers
+the verifier's own code. The recursive verifier of `pq-stark-prover` also names two component
+contracts, `WRAP()` and `REC()`. The deployer must compare their code hashes, and the verifier's own,
+with the values published by the prover before deployment.
+
+The [test suite](../test/modules/StarkBatchAggregatorV2.t.sol) uses a mock verifier that recomputes the
+statement from the header and operation records. It exercises encoding parity, never proof soundness.
+The SDK and the Python codec implement `v1` only. The qualification steps of
+[Section 7](#7-qualification-before-activation) apply to this contract unchanged.
+
 ## 3. Post-quantum soundness rules
 
 ### Admissible proof systems
@@ -358,7 +403,7 @@ transparent and hash-based.
      target/second-preimage or bounded-depth resistance) or negligible advantage above `q = 2^{64}` MUST
      instantiate a digest width of at least `384`–`512` bits (`SHA3-512` / `SHA-512`, or algebraic
      Poseidon2 parameterized for `>= 256`-bit quantum collision resistance), introducing a dedicated
-     `HEADER_VERSION = 2` commitment profile (e.g. truncated `bytes32` EVM storage root paired with wide
+     commitment profile under a later `HEADER_VERSION` than `2` (e.g. truncated `bytes32` EVM storage root paired with wide
      `bytes` STARK proof commitments or a 64-byte root extension) before qualification.
 2. **Proximity testing.** FRI, circle FRI or WHIR. Fix the field, blowup factor, query count,
    grinding bits and folding schedule in `programId`.
