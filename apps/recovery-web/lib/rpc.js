@@ -221,10 +221,18 @@
     };
   }
 
+  function requireEntryCode(value) {
+    const code = parseHex(value, { label: "GlauxEntry code" });
+    const pinned = G.CONTRACTS.find((item) => item.role === "Entry").codeHash;
+    if (G.keccakHex(code) !== pinned) fail("wrong-entry", "the GlauxEntry code on this chain does not match the v0.6.0 pin");
+  }
+
   /** Dry-runs one planned transaction with eth_call and eth_estimateGas against the latest state. */
   async function simulate(rpc, step, { from, signal } = {}) {
     const options = { signal };
     await readChainId(rpc, step.chainId, options);
+    // Calling an address without code can succeed without executing the recovery.
+    requireEntryCode(await rpc.call("eth_getCode", [G.ENTRY, "latest"], options));
     const request = { to: G.ENTRY, data: step.data, value: "0x0" };
     if (from) request.from = parseAddress(from, "sender");
     try {
@@ -250,6 +258,7 @@
     readPqRoot,
     probeAccount,
     verifyDeployment,
+    requireEntryCode,
     simulate,
   });
 })(globalThis);

@@ -171,11 +171,14 @@
     }
     const { state } = target;
     if (state.upgraded) fail("wrong-state", "the account has been upgraded; v0.6.0 calldata no longer applies");
-    if (pack.accountCalldata) return { applied: 0, commitment: undefined };
+    const raw = pack.accountCalldata;
     if (state.modePq) {
-      if (pack.blocks.length === 0 && !target.wantsSpend) return { applied: 0, commitment: undefined };
-      fail("wrong-state", "the account is in post-quantum mode; classical updates and spends are closed");
+      if (pack.blocks.length || target.wantsSpend || raw?.blocks.length || raw?.spend) {
+        fail("wrong-state", "the account is in post-quantum mode; classical updates and spends are closed");
+      }
+      return { applied: 0, commitment: undefined };
     }
+    if (raw) return { applied: 0, commitment: undefined };
     if (state.updateNonce > pack.blocks.length) {
       fail(
         "history-behind",
@@ -192,8 +195,7 @@
 
   function checkRawCalldata(raw, commitment, state) {
     let current = commitment;
-    const matches = (value) =>
-      current !== undefined ? value === current : !state || state.modePq || G.commitmentMatches(value, state);
+    const matches = (value) => current !== undefined ? value === current : G.commitmentMatches(value, state);
     for (const block of raw.blocks) {
       if (!matches(block.before)) fail("state-mismatch", "account calldata: the update does not match the current configuration");
       current = block.after.commitment;

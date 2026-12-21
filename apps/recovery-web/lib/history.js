@@ -186,12 +186,13 @@
     const anchorOf = (event) => ({ chain_id: chainId, block_number: event.blockNumber, tx_hash: event.txHash });
     const named = (name) => events.filter((event) => event.name === name);
 
-    const configured = named("Configured");
+    // The birth emits the first Configured. Later publishConfig calls can repeat it.
+    const configured = named("Configured")[0];
     let birth = null;
-    if (configured.length === 1) {
-      const candidate = extracted.get(configured[0].txHash)?.birth;
-      if (candidate && candidate.account === account && birthMatches(candidate, configured[0].fields)) {
-        birth = { commitment: candidate.commitment, segment_bytes: candidate.hex, anchor: anchorOf(configured[0]) };
+    if (configured) {
+      const candidate = extracted.get(configured.txHash)?.birth;
+      if (candidate && candidate.account === account && birthMatches(candidate, configured.fields)) {
+        birth = { commitment: candidate.commitment, segment_bytes: candidate.hex, anchor: anchorOf(configured) };
       }
     }
     if (!birth) notes.push("The birth segment was not found in these blocks. Start from an earlier block.");
@@ -219,7 +220,7 @@
     }
 
     // A reserve update writes PqChanged and KeyChanged together. Any other PqChanged comes from a PQ certificate.
-    const native = configured[0]?.fields.n === 0;
+    const native = configured?.fields.n === 0;
     const reserveUpdates = named("KeyChanged").filter((event) => event.fields.op === G.OP.INIT_RESERVE).length;
     if (named("PqChanged").length > reserveUpdates) {
       notes.push("The history contains PQ certificates. Use the SDK or scripts/recovery for this account.");
@@ -227,7 +228,9 @@
     if (named("Migrated").length > (native ? 1 : 0) || (native && named("ModuleChanged").length)) {
       notes.push("The history contains post-quantum mode changes. Use the SDK or scripts/recovery for this account.");
     }
-    if (named("Upgraded").length) notes.push("The account was upgraded. This app only follows v0.6.0 accounts.");
+    if (state?.upgraded || named("Upgraded").length) {
+      notes.push("The account was upgraded. This app only follows v0.6.0 accounts.");
+    }
 
     if (!state) {
       notes.push("state() could not be read at the last scanned block, so the history is not confirmed.");
@@ -250,10 +253,11 @@
       };
       try {
         const pack = G.parsePackage(JSON.stringify(candidate));
-        const last = pack.blocks.length ? pack.blocks[pack.blocks.length - 1].after.commitment : pack.commitment;
-        // A native post-quantum account stores no classical commitment, so its PQ root is compared instead.
-        const same = native ? pack.birth.pqRoot === state.pqRoot : G.commitmentMatches(last, state);
-        if (!same) fail("state-mismatch", "the replay ends in another configuration");
+        const last = pack.blocks.at(-1)?.after ?? pack.birth;
+        // A migration freezes the classical commitment. The mode and PQ root must agree independently.
+        if (state.modePq !== native || last.pqRoot !== state.pqRoot || (!native && !G.commitmentMatches(last.commitment, state))) {
+          fail("state-mismatch", "the replay ends in another configuration");
+        }
         descriptor = candidate;
       } catch (error) {
         if (!(error instanceof G.InputError)) throw error;

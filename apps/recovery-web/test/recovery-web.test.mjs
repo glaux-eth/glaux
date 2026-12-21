@@ -25,9 +25,9 @@ const BIRTH = birthDescriptor.birth.segment_bytes;
 const BLOCK_1 = "0x" + origin.replace_a.input.slice(10);
 const BLOCK_2 = "0x" + origin.replace_b.input.slice(10);
 const FINAL_C = origin.replace_b.after.commitment;
-const SPEND = glaux.decodeAccountCalldata(
-  glaux.decodeEntryCalldata(lagging.delivery.input).accountCalldata,
-).spend.hex;
+// The spend body is the only chain-specific input. Locate it independently of the app's decoder.
+const deliveryPrefix = BIRTH_C + "02d1" + BIRTH.slice(2) + "d1f6a4a302" + BLOCK_1.slice(2) + BLOCK_2.slice(2);
+const SPEND = SELECTORS["glaux.spend"] + lagging.delivery.input.slice(deliveryPrefix.length);
 
 const code = (expected) => (error) => {
   assert.ok(error instanceof glaux.InputError, `expected an InputError, got ${error?.stack}`);
@@ -461,6 +461,8 @@ describe("GlauxEntry calldata", () => {
   const blocks = JSON.stringify({ birth: BIRTH, blocks: [BLOCK_1, BLOCK_2] });
 
   test("reproduces the recorded Arbitrum Sepolia delivery byte for byte", () => {
+    assert.ok(lagging.delivery.input.startsWith(deliveryPrefix));
+    assert.equal(glaux.decodeAccountCalldata(glaux.decodeEntryCalldata(lagging.delivery.input).accountCalldata).spend.hex, SPEND);
     const pack = glaux.parsePackage(blocks);
     assert.equal(pack.account, lagging.account);
     const plan = glaux.planTransactions(pack, freshTarget(lagging.chainId), { spend: glaux.parseSpend(SPEND) });
@@ -526,6 +528,15 @@ describe("GlauxEntry calldata", () => {
     assert.throws(() => glaux.planTransactions(raw(origin.replace_b.input), freshTarget()), code("state-mismatch"));
     assert.throws(() => raw("0xdeadbeef"), code("unknown-selector"));
     assert.throws(() => raw(SELECTORS["glaux.initialize"] + BIRTH.slice(2)), code("wrong-selector"));
+  });
+
+  test("raw classical operations are closed after migration to PQ mode", () => {
+    const target = anchoredTarget({ commitment: FINAL_C, updateNonce: 2, modePq: true });
+    const combined = glaux.decodeEntryCalldata(lagging.delivery.input).accountCalldata;
+    for (const account_calldata of [origin.replace_a.input, SPEND, combined]) {
+      const pack = glaux.parsePackage(JSON.stringify({ commitment: BIRTH_C, account_calldata }));
+      assert.throws(() => glaux.planTransactions(pack, target), code("wrong-state"));
+    }
   });
 
   test("the birth is required on a chain without the account", () => {
@@ -774,6 +785,30 @@ describe("history bundle", () => {
     assert.equal(steps[0].data, lagging.delivery.input);
   });
 
+  test("a later publishConfig repeats Configured without replacing the birth", async () => {
+    const hash = word(7);
+    const published = { ...ORIGIN_LOGS[0], logIndex: "0xef", transactionHash: hash };
+    const opening = BIRTH.slice(2, 2 + 2 * (1 + 4 * 32 + 4 + 4 * 32 + 32));
+    const publication = { hash, to: ACCOUNT, input: SELECTORS["glaux.publishConfig"] + opening };
+    const txs = { ...ORIGIN_TXS, [hash]: publication };
+    const scan = (logs) => glaux.scanHistory(rpcFor(mockNode({ views, logs, txs })), options);
+    const bundle = await scan([...ORIGIN_LOGS, published]);
+    assert.deepEqual(bundle.notes, []);
+    assert.equal(bundle.descriptor.birth.anchor.tx_hash, origin.birth.receipt.transactionHash);
+    assert.equal(bundle.events.length, 4);
+    assert.equal((await scan([published, ...ORIGIN_LOGS.slice(1)])).complete, false);
+  });
+
+  test("the final state can contradict a replay even with the same classical commitment", async () => {
+    for (const [flags, root] of [[{ upgraded: true }, ZERO32], [{ modePq: true }, word(1)], [{}, word(1)]]) {
+      const state = stateWord({ commitment: FINAL_C, updateNonce: 2, ...flags });
+      const bundle = await glaux.scanHistory(rpcFor(mockNode({ views: accountViews(state, root) })), options);
+      assert.equal(bundle.complete, false);
+      assert.equal(bundle.descriptor, null);
+      assert.ok(bundle.notes.length);
+    }
+  });
+
   test("says so when something is missing", async () => {
     const incomplete = async (node, pattern) => {
       const bundle = await glaux.scanHistory(rpcFor(node), options);
@@ -817,9 +852,29 @@ describe("deployment check", () => {
 
 describe("dry run and wallet", () => {
   const step = { chainId: 421614, data: lagging.delivery.input };
+  // The deployment input ends with the runtime template and one ABI word for the constructor.
+  // The constructor fills two PUSH32 operands with INIT_HASH and IMPL, in that order.
+  const entry = manifest.steps.find(({ role }) => role === "Entry");
+  const deployment = manifest.chains["arbitrum-sepolia"];
+  const size = deployment.steps.find(({ role }) => role === "Entry").runtime_bytes;
+  const template = entry.calldata.slice(-64 - 2 * size, -64);
+  const immutables = [deployment.init_hash.slice(2), entry.calldata.slice(-64)];
+  const runtime = "0x" + template.replace(/7f0{64}/g, () => "7f" + immutables.shift());
+
+  test("a dry run cannot report success without the pinned Entry runtime", async () => {
+    for (const bytecode of ["0x", "0x6000"]) {
+      const node = mockNode({ chainId: step.chainId, codes: { [ENTRY]: bytecode } });
+      const handler = (method, params) => method === "eth_estimateGas" ? "0x5208" : node(method, params);
+      await assert.rejects(glaux.simulate(rpcFor(handler), step), code("wrong-entry"));
+    }
+  });
 
   test("a dry run names glaux errors", async () => {
-    const node = (result) => (method) => (method === "eth_chainId" ? "0x66eee" : result(method));
+    const node = (result) => (method) => {
+      if (method === "eth_chainId") return "0x66eee";
+      if (method === "eth_getCode") return runtime;
+      return result(method);
+    };
     const good = await glaux.simulate(rpcFor(node((method) => (method === "eth_call" ? "0x" : "0x5208"))), step);
     assert.deepEqual(good, { ok: true, gas: 21000n });
     const reverting = node(() => {
@@ -858,10 +913,9 @@ describe("dry run and wallet", () => {
     assert.deepEqual([wrongChain.sent, wrongCode.sent], [[], []]);
   });
 
-  test("sends the exact calldata with no value", async (t) => {
-    // The manifest does not hold the final Entry runtime, so its hash is stubbed for this one test.
-    t.mock.method(glaux, "keccakHex", () => glaux.CONTRACTS.find(({ role }) => role === "Entry").codeHash);
-    const provider = wallet(answers);
+  test("sends the exact calldata with no value", async () => {
+    assert.equal(glaux.keccakHex(runtime), entry.runtime_codehash);
+    const provider = wallet({ ...answers, eth_getCode: runtime });
     assert.deepEqual(await glaux.sendWithWallet(provider, step), { hash: word(1), status: "success" });
     assert.deepEqual(provider.sent, [
       { from: "0x" + "ca".repeat(20), to: ENTRY, value: "0x0", data: step.data, chainId: "0x66eee" },
@@ -885,7 +939,30 @@ describe("static page", () => {
   });
 
   test("shows the warning", () => {
-    assert.ok(html.includes("Unaudited research software — testnets only; do not use with real funds."));
+    const warning = "Unaudited research software — testnets only; do not use with real funds.";
+    assert.ok(html.includes(warning));
+    assert.ok(appFile("README.md").split("\n").slice(0, 4).includes("> " + warning));
+  });
+
+  test("changing the account or block range clears results tied to the previous input", () => {
+    const elements = new Map();
+    const element = () => Object.assign(new EventTarget(), {
+      append() {},
+      setAttribute() {},
+      removeAttribute() {},
+      replaceChildren(...children) { this.children = children; },
+    });
+    const get = (id) => {
+      if (!elements.has(id)) elements.set(id, element());
+      return elements.get(id);
+    };
+    glaux.startUi({ getElementById: get, createElement: element, querySelectorAll: () => [] });
+    for (const id of ["account", "from-block", "to-block", "chunk-size"]) {
+      const output = get(id === "account" ? "plan-output" : "scan-output");
+      output.replaceChildren("previous result");
+      get(id).dispatchEvent(new Event("input"));
+      assert.deepEqual(output.children, [], id);
+    }
   });
 
   test("every element the script uses is on the page", () => {

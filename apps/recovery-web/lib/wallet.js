@@ -20,9 +20,7 @@
     const accounts = await request("eth_requestAccounts");
     if (!Array.isArray(accounts) || accounts.length === 0) fail("no-wallet", "the wallet did not share an account");
     G.requireChain(step.chainId, parseSafeQuantity(await request("eth_chainId"), "wallet chain ID"), "the wallet");
-    const code = parseHex(await request("eth_getCode", [G.ENTRY, "latest"]), { label: "GlauxEntry code" });
-    const pinned = G.CONTRACTS.find((item) => item.role === "Entry").codeHash;
-    if (G.keccakHex(code) !== pinned) fail("wrong-entry", "the GlauxEntry code on this chain does not match the v0.6.0 pin");
+    G.requireEntryCode(await request("eth_getCode", [G.ENTRY, "latest"]));
 
     const sent = await request("eth_sendTransaction", [G.walletTransaction(step, accounts[0])]);
     const hash = parseHex(sent, { label: "transaction hash", bytes: 32 });

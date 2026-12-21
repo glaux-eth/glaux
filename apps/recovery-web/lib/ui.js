@@ -128,11 +128,11 @@
     function connectionChanged() {
       reset("verify", $("verify"), $("verify-output"));
       accountChanged();
-      planChanged();
     }
     function accountChanged() {
       reset("probe", $("probe"), $("probe-output"));
       stopScan();
+      planChanged();
     }
     function stopScan() {
       $("scan-stop").hidden = true;
@@ -149,6 +149,7 @@
     chainSelect.addEventListener("change", chainChanged);
     $("rpc-url").addEventListener("input", connectionChanged);
     $("account").addEventListener("input", accountChanged);
+    for (const id of ["from-block", "to-block", "chunk-size"]) $(id).addEventListener("input", stopScan);
 
     // -------------------------------------------------------------- panel 1: probe
 
@@ -251,7 +252,7 @@
           `${result.events.length} events from block ${result.from_block} to ${result.to_block} on ${G.chainName(result.chain_id)}.`,
         ),
         result.complete
-          ? note("good", "Complete: the birth and every signed update were found, and they replay to the account's current configuration. Signatures were not checked here.")
+          ? note("good", `The birth and all signed updates reproduce the configuration at block ${result.to_block}. This page did not check signatures.`)
           : note("warn", "Incomplete: this history cannot be used to rebuild the account yet."),
       ];
       if (result.notes.length) nodes.push(list(result.notes));
