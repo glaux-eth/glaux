@@ -430,7 +430,7 @@ jobs:
             } = require("@glaux-eth/sdk");
             const { FileJournalStore } = require("@glaux-eth/sdk/node");
             const { bin } = require("@glaux-eth/sdk/package.json");
-            assert.equal(bin?.["glaux-sdk"], "./dist/esm/cli/main.js");
+            assert.equal(bin?.["glaux-sdk"], "dist/esm/cli/main.js");
             const manifest = loadDeploymentManifest(TESTNET_CANDIDATE_K1_MANIFEST, { allowNonCanonical: true });
             assert.equal(checksumAddress(manifest.addresses.Entry), "0x1338667649bBfb818ee6d9F938CF34C3f722b79f");
             assert.equal(deploymentInitHash(manifest), "0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6");
