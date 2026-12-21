@@ -636,7 +636,7 @@ describe("createGlauxBundlerClient", () => {
         error.message,
         "eth_sendUserOperation was refused (-32500): AA21 didnt pay prefund at **** (k=****, t=****, type=application/json)",
       );
-      assert.ok(!error.message.includes("pimlico.io"));
+      assert.doesNotMatch(error.message, /pimlico/i);
       assert.ok(!error.message.includes(queryCredential));
       assert.ok(!error.message.includes(headerCredential));
       assert.deepEqual(error.rpcData, {
