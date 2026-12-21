@@ -1,7 +1,7 @@
 """Day-0 offline preparation for the same-address EIP-7851 migration on `hegota-devnet-1` (chain ID 705537178).
 
-Standard library only, and no network access: every subcommand works offline. The output is unsigned JSON that an
-operator submits with their own tooling.
+Every subcommand works offline using the standard library. The bundle contains signed PQ operations and an
+unsigned Type-4 template. The operator signs and submits the transaction separately.
 
 Day-0 scope. `Glaux8151VouchModule` vouches with `TSTORE`/`TLOAD`, not with the write-only `VOUCH` opcode (`0xa5`)
 of draft EIP-8565, so Day-0 migrates with the empty module triple that `Glaux7851Migration._configure` accepts
@@ -52,9 +52,10 @@ import json
 import os
 import re
 import secrets
+import stat
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
@@ -62,12 +63,21 @@ if not __package__:
     # Run as a file: make the repository root importable for the stdlib-only helpers below.
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from scripts.tools.verify_address import keccak256, manifest_address, slh_verify  # noqa: E402
+from scripts.tools import verify_address  # noqa: E402
+from scripts.tools.verify_address import (  # noqa: E402
+    K1,
+    keccak256,
+    manifest_address,
+    slh_verify,
+    verify_k1,
+)
 
 SCHEMA: Final = "glaux.hegota-devnet1.day0/1"
 SEED_SCHEMA: Final = "glaux.hegota-devnet1.reserve-seeds/1"
 HEGOTA_DEVNET1_CHAIN_ID: Final = 705537178
 MAX_UINT256: Final = 2**256 - 1
+# EIP-7702 requires the authorization nonce (the sender nonce plus one) to be below 2**64 - 1.
+MAX_ACCOUNT_NONCE: Final = 2**64 - 3
 
 # ---------------------------------------------------------------------------
 # Pins of the deterministic deployment (deploy/glaux-k1-testnet-candidate.json, codehash.lock).
@@ -311,7 +321,7 @@ def _h_msg(r: bytes, pk_seed: bytes, pk_root: bytes, message: bytes) -> bytes:
 class ReserveKey:
     """One SLH-DSA-SHA2-128s reserve key; the seed is `skSeed || skPrf || pkSeed` (FIPS 205 order)."""
 
-    seed: bytes
+    seed: bytes = field(repr=False)
     pk: bytes
     signer: _Signer
 
@@ -359,6 +369,10 @@ def check_seeds(seeds: Sequence[bytes]) -> None:
         thirds = (seed[:_N], seed[_N : 2 * _N], seed[2 * _N :])
         _require(len(set(thirds)) == 3, "BAD_SEED: skSeed, skPrf and pkSeed must differ")
     _require(len(set(seeds)) == len(seeds), "BAD_SEED: duplicate reserve seed")
+    # Each pkSeed is published verbatim, including in the migration calldata.
+    public = {seed[2 * _N :] for seed in seeds}
+    for seed in seeds:
+        _require(seed[:_N] not in public and seed[_N : 2 * _N] not in public, "BAD_SEED: private part reused publicly")
 
 
 def generate_seeds(count: int) -> list[bytes]:
@@ -384,13 +398,21 @@ def write_seed_file(path: Path, seeds: Sequence[bytes], chain_id: int, account: 
     except OSError as exc:
         raise PrepError(f"SEED_FILE_UNWRITABLE: {type(exc).__name__}") from None
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        if os.name == "posix":
+            os.fchmod(handle.fileno(), 0o600)
         handle.write(json.dumps(document, indent=2) + "\n")
 
 
 def read_seed_file(path: Path) -> list[bytes]:
     try:
-        document = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        with path.open("rb") as handle:
+            mode = os.fstat(handle.fileno()).st_mode
+            _require(stat.S_ISREG(mode), "BAD_SEED_FILE: expected a regular file")
+            _require(os.name != "posix" or stat.S_IMODE(mode) == 0o600, "BAD_SEED_FILE: expected mode 0600")
+            document = verify_address.document(handle.read())
+    except PrepError:
+        raise
+    except (OSError, ValueError, RecursionError) as exc:
         raise PrepError(f"BAD_SEED_FILE: {type(exc).__name__}") from None
     _require(isinstance(document, dict) and document.get("schema") == SEED_SCHEMA, "BAD_SEED_FILE: schema")
     values = document.get("seeds")
@@ -550,16 +572,18 @@ def validate_birth(birth: bytes, account: bytes) -> dict[str, Any]:
     _require(policy == bytes(MODULE_TRIPLE_LEN), "MODULE_TRIPLE_NOT_EMPTY: Day-0 migrates with no module")
     root = pq_root(opening)
     commitment = birth_commitment(root, policy)
+    public_keys = []
     for index, key_id in enumerate(ids):
         if key_id == bytes(WORD):
             continue
         _require(reader.uint(1) == index, "BAD_BIRTH: proof order")
         pk, signature = reader.take(SLH_PK_LEN), reader.take(SLH_SIG_LEN)
+        public_keys.append(pk)
         _require(keccak256(pk) == key_id, f"BAD_BIRTH: key ID mismatch at {index}")
         digest = birth_digest(account, commitment, index, key_id)
         _require(slh_verify(pk, digest, signature), f"BAD_SIGNATURE: birth proof {index}")
     _require(reader.done(), "BAD_BIRTH: trailing bytes")
-    return {"opening": opening, "pqRoot": root, "keyIds": ids, "commitment": commitment}
+    return {"opening": opening, "pqRoot": root, "keyIds": ids, "commitment": commitment, "publicKeys": public_keys}
 
 
 def validate_pq_spend(
@@ -582,7 +606,9 @@ def validate_pq_spend(
     calls = []
     for _ in range(count):
         to = reader.take(20)
-        value = reader.uint(reader.uint(1))
+        amount = reader.take(reader.uint(1))
+        _require(len(amount) <= WORD and not amount.startswith(b"\x00"), "BAD_PQ_SPEND: noncanonical value")
+        value = int.from_bytes(amount, "big")
         gas = reader.uint(4)
         data = reader.take(reader.uint(3))
         calls.append(Call(to, value, gas, data))
@@ -658,7 +684,8 @@ def check_build_inputs(
     _require(recipient != account, "BAD_ADDRESS: the recipient must differ from the account")
     _require(type(value_wei) is int and 0 <= value_wei <= MAX_UINT256, "BAD_VALUE: value in wei")
     _require(type(valid_until) is int and 0 < valid_until < 2**40, "BAD_VALID_UNTIL: uint40")
-    _require(account_nonce is None or (type(account_nonce) is int and 0 <= account_nonce < 2**64 - 1), "BAD_NONCE")
+    if account_nonce is not None:
+        _require(type(account_nonce) is int and 0 <= account_nonce <= MAX_ACCOUNT_NONCE, "BAD_NONCE")
 
 
 def build_day0(
@@ -688,13 +715,33 @@ def build_day0(
     calldata = migrate_calldata(payload)
     transfer = build_pq_spend(keys, account, chain_id, 1, valid_until, [Call(recipient, value_wei, min_call_gas)])
 
-    # Fail closed: everything is decoded and verified again, as the migration and the account would.
-    _require(decode_migrate_calldata(calldata) == payload, "SELF_CHECK: calldata")
+    bundle = _verified_bundle(account, shell, anchor, chain_id, account_nonce, calldata, transfer)
+    _require(bundle["migrate"]["payload"] == hx(payload), "SELF_CHECK: calldata")
+    _require(bundle["reserve"]["keyIds"] == [hx(key_id) for key_id in ids], "SELF_CHECK: keys")
+    spend = bundle["postMigration"]["pqSpend"]
+    _require(spend["recipient"] == hx(recipient) and spend["valueWei"] == str(value_wei), "SELF_CHECK: transfer")
+    _require(spend["minCallGas"] == min_call_gas and spend["validUntil"] == valid_until, "SELF_CHECK: terms")
+    return bundle
+
+
+def _verified_bundle(
+    account: bytes,
+    shell: bytes,
+    anchor: bytes,
+    chain_id: int,
+    account_nonce: int | None,
+    calldata: bytes,
+    transfer: bytes,
+) -> dict[str, Any]:
+    """Derive the public template from verified wire bytes, both at build time and before GO."""
+    payload = decode_migrate_calldata(calldata)
     checked = validate_payload(payload, account, chain_id)
     spend = validate_pq_spend(transfer, account, chain_id, 1, checked["opening"])
-    _require(spend["calls"] == [Call(recipient, value_wei, min_call_gas)], "SELF_CHECK: transfer")
-
-    tx_nonce = account_nonce
+    valid_until = checked["canaryValidUntil"]
+    _require(spend["validUntil"] == valid_until and len(spend["calls"]) == 1, "BAD_BUNDLE: transfer")
+    call = spend["calls"][0]
+    _require(not call.data, "BAD_BUNDLE: transfer data")
+    check_build_inputs(account, shell, anchor, call.to, call.value, chain_id, valid_until, account_nonce)
     auth_nonce = None if account_nonce is None else account_nonce + 1
     return {
         "schema": SCHEMA,
@@ -706,16 +753,16 @@ def build_day0(
         "reserve": {
             "pqEpoch": 1,
             "pqRoot": hx(checked["pqRoot"]),
-            "keyIds": [hx(key_id) for key_id in ids],
-            "publicKeys": [hx(key.pk) for key in keys],
+            "keyIds": [hx(key_id) for key_id in checked["keyIds"] if key_id != bytes(WORD)],
+            "publicKeys": [hx(pk) for pk in checked["publicKeys"]],
             "moduleTriple": "empty",
         },
         "migrate": {
             "payload": hx(payload),
             "calldata": hx(calldata),
             "lengths": {
-                "birth": len(birth),
-                "canary": len(canary),
+                "birth": checked["birthLength"],
+                "canary": checked["canaryLength"],
                 "payload": len(payload),
                 "calldata": len(calldata),
             },
@@ -725,7 +772,7 @@ def build_day0(
             "from": hx(account),
             "to": hx(account),
             "data": hx(calldata),
-            "txNonce": tx_nonce,
+            "txNonce": account_nonce,
             "authorizationList": [{"chainId": chain_id, "address": hx(shell), "nonce": auth_nonce}],
             "rule": "self-sponsored: authorization nonce = account nonce + 1; send only after check-trace says GO",
         },
@@ -736,9 +783,9 @@ def build_day0(
                 "nonce": 1,
                 "to": hx(account),
                 "calldata": hx(transfer),
-                "recipient": hx(recipient),
-                "valueWei": str(value_wei),
-                "minCallGas": min_call_gas,
+                "recipient": hx(call.to),
+                "valueWei": str(call.value),
+                "minCallGas": call.min_call_gas,
                 "validUntil": valid_until,
             },
         },
@@ -750,10 +797,39 @@ def build_day0(
     }
 
 
+def _frame_failed(frame: dict[str, Any]) -> bool:
+    return (
+        frame.get("error") is not None
+        or frame.get("revertReason") is not None
+        or frame.get("failed", False) is not False
+        or frame.get("reverted", False) is not False
+        or frame.get("success", True) is not True
+        or frame.get("status", 1) not in (1, "0x1")
+    )
+
+
+def _clean_call_tree(root: dict[str, Any]) -> bool:
+    pending = [root]
+    while pending:
+        frame = pending.pop()
+        if not isinstance(frame, dict) or _frame_failed(frame):
+            return False
+        if str(frame.get("type")).upper() not in ("CALL", "STATICCALL", "DELEGATECALL"):
+            return False
+        for name in ("from", "to"):
+            if not re.fullmatch(r"0x[0-9a-fA-F]{40}", str(frame.get(name))):
+                return False
+        children = frame.get("calls", [])
+        if not isinstance(children, list):
+            return False
+        pending.extend(children)
+    return True
+
+
 def check_trace(trace: Any, account: bytes, calldata: bytes) -> list[str]:
     """Return the NO-GO reasons of a `debug_traceCall` reply with the call tracer; an empty list is GO."""
-    if isinstance(trace, dict) and ("result" in trace or "error" in trace) and "type" not in trace:
-        if trace.get("error") is not None:
+    if isinstance(trace, dict) and ("result" in trace or ("error" in trace and "type" not in trace)):
+        if "type" in trace or _frame_failed(trace):
             return ["RPC_ERROR: the node refused debug_traceCall"]
         trace = trace.get("result")
     if not isinstance(trace, dict):
@@ -766,25 +842,30 @@ def check_trace(trace: Any, account: bytes, calldata: bytes) -> list[str]:
         reasons.append("TOP_FRAME_NOT_SELF_CALL")
     if str(trace.get("input", "")).lower() != hx(calldata):
         reasons.append("INPUT_MISMATCH: the trace is not of this migrate calldata")
-    error = trace.get("error")
-    if error:
-        text = str(error)[:200]
+    if _frame_failed(trace):
+        text = str(trace.get("error", "unsuccessful call"))[:200]
         if "invalid opcode" in text.lower() or "0xa7" in text.lower():
             reasons.append(f"SETSELFDELEGATE_NOT_LIVE: {text}")
         else:
             reasons.append(f"TOP_FRAME_ERROR: {text}")
-    calls = trace.get("calls") or []
-    magic = hx(MIGRATE_MAGIC)
-    returned = any(
-        isinstance(call, dict)
-        and str(call.get("type", "")).upper() == "DELEGATECALL"
-        and not call.get("error")
-        and str(call.get("from", "")).lower() == account_hex
-        and str(call.get("output", "")).lower() == magic
-        for call in (calls if isinstance(calls, list) else [])
-    )
-    if not returned:
+    # callTracer can omit an empty output. SETSELFDELEGATE cannot return any data.
+    if trace.get("output", "0x") != "0x":
+        reasons.append("TOP_FRAME_OUTPUT")
+    calls = trace.get("calls")
+    if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
+        return [*reasons, "NO_MIGRATE_MAGIC: expected exactly one shell delegatecall"]
+    call = calls[0]
+    if (
+        str(call.get("type")).upper() != "DELEGATECALL"
+        or _frame_failed(call)
+        or str(call.get("from")).lower() != account_hex
+        or str(call.get("output")).lower() != hx(MIGRATE_MAGIC)
+    ):
         reasons.append("NO_MIGRATE_MAGIC: the migration logic did not return its magic word")
+    if str(call.get("input")).lower() != hx(calldata):
+        reasons.append("INPUT_MISMATCH: the shell did not forward the exact calldata")
+    if not _clean_call_tree(call):
+        reasons.append("INNER_FRAME_ERROR: failed or malformed call tree")
     return reasons
 
 
@@ -863,13 +944,13 @@ def _parser() -> argparse.ArgumentParser:
     build.add_argument(
         "--min-call-gas", type=_int_argument(1, 2**32 - 1, "--min-call-gas"), default=DEFAULT_MIN_CALL_GAS
     )
-    build.add_argument("--account-nonce", type=_int_argument(0, 2**64 - 2, "--account-nonce"), default=None)
+    build.add_argument("--account-nonce", type=_int_argument(0, MAX_ACCOUNT_NONCE, "--account-nonce"), default=None)
     seeds = build.add_mutually_exclusive_group(required=True)
     seeds.add_argument("--seed-out", type=Path, metavar="FILE", help="generate fresh seeds into a new 0600 file")
-    seeds.add_argument("--seed-file", type=Path, metavar="FILE", help="read caller-supplied seeds")
+    seeds.add_argument("--seed-file", type=Path, metavar="FILE", help="read a private seed file (0600 on POSIX)")
     build.add_argument("--keys", type=_int_argument(2, PQ_SLOTS, "--keys"), default=2, help="fresh seeds (2..4)")
-    build.add_argument("--out", type=Path, metavar="FILE", help="bundle JSON (default: standard output)")
-    build.add_argument("--preflight-json", type=Path, metavar="FILE", help="write the debug_traceCall request")
+    build.add_argument("--out", type=Path, metavar="FILE", help="new bundle JSON file (default: standard output)")
+    build.add_argument("--preflight-json", type=Path, metavar="FILE", help="new debug_traceCall request file")
 
     trace = commands.add_parser("check-trace", allow_abbrev=False, help="GO/NO-GO from a saved debug_traceCall")
     trace.add_argument("--bundle", type=Path, required=True, metavar="FILE")
@@ -900,7 +981,9 @@ def _emit(document: Any, path: Path | None = None) -> None:
     if path is None:
         sys.stdout.write(text)
     else:
-        path.write_text(text, encoding="utf-8")
+        # Exclusive creation also protects seeds reached through links or a case-insensitive alias.
+        with path.open("x", encoding="utf-8") as handle:
+            handle.write(text)
 
 
 def _run_build(args: argparse.Namespace) -> int:
@@ -908,12 +991,15 @@ def _run_build(args: argparse.Namespace) -> int:
     shell = parse_address(args.shell, "--shell")
     anchor = parse_address(args.anchor, "--anchor")
     recipient = parse_address(args.recipient, "--recipient")
-    outputs = [path.resolve() for path in (args.out, args.preflight_json) if path is not None]
+    outputs = [path for path in (args.out, args.preflight_json) if path is not None]
+    for path in outputs:
+        _require(not os.path.lexists(path), "BAD_OUTPUT: use a new file for each public output")
+    paths = [path.resolve() for path in [args.seed_out or args.seed_file, *outputs]]
+    _require(len(set(paths)) == len(paths), "BAD_OUTPUT: seed, bundle and preflight paths must differ")
     check_build_inputs(
         account, shell, anchor, recipient, args.value_wei, args.chain_id, args.valid_until, args.account_nonce
     )
     if args.seed_out is not None:
-        _require(args.seed_out.resolve() not in outputs, "BAD_OUTPUT: the seed file must be a separate file")
         seeds = generate_seeds(args.keys)
         write_seed_file(args.seed_out, seeds, args.chain_id, account)
         print(f"hegota_devnet1_prep: wrote {len(seeds)} fresh reserve seeds (mode 0600)", file=sys.stderr)
@@ -939,15 +1025,24 @@ def _run_build(args: argparse.Namespace) -> int:
 
 def _run_check_trace(args: argparse.Namespace) -> int:
     try:
-        bundle = json.loads(args.bundle.read_text(encoding="utf-8"))
-        trace = json.loads(args.trace.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        bundle = verify_address.document(args.bundle.read_bytes())
+        trace = verify_address.document(args.trace.read_bytes())
+    except (OSError, ValueError, RecursionError) as exc:
         raise PrepError(f"BAD_INPUT: {type(exc).__name__}") from None
-    _require(isinstance(bundle, dict) and bundle.get("schema") == SCHEMA, "BAD_BUNDLE: schema")
-    migrate = bundle.get("migrate")
-    _require(isinstance(migrate, dict) and isinstance(bundle.get("account"), str), "BAD_BUNDLE: fields")
-    account = parse_address(bundle["account"], "bundle.account")
-    calldata = parse_hex(migrate.get("calldata"), label="bundle.migrate.calldata")
+    _require(bundle.get("schema") == SCHEMA, "BAD_BUNDLE: schema")
+    try:
+        account = parse_address(bundle["account"], "bundle.account")
+        shell = parse_address(bundle["shell"], "bundle.shell")
+        anchor = parse_address(bundle["anchor"], "bundle.anchor")
+        chain_id = require_chain_id(bundle["chainId"])
+        nonce = bundle["type4"]["txNonce"]
+        calldata = parse_hex(bundle["migrate"]["calldata"], label="bundle.migrate.calldata")
+        transfer = parse_hex(bundle["postMigration"]["pqSpend"]["calldata"], label="bundle.pqSpend.calldata")
+    except (KeyError, TypeError):
+        raise PrepError("BAD_BUNDLE: fields") from None
+    expected = _verified_bundle(account, shell, anchor, chain_id, nonce, calldata, transfer)
+    # Compare JSON types too (in Python, False == 0 and True == 1).
+    _require(json.dumps(bundle, sort_keys=True) == json.dumps(expected, sort_keys=True), "BAD_BUNDLE: inconsistent")
     reasons = check_trace(trace, account, calldata)
     _emit({"verdict": "NO_GO" if reasons else "GO", "reasons": reasons})
     return 1 if reasons else 0
@@ -971,12 +1066,25 @@ def _run_check_shell(args: argparse.Namespace) -> int:
 
 
 def _run_ecrecover(args: argparse.Namespace) -> int:
-    request = ecrecover_request(parse_hex(args.hash, WORD, "--hash"), parse_hex(args.signature, 65, "--signature"))
+    digest = parse_hex(args.hash, WORD, "--hash")
+    signature = parse_hex(args.signature, 65, "--signature")
+    request = ecrecover_request(digest, signature)
+    if args.account is not None:
+        account = parse_address(args.account, "--account")
+        # Invalid signatures also return empty. Verify the old signer locally before interpreting that result.
+        r = int.from_bytes(signature[:32], "big")
+        s = int.from_bytes(signature[32:64], "big")
+        parity = signature[64] if signature[64] < 2 else signature[64] - 27
+        _require(0 < s < K1.order, "BAD_SIGNATURE: s")
+        # verify_k1 takes low-s compact signatures. Keep the original tuple in the RPC request.
+        if s > K1.order // 2:
+            s, parity = K1.order - s, parity ^ 1
+        _require(verify_k1(account, digest, r, (parity << 255) | s), "BAD_SIGNATURE: expected the old account")
     if args.result is None:
         _emit(request)
         return 0
     _require(args.account is not None, "BAD_INPUT: --result needs --account")
-    verdict = classify_ecrecover(parse_hex(args.result, label="--result"), parse_address(args.account, "--account"))
+    verdict = classify_ecrecover(parse_hex(args.result, label="--result"), account)
     _emit({"request": request, "result": verdict, "eip8151Restricted": verdict == "empty"})
     return 0 if verdict == "empty" else 1
 

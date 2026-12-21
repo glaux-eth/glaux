@@ -19,6 +19,7 @@ import pytest
 from eth_abi import decode
 from eth_utils import keccak
 
+from scripts.oracle.glaux_oracle import k1
 from scripts.oracle.glaux_oracle import slh as oracle_slh
 from scripts.testnet import hegota_devnet1_prep as prep
 from scripts.tools import verify_address
@@ -92,6 +93,7 @@ def build_args(seed_file, *extra):
 
 def write_seeds(path, seeds):
     path.write_text(json.dumps({"schema": prep.SEED_SCHEMA, "seeds": [hx(seed) for seed in seeds]}))
+    path.chmod(0o600)
     return path
 
 
@@ -101,7 +103,7 @@ def built(tmp_path_factory):
     seed_file = write_seeds(directory / "seeds.json", SEEDS)
     out, preflight = directory / "bundle.json", directory / "preflight.json"
     args = build_args(seed_file, "--account-nonce", "7", "--out", str(out), "--preflight-json", str(preflight))
-    assert prep.main(args) == 0
+    subprocess.run([sys.executable, "-I", "-S", str(SCRIPT), *args], cwd=ROOT, check=True, timeout=120)
     bundle = json.loads(out.read_text())
     payload = raw(bundle["migrate"]["payload"])
     end = 3 + int.from_bytes(payload[1:3], "big")
@@ -222,6 +224,23 @@ def test_signer_keys_match_the_reference_implementation():
         assert prep.ReserveKey.from_seed(seed).pk == pk
 
 
+def test_deterministic_pure_signature_matches_oracle(built):
+    sk, pk = oracle_slh.keypair(SEEDS[0])
+    digest = eip191(
+        ACCOUNT,
+        SPEND_TAG
+        + keccak(b"\x12" + built.canary[9:141])
+        + word(HEGOTA)
+        + word(0)
+        + word(prep.DEFAULT_VALID_UNTIL)
+        + keccak(b""),
+    )
+    signature = legs(built.canary, 141, 2)[0][2]
+    assert signature == oracle_slh.sign(sk, digest, context=b"")
+    assert verify_address.slh_verify(pk, digest, signature)
+    assert not verify_address.slh_verify(pk, digest, signature, context=b"other")
+
+
 def test_type4_self_sponsored_nonces(built):
     type4 = built.bundle["type4"]
     assert type4["txNonce"] == 7
@@ -261,6 +280,8 @@ def test_no_fixed_test_key_reuse(built):
         [SEEDS[0], SEEDS[1], *(hashlib.sha512(bytes([i])).digest()[:48] for i in range(3))],
         [SEEDS[0], SEEDS[1][:47]],
         [SEEDS[0], bytes(range(16)) * 3],
+        [SEEDS[0], SEEDS[1][:32] + SEEDS[0][:16]],
+        [SEEDS[0][:32] + SEEDS[1][16:32], SEEDS[1]],
     ],
 )
 def test_seed_policy_refuses(seeds):
@@ -333,6 +354,15 @@ def test_validate_pq_spend_binds_the_nonce(built):
         prep.validate_pq_spend(built.transfer, ACCOUNT, HEGOTA, 0)
 
 
+@pytest.mark.parametrize("padding", [1, 31])
+def test_spend_rejects_nonminimal_amount_even_with_valid_signatures(built, padding):
+    pos = CALLS_AT + 1 + 20
+    wire = built.transfer
+    bad = wire[:pos] + bytes([wire[pos] + padding]) + bytes(padding) + wire[pos + 1 :]
+    with pytest.raises(prep.PrepError, match="value"):
+        prep.validate_pq_spend(bad, ACCOUNT, HEGOTA, 1)
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -346,6 +376,7 @@ def test_validate_pq_spend_binds_the_nonce(built):
         {"value_wei": 2**256},
         {"valid_until": 2**40},
         {"account_nonce": -1},
+        {"account_nonce": 2**64 - 2},
         {"seeds": FIXED_TEST_SEEDS[:2]},
     ],
 )
@@ -385,7 +416,9 @@ def good_trace(calldata):
         "to": hx(ACCOUNT),
         "input": hx(calldata),
         "output": "0x",
-        "calls": [{"type": "DELEGATECALL", "from": hx(ACCOUNT), "to": hx(LOGIC), "output": hx(MAGIC)}],
+        "calls": [
+            {"type": "DELEGATECALL", "from": hx(ACCOUNT), "to": hx(LOGIC), "input": hx(calldata), "output": hx(MAGIC)}
+        ],
     }
 
 
@@ -401,6 +434,9 @@ def test_check_trace_go(built):
         ({"error": "invalid opcode: opcode 0xa7 not defined"}, "SETSELFDELEGATE_NOT_LIVE"),
         ({"error": "execution reverted", "calls": []}, "TOP_FRAME_ERROR"),
         ({"input": "0x00"}, "INPUT_MISMATCH"),
+        ({"failed": True}, "TOP_FRAME_ERROR"),
+        ({"revertReason": "reverted"}, "TOP_FRAME_ERROR"),
+        ({"output": hx(MAGIC)}, "TOP_FRAME_OUTPUT"),
         ({"from": hx(SHELL)}, "TOP_FRAME_NOT_SELF_CALL"),
         ({"type": "CREATE"}, "TOP_FRAME_NOT_CALL"),
         ({"calls": [{"type": "DELEGATECALL", "from": hx(ACCOUNT), "output": "0x" + "00" * 32}]}, "NO_MIGRATE_MAGIC"),
@@ -411,6 +447,69 @@ def test_check_trace_go(built):
 def test_check_trace_no_go(built, change, reason):
     reasons = prep.check_trace(good_trace(built.calldata) | change, ACCOUNT, built.calldata)
     assert any(item.startswith(reason) for item in reasons), reasons
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"input": "0x00"},
+        {"input": None},
+        {"to": "0x"},
+        {"calls": {}},
+        {"calls": [None]},
+        {"error": "execution reverted"},
+        {"failed": True},
+        {"revertReason": "reverted"},
+    ],
+)
+def test_magic_cannot_mask_bad_delegate_frame(built, change):
+    trace = good_trace(built.calldata)
+    trace["calls"][0].update(change)
+    assert prep.check_trace(trace, ACCOUNT, built.calldata)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"error": "execution reverted"},
+        {"error": "invalid opcode: 0xa7"},
+        {"failed": True},
+        {"revertReason": "reverted"},
+        {"status": "0x0"},
+    ],
+)
+def test_magic_cannot_mask_sibling_or_nested_failure(built, failure):
+    trace = good_trace(built.calldata)
+    child = {"type": "STATICCALL", "from": hx(ACCOUNT), "to": hx(ANCHOR), "input": "0x"}
+    trace["calls"][0]["calls"] = [child]
+    assert not prep.check_trace(trace, ACCOUNT, built.calldata)
+    child["calls"] = [child.copy() | failure]
+    assert prep.check_trace(trace, ACCOUNT, built.calldata)
+    trace = good_trace(built.calldata)
+    trace["calls"].append(child)
+    assert prep.check_trace(trace, ACCOUNT, built.calldata)
+
+
+@pytest.mark.parametrize("field", ["data", "from", "authorizationList", "preflight", "payload", "chainId"])
+def test_trace_cli_refuses_inconsistent_send_bundle(built, tmp_path, capsys, field):
+    bundle = json.loads(built.bundle_path.read_text())
+    if field in ("preflight", "chainId"):
+        bundle[field] = 31337
+    elif field == "payload":
+        bundle["migrate"][field] = "0x00"
+    else:
+        bundle["type4"][field] = hx(SHELL)
+    path, trace = tmp_path / "bundle.json", tmp_path / "trace.json"
+    path.write_text(json.dumps(bundle))
+    trace.write_text(json.dumps(good_trace(built.calldata)))
+    assert prep.main(["check-trace", "--bundle", str(path), "--trace", str(trace)]) == 2
+    assert not capsys.readouterr().out
+
+
+def test_trace_cli_rejects_duplicate_members(built, tmp_path):
+    path = tmp_path / "trace.json"
+    path.write_text('{"error":"invalid opcode: 0xa7","error":null,' + json.dumps(good_trace(built.calldata))[1:])
+    assert prep.main(["check-trace", "--bundle", str(built.bundle_path), "--trace", str(path)]) == 2
 
 
 @pytest.mark.parametrize("reply", [{"jsonrpc": "2.0", "id": 1, "error": {"code": -32601}}, None, [], "0x"])
@@ -508,12 +607,28 @@ def test_ecrecover_probe(capsys):
     assert prep.classify_ecrecover(b"", ACCOUNT) == "empty"
     assert prep.classify_ecrecover(bytes(12) + ACCOUNT, ACCOUNT) == "account"
     assert prep.classify_ecrecover(bytes(32), ACCOUNT) == "other"
-    args = ["ecrecover-probe", "--hash", hx(digest), "--signature", hx(r + s + b"\x1b"), "--account", hx(ACCOUNT)]
-    assert prep.main([*args, "--result", "0x"]) == 0
-    assert json.loads(capsys.readouterr().out)["eip8151Restricted"] is True
-    assert prep.main([*args, "--result", hx(bytes(12) + ACCOUNT)]) == 1
     with pytest.raises(prep.PrepError):
         prep.ecrecover_request(digest, r + s + b"\x02")
+
+
+@pytest.mark.parametrize("high_s", [False, True])
+def test_empty_probe_requires_a_valid_old_account_signature(capsys, high_s):
+    digest = keccak(b"probe")
+    account = k1.address_of(word(1))
+    r, vs = k1.sign(word(1), digest)
+    parity, s = divmod(int.from_bytes(vs, "big"), 2**255)
+    if high_s:
+        s, parity = k1.N - s, parity ^ 1
+    signature = r + word(s) + bytes([27 + parity])
+    args = ["ecrecover-probe", "--hash", hx(digest), "--signature", hx(signature), "--account"]
+    assert prep.main([*args, hx(account), "--result", "0x"]) == 0
+    assert json.loads(capsys.readouterr().out)["eip8151Restricted"] is True
+    assert prep.main([*args, hx(account), "--result", hx(bytes(12) + account)]) == 1
+    capsys.readouterr()
+    assert prep.main([*args, hx(ACCOUNT), "--result", "0x"]) == 2
+    assert not capsys.readouterr().out
+    args[4] = hx(bytes(64) + b"\x1b")
+    assert prep.main([*args, hx(account), "--result", "0x"]) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -541,6 +656,40 @@ def test_cli_never_overwrites_a_seed_file(tmp_path, capsys):
     assert prep.main(args) == 2
     assert "SEED_FILE_EXISTS" in capsys.readouterr().err
     assert existing.read_text() == "keep"
+
+
+@pytest.mark.parametrize("flag", ["--out", "--preflight-json"])
+@pytest.mark.parametrize("alias", ["same", "symlink", "hardlink"])
+def test_cli_preserves_input_seeds(tmp_path, flag, alias, monkeypatch):
+    seed = write_seeds(tmp_path / "seeds.json", SEEDS)
+    original = seed.read_bytes()
+    out = tmp_path / "output.json"
+    if alias == "symlink":
+        out.symlink_to(seed)
+    elif alias == "hardlink":
+        out.hardlink_to(seed)
+    else:
+        out = seed
+    monkeypatch.setattr(prep, "build_day0", lambda **kwargs: pytest.fail("signed before checking outputs"))
+    assert prep.main(build_args(seed, flag, str(out))) == 2
+    assert seed.read_bytes() == original
+
+
+def test_cli_refuses_colliding_public_outputs_before_seed_creation(tmp_path):
+    seed = tmp_path / "seeds.json"
+    out = str(tmp_path / "public.json")
+    args = build_args(seed, "--out", out, "--preflight-json", out)
+    args[args.index("--seed-file")] = "--seed-out"
+    assert prep.main(args) == 2
+    assert not seed.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
+def test_read_seed_file_refuses_public_permissions(tmp_path):
+    seed = write_seeds(tmp_path / "seeds.json", SEEDS)
+    seed.chmod(0o644)
+    with pytest.raises(prep.PrepError, match="0600"):
+        prep.read_seed_file(seed)
 
 
 def test_cli_requires_exactly_one_seed_source(tmp_path):

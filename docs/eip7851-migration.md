@@ -18,9 +18,9 @@ Once an EOA has sent a transaction, its public key is on chain. An adversary who
 ## What the drafts add
 
 - **EIP-7851** adds `SETSELFDELEGATE` (opcode `0xA7`). Executed by an account whose code is a delegation indicator, it sets the indicator to `0xef0101 || target` when the transaction ends. An account carrying `0xef0101` can no longer originate transactions or accept EIP-7702 authorizations.
-- **EIP-8151** restricts the `ecRecover` precompile. When the recovered address carries `0xef0101`, the precompile returns empty output, the same shape as an invalid signature. The exception is an input that the account has vouched for in its own transient storage.
+- **EIP-8151** restricts the `ecRecover` precompile. When the recovered address carries `0xef0101`, the precompile returns empty output, the same shape as an invalid signature. [Draft EIP-8565](https://eips.ethereum.org/EIPS/eip-8565) proposes a separate exception via `VOUCH` (`0xa5`). Its dedicated storage is inaccessible through `TSTORE` and `TLOAD`.
 
-Together they let an EOA hand control to contract code permanently, at its existing address. The opcode number, gas charges and vouch slot used here follow the local model in [`Eip7851VmHarness.sol`](../test/modules/eip7851/Eip7851VmHarness.sol). Both drafts can still change.
+Together they let an EOA hand control to contract code permanently, at its existing address. The measurements and transient vouch slot below describe the local simulation in [`Eip7851VmHarness.sol`](../test/modules/eip7851/Eip7851VmHarness.sol). The [pre-launch Day-0 runbook](hegota-devnet1-runbook.md) uses an empty module triple. Support for `0xa5` is deferred to Day-1 after the specification freeze targeted for ACDE #252.
 
 ## Architecture
 
@@ -59,7 +59,7 @@ payload = 0x01 ‖ birthLen(2) ‖ PQ BirthSegment(birthLen) ‖ pqSpend canary
 6. **Live canary.** The canary is a complete `SEL_PQ_SPEND` operation with zero call items. It runs through the anchor and the frozen core, so two reserve keys must produce valid `SLH-DSA` signatures bound to the current root, `chainId`, nonce `0` and an expiry. Afterwards the state word must read `ANCHORED | MODE_PQ | 1`.
 7. **Switch.** The logic returns the magic word. The shell pushes the anchor address and executes `0xA7`. When the transaction ends, the account code becomes `0xef0101 || ANCHOR`.
 
-If any step fails, the whole transaction reverts. The EOA keeps its key, and no glaux state survives. `0xA7` runs only after two reserve keys have proved, on that chain and in that transaction, that they can spend.
+If migration execution fails, its glaux state changes revert. The EOA keeps its key and any EIP-7702 authorization already applied to the account survives. `0xA7` runs only after two reserve keys have proved, on that chain and in that transaction, that they can spend.
 
 With the two-key test vectors in [`vectors.py`](../test/modules/eip7851/vectors.py), the birth segment is 16,027 bytes, the canary 15,920 bytes and the payload 31,950 bytes.
 
@@ -71,7 +71,7 @@ After migration the account behaves as a native `n = 0` account in `MODE_PQ`. In
 
 ### `Glaux8151VouchModule`
 
-Under EIP-8151, contracts that verify ECDSA signatures from the migrated address stop accepting them. That is the point, but some holders still need a legacy contract to accept one specific signature, for example as an owner of an existing multisig. The vouch module allows exactly that, inside a post-quantum authorized call.
+Under EIP-8151, contracts relying on `ecRecover` stop accepting ECDSA signatures from the migrated address. Some holders still need a legacy contract to accept one specific signature, for example as an owner of an existing multisig. The local harness simulates that exception inside a post-quantum authorized call. The module described here cannot grant an EIP-8565 vouch.
 
 ```solidity
 function vouchAndCall(
@@ -149,8 +149,8 @@ These points came up while building and testing the reference contracts.
 3. **Re-pointing from `0xef0101`.** If the draft lets an account that already carries `0xef0101` execute the opcode again, any code in its frame can change the delegate, including modules. Stating this in the security considerations, or forbidding it, would remove a class of module review.
 4. **Undefined opcode before activation.** A bootstrap that ends in `0xA7` fails closed on clients without the draft. That makes it safe to publish and test before activation, at the cost of the burned gas described above.
 5. **Restricted output shape.** Returning empty output matches a failed recovery. Legacy callers see `address(0)` or a decode failure, the same as an invalid signature, so no new error path appears.
-6. **Vouch slot encoding.** Hash the exact 128-byte precompile input with `v` as a full 32-byte word under a domain prefix. With `v` packed into one byte, `v` and `v + 256` share a slot (mutant `eip8151-word`). The draft also needs the precompile to read the transient storage of the recovered address, which is a cross-account read.
-7. **Vouch lifetime.** Transient storage clears only at the end of the transaction. Without restoring the previous slot value in `vouchAndCall`, later call items in the same transaction would still see the vouch (mutant `eip8151-clear`). A call-scoped primitive in the draft would make that convention unnecessary.
+6. **Vouch slot encoding.** The harness hashes the exact 128-byte precompile input with a domain prefix. With `v` packed into one byte, `v` and `v + 256` share a slot (mutant `eip8151-word`). EIP-8565 hashes all four words without the harness prefix.
+7. **Vouch lifetime.** Without restoring the previous slot value in `vouchAndCall`, later call items in the same simulated transaction would still see the vouch (mutant `eip8151-clear`). Draft EIP-8565 vouch storage persists across frames until cleared or the transaction ends.
 8. **Indicator checks in existing code.** Wallets, lenses and admissibility checks that match `0xef0100` exactly miss `0xef0101`. Matching the two-byte `0xef01` prefix with a 23-byte length covers both.
 9. **Delegate choice.** Delegating to a minimal proxy that answers empty calldata before any `DELEGATECALL` keeps 2,300-gas transfers working and makes the migrated EOA dispatch like any other clone of the same implementation.
 

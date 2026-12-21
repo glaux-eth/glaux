@@ -109,6 +109,10 @@ def main(argv=None, backend=OpenSSL):
         if args.chain_id != DEFAULT_CHAIN_ID:
             parser.error(f"--out is required with --chain-id {args.chain_id}: {DEFAULT_OUT} holds chain 31337 inputs")
         out = DEFAULT_OUT
+    elif args.chain_id != DEFAULT_CHAIN_ID:
+        fixture = Path(__file__).resolve().parents[2] / DEFAULT_OUT
+        if out.resolve() == fixture.resolve() or (out.exists() and fixture.exists() and out.samefile(fixture)):
+            parser.error(f"--out must differ from {DEFAULT_OUT} for chain {args.chain_id}")
     with backend() as signer:
         rows = generate(signer, args.chain_id)
     out.write_text(json.dumps(rows, indent=2) + "\n")
