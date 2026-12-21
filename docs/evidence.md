@@ -53,7 +53,7 @@ The mutation catalog expanded to 119 targets after `v0.11.0`. Local Foundry runs
 
 ## Experimental Poseidon2 verifier
 
-The [on-chain verifier](../src/modules/Poseidon2DeepFriBatchVerifier.sol) accounts for one of the 41 noncanonical [`codehash.lock`](../codehash.lock) entries. The
+The [on-chain verifier](../src/modules/Poseidon2DeepFriBatchVerifier.sol) accounts for one of the 42 noncanonical [`codehash.lock`](../codehash.lock) entries. The
 [vector tests](../test/modules/Poseidon2DeepFriBatchVerifier.t.sol) check two
 headers against one target. The [EntryPoint integration](../test/modules/Poseidon2DeepFriIntegration.t.sol)
 checks direct verifier rejection and uses a test-only bridge for two successful operations per batch.

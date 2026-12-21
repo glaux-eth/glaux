@@ -134,7 +134,7 @@ See the [shared addresses and verification commands](docs/multichain.md#live-tie
 
 The [six shared contracts](deploy/glaux-k1-testnet-candidate.json) use deterministic `CREATE2` deployment through `NICK`. The candidate uses role-specific salts in the `glaux/deploy/v1/` namespace. Canonical deployment awaits a post-audit ceremony. Each holder's clone uses the creation configuration commitment as its `CREATE2` salt. [Deployment rules](docs/spec/spec-part-02.md#51-components-and-addresses)
 
-Constructors check dependency code hashes (`CHECKS_HASH`, `COLD_HASH`, `P256_SOFT_HASH` and `SLH_VERIFIER_HASH`). In `v0.11.0`, all 41 entries in [`codehash.lock`](codehash.lock) have identical Prague and Osaka bytecode, including `Poseidon2DeepFriBatchVerifier` and the five [EOA migration](docs/eip7851-migration.md) entries. [Release bytecode evidence](docs/evidence.md#v0110-module-and-client-evidence)
+Constructors check dependency code hashes (`CHECKS_HASH`, `COLD_HASH`, `P256_SOFT_HASH` and `SLH_VERIFIER_HASH`). All 42 entries in [`codehash.lock`](codehash.lock) have identical Prague and Osaka bytecode, including `StarkBatchAggregatorV2`, `Poseidon2DeepFriBatchVerifier` and the five [EOA migration](docs/eip7851-migration.md) entries. [Release bytecode evidence](docs/evidence.md#v0110-module-and-client-evidence)
 
 | Contract | Role |
 |---|---|
