@@ -157,6 +157,7 @@ These points came up while building and testing the reference contracts.
 ## Related documentation
 
 - [Post-quantum design](post-quantum.md)
+- [hegota-devnet-1 Day-0 runbook](hegota-devnet1-runbook.md)
 - [Threat model](threat-model.md)
 - [Multi-chain operation](multichain.md)
 - [Evidence](evidence.md)
