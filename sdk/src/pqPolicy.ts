@@ -21,7 +21,9 @@
  *
  * so a bundler cannot raise a gas limit or a fee of a signed operation. Validation caps the worst-case fee of one
  * operation's account gas fields by `MAX_FEE_WEI`. Self-funded operations debit a rolling 24-hour budget of
- * `MAX_PERIOD_FEE_WEI` over `RING` entries. Cancellations debit a second ring of the same size.
+ * `MAX_PERIOD_FEE_WEI` over `RING` entries. Cancellations debit a second ring of the same size. Validation reads no
+ * clock: a fee entry carries the `validUntil` of its operation and is releasable `WINDOW` later. An operation that
+ * needs the room of an entry is valid only from that release, through `validAfter`.
  * A freeze takes effect during validation and costs at most one `MAX_FEE_WEI` per unfreeze.
  * Sponsored and zero-price operations debit neither ring.
  *
@@ -1262,14 +1264,14 @@ export function evaluatePqPolicyUserOpFee(params: EvaluatePqPolicyUserOpFeeParam
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The rolling fee budget: an exact replay of `_debitRing` over the fee ring.
+// The rolling fee budget: an exact replay of `_debitFee` over the fee ring.
 // ---------------------------------------------------------------------------------------------------------------
 
 /** One entry of the fee ring, as read from storage: the fee at `base + i` and its timestamp at `base + RING + i`. */
 export interface PqPolicyFeeEntryParams {
-  /** The fee in wei: a full word. Zero for an entry that was never written. */
+  /** The fee in wei: a full word. Zero for an empty entry. */
   readonly amount: UintLike | BytesLike;
-  /** The `block.timestamp` of the validation that wrote the entry: a full word. */
+  /** The `validUntil` of the operation that wrote the entry: a full word. The entry is releasable `WINDOW` later. */
   readonly timestamp: UintLike | BytesLike;
 }
 
@@ -1283,8 +1285,11 @@ export interface PqPolicyFeeEntry {
 export interface PqPolicyFeeRingParams {
   /** `MAX_PERIOD_FEE_WEI` of the module. */
   readonly maxPeriodFeeWei: UintLike;
-  /** `block.timestamp` of the validation: a `uint64`. */
-  readonly now: UintLike;
+  /**
+   * The `validUntil` that validation debits with: that of the signature, ended at `eta + EXPIRY` for a queued
+   * execution (`pqPolicyValidationData` gives it). A `uint48`, not zero.
+   */
+  readonly validUntil: UintLike;
   /** Exactly `RING` entries, in slot order. An empty ring when omitted. */
   readonly ring?: readonly PqPolicyFeeEntryParams[];
 }
@@ -1301,9 +1306,14 @@ export type PqPolicyFeeDebit =
       readonly ok: true;
       /** The slot that the debit wrote; absent when the fee is zero, which debits nothing. */
       readonly slot?: number;
-      /** The sum of the live entries before the debit. */
+      /** The sum of the occupied entries before the debit. */
       readonly used: bigint;
-      /** `MAX_PERIOD_FEE_WEI - used - fee`: what the next operations of the window may still pay. */
+      /**
+       * The latest release time of the entries that the debit evicted, which the operation takes as a lower bound of
+       * `validAfter`; zero when it evicted none.
+       */
+      readonly release: bigint;
+      /** `MAX_PERIOD_FEE_WEI` less the sum of the entries after the debit. */
       readonly remaining: bigint;
       /** The ring after the debit. */
       readonly ring: readonly PqPolicyFeeEntry[];
@@ -1311,15 +1321,15 @@ export type PqPolicyFeeDebit =
   | {
       readonly ok: false;
       readonly error: "FeeCapExceeded" | "WindowFull";
-      /** The sum of the live entries. */
+      /** The sum of the occupied entries. */
       readonly used: bigint;
     };
 
-const FEE_RING_FIELDS: readonly string[] = ["maxPeriodFeeWei", "now", "ring"];
+const FEE_RING_FIELDS: readonly string[] = ["maxPeriodFeeWei", "validUntil", "ring"];
 
 interface FeeRing {
   readonly maxPeriodFeeWei: bigint;
-  readonly now: bigint;
+  readonly validUntil: bigint;
   readonly ring: PqPolicyFeeEntry[];
 }
 
@@ -1343,43 +1353,62 @@ function readFeeRing(record: Snapshot, name: string): FeeRing {
   }
   return {
     maxPeriodFeeWei: toUint(record["maxPeriodFeeWei"], 256, `${name}.maxPeriodFeeWei`),
-    now: toUint(record["now"], UINT64_BITS, `${name}.now`),
+    validUntil: requireValidUntil(record["validUntil"], `${name}.validUntil`),
     ring,
   };
 }
 
-/** `_debitRing(base, MAX_PERIOD_FEE_WEI, fee, false, true)`, guarded by `maxOpFee != 0` as validation calls it. */
+/** `_debitFee(base, fee, validUntil)`, guarded by `maxOpFee != 0` as validation calls it. */
 function debitFeeRing(state: FeeRing, fee: bigint): PqPolicyFeeDebit {
-  let used = 0n;
-  let free = PQ_POLICY_RING;
-  state.ring.forEach((entry, index) => {
-    const live = entry.amount !== 0n && (entry.timestamp === PQ_POLICY_RESERVED_TIMESTAMP || entry.timestamp + WINDOW > state.now);
-    if (live) {
-      used += entry.amount;
-    } else {
-      free = index;
-    }
-  });
   const ring = state.ring.map((entry) => ({ amount: entry.amount, timestamp: entry.timestamp }));
+  const used = ring.reduce((sum, entry) => sum + entry.amount, 0n);
   if (fee === 0n) {
-    return { ok: true, used, remaining: used > state.maxPeriodFeeWei ? 0n : state.maxPeriodFeeWei - used, ring };
+    return { ok: true, used, release: 0n, remaining: used > state.maxPeriodFeeWei ? 0n : state.maxPeriodFeeWei - used, ring };
   }
-  if (used > state.maxPeriodFeeWei || fee > state.maxPeriodFeeWei - used) return { ok: false, error: "FeeCapExceeded", used };
-  if (free === PQ_POLICY_RING) return { ok: false, error: "WindowFull", used };
-  ring[free] = { amount: fee, timestamp: state.now };
-  return { ok: true, slot: free, used, remaining: state.maxPeriodFeeWei - used - fee, ring };
+  if (used > state.maxPeriodFeeWei) return { ok: false, error: "FeeCapExceeded", used };
+  let remaining = state.maxPeriodFeeWei - used;
+  let free = PQ_POLICY_RING;
+  // The release time of each occupied entry; zero marks an empty one.
+  const expires = ring.map((entry, index) => {
+    if (entry.amount !== 0n) return entry.timestamp + WINDOW;
+    free = index;
+    return 0n;
+  });
+  let release = 0n;
+  while (free === PQ_POLICY_RING || fee > remaining) {
+    let earliest: bigint | undefined;
+    for (let index = 0; index < PQ_POLICY_RING; index++) {
+      const expiry = expires[index] as bigint;
+      if (expiry !== 0n && (earliest === undefined || expiry < earliest)) {
+        earliest = expiry;
+        free = index;
+      }
+    }
+    if (earliest === undefined || earliest > state.validUntil) {
+      return { ok: false, error: fee > remaining ? "FeeCapExceeded" : "WindowFull", used };
+    }
+    const evicted = ring[free] as PqPolicyFeeEntry;
+    release = earliest;
+    expires[free] = 0n;
+    remaining += evicted.amount;
+    ring[free] = { amount: 0n, timestamp: evicted.timestamp };
+  }
+  ring[free] = { amount: fee, timestamp: state.validUntil };
+  return { ok: true, slot: free, used, release, remaining: remaining - fee, ring };
 }
 
 /**
  * Replay the debit of the rolling fee budget that validation makes for an operation whose signature verifies.
  *
- * The ring has `RING` entries. An entry is live while it holds a fee and `timestamp + WINDOW > now`; the live fees
- * are subtracted from `MAX_PERIOD_FEE_WEI`. A fee above the remainder is `FeeCapExceeded`. With no free entry, even
- * within the budget, the operation is `WindowFull`: at most `RING` paid operations validate in any `WINDOW`. The new
- * entry takes the highest free slot. A zero fee, the result of a zero `maxFeePerGas`, debits nothing.
+ * The ring has `RING` entries, and every entry that holds a fee is subtracted from `MAX_PERIOD_FEE_WEI`, however old.
+ * A fee that fits the remainder takes the highest empty slot. With no empty slot, or a fee above the remainder,
+ * entries are evicted one by one, the earliest release `timestamp + WINDOW` first (the lowest slot on a tie), and the
+ * new entry takes the slot evicted last. An entry is evicted only when its release is at or before `validUntil`;
+ * otherwise a fee above the remainder is `FeeCapExceeded` and a full ring is `WindowFull`. A zero fee, the result of
+ * a zero `maxFeePerGas`, debits nothing.
  *
- * A ring whose live entries already exceed the budget is not a state that the module writes; it is answered with
- * `FeeCapExceeded`. Malformed input is a `CodecError`.
+ * A ring whose entries already exceed the budget is not a state that the module writes; it is answered with
+ * `FeeCapExceeded`. Malformed input is a `CodecError` and a zero `validUntil` a `CommitmentError`.
  */
 export function simulatePqPolicyFeeDebit(params: SimulatePqPolicyFeeDebitParams): PqPolicyFeeDebit {
   const record = readPlainObject(params, [...FEE_RING_FIELDS, "fee"], "params", "simulatePqPolicyFeeDebit");
@@ -1419,6 +1448,11 @@ export interface PqPolicyOperationCheck {
   readonly feeRing?: readonly PqPolicyFeeEntry[];
   /** The emergency fee ring after this operation; present when `emergencyPeriod` was given. */
   readonly emergencyFeeRing?: readonly PqPolicyFeeEntry[];
+  /**
+   * The release time of the debit, for `pqPolicyValidationData`: zero when it evicted no entry. Present when the ring
+   * that the action debits was given (`emergencyPeriod` for `cancelLargeSpend`, `period` otherwise).
+   */
+  readonly feeRelease?: bigint;
 }
 
 /**
@@ -1500,26 +1534,28 @@ export function checkPqPolicyOperation(params: CheckPqPolicyOperationParams): Pq
   }
   const emergency = action === "cancelLargeSpend";
   const owed = sponsored || action === "emergencyFreeze" ? 0n : fee.maxOperationFeeWei;
-  const replay = (budget: FeeRing | undefined, amount: bigint, label: string): readonly PqPolicyFeeEntry[] | undefined => {
+  const replay = (budget: FeeRing | undefined, amount: bigint, label: string) => {
     if (budget === undefined) return undefined;
     const debit = debitFeeRing(budget, amount);
     if (!debit.ok) {
       refuse(
         debit.error === "WindowFull"
-          ? `params.userOp: the ${label} has no free entry in this window`
+          ? `params.userOp: the ${label} has no entry that it can release by validUntil`
           : `params.userOp may take the fees of the ${label} above MAX_PERIOD_FEE_WEI`,
         debit.error,
       );
     }
-    return debit.ring;
+    return debit;
   };
-  const feeRing = replay(period, emergency ? 0n : owed, "rolling fee ring");
-  const emergencyFeeRing = replay(emergencyPeriod, emergency ? owed : 0n, "emergency fee ring");
+  const regularDebit = replay(period, emergency ? 0n : owed, "rolling fee ring");
+  const emergencyDebit = replay(emergencyPeriod, emergency ? owed : 0n, "emergency fee ring");
+  const debited = emergency ? emergencyDebit : regularDebit;
   return {
     action,
     fee,
-    ...(feeRing === undefined ? {} : { feeRing }),
-    ...(emergencyFeeRing === undefined ? {} : { emergencyFeeRing }),
+    ...(regularDebit === undefined ? {} : { feeRing: regularDebit.ring }),
+    ...(emergencyDebit === undefined ? {} : { emergencyFeeRing: emergencyDebit.ring }),
+    ...(debited === undefined ? {} : { feeRelease: debited.release }),
   };
 }
 
@@ -1532,6 +1568,11 @@ export interface PqPolicyValidationParams {
   readonly eta?: UintLike;
   /** `executeLargeSpend` only: `EXPIRY` of the module. */
   readonly expiry?: UintLike;
+  /**
+   * The release time of the fee debit (`feeRelease` of `checkPqPolicyOperation`); zero when omitted. Not after the
+   * resulting `validUntil`, and zero for `emergencyFreeze`, which debits no ring.
+   */
+  readonly feeRelease?: UintLike;
 }
 
 /** The validation data that `validateUserOp` returns for a valid signature. */
@@ -1547,11 +1588,12 @@ export interface PqPolicyValidationData {
  *
  * For `executeLargeSpend` the EntryPoint enforces the intersection of the signed interval and the queue window:
  * `validAfter = eta` and `validUntil = min(validUntil, eta + EXPIRY)`. An unknown spend (`eta = 0`) reverts
- * `UnknownSpend`. The queue must satisfy the proposal bound `eta + EXPIRY <= 2^48 - 1`. A signature ending
- * before `eta` still packs both values as written. Every other action has `validAfter = 0` and the signed `validUntil`.
+ * `UnknownSpend`, and a signature ending before `eta` reverts `NotExecutable`. The queue must satisfy the proposal
+ * bound `eta + EXPIRY <= 2^48 - 1`. Every other action starts at `validAfter = 0` with the signed `validUntil`.
+ * A fee debit that evicted entries raises `validAfter` to `feeRelease` when that is later.
  */
 export function pqPolicyValidationData(params: PqPolicyValidationParams): PqPolicyValidationData {
-  const record = readPlainObject(params, ["action", "validUntil", "eta", "expiry"], "params", "the validation data");
+  const record = readPlainObject(params, ["action", "validUntil", "eta", "expiry", "feeRelease"], "params", "the validation data");
   const action = record["action"];
   if (typeof action !== "string" || !Object.hasOwn(PQ_POLICY_ACTION_SELECTORS, action)) {
     throw new CodecError("params.action must be an action of the policy");
@@ -1568,9 +1610,20 @@ export function pqPolicyValidationData(params: PqPolicyValidationParams): PqPoli
     }
     const end = queueEnd(validAfter, requireExpiry(record["expiry"], "params.expiry"));
     if (end < validUntil) validUntil = end;
+    if (validAfter > validUntil) {
+      refuse("params.validUntil is before params.eta", "NotExecutable");
+    }
   } else if (record["eta"] !== undefined || record["expiry"] !== undefined) {
     throw new CodecError("params.eta and params.expiry apply to executeLargeSpend only");
   }
+  const release = record["feeRelease"] === undefined ? 0n : toUint(record["feeRelease"], UINT48_BITS, "params.feeRelease");
+  if (action === "emergencyFreeze" && release !== 0n) {
+    throw new CodecError("params.feeRelease must be zero for emergencyFreeze, which debits no ring");
+  }
+  if (release > validUntil) {
+    throw new CommitmentError("params.feeRelease must not be after validUntil: the module releases no entry that late");
+  }
+  if (release > validAfter) validAfter = release;
   return { validAfter, validUntil, validationData: (validAfter << 208n) | (validUntil << 160n) };
 }
 
