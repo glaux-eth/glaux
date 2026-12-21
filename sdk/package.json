@@ -53,7 +53,7 @@
     "tag": "alpha"
   },
   "bin": {
-    "glaux-sdk": "./dist/esm/cli/main.js"
+    "glaux-sdk": "dist/esm/cli/main.js"
   },
   "scripts": {
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
