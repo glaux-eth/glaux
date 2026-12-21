@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 from unittest import mock
 
+from eth_account import Account
 from eth_utils import keccak
 
 from scripts.oracle.glaux_oracle import k1
@@ -106,6 +107,7 @@ class FakeNode:
     """A node after a successful Day-0 run. Tests change its attributes to break one thing."""
 
     def __init__(self) -> None:
+        self.endpoint = URL
         self.requests: list[dict[str, Any]] = []
         self.chain_id = hex(CHAIN_ID)
         self.client = "Geth/v1.99.0-hegota/linux-amd64"
@@ -137,10 +139,14 @@ class FakeNode:
 
     def mine_day0(self) -> FakeNode:
         bundle = signed_bundle()
-        authorization = {"chainId": hex(CHAIN_ID), "address": hx(SHELL), "nonce": "0x8", "yParity": "0x0"}
+        auth = Account.sign_authorization({"chainId": CHAIN_ID, "address": SHELL, "nonce": 8}, ACCOUNT_KEY)
+        authorization = {
+            "chainId": hex(CHAIN_ID), "address": hx(SHELL), "nonce": "0x8",
+            "yParity": hex(auth.y_parity), "r": hex(auth.r), "s": hex(auth.s),
+        }
         self.mine(
             MIGRATE_TX, ACCOUNT, bundle["migrate"]["calldata"], MIGRATE_BLOCK,
-            type="0x4", authorizationList=[authorization],
+            type="0x4", nonce="0x7", authorizationList=[authorization],
         )  # fmt: skip
         self.mine(SPEND_TX, RELAYER, bundle["postMigration"]["pqSpend"]["calldata"], SPEND_BLOCK, type="0x2")
         return self
@@ -150,7 +156,7 @@ class FakeNode:
         return [request["method"] for request in self.requests]
 
     def __call__(self, url: str, body: bytes) -> bytes:
-        assert url == URL
+        assert url == self.endpoint
         request = json.loads(body)
         self.requests.append(request)
         method = request["method"]
@@ -202,7 +208,10 @@ class FakeNode:
         if call["to"] != runner.TRACE_PROBE_ACCOUNT:
             return self.trace
         assert config["stateOverrides"] == {runner.TRACE_PROBE_ACCOUNT: {"code": runner.TRACE_PROBE_CODE}}
-        return {"type": "CALL", "output": runner.TRACE_PROBE_OUTPUT if self.state_overrides else "0x"}
+        return {
+            "type": "CALL", "to": call["to"], "from": hx(bytes(20)), "input": "0x",
+            "output": runner.TRACE_PROBE_OUTPUT if self.state_overrides else "0x",
+        }
 
 
 class Result(NamedTuple):
@@ -326,6 +335,8 @@ class ProbeLiveTests(RunnerTestCase):
             "duplicate member": b'{"jsonrpc":"2.0","id":1,"result":"0x1","result":"0x2a0d2a5a"}',
             "wrong id": json.dumps({"jsonrpc": "2.0", "id": 2, "result": hex(CHAIN_ID)}).encode(),
             "no result": b'{"jsonrpc":"2.0","id":1}',
+            "null error": json.dumps({"jsonrpc": "2.0", "id": 1, "error": None, "result": hex(CHAIN_ID)}).encode(),
+            "oversized": json.dumps({"jsonrpc": "2.0", "id": 1, "result": "0x" + "f" * 5000}).encode(),
             "leading zero": json.dumps({"jsonrpc": "2.0", "id": 1, "result": "0x0" + hex(CHAIN_ID)[2:]}).encode(),
             "bare list": b"[]",
         }
@@ -333,6 +344,16 @@ class ProbeLiveTests(RunnerTestCase):
             with self.subTest(name):
                 self.node.bodies["eth_chainId"] = body
                 self.assertEqual(self.probe().failed, ["chain_id"])
+
+    def test_probe_needs_a_successful_call_to_the_override(self) -> None:
+        frame = {"type": "CALL", "to": runner.TRACE_PROBE_ACCOUNT, "from": hx(bytes(20)),
+                 "input": "0x", "output": runner.TRACE_PROBE_OUTPUT}
+        for change in ({"failed": True}, {"status": "0x0"}, {"type": "STATICCALL"}, {"to": hx(ACCOUNT)},
+                       {"calls": [frame]}, {"input": "0x12"}):
+            with self.subTest(change):
+                reply = {"jsonrpc": "2.0", "id": 1, "result": {**frame, **change}}
+                self.node.bodies["debug_traceCall"] = json.dumps(reply).encode()
+                self.assertEqual(self.probe().failed, ["debug_trace_call"])
 
     def test_credentials_never_reach_an_output(self) -> None:
         self.node.client = f"Geth at {URL} key={LEAK_QUERY}\n\x1b[31m"
@@ -350,6 +371,18 @@ class ProbeLiveTests(RunnerTestCase):
             with self.subTest(type(error).__name__):
                 result = self.run_cli(mock.Mock(side_effect=error), "probe-live", "--rpc-url", URL)
                 self.assertEqual((result.code, len(result.failed)), (1, 6))
+
+    def test_partial_endpoint_echoes_and_numeric_head(self) -> None:
+        endpoint = "https://subdomain123.example.invalid/key=samplepath?query=literal+plus&number=93939812"
+        self.node.client = "Geth subdomain123 samplepath literal+plus"
+        self.node.bodies["eth_blockNumber"] = json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "result": hex(93939812)}
+        ).encode()
+        self.node.endpoint = endpoint
+        result = self.run_cli(self.node, "probe-live", "--rpc-url", endpoint)
+        self.assertEqual(result.failed, ["block_number"])
+        for value in ("subdomain123", "samplepath", "literal+plus", "93939812"):
+            self.assertNotIn(value, result.out + result.err)
 
     def test_invalid_arguments_send_nothing(self) -> None:
         existing = self.write("report.json", "keep")
@@ -456,10 +489,36 @@ class PreflightTests(RunnerTestCase):
                 self.assertFalse(self.trace.exists())
 
     def test_echoed_credentials_are_redacted_in_the_trace(self) -> None:
+        self.trace = self.dir / f"{LEAK_QUERY}.json"
         self.node.trace["note"] = f"traced by {URL}"
         result = self.preflight()
         self.assertEqual((result.code, result.report["trace"]["redacted"]), (0, True))
         self.assert_no_leak(self.trace.read_text(encoding="utf-8"))
+
+    def test_numeric_and_short_credential_echoes(self) -> None:
+        self.node.trace["extra"] = [912347891, "prefixAbC789suffix", "encoded/echo"]
+        endpoint = URL + "&number=912347891&short=AbC789&value=encoded%2Fecho"
+
+        self.node.endpoint = endpoint
+        report = self.dir / "report.json"
+        result = self.run_cli(
+            self.node, "run-preflight", "--rpc-url", endpoint, "--bundle", str(self.bundle),
+            "--preflight-json", str(self.request), "--trace-out", str(self.trace), "--out", str(report),
+        )
+        self.assertEqual(result.code, 0, result.err)
+        for value in ("912347891", "AbC789", "encoded/echo"):
+            self.assertNotIn(value, self.trace.read_text() + report.read_text() + result.err)
+
+    def test_redaction_cannot_hide_a_failed_trace(self) -> None:
+        self.node.trace["reverted"] = True
+        endpoint = URL + "&key=reverted"
+        self.node.endpoint = endpoint
+        result = self.run_cli(
+            self.node, "run-preflight", "--rpc-url", endpoint,
+            "--bundle", str(self.bundle), "--preflight-json", str(self.request), "--trace-out", str(self.trace),
+        )
+        self.assertEqual(result.code, 1)
+        self.assertNotIn("delegateTarget", result.report)
 
     def test_existing_trace_needs_overwrite(self) -> None:
         self.trace.write_text("keep", encoding="utf-8")
@@ -468,6 +527,30 @@ class PreflightTests(RunnerTestCase):
         self.assertEqual(self.node.requests, [])
         self.assertEqual(self.preflight("--overwrite").code, 0)
         self.assertIn("result", json.loads(self.trace.read_text(encoding="utf-8")))
+
+    def test_escaped_seed_schema_and_input_aliases_are_protected(self) -> None:
+        encoded = json.dumps({"schema": prep.SEED_SCHEMA, "seeds": []}).replace("/", r"\/")
+        for encoding in ("utf-8", "utf-16"):
+            self.trace.write_bytes(encoded.encode(encoding))
+            self.assertEqual(self.preflight("--overwrite").code, 2)
+            self.assertEqual(self.trace.read_bytes(), encoded.encode(encoding))
+        alias = self.dir / "alias"
+        alias.hardlink_to(self.bundle)
+        self.trace = self.dir / "unused"
+        self.assertEqual(self.preflight("--overwrite", "--out", str(alias)).code, 2)
+        self.assertEqual(self.node.requests, [])
+
+    def test_seed_created_during_rpc_is_preserved(self) -> None:
+        seeds = json.dumps({"schema": prep.SEED_SCHEMA, "seeds": []})
+        original = self.node.on_debug_traceCall
+
+        def during_call(*args):
+            self.trace.write_text(seeds, encoding="utf-8")
+            return original(*args)
+
+        with mock.patch.object(self.node, "on_debug_traceCall", during_call):
+            self.assertEqual(self.preflight("--overwrite").code, 2)
+        self.assertEqual(self.trace.read_text(encoding="utf-8"), seeds)
 
     def test_overwrite_never_replaces_inputs_or_seeds(self) -> None:
         seeds = self.write("seeds.json", {"schema": prep.SEED_SCHEMA, "seeds": []})
@@ -485,7 +568,8 @@ class PreflightTests(RunnerTestCase):
         changed = copy.deepcopy(signed_bundle()["preflight"])
         changed["params"][2]["stateOverrides"] = {}
         text = json.dumps(signed_bundle()["preflight"])
-        for document in (changed, {}, [], "not json", '{"id": 1, ' + text[1:]):
+        mutation = {**signed_bundle()["preflight"], "method": "eth_sendTransaction"}
+        for document in (changed, mutation, {}, [], "not json", '{"id": 1, ' + text[1:]):
             with self.subTest(str(document)[:20]):
                 self.write("preflight.json", document)
                 self.assertEqual(self.preflight().code, 2)
@@ -504,6 +588,22 @@ class PreflightTests(RunnerTestCase):
                 self.assertEqual(self.preflight().code, 2)
         self.assertEqual(self.node.requests, [])
 
+    def test_overwrite_restores_both_files_if_report_changed(self) -> None:
+        self.trace.write_text("original")
+        report = self.write("report", "old")
+        original = self.node.on_debug_traceCall
+        seeds = json.dumps({"schema": prep.SEED_SCHEMA, "seeds": []})
+
+        def during_call(*args):
+            report.write_text(seeds)
+            return original(*args)
+
+        with mock.patch.object(self.node, "on_debug_traceCall", during_call):
+            self.assertEqual(self.preflight("--overwrite", "--out", str(report)).code, 2)
+        self.assertEqual(self.trace.read_text(), "original")
+        self.assertEqual(report.read_text(), seeds)
+        self.assertEqual(list(self.dir.glob(".hegota-*")), [])
+
 
 class CaptureProofTests(RunnerTestCase):
     def setUp(self) -> None:
@@ -512,7 +612,7 @@ class CaptureProofTests(RunnerTestCase):
         self.node = FakeNode().mine_day0()
         self.out_dir = self.dir / "proof"
 
-    def capture(self, **changes: str) -> Result:
+    def capture(self, endpoint: str = URL, **changes: str) -> Result:
         options = {
             "--bundle": str(self.bundle),
             "--migrate-tx": MIGRATE_TX,
@@ -523,7 +623,8 @@ class CaptureProofTests(RunnerTestCase):
         }
         options.update({"--" + key.replace("_", "-"): value for key, value in changes.items()})
         argv = [item for option in options.items() for item in option]
-        return self.run_cli(self.node, "capture-proof", "--rpc-url", URL, *argv)
+        self.node.endpoint = endpoint
+        return self.run_cli(self.node, "capture-proof", "--rpc-url", endpoint, *argv)
 
     def assert_fails(self, *names: str) -> Result:
         result = self.capture()
@@ -576,6 +677,13 @@ class CaptureProofTests(RunnerTestCase):
             ("receipts", "blockHash", "0x" + "00" * 32),
             ("receipts", "transactionHash", "0x" + "00" * 32),
             ("receipts", "to", hx(SHELL)),
+            ("receipts", "from", hx(SHELL)),
+            ("receipts", "from", None),
+            ("receipts", "type", "0x1"),
+            ("txs", "from", None),
+            ("txs", "from", "not a sender"),
+            ("txs", "from", hx(bytes(20))),
+            ("txs", "chainId", None),
             ("txs", "to", None),
             ("txs", "input", "0x"),
             ("txs", "input", "0xabc"),
@@ -588,6 +696,15 @@ class CaptureProofTests(RunnerTestCase):
                     self.node = FakeNode().mine_day0()
                     getattr(self.node, table)[tx_hash][key] = value
                     self.assert_fails(name, "spend_after_migration")
+
+    def test_credential_echo_as_a_block_hash_cannot_be_published(self) -> None:
+        value = "abc123de" * 4
+        for table in (self.node.receipts, self.node.txs):
+            table[SPEND_TX]["blockHash"] = "0x" + value + "99" * 16
+        result = self.capture(endpoint=URL + "&extra=" + value)
+        self.assertEqual(result.code, 1)
+        self.assertNotIn(value, result.out + result.err)
+        self.assertFalse(self.out_dir.exists())
 
     def test_swapped_calldata(self) -> None:
         first, second = self.node.txs[MIGRATE_TX], self.node.txs[SPEND_TX]
@@ -604,12 +721,19 @@ class CaptureProofTests(RunnerTestCase):
         good = self.node.txs[MIGRATE_TX]["authorizationList"][0]
         for changes in (
             {"type": "0x2"},
+            {"nonce": "0x6"},
+            {"nonce": None},
             {"from": hx(RELAYER)},
             {"authorizationList": []},
             {"authorizationList": [good, good]},
             {"authorizationList": [{**good, "address": hx(ANCHOR)}]},
             {"authorizationList": [{**good, "nonce": "0x7"}]},
             {"authorizationList": [{**good, "chainId": "0x0"}]},
+            {"authorizationList": [{**good, "r": None}]},
+            {"authorizationList": [{**good, "yParity": "0x2"}]},
+            {"authorizationList": [{**good, "yParity": hex(1 - int(good["yParity"], 16))}]},
+            {"authorizationList": [{**good, "s": hex(k1.N - int(good["s"], 16)),
+                                     "yParity": hex(1 - int(good["yParity"], 16))}]},
         ):
             with self.subTest(str(changes)[:60]):
                 self.node = FakeNode().mine_day0()
@@ -618,12 +742,21 @@ class CaptureProofTests(RunnerTestCase):
 
     def test_spend_must_be_relayed(self) -> None:
         self.node.txs[SPEND_TX]["from"] = hx(ACCOUNT)
+        self.node.receipts[SPEND_TX]["from"] = hx(ACCOUNT)
         self.assert_fails("pq_spend", "spend_after_migration")
+
+    def test_null_nonces_cannot_prove_the_template(self) -> None:
+        bundle = copy.deepcopy(signed_bundle())
+        bundle["type4"]["txNonce"] = None
+        bundle["type4"]["authorizationList"][0]["nonce"] = None
+        self.write("bundle.json", bundle)
+        self.assert_fails("migration", "spend_after_migration")
 
     def test_spend_must_follow_the_migration(self) -> None:
         bundle = signed_bundle()
         before, same = MIGRATE_BLOCK - 1, MIGRATE_BLOCK
-        for block, index, fails in ((before, "0x9", True), (same, "0x0", True), (same, "0x2", False)):
+        for block, index, fails in ((before, "0x9", True), (same, "0x0", True), (same, "0x1", True),
+                                    (same, "0x2", False)):
             with self.subTest(block=block, index=index):
                 self.node.mine(SPEND_TX, RELAYER, bundle["postMigration"]["pqSpend"]["calldata"], block)
                 for table in (self.node.txs, self.node.receipts):
@@ -632,6 +765,22 @@ class CaptureProofTests(RunnerTestCase):
                     self.assert_fails("spend_after_migration")
                 else:
                     self.assertEqual(self.capture().code, 0)
+
+    def test_block_hash_and_height_must_agree_across_receipts(self) -> None:
+        for table in (self.node.txs, self.node.receipts):
+            table[SPEND_TX].update(blockNumber=hex(MIGRATE_BLOCK), transactionIndex="0x2")
+        self.assert_fails("spend_after_migration")
+
+    def test_historical_code_transport_failure_is_not_pruned_state(self) -> None:
+        original = self.node.on_eth_getCode
+
+        def get_code(address, block):
+            if block != "latest":
+                raise TimeoutError()
+            return original(address, block)
+
+        with mock.patch.object(self.node, "on_eth_getCode", get_code):
+            self.assert_fails("account_code")
 
     def test_account_code_must_be_the_anchor_indicator(self) -> None:
         shell, anchor = SHELL.hex(), ANCHOR.hex()
@@ -660,6 +809,10 @@ class CaptureProofTests(RunnerTestCase):
         self.node.blind_ecrecover = True
         detail = self.assert_fails("ecrecover").report["checks"][-1]["detail"]
         self.assertEqual((detail["result"], detail["controlAnswered"]), ("empty", False))
+
+    def test_control_must_return_the_exact_other_signer(self) -> None:
+        with mock.patch.object(self.node, "on_eth_call", side_effect=["0x", hx(bytes(12) + RELAYER)]):
+            self.assert_fails("ecrecover")
 
     def test_wrong_chain(self) -> None:
         self.node.chain_id = "0x1"
@@ -708,20 +861,43 @@ class CaptureProofTests(RunnerTestCase):
         self.assertEqual((self.out_dir / "SUMMARY.md").read_text(encoding="utf-8"), "keep")
 
     def test_a_failed_write_leaves_no_partial_proof(self) -> None:
-        replace = os.replace
+        link = os.link
 
         def fail_on_summary(source: Any, target: Any) -> None:
             if Path(target).name == "SUMMARY.md":
                 raise OSError("disk full")
-            replace(source, target)
+            link(source, target)
 
-        with mock.patch.object(runner.os, "replace", fail_on_summary):
+        with mock.patch.object(runner.os, "link", fail_on_summary):
+            result = self.capture()
+        self.assertEqual((result.code, result.out), (2, ""))
+        self.assertEqual(list(self.out_dir.iterdir()), [])
+
+    def test_a_failed_report_rolls_back_both_proof_files(self) -> None:
+        with mock.patch.object(runner, "_emit", side_effect=BrokenPipeError):
+            self.assertEqual(self.capture().code, 2)
+        self.assertEqual(list(self.out_dir.iterdir()), [])
+
+    def test_staging_cleanup_failure_cannot_leave_a_pass(self) -> None:
+        unlink = Path.unlink
+        failed = False
+
+        def fail_once(path, **kwargs):
+            nonlocal failed
+            if not failed and path.suffix == ".tmp":
+                failed = True
+                raise OSError("cleanup failed")
+            unlink(path, **kwargs)
+
+        with mock.patch.object(Path, "unlink", fail_once):
             result = self.capture()
         self.assertEqual((result.code, result.out), (2, ""))
         self.assertEqual(list(self.out_dir.iterdir()), [])
 
 
 class PrimitiveTests(RunnerTestCase):
+    REQUEST = b'{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}'
+
     def test_recover_signer_matches_the_oracle(self) -> None:
         for i in range(4):
             key, address = k1.keypair(bytes([i]))
@@ -739,11 +915,25 @@ class PrimitiveTests(RunnerTestCase):
         self.assertIsNone(runner.recover_signer(PROBE_HASH, bytes(64) + b"\x1b"))
 
     def test_client_refuses_other_methods(self) -> None:
+        self.assertEqual(runner.READ_ONLY_METHODS, {
+            "eth_chainId", "eth_blockNumber", "eth_getCode", "web3_clientVersion", "debug_traceCall",
+            "eth_call", "eth_getTransactionByHash", "eth_getTransactionReceipt",
+        })
         node = FakeNode()
         for method in ("eth_sendRawTransaction", "eth_sendTransaction", "eth_sign", "debug_setHead"):
             with self.subTest(method), self.assertRaises(RpcError):
                 runner.RpcClient(URL, node).call(method, [])
         self.assertEqual(node.requests, [])
+
+    def test_transport_refuses_non_read_only_wire_bodies_before_http(self) -> None:
+        for body in (
+            b'{"method":"eth_sendTransaction"}',
+            b'{"method":"eth_sendTransaction","method":"eth_chainId"}',
+            b'[{"method":"eth_chainId"},{"method":"eth_sign"}]',
+            b'{"method":[]}',
+        ):
+            with self.subTest(body), self.assertRaises(RpcError):
+                runner.http_transport(URL, body)
 
     def test_http_transport_errors(self) -> None:
         error_reply = json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "no"}}).encode()
@@ -760,20 +950,20 @@ class PrimitiveTests(RunnerTestCase):
         ):
             with self.subTest(expected), mock.patch.object(runner._OPENER, "open", side_effect=failure):
                 with self.assertRaises(RpcError) as raised:
-                    runner.http_transport(URL, b"{}")
+                    runner.http_transport(URL, self.REQUEST)
                 self.assertEqual(str(raised.exception), expected)
         with mock.patch.object(runner._OPENER, "open", side_effect=refuse(404, error_reply)):
-            self.assertEqual(runner.http_transport(URL, b"{}"), error_reply)
+            self.assertEqual(runner.http_transport(URL, self.REQUEST), error_reply)
 
     def test_http_transport_bounds_the_reply(self) -> None:
         with mock.patch.object(runner, "MAX_REPLY_BYTES", 4):
             for body, accepted in ((b"1234", True), (b"12345", False)):
                 with mock.patch.object(runner._OPENER, "open", return_value=io.BytesIO(body)):
                     if accepted:
-                        self.assertEqual(runner.http_transport(URL, b"{}"), body)
+                        self.assertEqual(runner.http_transport(URL, self.REQUEST), body)
                     else:
                         with self.assertRaises(RpcError):
-                            runner.http_transport(URL, b"{}")
+                            runner.http_transport(URL, self.REQUEST)
 
     def test_redirects_are_not_followed(self) -> None:
         headers = Message()

@@ -18,8 +18,8 @@ Subcommands:
   answered. `receipts.json` and `SUMMARY.md` are written only when every check passes.
 
 A GO or a PASS is only as good as the endpoint: use one you trust. No output contains the RPC URL. Text received from
-the node is scrubbed of the URL and of its parts (`scripts.tools.rpc_url.redact`). A saved trace is byte-for-byte the
-reply of the node, unless the reply echoes a part of the URL: the scrubbed reply is then saved and judged instead.
+the node is scrubbed of the URL and of its parts (`scripts.tools.rpc_url.redact`). A saved trace preserves the raw
+reply unless redaction is needed. A scrubbed reply cannot turn an unsuccessful trace into GO.
 
 Usage::
 
@@ -43,11 +43,14 @@ import http.client
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Final, NamedTuple
 
@@ -57,9 +60,10 @@ if not __package__:
 
 from scripts.testnet import hegota_devnet1_prep as prep  # noqa: E402
 from scripts.testnet.qualify_network import NICK, NICK_RUNTIME_KECCAK, RpcError  # noqa: E402
-from scripts.tools import strict_json  # noqa: E402
+from scripts.tools import rpc_url, strict_json  # noqa: E402
 from scripts.tools.rpc_url import PLACEHOLDER, redact, redact_and_truncate, validate_rpc_url  # noqa: E402
 from scripts.tools.verify_address import K1, keccak256  # noqa: E402
+from scripts.tools.verify_l1_l2_proof import encode_rlp, rlp_uint  # noqa: E402
 
 REPORT_SCHEMA: Final = "glaux.hegota-devnet1.runner/1"
 PROOF_SCHEMA: Final = "glaux.hegota-devnet1.day0-proof/1"
@@ -90,7 +94,7 @@ TRACE_PROBE_ACCOUNT: Final = "0x" + keccak256(b"hegota-devnet1-runner/trace-prob
 TRACE_PROBE_CODE: Final = "0x602a5f5260205ff3"
 TRACE_PROBE_OUTPUT: Final = "0x" + (42).to_bytes(32, "big").hex()
 
-_QUANTITY = re.compile(r"0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)")
+_QUANTITY = re.compile(r"0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,63})")
 _DATA = re.compile(r"0x(?:[0-9a-fA-F]{2})*")
 _HASH = re.compile(r"0x[0-9a-fA-F]{64}")
 
@@ -106,6 +110,10 @@ class UsageError(ValueError):
 
 class CheckError(Exception):
     """A value read from the chain failed a check (exit code 1)."""
+
+
+class PrunedState(RpcError):
+    """The node explicitly reports that historical state is unavailable."""
 
 
 def _expect(condition: bool, message: str) -> None:
@@ -136,8 +144,20 @@ def _is_error_reply(raw: bytes) -> bool:
     return isinstance(reply, dict) and isinstance(reply.get("error"), dict)
 
 
+def _read_only_method(request: Any) -> str:
+    method = request.get("method") if isinstance(request, dict) else None
+    if type(method) is not str or method not in READ_ONLY_METHODS:
+        raise RpcError("refused to send a method outside the read-only allowlist")
+    return method
+
+
 def http_transport(url: str, body: bytes) -> bytes:
     """Post one request and return the reply body. No error message contains the URL."""
+    # Guard the wire body too, including direct callers, duplicate method keys and batches.
+    try:
+        _read_only_method(strict_json.loads(body.decode("utf-8")))
+    except (ValueError, RecursionError):
+        raise RpcError("refused to send malformed JSON") from None
     headers = {"Content-Type": "application/json", "User-Agent": "json-rpc-client/1"}
     status = None
     try:
@@ -168,26 +188,59 @@ class RpcClient:
 
     def __init__(self, url: str, transport: Transport) -> None:
         self._url, self._transport = url, transport
+        # The shared diagnostic scrubber matches short tokens only at word boundaries. A node may
+        # concatenate one with other text or return a numeric query value as a JSON number.
+        parts, _ = rpc_url._endpoint_parts(url)
+        endpoint = urllib.parse.urlsplit(url)
+        # Some providers put the credential in a subdomain or in a named path parameter.
+        host = endpoint.hostname or ""
+        if "." in host:
+            parts.update(label for label in host.split(".")[:-2] if len(label) >= 8)
+        for segment in endpoint.path.split("/"):
+            if "=" in segment:
+                parts.update(rpc_url._forms(segment.partition("=")[2]))
+        for pair in endpoint.query.split("&"):
+            if "+" in pair:
+                parts.update(rpc_url._forms(pair.partition("=")[2]))
+        patterns = [re.escape(part) for part in sorted(parts, key=len, reverse=True)]
+        self._echo = re.compile("|".join(patterns), re.I) if patterns else None
+
+    def _redact(self, text: str) -> str:
+        safe = redact(text, self._url)
+        if self._echo and self._echo.search(safe.replace(PLACEHOLDER, "")):
+            return PLACEHOLDER
+        return safe
 
     def clean(self, text: str) -> str:
         """Scrub text from the node of the endpoint, bound its length and keep printable ASCII only."""
-        return re.sub(r"[^ -~]", "?", redact_and_truncate(text, MESSAGE_LIMIT, self._url))
+        return re.sub(r"[^ -~]", "?", self._redact(text)[:MESSAGE_LIMIT])
+
+    def require_public(self, *values: int | str) -> None:
+        """A credential echoed as a hash, address or decoded quantity cannot be published as evidence."""
+        for value in values:
+            if self._redact(str(value)) != str(value):
+                raise CheckError("endpoint data in an evidence field")
 
     def scrub(self, value: Any) -> Any:
-        """Redact the echoes of the endpoint in every string of a decoded JSON value."""
+        """Scrub decoded JSON without silently merging object members."""
         if isinstance(value, str):
-            return redact(value, self._url)
+            return self._redact(value)
+        if isinstance(value, float):
+            raise RpcError("unexpected floating-point value in call trace")
+        if type(value) is int and self._echo and self._echo.search(str(value)):
+            return PLACEHOLDER
         if isinstance(value, list):
             return [self.scrub(item) for item in value]
         if isinstance(value, dict):
-            return {self.scrub(key): self.scrub(item) for key, item in value.items()}
+            cleaned = {self.scrub(key): self.scrub(item) for key, item in value.items()}
+            if len(cleaned) != len(value):
+                raise RpcError("redaction produced conflicting JSON keys")
+            return cleaned
         return value
 
     def post(self, request: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:
         """Send `request`; return the raw reply and its envelope, which holds a result or an error object."""
-        method = request["method"]
-        if method not in READ_ONLY_METHODS:
-            raise RpcError("refused to send a method outside the read-only allowlist")
+        method = _read_only_method(request)
         try:
             raw = self._transport(self._url, json.dumps(request).encode("utf-8"))
         except RpcError as exc:
@@ -200,11 +253,17 @@ class RpcClient:
             raise RpcError(f"{method}: the reply is not strict JSON") from None
         if not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0":
             raise RpcError(f"{method}: malformed JSON-RPC reply")
-        failed, found = reply.get("error") is not None, reply.get("id")
+        failed, found = "error" in reply, reply.get("id")
         # The ID of an error reply is null when the node could not read the request.
         known = type(found) is int and found == request["id"]
-        if not (known or (failed and found is None)) or not (failed or "result" in reply):
+        if "id" not in reply or not (known or (failed and found is None)) or failed == ("result" in reply):
             raise RpcError(f"{method}: malformed JSON-RPC reply")
+        if failed:
+            error = reply["error"]
+            if not (
+                isinstance(error, dict) and type(error.get("code")) is int and isinstance(error.get("message"), str)
+            ):
+                raise RpcError(f"{method}: malformed JSON-RPC error")
         return raw, reply
 
     def error_text(self, reply: dict[str, Any]) -> str | None:
@@ -220,6 +279,10 @@ class RpcClient:
         _, reply = self.post({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
         error = self.error_text(reply)
         if error is not None:
+            if method == "eth_getCode" and reply["id"] == 1 and re.match(
+                r"(missing trie node\b|historical state .*is not available\b|state has been pruned\b)", error, re.I
+            ):
+                raise PrunedState(f"{method}: historical state unavailable")
             raise RpcError(f"{method}: {error}")
         return reply["result"]
 
@@ -267,6 +330,7 @@ def _run_checks(plan: Iterable[tuple[str, Callable[[], Check]]]) -> list[dict[st
 
 def _check_chain_id(rpc: RpcClient, expected: int) -> Check:
     found = _quantity(rpc.call("eth_chainId", []), "eth_chainId result")
+    rpc.require_public(found)
     return found == expected, {"expected": expected, "found": found}
 
 
@@ -278,6 +342,7 @@ def _check_client_version(rpc: RpcClient) -> Check:
 
 def _check_head(rpc: RpcClient) -> Check:
     head = _quantity(rpc.call("eth_blockNumber", []), "eth_blockNumber result")
+    rpc.require_public(head)
     return head > 0, {"head": head}
 
 
@@ -303,8 +368,12 @@ def _check_debug_trace(rpc: RpcClient) -> Check:
         return False, {"exposed": False, "stateOverrides": False, "error": str(exc)}
     applied = (
         isinstance(frame, dict)
-        and frame.get("error") is None
-        and str(frame.get("output")).lower() == TRACE_PROBE_OUTPUT
+        and prep._clean_call_tree(frame)
+        and frame["type"].upper() == "CALL"
+        and frame["to"].lower() == TRACE_PROBE_ACCOUNT
+        and frame.get("input") == "0x"
+        and not frame.get("calls")
+        and frame.get("output") == TRACE_PROBE_OUTPUT
     )
     return applied, {"exposed": True, "stateOverrides": applied}
 
@@ -358,6 +427,7 @@ def load_bundle(path: Path) -> Day0:
         raise UsageError("BAD_BUNDLE: fields") from None
     # The same derivation as `hegota_devnet1_prep check-trace`: it verifies every signature offline.
     expected = prep._verified_bundle(account, shell, anchor, chain_id, nonce, calldata, transfer)
+    prep.verify_slh_verifier_pin()
     if not _same_json(bundle, expected):
         raise UsageError("BAD_BUNDLE: inconsistent")
     return Day0(bundle, chain_id, account, shell, anchor, calldata, transfer)
@@ -368,9 +438,29 @@ def load_bundle(path: Path) -> Day0:
 # ---------------------------------------------------------------------------
 
 
-def _check_outputs(outputs: Sequence[Path], inputs: Sequence[Path] = (), *, overwrite: bool = False) -> None:
+def _check_replaceable(path: Path) -> os.stat_result:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise UsageError("BAD_OUTPUT: expected a regular file")
+    # Match prep's JSON decoder, including escaped characters, BOMs and UTF-16/32.
+    raw = path.read_bytes()
+    try:
+        document = json.loads(raw)
+    except (ValueError, RecursionError):
+        document = None
+    if prep.SEED_SCHEMA.encode() in raw or (
+        isinstance(document, dict) and (document.get("schema") == prep.SEED_SCHEMA or "seeds" in document)
+    ):
+        raise UsageError("BAD_OUTPUT: refusing to replace reserve seeds")
+    return info
+
+
+def _check_outputs(
+    outputs: Sequence[Path], inputs: Sequence[Path] = (), *, overwrite: bool = False
+) -> dict[Path, os.stat_result]:
     """Refuse unusable output paths before any request is sent."""
     taken = list(inputs)
+    replaceable = {}
     for path in outputs:
         if not path.parent.is_dir():
             raise UsageError(f"BAD_OUTPUT: the directory of {path.name} does not exist")
@@ -380,18 +470,20 @@ def _check_outputs(outputs: Sequence[Path], inputs: Sequence[Path] = (), *, over
         if os.path.lexists(path):
             if not overwrite:
                 raise UsageError(f"BAD_OUTPUT: {path.name} already exists")
-            if path.is_symlink() or not path.is_file():
-                raise UsageError(f"BAD_OUTPUT: {path.name} is not a regular file")
-            # After the migration a lost seed file is a lost account: no flag may replace one.
-            if prep.SEED_SCHEMA.encode() in path.read_bytes():
-                raise UsageError(f"BAD_OUTPUT: {path.name} holds reserve seeds")
+            replaceable[path] = _check_replaceable(path)
         taken.append(path)
+    return replaceable
 
 
-def _write_files(outputs: dict[Path, bytes], *, overwrite: bool = False) -> None:
-    """Stage every file next to its destination, then rename. New files are removed again if a later one fails."""
+@contextmanager
+def _publish_files(
+    outputs: dict[Path, bytes], replaceable: dict[Path, os.stat_result] | None = None
+) -> Iterator[None]:
+    """Link staged files without clobbering a new destination. Keep old files until reporting succeeds."""
     staged: list[tuple[Path, Path]] = []
-    placed: list[Path] = []
+    placed: list[tuple[os.stat_result, Path]] = []
+    backups: list[tuple[Path, Path]] = []
+    complete = False
     try:
         for path, data in outputs.items():
             descriptor, name = tempfile.mkstemp(prefix=".hegota-", suffix=".tmp", dir=path.parent)
@@ -401,29 +493,50 @@ def _write_files(outputs: dict[Path, bytes], *, overwrite: bool = False) -> None
                 handle.flush()
                 os.fsync(handle.fileno())
         for temporary, path in staged:
-            if not overwrite and os.path.lexists(path):
-                raise UsageError(f"BAD_OUTPUT: {path.name} already exists")
-            os.replace(temporary, path)
-            placed.append(path)
-    except (OSError, UsageError):
-        if not overwrite:
-            for path in placed:
-                path.unlink()
-        raise
+            if replaceable and path in replaceable:
+                # The RPC may take minutes. Verify the actual file moved aside before discarding it.
+                old = replaceable[path]
+                if path.lstat().st_ctime_ns != old.st_ctime_ns:
+                    raise UsageError("BAD_OUTPUT: file changed during checks")
+                descriptor, name = tempfile.mkstemp(prefix=".hegota-", suffix=".previous", dir=path.parent)
+                os.close(descriptor)
+                backup = Path(name)
+                try:
+                    os.replace(path, backup)
+                except OSError:
+                    backup.unlink()
+                    raise
+                backups.append((backup, path))
+                current = _check_replaceable(backup)
+                if not os.path.samestat(old, current) or current.st_mtime_ns != old.st_mtime_ns:
+                    raise UsageError("BAD_OUTPUT: file changed during checks")
+            staged_info = temporary.stat()
+            os.link(temporary, path)
+            placed.append((staged_info, path))
+            temporary.unlink()
+        yield
+        complete = True
     finally:
-        for temporary, _ in staged:
-            temporary.unlink(missing_ok=True)
+        if not complete:
+            for staged_info, path in placed:
+                if path.exists() and os.path.samestat(staged_info, path.lstat()):
+                    path.unlink()
+        for backup, path in backups:
+            if not complete:
+                os.link(backup, path, follow_symlinks=False)
+            backup.unlink()
+        if not complete:
+            for temporary, _ in staged:
+                temporary.unlink(missing_ok=True)
 
 
 def _dump(document: Any) -> bytes:
     return (json.dumps(document, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
 
 
-def _emit(document: Any, path: Path | None, *, overwrite: bool = False) -> None:
-    if path is None:
-        sys.stdout.write(_dump(document).decode("utf-8"))
-    else:
-        _write_files({path: _dump(document)}, overwrite=overwrite)
+def _emit(document: Any) -> None:
+    sys.stdout.write(_dump(document).decode("utf-8"))
+    sys.stdout.flush()
 
 
 def _announce(command: str, verdict: str, failures: Sequence[str] = ()) -> None:
@@ -480,8 +593,10 @@ def _run_probe(args: argparse.Namespace, rpc: RpcClient) -> int:
         "checks": checks,
         "skipped": [] if all(supplied) else ["shell_runtime"],
     }
-    _emit(report, args.out)
-    _announce("probe-live", verdict, _failures(checks))
+    with _publish_files({args.out: _dump(report)} if args.out else {}):
+        if args.out is None:
+            _emit(report)
+        _announce("probe-live", verdict, _failures(checks))
     return 0 if verdict == "GO" else 1
 
 
@@ -496,7 +611,8 @@ def _run_preflight(args: argparse.Namespace, rpc: RpcClient) -> int:
     if not _same_json(request, day0.bundle["preflight"]):
         raise UsageError("BAD_PREFLIGHT: the request differs from the preflight of the bundle")
     outputs = [path for path in (args.trace_out, args.out) if path is not None]
-    _check_outputs(outputs, [args.bundle, args.preflight_json], overwrite=args.overwrite)
+    replaceable = _check_outputs(outputs, [args.bundle, args.preflight_json], overwrite=args.overwrite)
+    files = {}
 
     report: dict[str, Any] = {
         "schema": REPORT_SCHEMA,
@@ -515,15 +631,18 @@ def _run_preflight(args: argparse.Namespace, rpc: RpcClient) -> int:
             raw, reply = rpc.post(request)
             scrubbed = rpc.scrub(reply)
             redacted = scrubbed != reply
-            saved = (json.dumps(scrubbed) + "\n").encode("utf-8") if redacted else raw
-            _write_files({args.trace_out: saved}, overwrite=args.overwrite)
+            checked = prep.check_trace(scrubbed, day0.account, day0.calldata)
+            if redacted and not checked and prep.check_trace(reply, day0.account, day0.calldata):
+                raise RpcError("redaction would hide a failed trace")
+            saved = _dump(scrubbed) if redacted else raw
+            files[args.trace_out] = saved
             digest = hashlib.sha256(saved).hexdigest()
-            report["trace"] = {"file": args.trace_out.name, "sha256": digest, "redacted": redacted}
+            report["trace"] = {"file": rpc.clean(args.trace_out.name), "sha256": digest, "redacted": redacted}
             error = rpc.error_text(reply)
             if error is not None:
                 reasons.append(f"NODE_ERROR: {error}")
             # The verdict covers the saved reply, so `hegota_devnet1_prep check-trace` reaches the same one.
-            reasons += [rpc.clean(reason) for reason in prep.check_trace(scrubbed, day0.account, day0.calldata)]
+            reasons += [rpc.clean(reason) for reason in checked]
             if not reasons:
                 report["delegateTarget"] = scrubbed["result"]["calls"][0]["to"].lower()
     except (RpcError, CheckError) as exc:
@@ -533,8 +652,12 @@ def _run_preflight(args: argparse.Namespace, rpc: RpcClient) -> int:
 
     report["verdict"] = "NO_GO" if reasons else "GO"
     report["reasons"] = reasons
-    _emit(report, args.out, overwrite=args.overwrite)
-    _announce("run-preflight", report["verdict"], reasons)
+    if args.out is not None:
+        files[args.out] = _dump(report)
+    with _publish_files(files, replaceable):
+        if args.out is None:
+            _emit(report)
+        _announce("run-preflight", report["verdict"], reasons)
     return 1 if reasons else 0
 
 
@@ -580,13 +703,20 @@ def _fetch_mined(rpc: RpcClient, tx_hash: str, day0: Day0, calldata: bytes) -> t
     tx_block_hash = _hash(tx.get("blockHash"), "transaction blockHash")
     _expect(tx_block_hash == block_hash, "transaction and receipt blockHash differ")
 
-    if tx.get("chainId") is not None:
-        _expect(_quantity(tx["chainId"], "transaction chainId") == day0.chain_id, "transaction chainId differs")
+    _expect(_quantity(tx.get("chainId"), "transaction chainId") == day0.chain_id, "transaction chainId differs")
+    sender = _data(tx.get("from"), "transaction sender")
+    _expect(len(sender) == 20 and sender != bytes(20), "invalid transaction sender")
+    rpc.require_public(block_hash, prep.hx(sender), gas_used, *position.values())
+    _expect(_is_address(receipt.get("from"), sender), "transaction and receipt senders differ")
+    if "type" in receipt:
+        tx_type = _quantity(tx.get("type"), "transaction type")
+        _expect(_quantity(receipt["type"], "receipt type") == tx_type, "transaction and receipt types differ")
     for source, value in (("transaction", tx.get("to")), ("receipt", receipt.get("to"))):
         _expect(_is_address(value, day0.account), f"{source} `to` is not the account")
     _expect(_data(tx.get("input"), "transaction input") == calldata, "the input is not the calldata of the bundle")
     record = {
         "txHash": tx_hash,
+        "from": prep.hx(sender),
         "blockHash": block_hash,
         "gasUsed": gas_used,
         "calldataBytes": len(calldata),
@@ -602,6 +732,8 @@ def _check_migration(rpc: RpcClient, tx_hash: str, day0: Day0) -> dict[str, Any]
     template = day0.bundle["type4"]["authorizationList"][0]
     _expect(_is_address(tx.get("from"), day0.account), "the migration was not sent by the account")
     _expect(_quantity(tx.get("type"), "transaction type") == 4, "the migration is not a Type-4 transaction")
+    tx_nonce = _quantity(tx.get("nonce"), "transaction nonce")
+    _expect(tx_nonce == day0.bundle["type4"]["txNonce"], "the transaction nonce differs from the bundle")
     listed = tx.get("authorizationList")
     _expect(
         isinstance(listed, list) and len(listed) == 1 and isinstance(listed[0], dict),
@@ -610,10 +742,18 @@ def _check_migration(rpc: RpcClient, tx_hash: str, day0: Day0) -> dict[str, Any]
     _expect(_is_address(listed[0].get("address"), day0.shell), "the authorization does not name the shell")
     chain_id = _quantity(listed[0].get("chainId"), "authorization chainId")
     _expect(chain_id == template["chainId"], "the authorization chainId differs from the bundle")
-    if template["nonce"] is not None:
-        nonce = _quantity(listed[0].get("nonce"), "authorization nonce")
-        _expect(nonce == template["nonce"], "the authorization nonce differs from the bundle")
-    return record
+    auth = listed[0]
+    nonce = _quantity(auth.get("nonce"), "authorization nonce")
+    _expect(nonce == template["nonce"] == tx_nonce + 1, "the authorization nonce differs from the bundle")
+    # EIP-7702 skips invalid tuples even in a successful transaction. Bind this one to the self-sponsor.
+    parity = _quantity(auth.get("yParity"), "authorization yParity")
+    r = _quantity(auth.get("r"), "authorization r")
+    s = _quantity(auth.get("s"), "authorization s")
+    _expect(parity in (0, 1) and 0 < s <= K1.order // 2, "invalid authorization parity or s")
+    digest = keccak256(b"\x05" + encode_rlp([rlp_uint(chain_id), day0.shell, rlp_uint(nonce)]))
+    signature = r.to_bytes(32, "big") + s.to_bytes(32, "big") + bytes([parity])
+    _expect(recover_signer(digest, signature) == day0.account, "the account did not authorize the shell")
+    return {**record, "txNonce": tx_nonce, "authorizationNonce": nonce}
 
 
 def _check_spend(rpc: RpcClient, tx_hash: str, day0: Day0) -> dict[str, Any]:
@@ -629,10 +769,12 @@ def _check_account_code(rpc: RpcClient, day0: Day0, migration: dict[str, Any] | 
     account, expected = prep.hx(day0.account), prep.EIP7851_PREFIX + day0.anchor
     code = _data(rpc.call("eth_getCode", [account, "latest"]), "eth_getCode result")
     detail = {**prep.classify_code(code), "atLatest": code == expected, "atMigrationBlock": "not checked"}
+    if detail["delegate"]:
+        rpc.require_public(detail["delegate"])
     if migration is not None:
         try:
             result = rpc.call("eth_getCode", [account, hex(migration["blockNumber"])])
-        except RpcError:
+        except PrunedState:
             # A node without archive state refuses old blocks; the proof then says so.
             detail["atMigrationBlock"] = "unavailable"
         else:
@@ -748,6 +890,8 @@ def _run_capture(args: argparse.Namespace, rpc: RpcClient) -> int:
         first, second = (
             [records[name]["blockNumber"], records[name]["transactionIndex"]] for name in ("migration", "pqSpend")
         )
+        same_block = records["migration"]["blockHash"] == records["pqSpend"]["blockHash"]
+        _expect(same_block == (first[0] == second[0]), "inconsistent block hashes and heights")
         return first < second, {"migration": first, "pqSpend": second}
 
     checks = _run_checks(
@@ -769,7 +913,7 @@ def _run_capture(args: argparse.Namespace, rpc: RpcClient) -> int:
         "files": [],
     }
     if not all(check["ok"] for check in checks):
-        _emit({**report, "verdict": "NO_GO"}, None)
+        _emit({**report, "verdict": "NO_GO"})
         _announce("capture-proof", "NO_GO, no proof written", _failures(checks))
         return 1
 
@@ -792,9 +936,9 @@ def _run_capture(args: argparse.Namespace, rpc: RpcClient) -> int:
     }
     outputs = {receipts_path: _dump(proof), summary_path: _summary(proof)}
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    _write_files(outputs)
-    _emit({**report, "verdict": "PASS", "files": [path.name for path in outputs]}, None)
-    _announce("capture-proof", "PASS")
+    with _publish_files(outputs):
+        _emit({**report, "verdict": "PASS", "files": [path.name for path in outputs]})
+        _announce("capture-proof", "PASS")
     return 0
 
 
