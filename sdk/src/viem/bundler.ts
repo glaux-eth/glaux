@@ -214,11 +214,12 @@ interface Runtime {
   readonly AbortController: new () => { readonly signal: unknown; abort(): void };
   readonly URL: new (input: string) => {
     readonly href: string;
+    readonly origin: string;
     readonly username: string;
     readonly password: string;
     readonly pathname: string;
     readonly hash: string;
-    readonly searchParams: { forEach(callback: (value: string) => void): void };
+    readonly searchParams: { forEach(callback: (value: string, key: string) => void): void };
   };
   setTimeout(handler: () => void, milliseconds: number): unknown;
   clearTimeout(timer: unknown): void;
@@ -490,29 +491,88 @@ function optionalRecordOfAny(value: unknown, name: string): Fields {
   return value === undefined ? {} : requireRecord(value, name);
 }
 
+const NON_SECRET_HEADERS = new Set([
+  "accept",
+  "accept-encoding",
+  "accept-language",
+  "cache-control",
+  "connection",
+  "content-length",
+  "content-type",
+  "host",
+  "origin",
+  "pragma",
+  "referer",
+  "user-agent",
+]);
+const AUTH_HEADERS = new Set([
+  "authorization",
+  "proxy-authorization",
+  "x-api-key",
+  "api-key",
+  "apikey",
+]);
+const SECRET_KEY_PATTERN = /key|token|secret|auth|pass|sig|jwt/i;
+const NUMERIC_TOKEN_PATTERN = /^\d+$/;
+const GENERIC_TOKENS = new Set([
+  "api", "v1", "v2", "v3", "v4", "rpc", "jsonrpc", "json-rpc", "eth", "evm",
+  "bundler", "paymaster", "entrypoint", "account-abstraction",
+  "mainnet", "testnet", "sepolia", "holesky", "hoodi",
+  "ethereum", "ethereum-mainnet", "ethereum-sepolia",
+  "base", "base-mainnet", "base-sepolia",
+  "arbitrum", "arbitrum-one", "arbitrum-mainnet", "arbitrum-sepolia",
+  "optimism", "optimism-mainnet", "optimism-sepolia",
+  "polygon", "polygon-mainnet", "polygon-amoy",
+  "true", "false", "null",
+]);
+
+function isRedactableToken(value: string, minLength: number): boolean {
+  return value.length >= minLength && !NUMERIC_TOKEN_PATTERN.test(value) && !GENERIC_TOKENS.has(value.toLowerCase());
+}
+
 function diagnosticRedactor(url: string, headers: Readonly<Record<string, string>>): (text: string) => string {
   const endpoint = new runtime.URL(url);
   const values = new Set([url, endpoint.href]);
-  const add = (value: string): void => {
-    if (value === "") return;
-    values.add(value);
+  if (endpoint.origin !== "" && endpoint.origin !== "null") {
+    values.add(`${endpoint.origin}${endpoint.pathname}`);
+    values.add(endpoint.origin);
+  }
+  const addToken = (value: string, minLength: number): void => {
+    if (isRedactableToken(value, minLength)) {
+      values.add(value);
+    }
     try {
-      values.add(decodeURIComponent(value));
+      const decoded = decodeURIComponent(value);
+      if (isRedactableToken(decoded, minLength)) {
+        values.add(decoded);
+      }
     } catch {
-      // The literal value still needs redaction.
+      // The literal value still needs redaction when it qualifies.
     }
   };
-  for (const piece of [endpoint.username, endpoint.password, endpoint.hash.slice(1), ...endpoint.pathname.split("/")]) {
-    add(piece);
+  addToken(endpoint.username, 6);
+  addToken(endpoint.password, 6);
+  addToken(endpoint.hash.slice(1), 8);
+  for (const segment of endpoint.pathname.split("/")) {
+    addToken(segment, 12);
   }
-  endpoint.searchParams.forEach((value) => {
-    add(value);
-    add(encodeURIComponent(value));
+  endpoint.searchParams.forEach((value, key) => {
+    const minLength = SECRET_KEY_PATTERN.test(key) ? 6 : 8;
+    addToken(value, minLength);
+    const encoded = encodeURIComponent(value);
+    if (isRedactableToken(encoded, minLength)) {
+      values.add(encoded);
+    }
   });
-  for (const [name, value] of Object.entries(headers)) {
-    add(value);
+  for (const [name, rawValue] of Object.entries(headers)) {
+    if (NON_SECRET_HEADERS.has(name)) {
+      continue;
+    }
+    const value = rawValue.trim();
+    const minLength = AUTH_HEADERS.has(name) || SECRET_KEY_PATTERN.test(name) ? 6 : 8;
+    addToken(value, minLength);
     if (name === "authorization" || name === "proxy-authorization") {
-      add(value.replace(/^\S+\s+/, ""));
+      addToken(value.replace(/^\S+\s+/, "").trim(), 6);
     }
   }
   const alternatives = [...values].sort((a, b) => b.length - a.length)
@@ -521,14 +581,9 @@ function diagnosticRedactor(url: string, headers: Readonly<Record<string, string
   return (value) => value.replace(pattern, "****");
 }
 
-/** JSON-RPC error details are JSON values. Redact both member names and values. */
+/** JSON-RPC error details are JSON values. Redact member names and string values while preserving numbers. */
 function redactRpcData(value: unknown, redact: (text: string) => string): unknown {
   if (typeof value === "string") return redact(value);
-  if (typeof value === "number") {
-    const text = String(value);
-    const redacted = redact(text);
-    return text === redacted ? value : redacted;
-  }
   if (Array.isArray(value)) return value.map((item: unknown) => redactRpcData(item, redact));
   if (value !== null && typeof value === "object") {
     return Object.fromEntries(

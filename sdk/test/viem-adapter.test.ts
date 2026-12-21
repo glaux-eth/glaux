@@ -595,6 +595,78 @@ describe("createGlauxBundlerClient", () => {
     await assert.rejects(network.sendUserOperation(OPERATION), fails("network", { cause: undefined }));
   });
 
+  it("does not over-redact RPC methods, AA errors, numeric rpcData, or hex reverts on Pimlico-style URLs", async () => {
+    const queryCredential = ["pim", "fixture", "123"].join("_");
+    const headerCredential = ["tok", "fixture", "456"].join("_");
+    const pimlicoUrl = `https://api.pimlico.io/v2/1/rpc?${"api" + "key"}=${queryCredential}`;
+    const makeClient = (handler: Handler) => {
+      const fetch: GlauxFetch = async (url, init) => {
+        assert.equal(url, pimlicoUrl);
+        const request = JSON.parse(init.body) as RpcRequest;
+        const { status = 200, json, text } = await handler(request);
+        const body = text ?? JSON.stringify({ jsonrpc: "2.0", id: request.id, ...json });
+        return { ok: status >= 200 && status < 300, status, text: async () => body };
+      };
+      return createGlauxBundlerClient({
+        url: pimlicoUrl,
+        fetch,
+        headers: { Authorization: `Bearer ${headerCredential}` },
+      });
+    };
+
+    const sendClient = makeClient(() => ({
+      json: {
+        error: {
+          code: -32500,
+          message: `AA21 didnt pay prefund at ${pimlicoUrl} (k=${queryCredential}, t=${headerCredential}, type=application/json)`,
+          data: {
+            code: 1,
+            revert: "0x08c379a000000001",
+            leaked: [pimlicoUrl, "https://api.pimlico.io/v2/1/rpc", queryCredential, headerCredential],
+          },
+        },
+      },
+    }));
+    await assert.rejects(sendClient.sendUserOperation(OPERATION), (error: unknown) => {
+      assert.ok(error instanceof GlauxBundlerError);
+      assert.equal(error.kind, "rpc");
+      assert.equal(error.method, "eth_sendUserOperation");
+      assert.equal(error.rpcCode, -32500);
+      assert.equal(
+        error.message,
+        "eth_sendUserOperation was refused (-32500): AA21 didnt pay prefund at **** (k=****, t=****, type=application/json)",
+      );
+      assert.ok(!error.message.includes("pimlico.io"));
+      assert.ok(!error.message.includes(queryCredential));
+      assert.ok(!error.message.includes(headerCredential));
+      assert.deepEqual(error.rpcData, {
+        code: 1,
+        revert: "0x08c379a000000001",
+        leaked: ["****", "****", "****", "****"],
+      });
+      assert.equal(typeof (error.rpcData as { code: unknown }).code, "number");
+      return true;
+    });
+
+    const rpcModulesClient = makeClient(() => ({
+      json: {
+        error: {
+          code: -32601,
+          message: "method rpc_modules not found",
+          data: { code: 1 },
+        },
+      },
+    }));
+    await assert.rejects(rpcModulesClient.request({ method: "rpc_modules" }), (error: unknown) => {
+      assert.ok(error instanceof GlauxBundlerError);
+      assert.equal(error.kind, "rpc");
+      assert.equal(error.method, "rpc_modules");
+      assert.equal(error.message, "rpc_modules was refused (-32601): method rpc_modules not found");
+      assert.deepEqual(error.rpcData, { code: 1 });
+      return true;
+    });
+  });
+
   it("refuses malformed answers", async () => {
     const entryPoints = (reply: Reply) => bundler(() => reply).client.getSupportedEntryPoints();
     for (const reply of [
