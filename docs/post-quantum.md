@@ -265,7 +265,7 @@ Daily keys never replace the reserve. While `UPGRADED` is clear, the reserve quo
 
 On 2026-12-16, an unaudited Ethereum Mainnet demo verified 128 FIPS 205 `SLH-DSA-SHA2-128s` signatures in one recursive STARK proof. The demo used synthetic operation hashes. It exercised proof verification only. The [qualification requirements for activating the aggregator](pq-stark-aggregator-spec.md#7-qualification-before-activation) remain open.
 
-[`glaux-eth/pq-stark-prover v0.3.1`](https://github.com/glaux-eth/pq-stark-prover/releases/tag/v0.3.1) preserves the Mainnet demo bytecode from `v0.3.0` and reports 388/388 Foundry tests passing across 28 suites on each fork. [Companion release evidence](https://github.com/glaux-eth/pq-stark-prover/blob/v0.3.1/docs/evidence-v3.md)
+[`glaux-eth/pq-stark-prover v0.3.1`](https://github.com/glaux-eth/pq-stark-prover/releases/tag/v0.3.1) preserves the Mainnet demo bytecode from `v0.3.0` and reports 388/388 Foundry tests passing across 28 suites on each fork ([companion release evidence](https://github.com/glaux-eth/pq-stark-prover/blob/v0.3.1/docs/evidence-v3.md)). The companion [`v0.5.0`](https://github.com/glaux-eth/pq-stark-prover/releases/tag/v0.5.0) release keeps that frozen `v0.3.1` core unchanged while adding an unaudited blinded `Zero-DKG STARK Quorum` research prototype (`ROTATE_TAG`, 48-byte `[Fp; 6]` roster digests, `ERC-8569` `0xcf61b5e4`).
 
 | Ethereum Mainnet demo | Result |
 |---|---|
