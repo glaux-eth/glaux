@@ -1,14 +1,11 @@
 # PQ-AA compatibility matrix
 
-The probes below ran against the [public Sepolia deployments](evidence.md#public-testnet-candidate-deployment-canonical-false)
-of `v0.4.0`. No network is qualified.
-
-Current four-network acceptance remains pending. The [offline report aggregator](../scripts/tools/render_pq_aa_matrix.py) tracks the available reports for the frozen `v0.6.0` deployment. [Testnet milestone](milestones.md#v0120-testnet-milestone)
-
-On 2026-12-14, all three verifiers returned success on Ethereum, Base and
-Arbitrum Sepolia. For all three signed birth profiles, both commercial bundlers
-estimated `verificationGasLimit` **below 500,000 on Base and Arbitrum Sepolia**
-and **above 500,000 on Ethereum Sepolia**.
+Read-only ERC-4337 v0.7 bundler and deployless ERC-6492 probes ran against the
+frozen [`v0.6.0` candidate deployments](evidence.md#public-testnet-candidate-deployment-canonical-false)
+across all four Sepolia testnets on **2026-12-21** (`docs/proofs/issue-47/`,
+evidence SHA-256 `0e1720df336daeccd0d29a33fe74df325dac720d31fc89f20871a291321719e3`).
+The earlier `2026-12-14` `v0.4.0` baseline remains below for historical comparison.
+No network is qualified for canonical deployment yet.
 
 The read-only probes broadcast no transactions or UserOperations.
 Funded testnet submission (`eth_sendUserOperation`), mempool
@@ -16,9 +13,46 @@ admission, on-chain inclusion and all mainnet runs remain `pending-live-run`.
 
 [Study scope (#47)](https://github.com/glaux-eth/glaux/issues/47) ·
 [Issue #4](https://github.com/glaux-eth/glaux/issues/4) ·
-[Issue #44](https://github.com/glaux-eth/glaux/issues/44)
+[Issue #44](https://github.com/glaux-eth/glaux/issues/44) ·
+[2026-12-21 `v0.6.0` bundle](proofs/issue-47/live-v060-matrix.md)
 
-## Live Sepolia measurements (2026-12-14)
+## Live frozen `v0.6.0` measurements across four Sepolia testnets (2026-12-21)
+
+All four networks share identical frozen `v0.6.0` `CREATE2` addresses
+(`GlauxEntry = 0x1338667649bBfb818ee6d9F938CF34C3f722b79f`,
+`GlauxAccount = 0x91cc8B13A3860F6b35DDb2E6860825E833b0dC06`,
+`P256Verifier = 0xA8Aa7d6525aB427D1A4a51cE2a4b2ad7D97d6EF3`,
+`GlauxSlhVerifier = 0x8E54Ce06A80620061bf0c54251F5F888b800CAf9`).
+Each signed counterfactual `2-of-3` birth UserOperation (`m = 0`) uses ephemeral
+test keys (`secp256k1_raw` 1,376 B, `p256_precompile_0x100` 1,600 B,
+`p256_webauthn` 2,048 B — all below `MAX_USEROP_SIZE = 8,192 B`).
+
+### ERC-4337 v0.7 bundler estimates (`v0.6.0` birth)
+
+| Sepolia network | Chain ID | Bundler | `secp256k1` vgl | `P-256 0x100` vgl | `WebAuthn P-256` vgl | `LIM-060` (`< 500k`) |
+| --- | ---: | --- | ---: | ---: | ---: | --- |
+| Base | `84532` | Pimlico | 377,991 | 417,542 | 466,981 | PASS (3/3) |
+| Base | `84532` | Candide | 499,999 | 499,999 | 499,999 | PASS (3/3) |
+| Arbitrum | `421614` | Pimlico | 377,991 | 417,542 | 466,981 | PASS (3/3) |
+| Arbitrum | `421614` | Candide | 499,999 | 499,999 | 499,999 | PASS (3/3) |
+| OP | `11155420` | Pimlico | 377,991 | 417,542 | 466,981 | PASS (3/3) |
+| OP | `11155420` | Candide | 499,999 | 499,999 | 499,999 | PASS (3/3) |
+| Ethereum | `11155111` | Pimlico | 674,623 | 714,172 | 763,612 | Exceeds (L1 cold state repricing) |
+| Ethereum | `11155111` | Candide | `AA26` | `AA13` | `AA13` | Exceeds supplied `499,999` cap |
+
+Relative to the `v0.4.0` baseline below, Pimlico estimates on the frozen `v0.6.0`
+deployment dropped by **29,664 gas** across every L2 birth profile, with
+identical gas on Base, Arbitrum, and OP Sepolia.
+
+### Deployless ERC-6492 counterfactual P-256 verification (`v0.6.0`)
+
+`scripts/testnet/probe_bundler_erc6492.py` returned **`valid` (`0x01`) on all four
+Sepolia testnets** (`11155111`, `421614`, `84532`, `11155420`) for a wrapped
+counterfactual `2-of-3` raw P-256 signature verified through live `GlauxEntry`
+without deploying on-chain state. Third-party deployed universal verifiers remain
+`untested`.
+
+## Historical Sepolia measurements (`v0.4.0`, 2026-12-14)
 
 All three networks used the same `v0.4.0` addresses. The runtime bytecode of
 `F` and `V` remains byte-identical through `v0.12.0`. The birth simulations

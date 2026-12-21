@@ -1,0 +1,40 @@
+{
+  "bundlers": [
+    {
+      "chain_id": 11155111,
+      "entrypoint": "0x0000000071727de22e5e9d8baf0edac6f37da032",
+      "error": null,
+      "gas_estimate": {
+        "callGasLimit": 90464,
+        "paymasterPostOpGasLimit": 0,
+        "paymasterVerificationGasLimit": 0,
+        "preVerificationGas": 163755,
+        "verificationGasLimit": 714172
+      },
+      "latency_ms": 352.859,
+      "name": "pimlico",
+      "ok": true
+    },
+    {
+      "chain_id": 11155111,
+      "entrypoint": "0x0000000071727de22e5e9d8baf0edac6f37da032",
+      "error": "eth_estimateUserOperationGas: JSON-RPC error -32500: AA13 initCode failed or OOG",
+      "gas_estimate": null,
+      "latency_ms": 282.295,
+      "name": "candide",
+      "ok": false
+    }
+  ],
+  "erc6492": {
+    "chain_id": 11155111,
+    "error": null,
+    "is_erc6492_wrapped": true,
+    "latency_ms": 169.265,
+    "mode": "deployless",
+    "ok": true,
+    "valid": true,
+    "validator_address": null
+  },
+  "ok": false,
+  "schema": "bundler-erc6492-probe/1"
+}
