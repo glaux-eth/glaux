@@ -1,6 +1,6 @@
 # Public recovery proof runbook
 
-**Live proof artifacts for [Issue #46](https://github.com/glaux-eth/glaux/issues/46) are `pending`.** The [Ethereum Sepolia](../deploy/chains/11155111.json) and [Arbitrum Sepolia](../deploy/chains/421614.json) records cover the shared contracts only. Account address, funding, transactions, blocks, gas, discovery results and verifier outputs remain pending until the funded run. Use testnet ETH only. The [candidate](../deploy/glaux-k1-testnet-candidate.json) has `canonical: false`.
+**Live proof artifacts for [Issue #46](https://github.com/glaux-eth/glaux/issues/46) are published in [docs/proofs/issue-46/](proofs/issue-46/README.md)** (`signer_class: software`, `canonical: false`, verified offline and via independent archive RPCs on Ethereum Sepolia `11155111` and Arbitrum Sepolia `421614`). The [Ethereum Sepolia](../deploy/chains/11155111.json) and [Arbitrum Sepolia](../deploy/chains/421614.json) records cover the shared contracts; the [candidate](../deploy/glaux-k1-testnet-candidate.json) has `canonical: false`. Use testnet ETH only.
 
 One personal **2-of-4** Glaux account uses A+B daily and keeps C+D for exit. After simulated loss of A+B, C+D replace A with E and B with F on Ethereum Sepolia (11155111). A single transaction then creates the untouched Arbitrum Sepolia (421614) copy at the identical CREATE2 address, applies both signed changes and spends with E+F. All pairs have equal authority. See the [recovery walkthrough](recovery-walkthrough.md).
 
