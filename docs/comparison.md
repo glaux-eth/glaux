@@ -129,7 +129,7 @@ The glaux row uses [isolated Foundry transactions](e8-comparative-fixtures.md#is
 
 Sequence v3 used less gas and calldata in both scenarios. For three keys, Sequence used `274,064` gas and `776 B` across two transactions. glaux used `421,200` gas and `1,668 B` in one transaction. `GlauxEntry` deploys and initializes the clone, replays both replacements and spends atomically.
 
-The [two-chain run](e8-comparative-fixtures.md#measurement-setup-and-accounting-boundary) also tested history retrieval and the period before synchronization. On every stack, retired keys still worked on Chain B until the updates arrived. In the tested flow, Sequence needed archived update links. glaux recovery requires an RPC endpoint that serves Chain A logs and transaction inputs. Public testnet comparisons and rollup data fees [remain open](e8-comparative-fixtures.md#open-comparative-measurements).
+The [two-chain run](e8-comparative-fixtures.md#measurement-setup-and-accounting-boundary) used glaux `v0.1.1` and also tested history retrieval and the period before synchronization. On every stack, retired keys still worked on Chain B until the updates arrived. In the tested flow, Sequence needed archived update links. glaux recovery requires an RPC endpoint that serves Chain A logs and transaction inputs. Public testnet comparisons and rollup data fees [remain open](e8-comparative-fixtures.md#open-comparative-measurements).
 
 ## Post-quantum comparison
 
