@@ -632,6 +632,8 @@ export {
 
 export {
   type Eip5792BundleIdParts,
+  type Eip5792BundleRecord,
+  type Eip5792BundleStore,
   type Eip5792Call,
   type Eip5792Capabilities,
   type Eip5792CapabilitiesResponse,

@@ -16,7 +16,8 @@ export type GlauxErrorCode =
   | "SIGNER"
   | "EQUIVOCATION"
   | "NON_CANONICAL_MANIFEST"
-  | "EIP5792";
+  | "EIP5792"
+  | "BUNDLER";
 
 /** Base class of every error thrown by the SDK. */
 export class GlauxError extends Error {
@@ -37,6 +38,7 @@ const GLAUX_ERROR_CODES: readonly string[] = [
   "EQUIVOCATION",
   "NON_CANONICAL_MANIFEST",
   "EIP5792",
+  "BUNDLER",
 ] satisfies readonly GlauxErrorCode[];
 
 /**
