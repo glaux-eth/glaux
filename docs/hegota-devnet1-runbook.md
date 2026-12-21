@@ -89,6 +89,43 @@ The sender's nonce increments before [EIP-7702 authorization processing](https:/
 
 Record the results only after observing them on the devnet. This runbook claims none of them.
 
+## Optional live runner
+
+`scripts/testnet/hegota_devnet1_runner.py` sends the RPC requests of this runbook and applies the checks of the preparation tool to the replies. It uses read-only methods, takes no private key or seed, and never signs or broadcasts. The offline workflow above remains complete without it. Its tests run against a simulated node. No devnet results are claimed here.
+
+Unlike the preparation tool, it needs the packages in `scripts/requirements.txt`. The endpoint must be `https://` unless `--allow-insecure-rpc` is given. No output contains the RPC URL. Exit codes match the preparation tool.
+
+**`probe-live`** covers steps 2 and 3 of the first section. It checks the chain ID, the client version, the head block, the code hashes of the Nick factory and of `V`, the shell runtime when all three addresses are given, and `debug_traceCall` with an effective `stateOverrides`.
+
+```sh
+python -m scripts.testnet.hegota_devnet1_runner probe-live --rpc-url URL \
+  --logic MIGRATION --anchor ANCHOR --shell SHELL --out probe.json
+```
+
+**`run-preflight`** covers the preflight section. It verifies the bundle again, requires `preflight.json` to equal the request in the bundle, checks the chain ID, saves the reply and prints GO or NO-GO with the reasons. On GO, compare `delegateTarget` in the report with the migration address. An existing trace is kept unless `--overwrite` is given.
+
+```sh
+python -m scripts.testnet.hegota_devnet1_runner run-preflight --rpc-url URL \
+  --bundle day0-bundle.json --preflight-json preflight.json --trace-out trace.json
+```
+
+**`capture-proof`** covers the verification section, after both transactions are mined.
+
+```sh
+python -m scripts.testnet.hegota_devnet1_runner capture-proof --rpc-url URL \
+  --bundle day0-bundle.json --migrate-tx HASH --spend-tx HASH \
+  --ecrecover-hash H --ecrecover-sig SIG --out-dir docs/proofs/hegota-devnet1
+```
+
+It passes only if all of these hold:
+
+- both receipts have status `0x1` and nonzero gas, and both transactions carry the exact calldata of the bundle to the account;
+- the migration is the Type-4 transaction of the template, and the `pqSpend` was relayed after it;
+- the account code is `0xef0101 || anchor` at the head, and at the migration block if the node still serves that state;
+- `ecRecover` returns empty output for a signature that recovers to the account offline, and still answers for the same signature with the other parity. The second call rules out a node that returns empty output for everything.
+
+On a pass it writes `receipts.json` and `SUMMARY.md` to a directory that holds neither file. On any failure it exits `1` and writes nothing. The recipient's balance is not checked. Confirm it separately.
+
 ## Failure handling
 
 - **NO-GO on preflight.** Stop. Report the reasons from `check-trace` and the client version.
