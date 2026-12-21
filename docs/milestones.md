@@ -1,6 +1,6 @@
 # Milestones and Public Roadmap
 
-This page records releases through `v0.12.0` and the qualification work required before mainnet use. Acceptance criteria for each claim live in [docs/evidence.md](evidence.md).
+This page records releases through `v0.12.0`, the [`v0.13.0` checklist](#v0130-milestone) and the qualification work required before mainnet use. Acceptance criteria for each claim live in [docs/evidence.md](evidence.md). The [assurance status](assurance-status.md) separates completed local checks from the open external audit and post-v1 work.
 
 ## Before mainnet use
 
@@ -122,15 +122,30 @@ The release adds qualification and deployment tools, device probes, a manifest-p
 
 The 2026-12-17 broadcasts deployed the `v0.6.0` pre-canonical candidate (`canonical: false`) on Ethereum Sepolia (11155111), Arbitrum Sepolia (421614), Base Sepolia (84532), and OP Sepolia (11155420). The records include [shared CREATE2 addresses, deployment transaction hashes, and verification commands](multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false).
 
-The release contains tools for collecting and checking evidence. Operator acceptance remains pending for all five items.
+The release contains tools for collecting and checking evidence. Testnet bundles for #46 and #47 have since been published. The table lists the evidence each item still needs.
 
-| Item | Pending evidence |
+| Item | Published and remaining evidence |
 |---|---|
 | [#3](https://github.com/glaux-eth/glaux/issues/3) Per-network costs | Record comparable transaction receipts, including rollup data fees where applicable. |
 | [#4](https://github.com/glaux-eth/glaux/issues/4) ERC-4337 bundler testing | Record live simulation, admission and inclusion outcomes for each tested provider and profile. |
-| [#46](https://github.com/glaux-eth/glaux/issues/46) Live recovery | Demonstrate multichain recovery and ordered delivery against the pinned deployment. [Recovery runbook](recovery-proof-runbook.md) |
-| [#47](https://github.com/glaux-eth/glaux/issues/47) Live interoperability | Verify the declared profiles on the four current testnets with live evidence. [PQ-AA matrix](pq-aa-matrix.md) |
+| [#46](https://github.com/glaux-eth/glaux/issues/46) Live recovery | [Published bundle](proofs/issue-46/README.md) for recovery and ordered delivery across Ethereum and Arbitrum Sepolia with software signers. Recovery with physical signers remains open. [Recovery runbook](recovery-proof-runbook.md) |
+| [#47](https://github.com/glaux-eth/glaux/issues/47) Live interoperability | [Published bundle](proofs/issue-47/live-v060-matrix.md) of read-only gas estimates and deployless ERC-6492 checks on the four testnets. Submission, admission, inclusion and third-party verifiers remain open. [PQ-AA matrix](pq-aa-matrix.md) |
 | [#5](https://github.com/glaux-eth/glaux/issues/5) SDK npm publication | Publish the approved `0.12.0` package with the `alpha` dist-tag and record registry integrity. |
+
+## v0.13.0 milestone
+
+The six core contracts stay frozen at `v0.6.0` with `canonical: false`. Checked items are present in this repository.
+
+- [x] Separate local assurance, the external audit and post-v1 scope ([#6](https://github.com/glaux-eth/glaux/issues/6)). [Assurance status](assurance-status.md)
+- [x] Publish the [device probe](device-probe/README.md) and [device testing protocol](device-testing.md).
+- [x] Publish the [`hegota-devnet-1` runbook](hegota-devnet1-runbook.md) and its offline preparation tool. The runbook is a pre-launch snapshot and claims no devnet results.
+- [x] Publish the [#46 recovery bundle](proofs/issue-46/README.md) for Ethereum and Arbitrum Sepolia.
+- [x] Publish the [#47 probe bundle](proofs/issue-47/live-v060-matrix.md) for the four Sepolia testnets.
+- [ ] Accept physical device reports ([#26](https://github.com/glaux-eth/glaux/issues/26)). Every configuration is still `untested`.
+- [ ] Record per-network costs ([#3](https://github.com/glaux-eth/glaux/issues/3)) and live bundler submission, admission and inclusion ([#4](https://github.com/glaux-eth/glaux/issues/4)).
+- [ ] Add the `v0.13.0` changelog entry and release tag.
+
+The [external audit](assurance-status.md#b-independent-external-audit-open--pending-funding) remains open and pending funding. Issues #7, #8 and #44 cover [post-v1 work](assurance-status.md#c-deferred-post-v1-scope-post-v1), and that section lists the related checks still required before mainnet.
 
 ## Other work before mainnet
 

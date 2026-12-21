@@ -259,6 +259,7 @@ The English normative specification lives in [docs/spec/](docs/spec/README.md).
 - [docs/overview.md](docs/overview.md) — technical overview of the account model, opt-in ERC-7579, `n = 0` PQ-only birth, architecture, and design choices.
 - [docs/recovery-walkthrough.md](docs/recovery-walkthrough.md) — step-by-step account lifecycle from birth through phone/cloud loss, independent recovery, and untouched networks.
 - [docs/evidence.md](docs/evidence.md) — public verification matrix, CI scope, and open empirical questions.
+- [docs/assurance-status.md](docs/assurance-status.md) — completed local and CI checks, the open external audit, and post-v1 scope.
 - [docs/concepts.md](docs/concepts.md) — core concepts: key slots, commitments, delivery policy, reserve, and MIGRA.
 - [docs/primitives.md](docs/primitives.md) — full catalogue of primitives, guarantees, declared limits, and prior-art references.
 - [docs/keys-and-signatures.md](docs/keys-and-signatures.md) — classical key types, device classes, WebAuthn rules, EIP-712 envelope, and signing domains.
