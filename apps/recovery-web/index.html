@@ -1,0 +1,175 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; img-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="color-scheme" content="light dark" />
+    <title>glaux recovery and inspector</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="./styles.css" />
+    <script src="./lib/start.js" defer></script>
+  </head>
+  <body>
+    <p class="banner" role="note"><strong>Unaudited research software — testnets only; do not use with real funds.</strong></p>
+
+    <header>
+      <svg class="mark" viewBox="0 0 16 16" width="48" height="48" shape-rendering="crispEdges" aria-hidden="true">
+        <path fill="#EFEDE6" d="M5 2h2v1h-2zM4 3h1v1h-1zM3 4h1v1h-1zM3 10h1v1h-1z" />
+        <path
+          fill="#CBC8BF"
+          d="M7 2h5v1h-5zM7 3h3v1h-3zM12 3h1v1h-1zM8 4h1v1h-1zM13 4h1v1h-1zM3 5h1v1h-1zM8 5h1v1h-1zM3 6h2v1h-2zM7 6h1v1h-1zM9 6h1v1h-1zM12 6h1v1h-1zM4 7h4v1h-4zM9 7h3v1h-3zM5 8h8v1h-8zM4 9h2v1h-2zM7 9h3v1h-3zM11 9h2v1h-2zM4 10h3v1h-3zM8 10h5v1h-5zM3 11h2v1h-2zM6 11h1v1h-1zM8 11h2v1h-2zM11 11h2v1h-2zM3 12h1v1h-1zM5 12h1v1h-1zM7 12h5v1h-5zM2 13h3v1h-3zM1 14h1v1h-1zM7 14h1v1h-1zM10 14h1v1h-1z"
+        />
+        <path
+          fill="#9C998F"
+          d="M5 3h2v1h-2zM10 3h2v1h-2zM4 4h1v1h-1zM7 4h1v1h-1zM9 4h1v1h-1zM12 4h1v1h-1zM4 5h1v1h-1zM7 5h1v1h-1zM9 5h1v1h-1zM12 5h2v1h-2zM5 6h2v1h-2zM10 6h2v1h-2zM13 6h1v1h-1zM8 7h1v1h-1zM12 7h1v1h-1zM6 9h1v1h-1zM10 9h1v1h-1zM13 9h1v1h-1zM7 10h1v1h-1zM13 10h1v1h-1zM5 11h1v1h-1zM7 11h1v1h-1zM10 11h1v1h-1zM13 11h1v1h-1zM4 12h1v1h-1zM6 12h1v1h-1zM12 12h1v1h-1zM5 13h7v1h-7zM2 14h1v1h-1z"
+        />
+        <path
+          fill="#2A302D"
+          d="M5 1h7v1h-7zM4 2h1v1h-1zM12 2h1v1h-1zM3 3h1v1h-1zM13 3h1v1h-1zM2 4h1v1h-1zM5 4h2v1h-2zM10 4h2v1h-2zM14 4h1v1h-1zM2 5h1v1h-1zM5 5h2v1h-2zM10 5h2v1h-2zM14 5h1v1h-1zM2 6h1v1h-1zM8 6h1v1h-1zM14 6h1v1h-1zM3 7h1v1h-1zM13 7h1v1h-1zM4 8h1v1h-1zM13 8h1v1h-1zM3 9h1v1h-1zM14 9h1v1h-1zM2 10h1v1h-1zM14 10h1v1h-1zM2 11h1v1h-1zM14 11h1v1h-1zM2 12h1v1h-1zM13 12h1v1h-1zM1 13h1v1h-1zM12 13h1v1h-1zM0 14h1v1h-1zM3 14h4v1h-4zM8 14h2v1h-2zM11 14h1v1h-1zM1 15h2v1h-2zM7 15h1v1h-1zM10 15h1v1h-1z"
+        />
+      </svg>
+      <div>
+        <h1>glaux recovery and inspector</h1>
+        <p class="lede">
+          Inspect a glaux v0.6.0 account, find its public history, and build the transactions that bring it to another
+          testnet. This page talks only to the RPC you choose. It never asks for a private key or a seed phrase.
+        </p>
+      </div>
+    </header>
+
+    <nav aria-label="Panels">
+      <a href="#panel-probe">1. Account</a>
+      <a href="#panel-history">2. History</a>
+      <a href="#panel-build">3. Calldata</a>
+      <a href="#panel-deployment">4. Deployment</a>
+    </nav>
+
+    <main>
+      <p id="loading" class="note info">Loading…</p>
+      <noscript><p class="note bad">This page needs JavaScript. All of it is in this folder.</p></noscript>
+
+      <section id="panel-probe" class="panel">
+        <h2><span class="number">1</span> Network and account</h2>
+        <form id="connection">
+          <fieldset data-app disabled>
+            <div class="grid">
+              <label class="field"><span>Network</span><select id="chain"></select></label>
+              <label class="field"
+                ><span>RPC URL</span
+                ><input id="rpc-url" type="text" inputmode="url" autocomplete="off" spellcheck="false" required
+              /></label>
+            </div>
+            <label class="field"
+              ><span>Account address</span
+              ><input
+                id="account"
+                class="code"
+                type="text"
+                placeholder="0x…"
+                maxlength="64"
+                autocomplete="off"
+                autocapitalize="off"
+                spellcheck="false"
+                required
+            /></label>
+            <p class="muted">The RPC operator can see your IP address and the account you look up.</p>
+            <div class="actions"><button id="probe" type="submit">Read account</button></div>
+          </fieldset>
+        </form>
+        <div id="probe-output" class="output" aria-live="polite"></div>
+      </section>
+
+      <section id="panel-history" class="panel">
+        <h2><span class="number">2</span> Public history</h2>
+        <p>
+          Scans the event logs of the account in panel 1, then collects the signed birth and update bytes from the
+          transactions behind them. The first block is preset to the v0.6.0 deployment on the chosen network.
+        </p>
+        <form id="scan-form">
+          <fieldset data-app disabled>
+            <div class="grid three">
+              <label class="field"
+                ><span>From block</span><input id="from-block" type="text" inputmode="numeric" autocomplete="off" required
+              /></label>
+              <label class="field"
+                ><span>To block</span
+                ><input id="to-block" type="text" inputmode="numeric" autocomplete="off" placeholder="latest"
+              /></label>
+              <label class="field"
+                ><span>Blocks per request</span
+                ><input id="chunk-size" type="text" inputmode="numeric" autocomplete="off" value="10000" required
+              /></label>
+            </div>
+            <div class="actions">
+              <button id="scan" type="submit">Scan history</button>
+              <button id="scan-stop" type="button" class="quiet" hidden>Stop</button>
+            </div>
+          </fieldset>
+        </form>
+        <div id="scan-output" class="output"></div>
+      </section>
+
+      <section id="panel-build" class="panel">
+        <h2><span class="number">3</span> Catch-up calldata</h2>
+        <p>
+          Paste public recovery data to build <code>GlauxEntry</code> transactions for the network in panel 1. Anyone
+          can send them: the sender only pays gas. Never paste a private key here. This page has no use for one.
+        </p>
+        <form id="plan-form">
+          <fieldset data-app disabled>
+            <label class="field"
+              ><span>Recovery descriptor, exported bundle, birth segment, or signed blocks</span
+              ><textarea
+                id="package"
+                class="code"
+                rows="8"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder='{"birth": "0x…", "blocks": ["0x…"]}'
+              ></textarea>
+            </label>
+            <label class="field"><span>Or load a JSON file</span><input id="package-file" type="file" accept=".json,application/json" /></label>
+            <label class="field"
+              ><span>Signed spend for this network, optional (<code>glaux.spend</code> calldata)</span
+              ><textarea id="spend" class="code" rows="3" autocomplete="off" spellcheck="false" placeholder="0xd8e7e184…"></textarea>
+            </label>
+            <label class="field"
+              ><span>State of the account on this network</span
+              ><select id="target">
+                <option value="read">Read it from the RPC</option>
+                <option value="absent">Not deployed there yet (works offline)</option>
+              </select>
+            </label>
+            <div class="actions"><button id="plan" type="submit">Check and build</button></div>
+          </fieldset>
+        </form>
+        <div id="plan-output" class="output" aria-live="polite"></div>
+      </section>
+
+      <section id="panel-deployment" class="panel">
+        <h2><span class="number">4</span> Deployment check</h2>
+        <p>
+          Hashes the code of the six v0.6.0 contracts on the network in panel 1 and compares it with the values pinned
+          in this app. The v0.6.0 deployment is a testnet candidate. It may be replaced.
+        </p>
+        <fieldset data-app disabled>
+          <div class="actions"><button id="verify" type="button">Check deployment</button></div>
+        </fieldset>
+        <div id="verify-output" class="output" aria-live="polite"></div>
+      </section>
+    </main>
+
+    <footer>
+      <p>
+        A static page: no server, no analytics, no remote scripts or fonts. An RPC can lie. For anything that matters,
+        compare the results from two independent RPCs.
+      </p>
+    </footer>
+  </body>
+</html>
