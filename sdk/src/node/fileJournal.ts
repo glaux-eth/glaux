@@ -133,7 +133,8 @@ function decode(raw: string): Snapshot {
   }
 }
 
-function replace(path: string, data: string): void {
+/** Write a private file through a synced temporary file and a rename. Not part of the public interface. */
+export function replace(path: string, data: string): void {
   const temp = `${path}.${randomUUID()}.tmp`;
   const fd = openSync(temp, "wx", 0o600);
   try {
@@ -154,7 +155,8 @@ function replace(path: string, data: string): void {
   }
 }
 
-function syncDirectory(path: string): void {
+/** Make a rename in the directory of `path` durable. Not part of the public interface. */
+export function syncDirectory(path: string): void {
   const fd = openSync(dirname(path), "r");
   try {
     fsyncSync(fd);
