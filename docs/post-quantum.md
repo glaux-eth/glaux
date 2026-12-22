@@ -265,7 +265,7 @@ Daily keys never replace the reserve. While `UPGRADED` is clear, the reserve quo
 
 On 2026-12-16, an unaudited Ethereum Mainnet demo verified 128 FIPS 205 `SLH-DSA-SHA2-128s` signatures in one recursive STARK proof. The demo used synthetic operation hashes. It exercised proof verification only. The [qualification requirements for activating the aggregator](pq-stark-aggregator-spec.md#7-qualification-before-activation) remain open.
 
-[`glaux-eth/pq-stark-prover v0.3.1`](https://github.com/glaux-eth/pq-stark-prover/releases/tag/v0.3.1) preserves the Mainnet demo bytecode from `v0.3.0` and reports 388/388 Foundry tests passing across 28 suites on each fork ([companion release evidence](https://github.com/glaux-eth/pq-stark-prover/blob/v0.3.1/docs/evidence-v3.md)). The companion [`v0.5.0`](https://github.com/glaux-eth/pq-stark-prover/releases/tag/v0.5.0) release keeps that frozen `v0.3.1` core unchanged while adding an unaudited blinded `Zero-DKG STARK Quorum` research prototype (`ROTATE_TAG`, 48-byte `[Fp; 6]` roster digests, `ERC-8569` `0xcf61b5e4`).
+[`glaux-eth/pq-stark-prover v0.3.1`](https://github.com/glaux-eth/pq-stark-prover/releases/tag/v0.3.1) preserves the Mainnet demo bytecode from `v0.3.0` and reports 388/388 Foundry tests passing across 28 suites on each fork ([companion release evidence](https://github.com/glaux-eth/pq-stark-prover/blob/v0.3.1/docs/evidence-v3.md)).
 
 | Ethereum Mainnet demo | Result |
 |---|---|
@@ -277,6 +277,14 @@ On 2026-12-16, an unaudited Ethereum Mainnet demo verified 128 FIPS 205 `SLH-DSA
 | Signed transaction (RLP) | `105,842 B` |
 
 At capacity 128 the [companion analysis](https://github.com/glaux-eth/pq-stark-prover/blob/v0.3.1/docs/evidence-v3.md) reports about `101.42` bits of proven soundness under the classical Johnson union bound. The estimate excludes hash attacks and quantum reductions.
+
+### Blinded quorum benchmark
+
+[`pq-stark-prover v0.5.1`](https://github.com/glaux-eth/pq-stark-prover/releases/tag/v0.5.1) keeps the `v0.3.1` core and wire format unchanged. Its separate Zero-DKG STARK Quorum prototype supports `ROTATE_TAG`, 48-byte `[Fp; 6]` roster digests and the draft ERC-8569 interface `0xcf61b5e4`. It remains unaudited.
+
+The [capacity-16 fixture](https://github.com/glaux-eth/pq-stark-prover/blob/v0.5.1/quorum/README.md#proof-and-transaction-size) uses two approvals. On Prague and Osaka, blinded verification costs `3,110,749` gas, down `574,420` (`15.59%`). Controller execution costs `3,224,648` gas including verification and the target call. Pricing all `104,388 B` of calldata as nonzero with no refund gives a worst-case fixture transaction of `4,915,856` gas, `29.3%` of the [EIP-7825 cap](https://eips.ethereum.org/EIPS/eip-7825).
+
+At that proof size, the gas break-even against raw SLH-DSA-SHA2-128s is **`t* = 5` signers**. It rises to six for worst-case proofs without sharing. The [modeled 9-of-12 comparison](https://github.com/glaux-eth/pq-stark-prover/blob/v0.5.1/quorum/docs/security-council-profiles.md#modeled-transactions) holds the fixture cost fixed. Nine raw signatures cost `8,863,653` gas, or **`1.8031x`** the blinded transaction cost.
 
 ### Core upgrade channel
 

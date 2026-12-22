@@ -1,9 +1,14 @@
 # PQ-AA compatibility matrix
 
 Read-only ERC-4337 v0.7 bundler and deployless ERC-6492 probes ran against the
-frozen [`v0.6.0` candidate deployments](evidence.md#public-testnet-candidate-deployment-canonical-false)
+[`v0.6.0` candidate deployments](multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false)
 across all four Sepolia testnets on **2026-12-21** (`docs/proofs/issue-47/`,
 evidence SHA-256 `0e1720df336daeccd0d29a33fe74df325dac720d31fc89f20871a291321719e3`).
+
+**ERC-4337 gas limit met on 3/4 networks.** Base, Arbitrum and OP Sepolia
+returned verification gas estimates below 500,000. On [Ethereum Sepolia](proofs/issue-47/live-v060-11155111.json),
+Pimlico estimated `714,172 > 500,000` for raw P-256. Candide returned `AA13`
+without an estimate. **Deployless ERC-6492 passed on 4/4 networks.**
 The earlier `2026-12-14` `v0.4.0` baseline remains below for historical comparison.
 No network is qualified for canonical deployment yet.
 
@@ -29,7 +34,12 @@ test keys (`secp256k1_raw` 1,376 B, `p256_precompile_0x100` 1,600 B,
 
 ### ERC-4337 v0.7 bundler estimates (`v0.6.0` birth)
 
-| Sepolia network | Chain ID | Bundler | `secp256k1` vgl | `P-256 0x100` vgl | `WebAuthn P-256` vgl | `LIM-060` (`< 500k`) |
+The [Issue #47 bundle](proofs/issue-47/live-v060-matrix.md) records the raw
+P-256 result for each provider. It does not identify which P-256 backend ran.
+The other two columns show the additional birth profiles from the original
+study. Each gas figure is a returned `verificationGasLimit`.
+
+| Sepolia network | Chain ID | Bundler | `secp256k1` | Raw P-256 | WebAuthn P-256 | `LIM-060` (`< 500,000`) |
 | --- | ---: | --- | ---: | ---: | ---: | --- |
 | Base | `84532` | Pimlico | 377,991 | 417,542 | 466,981 | PASS (3/3) |
 | Base | `84532` | Candide | 499,999 | 499,999 | 499,999 | PASS (3/3) |
@@ -37,12 +47,11 @@ test keys (`secp256k1_raw` 1,376 B, `p256_precompile_0x100` 1,600 B,
 | Arbitrum | `421614` | Candide | 499,999 | 499,999 | 499,999 | PASS (3/3) |
 | OP | `11155420` | Pimlico | 377,991 | 417,542 | 466,981 | PASS (3/3) |
 | OP | `11155420` | Candide | 499,999 | 499,999 | 499,999 | PASS (3/3) |
-| Ethereum | `11155111` | Pimlico | 674,623 | 714,172 | 763,612 | Exceeds (L1 cold state repricing) |
-| Ethereum | `11155111` | Candide | `AA26` | `AA13` | `AA13` | Exceeds supplied `499,999` cap |
+| Ethereum | `11155111` | Pimlico | 674,623 | 714,172 | 763,612 | Exceeds (3/3) |
+| Ethereum | `11155111` | Candide | `AA26` | `AA13` | `AA13` | Errors only, no estimates |
 
-Relative to the `v0.4.0` baseline below, Pimlico estimates on the frozen `v0.6.0`
-deployment dropped by **29,664 gas** across every L2 birth profile, with
-identical gas on Base, Arbitrum, and OP Sepolia.
+Pimlico’s raw P-256 estimate fell by `29,664` gas on Base and Arbitrum
+relative to the `v0.4.0` baseline. OP Sepolia had no earlier measurement.
 
 ### Deployless ERC-6492 counterfactual P-256 verification (`v0.6.0`)
 
@@ -51,6 +60,14 @@ Sepolia testnets** (`11155111`, `421614`, `84532`, `11155420`) for a wrapped
 counterfactual `2-of-3` raw P-256 signature verified through live `GlauxEntry`
 without deploying on-chain state. Third-party deployed universal verifiers remain
 `untested`.
+
+### Separate quorum benchmark
+
+The [`pq-stark-prover v0.5.1` blinded quorum benchmark](post-quantum.md#blinded-quorum-benchmark)
+models a standalone transaction. The capacity-16 fixture breaks even at
+`t* = 5` signers and costs up to `4,915,856` gas (`29.3%` of the EIP-7825 cap)
+with all calldata priced as nonzero and no refund. The [Issue #47 results](proofs/issue-47/live-v060-matrix.md) contain no
+quorum UserOperations. ERC-4337 admission for this profile remains unverified.
 
 ## Historical Sepolia measurements (`v0.4.0`, 2026-12-14)
 

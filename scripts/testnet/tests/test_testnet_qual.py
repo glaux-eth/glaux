@@ -7,6 +7,7 @@ and the candidate manifest of the repository is checked against its own calldata
 network access.
 """
 
+import hashlib
 import http.client
 import io
 import json
@@ -741,6 +742,9 @@ CHECKS = [
     "safe_proxy_factory",
     "fee_oracle",
     "logs_window",
+    "evm_opcodes",
+    "sha256_precompile",
+    "block_gas_limit",
     "call_overhead",
 ]
 CHAIN_CODE =Path(__file__).resolve().parents[3] / "test" / "base" / "ChainCode.sol"
@@ -911,6 +915,9 @@ class FakeNode:
         self.code: dict[str, Any] = {address: "0x" + code.hex() for address, code in CODE.items()}
         self.p256: dict[str, Any] = {qn.PROBE_VALID: ONE_WORD, qn.PROBE_INVALID: "0x"}
         self.oracle_reply: Any = "0x" + b"".join(value.to_bytes(32, "big") for value in range(1, words + 1)).hex()
+        self.evm_opcodes: Any = ONE_WORD
+        self.sha256: Any = "0x" + hashlib.sha256(b"").hexdigest()
+        self.block: Any = {"number": hex(HEAD), "gasLimit": hex(30_000_000)}
         self.call_probe: Any = REFERENCE_CALL_PROBE_REPLY
         self.funded: set[bytes] = set()
         self.probe_targets: list[bytes] = []
@@ -924,6 +931,8 @@ class FakeNode:
             reply = self.chain_id
         elif method == "eth_blockNumber":
             reply = self.head
+        elif method == "eth_getBlockByNumber":
+            reply = self.block
         elif method == "eth_getCode":
             reply = self.code.get(params[0], "0x")
         elif method == "eth_call":
@@ -937,11 +946,13 @@ class FakeNode:
         return reply
 
     def _call(self, to: str | None, data: str) -> Any:
-        """Answer an `eth_call`: listed in `calls`, to the precompile, to the fee oracle or the probe's creation call.
+        """Answer an `eth_call`: listed in `calls`, to a precompile, to the fee oracle or a probe's creation call.
 
-        The creation call of the `CALL_OVERHEAD` probe has no `to`; any other call finds no code.
+        The creation calls of the opcode and `CALL_OVERHEAD` probes have no `to`; any other call finds no code.
         """
         if to is None:
+            if data == qn.EVM_OPCODES_INITCODE:
+                return self.evm_opcodes
             target = _probe_target(data)
             if target is None:
                 return "0x"
@@ -951,6 +962,8 @@ class FakeNode:
             return self.calls[(to, data)]
         if to == qn.P256_PRECOMPILE:
             return self.p256.get(data, "0x")
+        if (to, data) == (qn.SHA256_PRECOMPILE, "0x"):
+            return self.sha256
         if self.oracle is not None and to == self.oracle[1] and data.startswith(self.oracle[2]):
             return self.oracle_reply
         return "0x"
@@ -1018,10 +1031,10 @@ def _detail(entry: dict[str, Any], name: str) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("network", list(qn.NETWORKS.values()), ids=list(qn.NETWORKS))
-def test_a_healthy_network_passes_all_ten_checks(network: qn.Network) -> None:
+def test_a_healthy_network_passes_all_thirteen_checks(network: qn.Network) -> None:
     entry = _qualify(FakeNode(network), network)
 
-    assert len(CHECKS) == 10
+    assert len(CHECKS) == 13
     assert [check["name"] for check in entry["checks"]] == CHECKS
     assert all(check["ok"] is True for check in entry["checks"])
     assert entry["qualified"] is True
@@ -1263,8 +1276,9 @@ def test_an_l1_has_no_fee_oracle_to_read() -> None:
     entry = _qualify(node, ETHEREUM)
 
     assert _detail(entry, "fee_oracle") == {"applicable": False}
-    # Besides the two precompile probes, only the creation call of the `CALL_OVERHEAD` probe, which has no target.
-    assert [call.get("to") for call in node.sent("eth_call")] == [qn.P256_PRECOMPILE, qn.P256_PRECOMPILE, None]
+    # Only the precompile probes and the creation calls of the opcode and `CALL_OVERHEAD` probes, without a target.
+    targets = [qn.P256_PRECOMPILE, qn.P256_PRECOMPILE, None, qn.SHA256_PRECOMPILE, None]
+    assert [call.get("to") for call in node.sent("eth_call")] == targets
 
 
 def test_the_log_windows_are_queried_by_topic_from_the_head() -> None:
@@ -2218,7 +2232,7 @@ def test_the_dag_is_read_with_one_code_request_per_node_and_one_init_hash_call()
     assert len(node.sent("eth_getCode")) == 10
     assert node.sent("eth_getCode")[2:8] == [DAG_ADDRESS[role] for role in DAG_ROLES]
     targets = [qn.P256_PRECOMPILE, qn.P256_PRECOMPILE, DAG_ADDRESS["I"], ARBITRUM.fee_oracle[1]]
-    assert [call.get("to") for call in node.sent("eth_call")] == [*targets, None]
+    assert [call.get("to") for call in node.sent("eth_call")] == [*targets, None, qn.SHA256_PRECOMPILE, None]
     assert node.sent("eth_call")[2] == {"to": DAG_ADDRESS["I"], "data": "0xbce633c5"}
     assert all(params[1] == "latest" for method, params in node.requests if method in ("eth_getCode", "eth_call"))
 
@@ -2737,8 +2751,8 @@ def _draw(monkeypatch: pytest.MonkeyPatch, *targets: bytes) -> list[bytes]:
 
 
 def _probe_calls(node: FakeNode) -> list[dict[str, Any]]:
-    """Return the creation calls of the probe that `node` received, in order."""
-    return [call for call in node.sent("eth_call") if "to" not in call]
+    """Return the creation calls of the `CALL_OVERHEAD` probe that `node` received, in order."""
+    return [call for call in node.sent("eth_call") if "to" not in call and call["data"] != qn.EVM_OPCODES_INITCODE]
 
 
 def test_the_bound_is_the_call_overhead_of_the_account_source() -> None:
@@ -3175,3 +3189,184 @@ def test_an_unreachable_endpoint_leaves_the_call_overhead_unqualified_without_le
     assert entry["qualified"] is False
     assert len(entry["warnings"]) == 1
     assert not any(part in json.dumps(entry) for part in ("secret", "rpc.invalid", "https://"))
+
+
+#: Replies of the opcode probe that must not pass: (reply, detail of the failed check).
+EVM_OPCODES_FAILURES = [
+    pytest.param(
+        Refused("invalid opcode: MCOPY"), {"error": "eth_call: invalid opcode: MCOPY"}, id="missing-mcopy"
+    ),
+    pytest.param(
+        Refused("invalid opcode: PUSH0"), {"error": "eth_call: invalid opcode: PUSH0"}, id="missing-push0"
+    ),
+    pytest.param(None, {"error": "malformed data result"}, id="null-result"),
+    pytest.param("0x", {"opcodes": ["PUSH0", "MCOPY"], "reply": "0x"}, id="empty"),
+    pytest.param(ZERO_WORD, {"opcodes": ["PUSH0", "MCOPY"], "reply": ZERO_WORD}, id="zero-word"),
+    pytest.param("0x01", {"opcodes": ["PUSH0", "MCOPY"], "reply": "0x01"}, id="unpadded-one"),
+    pytest.param(
+        ONE_WORD + "00", {"opcodes": ["PUSH0", "MCOPY"], "reply": ONE_WORD + "00"}, id="trailing-byte"
+    ),
+]
+#: Replies of `0x02` to the empty input that must not pass.
+SHA256_FAILURES = [
+    pytest.param("0x", id="absent"),
+    pytest.param(ZERO_WORD, id="zero-word"),
+    pytest.param("0x" + hashlib.sha256(b"\x00").hexdigest(), id="digest-of-another-input"),
+    pytest.param("0x" + hashlib.sha256(b"").hexdigest() + "00", id="trailing-byte"),
+]
+#: Replies to `eth_getBlockByNumber` without a readable gas limit: (reply, error).
+BLOCK_FAILURES = [
+    pytest.param(Refused("backend unavailable"), "eth_getBlockByNumber: backend unavailable", id="rpc-error"),
+    pytest.param(None, "malformed block result", id="null-result"),
+    pytest.param({}, "malformed quantity result", id="no-gas-limit"),
+    pytest.param({"gasLimit": 30_000_000}, "malformed quantity result", id="gas-limit-not-a-string"),
+    pytest.param({"gasLimit": "30000000"}, "malformed quantity result", id="missing-prefix"),
+    pytest.param({"gasLimit": "0x"}, "malformed quantity result", id="empty-hex"),
+    pytest.param({"gasLimit": "0x1000000 "}, "malformed quantity result", id="trailing-space"),
+    pytest.param({"gasLimit": "0x01000000"}, "malformed quantity result", id="leading-zero"),
+    pytest.param({"gasLimit": hex(2**64)}, "malformed quantity result", id="uint64-overflow"),
+    pytest.param({"gasLimit": "0x" + "f" * 4000}, "malformed quantity result", id="oversized-quantity"),
+]
+
+
+def _assert_blocks(node: FakeNode, check: str) -> dict[str, Any]:
+    """Require `check` alone to disqualify `node`, with and without `core_only`; return its detail."""
+    entry = _qualify(node)
+    core = qn.qualify_network(ARBITRUM, _transport({ARBITRUM.rpc: node}), core_only=True)
+
+    for result in (entry, core):
+        assert _failed(result) == [check]
+        assert result["qualified"] is False
+        assert result["warnings"] == []
+    assert _detail(core, check) == _detail(entry, check)
+    return _detail(entry, check)
+
+
+def test_the_evm_probes_send_read_only_requests_with_the_expected_payloads() -> None:
+    node = FakeNode()
+    entry = _qualify(node)
+    # PUSH0 PUSH0 PUSH0 MCOPY, PUSH1 1 PUSH0 MSTORE, PUSH1 0x20 PUSH0 RETURN.
+    code = bytes([0x5F, 0x5F, 0x5F, 0x5E, 0x60, 0x01, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3])
+    digest = "0x" + hashlib.sha256(b"").hexdigest()
+
+    assert node.requests[-4:-1] == [
+        ("eth_call", [{"data": "0x" + code.hex()}, "latest"]),
+        ("eth_call", [{"to": "0x" + "00" * 19 + "02", "data": "0x"}, "latest"]),
+        ("eth_getBlockByNumber", ["latest", False]),
+    ]
+    assert _detail(entry, "evm_opcodes") == {"opcodes": ["PUSH0", "MCOPY"], "reply": ONE_WORD}
+    assert _detail(entry, "sha256_precompile") == {
+        "address": "0x" + "00" * 19 + "02",
+        "expected": digest,
+        "reply": digest,
+    }
+    assert _detail(entry, "block_gas_limit") == {
+        "gas_limit": 30_000_000,
+        "minimum": 6_000_000,
+        "full_recovery": 16_777_216,
+    }
+    assert entry["qualified"] is True
+    assert entry["warnings"] == []
+
+
+@pytest.mark.parametrize(("reply", "detail"), EVM_OPCODES_FAILURES)
+def test_a_network_without_push0_or_mcopy_is_blocked(reply: Any, detail: dict[str, Any]) -> None:
+    node = FakeNode()
+    node.evm_opcodes = reply
+
+    assert _assert_blocks(node, "evm_opcodes") == detail
+
+
+@pytest.mark.parametrize("reply", SHA256_FAILURES)
+def test_a_wrong_sha256_digest_is_blocked(reply: str) -> None:
+    node = FakeNode()
+    node.sha256 = reply
+
+    assert _assert_blocks(node, "sha256_precompile") == {
+        "address": qn.SHA256_PRECOMPILE,
+        "expected": "0x" + hashlib.sha256(b"").hexdigest(),
+        "reply": reply,
+    }
+
+
+def test_a_sha256_call_that_errors_is_blocked() -> None:
+    node = FakeNode()
+    node.sha256 = Refused("execution reverted")
+
+    assert _assert_blocks(node, "sha256_precompile") == {"error": "eth_call: execution reverted"}
+
+
+@pytest.mark.parametrize("gas_limit", [0, 5_999_999])
+def test_a_block_gas_limit_below_the_minimum_is_blocked(gas_limit: int) -> None:
+    node = FakeNode()
+    node.block = {"gasLimit": hex(gas_limit)}
+
+    assert _assert_blocks(node, "block_gas_limit")["gas_limit"] == gas_limit
+
+
+@pytest.mark.parametrize(("reply", "error"), BLOCK_FAILURES)
+def test_an_unreadable_block_gas_limit_is_blocked(reply: Any, error: str) -> None:
+    node = FakeNode()
+    node.block = reply
+
+    assert _assert_blocks(node, "block_gas_limit") == {"error": error}
+
+
+@pytest.mark.parametrize("gas_limit", [6_000_000, 16_777_215])
+def test_a_block_gas_limit_below_the_full_recovery_only_warns(
+    gas_limit: int, capsys: pytest.CaptureFixture[str]
+) -> None:
+    nodes = _healthy()
+    nodes[ETHEREUM.rpc].block = {"gasLimit": hex(gas_limit)}
+    warning = (
+        f"block_gas_limit: the block gas limit of {gas_limit} is below 16777216, the capacity of a full 16-signature "
+        "post-quantum recovery"
+    )
+
+    assert qn.main(["--networks", "ethereum-sepolia"], _transport(nodes)) == 0
+    captured = capsys.readouterr()
+    entry = json.loads(captured.out)["networks"]["ethereum-sepolia"]
+    assert entry["qualified"] is True
+    assert _failed(entry) == []
+    assert entry["warnings"] == [warning]
+    assert captured.err.splitlines() == ["ethereum-sepolia: QUALIFIED", f"ethereum-sepolia: WARNING {warning}"]
+
+
+@pytest.mark.parametrize("gas_limit", [16_777_216, 2**50, 2**64 - 1])
+def test_a_block_gas_limit_that_fits_the_full_recovery_passes_without_a_warning(gas_limit: int) -> None:
+    node = FakeNode()
+    node.block = {"gasLimit": hex(gas_limit)}
+    entry = _qualify(node)
+
+    assert entry["qualified"] is True
+    assert entry["warnings"] == []
+    assert _detail(entry, "block_gas_limit")["gas_limit"] == gas_limit
+
+
+@pytest.mark.parametrize("flags", [[], ["--core-only"], ["--allow-software-p256"]])
+def test_strict_p256_passes_with_the_native_precompile(flags: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    transport = _transport({OVERRIDE_URL: FakeNode(ETHEREUM)})
+
+    assert qn.main(["--custom-rpc", OVERRIDE_URL, *flags, "--strict-p256"], transport) == 0
+    entry = json.loads(capsys.readouterr().out)["networks"]["custom"]
+    assert entry["qualified"] is True
+    assert entry["warnings"] == []
+    assert _detail(entry, "p256_precompile")["p256_mode"] == "precompile_0x100"
+
+
+@pytest.mark.parametrize(
+    "flags", [[], ["--core-only"], ["--allow-software-p256"], ["--core-only", "--allow-software-p256"]]
+)
+def test_strict_p256_fails_without_the_native_precompile(flags: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    node = FakeNode(ETHEREUM)
+    node.p256[qn.PROBE_VALID] = "0x"
+
+    argv = ["--custom-rpc", OVERRIDE_URL, "--strict-p256", *flags]
+    assert qn.main(argv, _transport({OVERRIDE_URL: node})) == 1
+    captured = capsys.readouterr()
+    entry = json.loads(captured.out)["networks"]["custom"]
+    assert entry["qualified"] is False
+    assert _failed(entry) == ["p256_precompile"]
+    assert _detail(entry, "p256_precompile")["p256_mode"] == "software_fallback"
+    assert entry["warnings"] == []
+    assert captured.err == "custom: NOT QUALIFIED (p256_precompile)\n"

@@ -89,6 +89,46 @@ The sender's nonce increments before [EIP-7702 authorization processing](https:/
 
 Record the results only after observing them on the devnet. This runbook claims none of them.
 
+## Optional live runner
+
+`scripts/testnet/hegota_devnet1_runner.py` sends the RPC requests of this runbook and applies the checks of the preparation tool to the replies. It uses read-only methods, takes no private key or seed, and never signs or broadcasts. The offline workflow above remains complete without it. Its tests run against a simulated node. No devnet results are claimed here.
+
+Install the packages in `scripts/requirements.txt`. The endpoint must be `https://` unless `--allow-insecure-rpc` is given. The runner redacts the endpoint and echoed credentials in its reports and saved traces. Use a trusted endpoint and keep credentials out of filenames. Command arguments may appear in shell history and process listings. Exit codes match the preparation tool.
+
+**`probe-live`** covers steps 2 and 3 of the first section. It checks the chain ID, the client version, the head block, the code hashes of the Nick factory and of `V`, and the shell runtime when all three addresses are given. It also requires a successful `debug_traceCall` to the override address with empty input, no child calls and the expected 32-byte result. A report that lists `shell_runtime` under `skipped` still requires a separate shell check before migration.
+
+```sh
+python -m scripts.testnet.hegota_devnet1_runner probe-live --rpc-url URL \
+  --logic MIGRATION --anchor ANCHOR --shell SHELL --out probe.json
+```
+
+**`run-preflight`** covers the preflight section. It verifies the bundle again, requires `preflight.json` to equal the request in the bundle and checks the chain ID before sending the trace request. GO requires both the original reply and the saved trace to pass the preparation tool's `check-trace`. If redaction would hide a failure, the runner refuses to save that trace. Check `trace.sha256` against the saved bytes and compare `delegateTarget` with the migration address before signing.
+
+Use fresh paths for `--trace-out` and the optional `--out` report. The runner refuses existing files unless you pass `--overwrite`. That flag still protects both inputs, their aliases and reserve seed files. Use a local filesystem that supports hard links.
+
+```sh
+python -m scripts.testnet.hegota_devnet1_runner run-preflight --rpc-url URL \
+  --bundle day0-bundle.json --preflight-json preflight.json --trace-out trace.json
+```
+
+**`capture-proof`** covers the verification section, after both transactions are mined.
+
+```sh
+python -m scripts.testnet.hegota_devnet1_runner capture-proof --rpc-url URL \
+  --bundle day0-bundle.json --migrate-tx HASH --spend-tx HASH \
+  --ecrecover-hash H --ecrecover-sig SIG --out-dir docs/proofs/hegota-devnet1
+```
+
+The runner checks all of the following before publishing the proof.
+
+- Both receipts have status `0x1` and nonzero gas. Each transaction matches its receipt on hash, sender, destination, block and transaction index. Both transactions specify the bundle's chain ID and carry the exact calldata to the account.
+- The account sent the Type-4 migration at the bundle's nonce `N`. The single [EIP-7702 authorization](https://eips.ethereum.org/EIPS/eip-7702#behavior) names the shell and the bundle's chain ID at nonce `N + 1`. Its signature must recover to the account offline. Build with `--account-nonce` and use a node that returns `yParity`, `r` and `s` for the authorization.
+- A different sender relayed the `pqSpend` in a later block or at a strictly higher transaction index in the same block. Equal block numbers must have equal block hashes.
+- The account code is `0xef0101 || anchor` at the head and at the migration block. If the node explicitly reports pruned historical state, the proof records `atMigrationBlock: unavailable` and relies on the head alone. Other RPC failures block the proof.
+- `ecRecover` returns empty output for a signature that recovers to the account offline, and still answers for the same signature with the other parity. The second call rules out a node that returns empty output for everything.
+
+On a pass it writes `receipts.json` and `SUMMARY.md` to a directory that holds neither file. Failed checks exit `1` without publishing a proof. Invalid inputs and output failures exit `2`. Accept the pair only after exit `0`. Confirm the recipient's balance separately.
+
 ## Failure handling
 
 - **NO-GO on preflight.** Stop. Report the reasons from `check-trace` and the client version.
