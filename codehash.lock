@@ -322,6 +322,14 @@
       "canonical": false
     },
     {
+      "name": "StarkBatchAggregatorV2",
+      "runtime_keccak": "0x40ede2c575ff0e3932f0fa4026484fdcd328ad8dd1465654f65458a4c032a872",
+      "initcode_keccak": "0x1fc27fca525e40828110429ce5481f2ee73c85f73dc1c8e078fd52881eb4d53a",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
       "name": "TransparentFriBatchVerifier",
       "runtime_keccak": "0x09e0849f643694f7d9ecc8687c0d42dbf82958c48f5fc6bb791118fa467c03a2",
       "initcode_keccak": "0x3a778ec383b52358568cb01e1ec4152acfcea3d42dd36d4ee9599ca2c71e2909",
