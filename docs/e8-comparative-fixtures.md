@@ -7,7 +7,8 @@ This page records live two-chain local Anvil comparative measurements for four p
 | Current `scripts/e8/manifest.json` | `v0.6.0` | Six pinned core contracts for new runs |
 | Scenario 1 and Scenario 2 | `v0.1.1` | Historical recovery gas, calldata and transaction counts |
 | Earlier deployment and WebAuthn notes | `v0.5.0` | Historical harness configuration |
-| Pending reruns | `v0.6.0` | Both recovery scenarios and publication of the WebAuthn and empty-recipient results |
+| [Isolated Chain B recovery](#isolated-chain-b-recovery) | `v0.6.0` | Both recovery transactions on Prague and Osaka |
+| Pending reruns | `v0.6.0` | Full two-chain Anvil comparison, WebAuthn and empty-recipient results |
 
 ## Pinned configurations and out-of-tree build boundary
 
@@ -61,6 +62,24 @@ E8_UPSTREAM_DIR=/tmp/e8-upstream GLAUX_OUT_DIR=out pytest scripts/e8/tests -v -r
 ```
 
 `scripts/e8/fetch_and_build.py` refuses any `--cache-dir` inside the repository tree (including symlinks and case-insensitive path aliases). Without `E8_UPSTREAM_DIR` and `GLAUX_OUT_DIR`, [`scripts/e8/tests/test_e8_live.py`](../scripts/e8/tests/test_e8_live.py) runs its offline checks only and skips the live run.
+
+## Isolated Chain B recovery
+
+The [Foundry fixture](../test/gas/UntouchedRecovery.t.sol) deploys all six `v0.6.0` contracts through Nick at the candidate addresses. It uses the [two-chain fixture keys and recipient](../scripts/e8/anvil_world.py), the same [replacement votes and salts](../scripts/e8/adapters/glaux.py), and a fixed `validUntil = 1700003607` on chain `31338`. Each calldata hash matches the [Python codec](../scripts/recovery/codec.py) at that expiry.
+
+| Chain B scenario | Final signers | Transactions | Calldata | Prague gas | Osaka gas |
+|---|---|---:|---:|---:|---:|
+| Three-key sequential retirement | `D+E` | 1 | 1,668 B | 421,200 | 421,200 |
+| Four-key simultaneous loss | `E+F` | 1 | 1,881 B | 450,695 | 450,695 |
+
+Run with Foundry `1.7.1` and the [build dependencies](../BUILDING.md).
+
+```sh
+forge test --isolate --match-path test/gas/UntouchedRecovery.t.sol -vvvv
+FOUNDRY_CONFIG=foundry.osaka.toml forge test --isolate --out out-osaka --cache-path cache/osaka --match-path test/gas/UntouchedRecovery.t.sol -vvvv
+```
+
+Read the `GlauxEntry transaction gas` log or the outer `GlauxEntry::fallback` trace. The isolated transaction includes intrinsic gas, calldata, clone deployment, initialization, both replacements and the `0.5 ETH` transfer to an empty recipient. The test checks the final configuration, nonces, balances and rejection of the stale `A+B` opening. The shared deployments, `2 ETH` deposit and stale-key check are separate transactions. The test builds the signed history locally. The historical Anvil run below covers Chain A log reconstruction and the other wallets.
 
 ## Measurement setup and accounting boundary
 
@@ -155,7 +174,7 @@ The figures in this section come from the `v0.1.1` run ([measurement provenance]
 
 ## Open comparative measurements
 
-- Reproducing the Scenario 1 and Scenario 2 tables on the pinned `v0.6.0` candidate and publishing the WebAuthn and empty-recipient sub-scenario results.
+- Repeating the full two-chain Anvil run, including Chain A history retrieval, on the pinned `v0.6.0` candidate and publishing the WebAuthn and empty-recipient sub-scenario results.
 - Public multi-testnet runs (non-local RPCs and live rollup L1 data-fee accounting).
 - WebAuthn comparators for Sequence v3 and Safe, and WebAuthn keys in the two-chain recovery scenarios (the WebAuthn sub-scenario covers Glaux and Coinbase on a single chain).
 - Running the comparative scenarios against Safe `v1.4.1`, the version of the specification's cost comparator ([Safe version alignment](#safe-version-alignment)).

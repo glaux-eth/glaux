@@ -19,7 +19,13 @@ Omit `--chain-id` to detect it or supply `--custom-name` to label the report. Ch
 | Tier 2 | `software_fallback` | Both probes return `0x`. Use `--core-only` or `--allow-software-p256` to accept the software verifier with a warning. Test P-256 and passkey flows on that path. |
 | Blocked | `non_conforming` | `0x100` returns unexpected data or accepts the invalid probe. Every mode fails. |
 
-`--core-only` requires the native core checks and keeps the EntryPoint v0.7, Safe v1.4.1 singleton and proxy factory, and fee oracle results in the report. Omit it to require the ecosystem checks as well.
+Use `--strict-p256` to require native P-256 at `0x100`. It overrides the software fallback allowed by `--core-only` and `--allow-software-p256`, even when both are set.
+
+`--core-only` reports the EntryPoint v0.7, Safe v1.4.1 singleton and proxy factory, and fee oracle results without requiring them to pass. All modes require these read-only core checks.
+
+- `evm_opcodes` runs `PUSH0` and a zero-length `MCOPY` in a creation `eth_call` and requires exactly one 32-byte word equal to 1.
+- `sha256_precompile` calls `0x02` with empty input (`0x`) and requires the exact SHA-256 digest of the empty byte string.
+- `block_gas_limit` fails if the latest block's `gasLimit` is missing, malformed or below 6,000,000. It passes with a warning from 6,000,000 through 16,777,215 and without a warning at 16,777,216 or higher. This check cannot detect a lower per-transaction gas cap.
 
 **Hard exclusions.** The chain must implement Ethereum CREATE2 address derivation and support the manifest's EVM bytecode, including Cancun `MCOPY`. Deployments using native EraVM CREATE2 on zkSync Era or other ZK Stack chains are outside this workflow. The NICK factory at `0x4e59b44847b379578588920cA78FbF26c0B4956C` must already have the pinned runtime. Check opcode support before broadcasting. [CREATE2](https://eips.ethereum.org/EIPS/eip-1014) · [MCOPY](https://eips.ethereum.org/EIPS/eip-5656) · [EraVM address derivation](https://docs.zksync.io/zksync-protocol/era-vm/differences/evm-instructions)
 

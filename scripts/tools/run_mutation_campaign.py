@@ -109,6 +109,7 @@ def _i(width: int, text: str) -> str:
 POLICY = "src/modules/GlauxPqPolicyModule.sol"
 DAILY = "src/modules/GlauxPqDailyModule.sol"
 STARK = "src/modules/StarkBatchAggregator.sol"
+STARK_V2 = "src/modules/StarkBatchAggregatorV2.sol"
 FALCON = "src/modules/FalconSessionValidator.sol"
 ADAPTER = "src/modules/Glaux7579Adapter.sol"
 CLASSICAL_POLICY = "src/modules/GlauxClassicalPolicyModule.sol"
@@ -128,6 +129,7 @@ VOUCH = "src/modules/Glaux8151VouchModule.sol"
 POLICY_TESTS = "test/modules/GlauxPqPolicyModule.t.sol"
 DAILY_TESTS = "test/modules/GlauxPqDailyModule.t.sol"
 STARK_TESTS = "test/modules/StarkBatchAggregatorProd.t.sol"
+STARK_V2_TESTS = "test/modules/StarkBatchAggregatorV2.t.sol"
 ADAPTER_TESTS = "test/modules/Glaux7579Adapter.t.sol"
 ADAPTER_AGGREGATOR_TESTS = "test/modules/Glaux7579AdapterAggregator.t.sol"
 CLASSICAL_POLICY_TESTS = "test/modules/GlauxClassicalPolicyModule.t.sol"
@@ -471,6 +473,57 @@ CATALOG: tuple[Mutant, ...] = (
         test_path=STARK_TESTS,
         test_contracts=("StarkProdVerificationTest",),
         test_names=("test_rootBindsPathIndexAndKeys",),
+    ),
+    # ---------------------------------------------------------------------------- StarkBatchAggregatorV2
+    Mutant(
+        mutant_id="stark-v2-duplicate-batch",
+        path=STARK_V2,
+        original=_i(8, "if (batches[headerHash].opCount != 0) revert BatchAlreadySubmitted(headerHash);"),
+        replacement=_i(8, "if (batches[headerHash].opCount != 0) return headerHash;"),
+        guard="a repeated header reverts before proof verification",
+        test_path=STARK_V2_TESTS,
+        test_contracts=("StarkV2SubmissionTest",),
+        test_names=("test_duplicateBatchRejectedBeforeProofVerification",),
+    ),
+    Mutant(
+        mutant_id="stark-v2-public-input",
+        path=STARK_V2,
+        original=_i(8, "return keccak256(abi.encode(header));"),
+        replacement=_i(8, "return keccak256(abi.encode(PROGRAM_ID, keccak256(abi.encode(header))));"),
+        guard="the verifier receives the hash of the header alone",
+        test_path=STARK_V2_TESTS,
+        test_contracts=("StarkV2VectorsTest",),
+        test_names=("test_headerHashAndPublicInputs",),
+    ),
+    Mutant(
+        mutant_id="stark-v2-leaf-tag",
+        path=STARK_V2,
+        original=_i(4, 'bytes32 public constant OP_TAG_V2 = keccak256("glaux.stark.op.v2");'),
+        replacement=_i(4, 'bytes32 public constant OP_TAG_V2 = keccak256("glaux.stark.op.v1");'),
+        guard="the operation leaf uses the v2 domain",
+        test_path=STARK_V2_TESTS,
+        test_contracts=("StarkV2VectorsTest",),
+        test_names=("test_leafCommitsToTheGoldenDigest",),
+    ),
+    Mutant(
+        mutant_id="stark-v2-scheme",
+        path=STARK_V2,
+        original=_i(4, "uint8 public constant SCHEME_ID = 1;"),
+        replacement=_i(4, "uint8 public constant SCHEME_ID = 3;"),
+        guard="the daily validator reads the SLH-DSA scheme from the enveloped aggregator",
+        test_path=STARK_V2_TESTS,
+        test_contracts=("StarkV2DailyValidatorTest",),
+        test_names=("test_dailyValidatorPairsWithTheEnvelopedAggregator",),
+    ),
+    Mutant(
+        mutant_id="stark-v2-dirty-high-bits",
+        path=STARK_V2,
+        original=_i(8, ") revert MalformedSignature(7);"),
+        replacement=_i(8, ") revert MalformedSignature(6);"),
+        guard="dirty static words have a distinct decoding error after the adapter envelope",
+        test_path=STARK_V2_TESTS,
+        test_contracts=("StarkV2EncodingTest",),
+        test_names=("test_nonCanonicalEnvelopedSignaturesRejected",),
     ),
     # ---------------------------------------------------------------------------- FalconSessionValidator
     Mutant(
