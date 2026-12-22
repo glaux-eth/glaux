@@ -346,7 +346,9 @@ export function classifyEip8141Pr13003DefaultAccountCall(
   transactionType: Hex | null,
   data: BytesLike,
 ): Eip8141Pr13003DefaultAccountCall {
-  if (transactionType !== null) quantity(transactionType, "transactionType");
+  if (transactionType !== null && quantity(transactionType, "transactionType") > 0xffn) {
+    throw new CodecError("transactionType must fit in one byte");
+  }
   const calldata = typeof data === "string" ? assertHex(data, "data") : bytesToHex(requireBytes(data, "data"));
   let kind: Eip8141Pr13003DefaultAccountCall["kind"] = "other";
   if (calldata.startsWith(EIP8141_PR13003_ERC1271_SELECTOR)) kind = "erc1271";

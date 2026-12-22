@@ -129,6 +129,7 @@ test("a Glaux wallet reading the same full row preserves the named key", () => {
 test("handover rejects changes to the account, Keystore, key, slot or row", () => {
   const otherSlot = deriveEip8141Pr13003KeystoreRowSlot(OTHER_ACCOUNT, vectors[2].id);
   for (const change of [
+    { account: OTHER_ACCOUNT },
     { account: OTHER_ACCOUNT, slot: otherSlot },
     { keystore: GLAUX },
     { key: publicBytes(63) },
@@ -157,8 +158,14 @@ test("a shared absent, scoped or verifierless row cannot establish handover cont
 
 test("handover refuses malformed observations without invoking getters", () => {
   const getter = Object.defineProperty({ ...defaultRead }, "word", { get: () => assert.fail() });
-  for (const read of [null, Object.create(defaultRead), getter, { ...defaultRead, word: "0x" }]) {
+  const { keystore, ...missing } = defaultRead;
+  for (const read of [
+    null, Object.create(defaultRead), getter, missing, { ...defaultRead, chainId: 1 },
+    { ...defaultRead, [Symbol("extra")]: 1 }, { ...defaultRead, word: "0x" }, { ...defaultRead, slot: "0x" },
+    { ...defaultRead, key: publicBytes(31) }, { ...defaultRead, account: "0x12" },
+  ]) {
     assert.throws(() => verifyEip8141Pr13003Handover(defaultRead, read), CodecError);
+    assert.throws(() => verifyEip8141Pr13003Handover(read, defaultRead), CodecError);
   }
 });
 
@@ -181,10 +188,32 @@ test("selector classification follows dispatch at the calldata boundaries", () =
 });
 
 test("classification rejects malformed calldata and noncanonical transaction types", () => {
-  for (const type of ["0x06", "0x", "0xg", "0x-6", 6, undefined]) {
+  for (const type of ["0x06", "0x", "0xg", "0x-6", "0X6", "0x6\n", "0x100", "0x106", 6, 6n, undefined]) {
     assert.throws(() => classifyEip8141Pr13003DefaultAccountCall(type as Hex, "0x"), CodecError);
   }
-  for (const data of ["0x02f", "0x02gg", "1626ba7e", "0x1626BA7E"]) {
+  for (const data of ["0x02f", "0x02gg", "1626ba7e", "0x1626BA7E", null, 2, new Uint16Array([2])]) {
     assert.throws(() => classifyEip8141Pr13003DefaultAccountCall("0x6", data as Hex), CodecError);
   }
+});
+
+test("only transaction type 0x6 gives a frame context", () => {
+  for (const type of ["0x0", "0x4", "0x5", "0x7", "0x16", "0x60", "0x66", "0xff"] as const) {
+    assert.deepEqual(classifyEip8141Pr13003DefaultAccountCall(type, "0x02"), { kind: "vouch", context: "non-frame" });
+  }
+});
+
+test("addresses are lowercased and a wrong EIP-55 checksum is refused", () => {
+  // Vector from EIP-55. The invalid form changes the case of the last digit.
+  const checksummed = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+  const lower = "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed";
+  const invalid = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAeD";
+  const key = publicBytes(32);
+  assert.equal(deriveEip8141Pr13003KeystoreRowSlot(checksummed, key), deriveEip8141Pr13003KeystoreRowSlot(lower, key));
+  assert.equal(encodeEip8141Pr13003SetDelegateData(checksummed, key), `0x00${lower.slice(2)}${key.slice(2)}`);
+  const read = { ...defaultRead, keystore: lower } as const;
+  assert.equal(verifyEip8141Pr13003Handover(read, { ...read, keystore: checksummed }), true);
+  assert.throws(() => deriveEip8141Pr13003KeystoreRowSlot(invalid, key), CodecError);
+  assert.throws(() => decodeEip8141Pr13003VerifyData(invalid, key), CodecError);
+  assert.throws(() => encodeEip8141Pr13003SetDelegateData(invalid, key), CodecError);
+  assert.throws(() => verifyEip8141Pr13003Handover(read, { ...read, keystore: invalid }), CodecError);
 });
