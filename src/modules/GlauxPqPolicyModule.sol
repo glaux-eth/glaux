@@ -2,6 +2,7 @@
 pragma solidity =0.8.28;
 
 import "../lib/GlauxConstants.sol" as G;
+import {GlauxActivation} from "../lib/GlauxActivation.sol";
 import {GlauxState} from "../lib/GlauxState.sol";
 import {PackedUserOperation} from "../interfaces/PackedUserOperation.sol";
 
@@ -93,6 +94,8 @@ contract PolicyVaultRulesCode {
 /// itself reaches the reserve functions below. Every persistent word lives under a `glaux.pqPolicy.*` namespace
 /// keyed by the module epoch. A module epoch bump drops the key, the queue, the windows and the freeze. A new key
 /// advances the authority generation, which drops the queue and every outstanding ticket.
+/// On an account that reached PQ mode through MIGRA the namespace also depends on the opening of `initPolicyHash`, and
+/// the module is inert until `activate` reveals it. See GlauxActivation.
 contract GlauxPqPolicyModule {
     struct Leg {
         address asset;
@@ -235,6 +238,15 @@ contract GlauxPqPolicyModule {
     }
 
     // ------------------------------------------------------------------------------------------ reserve
+
+    /// @notice Reveal the opening of `initPolicyHash` on a migrated account, before the first `setAuthority`.
+    /// @dev Permissionless: only the opening that the reserve committed to is accepted. Call it once MIGRA is final.
+    function activate(bytes32 opening) external {
+        _epoch();
+        if (!GlauxActivation.reveal(GlauxState.loadWord(G.INIT_POLICY_SLOT), opening)) {
+            revert GlauxActivation.NotActivated();
+        }
+    }
 
     /// @notice Install the operating key of the current epoch and advance the authority generation, which drops the
     /// queue and every outstanding ticket. Only the account itself can call it: in PQ mode, a reserve spend.
@@ -598,7 +610,7 @@ contract GlauxPqPolicyModule {
 
     /// @dev The fee ring of an action kind. CANCEL sorts below SPEND and uses the emergency ring, which
     /// follows the 2 * RING words of the regular ring. Each ring is capped by MAX_PERIOD_FEE_WEI over RING entries.
-    function _feeRing(uint32 epoch, uint256 kind) private pure returns (uint256) {
+    function _feeRing(uint32 epoch, uint256 kind) private view returns (uint256) {
         return uint256(_slot(FEE_RING_TAG, epoch)) + (1 - kind / SPEND) * 2 * RING;
     }
 
@@ -644,11 +656,11 @@ contract GlauxPqPolicyModule {
     }
 
     function _queue(uint32 epoch, uint256 id) private view returns (bytes32) {
-        return keccak256(abi.encode(QUEUE_TAG, epoch, _generation(epoch), id));
+        return keccak256(abi.encode(QUEUE_TAG, GlauxActivation.space(epoch), _generation(epoch), id));
     }
 
-    function _window(uint32 epoch, address asset, address counterparty) private pure returns (uint256) {
-        return uint256(keccak256(abi.encode(WINDOW_TAG, epoch, asset, counterparty)));
+    function _window(uint32 epoch, address asset, address counterparty) private view returns (uint256) {
+        return uint256(keccak256(abi.encode(WINDOW_TAG, GlauxActivation.space(epoch), asset, counterparty)));
     }
 
     // ------------------------------------------------------------------------------------------ frame
@@ -711,8 +723,8 @@ contract GlauxPqPolicyModule {
         return _load(_slot(FROZEN_TAG, epoch)) != bytes32(0);
     }
 
-    function _slot(bytes32 tag, uint32 epoch) private pure returns (bytes32) {
-        return keccak256(abi.encode(tag, epoch));
+    function _slot(bytes32 tag, uint32 epoch) private view returns (bytes32) {
+        return keccak256(abi.encode(tag, GlauxActivation.space(epoch)));
     }
 
     function _next(bytes32 slot) private pure returns (bytes32) {

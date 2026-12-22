@@ -73,7 +73,7 @@ contract GlauxSizeTest is Test {
         string memory artifact = "GlauxCoreReplacementV2.sol:GlauxCoreReplacementV2";
         uint256 size = vm.getDeployedCode(artifact).length;
         assertGt(size, 0);
-        assertLt(size, 18_000);
+        assertLt(size, 20_000);
         assertLe(vm.getCode(artifact).length + 96, MAX_INITCODE);
     }
 

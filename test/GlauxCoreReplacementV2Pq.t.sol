@@ -49,10 +49,16 @@ abstract contract ReserveFixture is ReplacementFixture {
         return abi.encodePacked(hex"01", old, ids, pair(change), proof(2, addition));
     }
 
+    /// @dev First of the three words that the replacement core keeps for this account under `pqRoot`.
+    function recordSlot(bytes32 pqRoot) internal view returns (uint256) {
+        return uint256(keccak256(abi.encode(a, pqRoot)));
+    }
+
     function rotate(bool classical) internal {
         guarded(bytes.concat(G.SEL_PQ_CERT, certificate(classical)));
         assertEq(read(G.PQ_ROOT_SLOT), root);
-        assertEq(read(U.V2_PQ_EXT_BOUND_ROOT_SLOT), bytes32(0));
+        (bool active,,,,,,,) = U.GlauxCoreReplacementV2(payable(a)).v2PqExtension();
+        assertFalse(active);
     }
 }
 
@@ -138,6 +144,11 @@ abstract contract ExtensionFixture is ReserveFixture {
         return abi.encodePacked(U.SEL_V2_PQ_SPEND, UNTIL, uint24(32), d, one(target, data));
     }
 
+    /// @dev The root bound by the record that the replacement core keeps for this account under `pqRoot`.
+    function registered(bytes32 pqRoot) internal view returns (bytes32 bound) {
+        (,,,,,, bound) = U.GlauxCoreReplacementV2(payable(core)).v2ExtensionOf(a, pqRoot);
+    }
+
     function checkExtension(bool active, uint32 n) internal view {
         (bool live, address v, bytes32 pin, uint8 scheme, uint32 actual, uint8 threshold, bytes32 keys, bytes32 bound) =
             U.GlauxCoreReplacementV2(payable(a)).v2PqExtension();
@@ -165,23 +176,38 @@ contract GlauxCoreReplacementV2ExtensionTest is ExtensionFixture {
         guarded(extended(1, address(this), callback));
         assertEq(uint40(state()), 8);
         bytes memory oldSpend = extended(1, address(123), "");
+        bytes32 oldRoot = root;
         rotate(false);
-        checkExtension(false, 1);
+        // The record is keyed by the root: the new root starts empty and the old record stays under the old root.
+        checkExtension(false, 0);
+        assertEq(registered(oldRoot), oldRoot);
+        assertEq(registered(root), bytes32(0));
         failed(a, oldSpend, G.BadState.selector);
         assertEq(GlauxAccount(payable(a)).isValidSignature(HASH, previous), bytes4(0xffffffff));
-        guarded(enroll(2));
-        checkExtension(true, 2);
-        guarded(extended(2, address(123), ""));
-        assertEq(GlauxAccount(payable(a)).isValidSignature(HASH, message(2)), bytes4(0x1626ba7e));
-        bytes memory revocation = revoke(3);
+        guarded(enroll(1));
+        checkExtension(true, 1);
+        assertEq(registered(root), root);
+        guarded(extended(1, address(123), ""));
+        assertEq(GlauxAccount(payable(a)).isValidSignature(HASH, message(1)), bytes4(0x1626ba7e));
+        bytes memory revocation = revoke(2);
         guarded(revocation);
-        checkExtension(false, 3);
-        assertEq(uint256(read(U.V2_PQ_EXT_WORD_SLOT)), uint256(3) << 168);
-        assertEq(read(U.V2_PQ_EXT_VERIFIER_HASH_SLOT), bytes32(0));
-        assertEq(read(U.V2_PQ_EXT_KEYS_ROOT_SLOT), bytes32(0));
+        checkExtension(false, 2);
+        uint256 slot = recordSlot(root);
+        assertEq(uint256(vm.load(core, bytes32(slot))), uint256(2) << 168);
+        assertEq(vm.load(core, bytes32(slot + 1)), bytes32(0));
+        assertEq(vm.load(core, bytes32(slot + 2)), bytes32(0));
         failed(a, revocation, G.BadState.selector);
-        failed(a, revoke(4), G.BadState.selector);
-        failed(a, extended(3, address(123), ""), G.BadState.selector);
+        failed(a, revoke(3), G.BadState.selector);
+        failed(a, extended(2, address(123), ""), G.BadState.selector);
+    }
+
+    function testEnrollmentWritesNoAccountStorage() public {
+        bytes memory wire = enroll(1);
+        vm.record();
+        invoke(a, wire);
+        (, bytes32[] memory writes) = vm.accesses(a);
+        assertEq(writes.length, 0);
+        checkExtension(true, 1);
     }
 
     function testExtensionLock() public {
@@ -240,7 +266,7 @@ contract GlauxCoreReplacementV2VerifierTest is ExtensionFixture {
         failed(a, wire, G.BadAuth.selector);
         vm.mockCall(V, GlauxSlhVerifier.verifyPure.selector, abi.encode(uint256(2)));
         failed(a, wire, G.BadState.selector);
-        setWord(a, U.V2_PQ_EXT_WORD_SLOT, uint256(type(uint32).max) << 168);
+        setWord(core, recordSlot(root), uint256(type(uint32).max) << 168);
         failed(a, wire, G.Overflow.selector);
     }
 }

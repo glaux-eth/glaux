@@ -1608,6 +1608,7 @@ contract GlauxPqDailyModuleAccountTest is UpgradedKit {
     address private constant DAILY_PAYEE = address(0x1001);
     uint32 private constant DAILY_SCHEME = 1;
     uint256 private constant DAILY_QUORUM = 2;
+    bytes32 private constant DAILY_OPENING = keccak256("glaux.test.pqDaily.opening");
     string private constant DAILY_FILE = "GlauxPqDailyModule.t.sol:";
 
     DailyProdToken private dailyToken;
@@ -1634,7 +1635,8 @@ contract GlauxPqDailyModuleAccountTest is UpgradedKit {
         ECall[] memory cs = new ECall[](1);
         cs[0] = ECall(account, 0, 300_000, abi.encodeCall(GlauxPqDailyModule.setDailySigners, (_dailyKeys())));
         _reserveSpend(account, reserve, 0, 2, cs);
-        bytes32 rootSlot = keccak256(abi.encode(keccak256("glaux.pqDaily.signerSetRoot"), uint32(1)));
+        bytes32 space = keccak256(abi.encode(keccak256("glaux.module.activation.space.v1"), uint32(1), DAILY_OPENING));
+        bytes32 rootSlot = keccak256(abi.encode(keccak256("glaux.pqDaily.signerSetRoot"), space));
         assertEq(vm.load(account, rootSlot), keccak256(abi.encode(_dailyKeys())), "reserve-installed root");
 
         bytes32 frame = _coreFrame(account);
@@ -1729,6 +1731,12 @@ contract GlauxPqDailyModuleAccountTest is UpgradedKit {
         }
         vm.store(account, bytes32(PQ_ROOT_SLOT), _root(reserve));
         installModule(account, address(dailyModule), 1);
+        vm.store(
+            account,
+            bytes32(G.INIT_POLICY_SLOT),
+            keccak256(abi.encode("glaux.module.activation.v1", block.chainid, account, DAILY_OPENING))
+        );
+        GlauxPqDailyModule(account).activate(DAILY_OPENING);
         dailyToken.mint(account, 1_000);
     }
 
@@ -1740,15 +1748,14 @@ contract GlauxPqDailyModuleAccountTest is UpgradedKit {
 
     /// @dev Fixture shortcut for the batch case: the signer root and generation one, written directly.
     function _fixtureSigners(address account) private {
+        bytes32 space = keccak256(abi.encode(keccak256("glaux.module.activation.space.v1"), uint32(1), DAILY_OPENING));
         vm.store(
             account,
-            keccak256(abi.encode(keccak256("glaux.pqDaily.signerSetRoot"), uint32(1))),
+            keccak256(abi.encode(keccak256("glaux.pqDaily.signerSetRoot"), space)),
             keccak256(abi.encode(_dailyKeys()))
         );
         vm.store(
-            account,
-            keccak256(abi.encode(keccak256("glaux.pqDaily.authorityGeneration"), uint32(1))),
-            bytes32(uint256(1))
+            account, keccak256(abi.encode(keccak256("glaux.pqDaily.authorityGeneration"), space)), bytes32(uint256(1))
         );
     }
 
