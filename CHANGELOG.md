@@ -111,6 +111,8 @@ All [modules](src/modules/) are unaudited and off by default.
 
 ## [0.8.0] - 2026-12-13
 
+**Summary:** Expands opt-in post-quantum modules (`Glaux7579Adapter` `1.1.0` aggregator support, `StarkBatchAggregator`, `GlauxPqDailyModule`, `GlauxPqPolicyModule`), offline STARK and keystore verifiers, and `@glaux-eth/sdk` `0.8.0` while keeping core contracts frozen at `v0.6.0`.
+
 The opt-in modules use external verifier interfaces `IStarkBatchVerifier`, `IDailyPqVerifier` and `IPqPolicyVerifier`. This repository includes no audited production STARK or Falcon verifier.
 
 **Unaudited reference release (core frozen at `v0.6.0` `d7dfcb46`, opt-in `src/modules/` expanded).** The core contracts `GlauxAccount`, `GlauxCold`, `GlauxChecks`, `GlauxEntry`, `GlauxSlhVerifier`, and `P256Verifier`, the optional `FalconSessionValidator`, their [`codehash.lock`](codehash.lock) entries, and the six-node [candidate manifest](deploy/glaux-k1-testnet-candidate.json) remain byte-identical to the `v0.6.0` (`d7dfcb46`) unaudited baseline. The raw candidate manifest omits `chains`. The SDK normalizes it to `chains: {}`. This release expands the opt-in, OFF-by-default `src/modules/` suite. `Glaux7579Adapter` `1.1.0` gains ERC-4337 `IAggregator` support. The release adds `StarkBatchAggregator`, `GlauxPqDailyModule`, and `GlauxPqPolicyModule`. New and changed module entries are locked in `codehash.lock` with `canonical: false`. The release also adds an offline L1→L2 keystore proof verifier, a Python STARK batch codec, and the SDK `starkBatch` and `pqPolicy` builders. Every module is a local test-bench artifact that requires its own audit and qualification. Do not use any candidate build to hold real funds.
@@ -141,6 +143,8 @@ The opt-in modules use external verifier interfaces `IStarkBatchVerifier`, `IDai
 
 ## [0.7.0] - 2026-12-13
 
+**Summary:** Keeps `src/` frozen at `v0.6.0` while adding `GlauxVault`, EntryPoint `v0.8`/`v0.9` hash helpers, durable Node file journaling, ERC-7562/ERC-7579 test suites, and recovery and PQ-AA verification tooling.
+
 **Unaudited reference release (`src/` frozen at `v0.6.0` `d7dfcb46`).** Core contract sources (`src/`) and [`codehash.lock`](codehash.lock) remain byte-identical to the `v0.6.0` (`d7dfcb46`) unaudited baseline for audit. This release adds vault, fanout, and sweep safeguards to the TypeScript SDK, plus EntryPoint `v0.8`/`v0.9` EIP-712 hash helpers and a durable Node file journal. It also adds local ERC-7579 interoperability tests, ERC-7562 validation and non-zero fee profiles, standalone recovery proof verification, and PQ-AA bundler matrix tooling. A companion experimental module repository was published. Do not use any candidate build to hold real funds. [Companion repository](https://github.com/glaux-eth/pq-compact-module)
 
 ### Added
@@ -169,6 +173,8 @@ The opt-in modules use external verifier interfaces `IStarkBatchVerifier`, `IDai
 - **Frozen `src/` audit baseline.** Core contracts in `src/` and [`codehash.lock`](codehash.lock) remain unchanged from [`v0.6.0`](#060---2026-12-11) (`d7dfcb46`).
 
 ## [0.6.0] - 2026-12-11
+
+**Summary:** Establishes the frozen pre-canonical core baseline (`d7dfcb46`) with native `n = 0` PQ-only birth, opt-in ERC-7579 modularity (`Glaux7579Adapter`, 8-slot core frame guard, `O(1)` kill-switch), sender-aware ERC-1271 relay, and offline address verification.
 
 **Unaudited reference release.** The deterministic testnet candidate is for the local test bench only. The lock and manifest are marked `canonical: false`, and the raw candidate manifest omits `chains` (which `@glaux-eth/sdk` normalizes to an empty chain map `chains: {}`). The `v0.6.0` candidate is unbroadcast. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds.
 
@@ -204,6 +210,8 @@ The candidate constructors bind the following runtime hashes: `CHECKS_HASH = 0xb
 - **Verification.** The release coverage run passed 3,582 of 3,582 tests and recorded 485/485 (100%) LCOV branches across 13 executable `src/` files (including `Glaux7579Adapter` and `FalconSessionValidator`). The committed parity manifest lists 76 vector files, with 15,057 vectors in 64 parity files exercised under Prague and Osaka, plus 12 machine files. The SDK release check recorded 532/532 tests across 53 suites, plus an offline packed tarball consumer check and a live two-chain Osaka Anvil demonstration.
 
 ## [0.5.0] - 2026-12-11
+
+**Summary:** Adds the PQ-only user-controlled core upgrade channel (`SEL_UPGRADE`), encrypted reserve seed custody, independent clear signing, and cross-language recovery descriptor interoperability.
 
 **Unaudited reference release.** The deterministic testnet candidate is for the local test bench only. The lock and manifest are marked `canonical: false`, and the SDK loads the manifest with `chains: {}`. The v0.5.0 candidate is unbroadcast. The 2026-12-10 broadcasts on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia deployed `v0.4.0`. Do not use the candidate to hold real funds.
 
@@ -243,6 +251,8 @@ The candidate constructors bind the following runtime hashes.
 
 ## [0.4.0] - 2026-12-10
 
+**Summary:** Introduces the TypeScript SDK (`@glaux-eth/sdk`), hardens core call-overhead and module guards with `SLH_VERIFIER_HASH` pinning, and adds write-before-sign recovery journaling and testnet qualification gates.
+
 Core contract hardening, TypeScript client SDK, and recovery tooling pre-release with a new `src/` bytecode tree and `codehash.lock` (`canonical: false`). **Unaudited. At the tag, `codehash.lock` recorded literals for the local test bench only and the candidate manifest had no recorded deployments. Do not use with real funds.**
 
 ### Added
@@ -265,6 +275,8 @@ Core contract hardening, TypeScript client SDK, and recovery tooling pre-release
 - **Build and test documentation.** [`BUILDING.md`](BUILDING.md) documents the live Anvil recovery run in the Solidity CI job, limits `test/tools/glaux_gas_margin.py` to unfiltered default-profile bench logs, and documents the local-only `pqb-modlock`, `pqb-migra`, and `pqb-pqspend` sweeps and their per-directory expected reds ([PQB test instructions](test/pq/README.md#local-pqb-directory-sweeps)). [docs/bundler-and-erc6492.md](docs/bundler-and-erc6492.md#call-gas-of-signed-operations-existing-vs-empty-recipients) and [docs/replay-cost-curve.md](docs/replay-cost-curve.md#warm-and-cold-state-and-the-eip-7623-floor) separate existing and empty recipients, warm and cold state, and the EIP-7623 floor on Osaka.
 
 ## [0.3.0] - 2026-12-08
+
+**Summary:** Eliminates quadratic update-replay memory (`O(1)`), adds the `100%` `src/` branch-coverage gate, ERC-4337 recovery unwrapping, local ERC-6492 E2E tests, and deterministic deployment and qualification tooling.
 
 Pre-canonical hardening, dead-branch elimination, constant-memory update replay, recovery/ERC-4337 fixes, and qualification tooling pre-release with a new `src/` bytecode tree and `codehash.lock` (`canonical: false`). Constructor code-hash literals change to `COLD_HASH = 0xeabe28433b7f6a04faee88e08c0e90d04fcdeaf4103f3739f5f20d699b52510a` and `CHECKS_HASH = 0x60ef903a26a28727c15789c267ffe6e1895f26f80d47aca201b25750d476dec6`, while `P256_SOFT_HASH` stays `0x861fcab33b8882c3e9d109fdeaf29d2c8b62a06079561b1c0b106c1ce04575f4`. **Unaudited; runs in the local test bench only (`COLD_HASH`/`CHECKS_HASH` bind test-world addresses); do not use with real funds.**
 
@@ -295,6 +307,8 @@ Pre-canonical hardening, dead-branch elimination, constant-memory update replay,
 
 ## [0.2.0] - 2026-12-07
 
+**Summary:** Adds indexed `Discover` account discovery, readable EIP-712 typed data for key kind `4`, post-MIGRA ERC-4337/ERC-1271 forwarding, EIP-7702 module blocking, `P256_SOFT_HASH` pinning, and the Osaka `2^24` MIGRA gas grid.
+
 Pre-canonical hardening release with a new `src/` bytecode tree and `codehash.lock` (`canonical: false`). Constructor code-hash literals change to `COLD_HASH = 0x3276a531791a6d70ec3fcc6d6f95d32509fa4983b24b3a621f974936ae07e274` and `CHECKS_HASH = 0xe639bc5ded00cf56afc60607944d503cab7afe177ee2b85fff55dc3986ea1d8a`, and constructors pin `P256_SOFT_HASH = 0x861fcab33b8882c3e9d109fdeaf29d2c8b62a06079561b1c0b106c1ce04575f4`. **Unaudited; runs in the local test bench only (`COLD_HASH`/`CHECKS_HASH` bind test-world addresses); do not use with real funds.**
 
 ### Added
@@ -320,6 +334,8 @@ Pre-canonical hardening release with a new `src/` bytecode tree and `codehash.lo
 - **EIP-7702 module guard.** `GlauxAccount._forwardIfAdmissible` never delegates to a module whose code starts with the EIP-7702 delegation designator `0xef0100`, whose code hash does not identify the code a `DELEGATECALL` would run ([Specification §5.10](docs/spec/spec-part-02.md#510-dispatch-and-standard-interfaces)).
 
 ## [0.1.2] - 2026-12-06
+
+**Summary:** Adds the recovery walkthrough, verification matrix, independent recovery CLI prototype, long-history replay curves, two-chain comparative fixtures, and documentation consistency CI gates (`src/` unchanged).
 
 Documentation, independent recovery tooling, comparative evidence, and CI maintenance pre-release (`src/` bytecode tree and `codehash.lock` identical to `v0.1.0` and `v0.1.1`). **Unaudited; runs in the local test bench only (`COLD_HASH`/`CHECKS_HASH` bind test-world addresses); do not use with real funds.**
 
@@ -347,6 +363,8 @@ Documentation, independent recovery tooling, comparative evidence, and CI mainte
 
 ## [0.1.1] - 2026-12-03
 
+**Summary:** Aligns specification errata, signing-domain details, and CI sharding with the `v0.1.0` bytecode (`src/` unchanged).
+
 Documentation, specification errata, and CI maintenance pre-release (`src/` bytecode tree identical to `v0.1.0`). **Unaudited; runs in the local test bench only (`COLD_HASH`/`CHECKS_HASH` bind test-world addresses); do not use with real funds.**
 
 ### CI
@@ -363,6 +381,8 @@ Documentation, specification errata, and CI maintenance pre-release (`src/` byte
 - Aligned specification and public documentation with `v0.1.0` bytecode (`src/` unchanged): corrected the `pqSpend` signing domain (`chainId` and expiry bound), ERC-4337 `execute4337` single entry configuration check, partial ERC-1271 revocation semantics on slot changes, `pqSpend` `BadConfig` vs `BadAuth` error precedence, released selector/port/Cold-entry counts (`10` / `8` / `6`, with [§8](docs/spec/spec-part-03.md#8-code-upgrades) `SEL_UPGRADE` marked as future design), local test-bench boundary (`COLD_HASH`/`CHECKS_HASH` test-world literals, no published deployment salts or `script/Deploy.s.sol`), EIP-7702 designator module boundary, SLH-DSA software/paper custody note, and CI test-exclusion disclosures (#10).
 
 ## [0.1.0] - 2026-12-03
+
+**Summary:** Initial pre-release of the immutable 2-of-3 / 2-of-4 smart account core, P-256 and Pure SLH-DSA-SHA2-128s verifiers, MIGRA reserve path, independent Python oracle, and normative specification.
 
 First pre-release of the glaux reference implementation. **Unaudited; runs in the local test bench only (`COLD_HASH`/`CHECKS_HASH` bind test-world addresses); do not use with real funds.** Release `v0.1.0` includes account creation with post-quantum fingerprints, MIGRA, post-quantum spending, and integrated verification; see [docs/milestones.md](docs/milestones.md) for what remains open.
 

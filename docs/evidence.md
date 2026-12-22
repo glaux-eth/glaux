@@ -329,3 +329,210 @@ Several design questions remain open until measured in the verification matrix o
 - **Sequence v3 equivalence.** The [comparison](comparison.md#common-untouched-network-recovery-scenario) pairs the published Sequence v3 receipts (`274,064` / `277,055` gas) with [isolated `v0.6.0` recovery](e8-comparative-fixtures.md#isolated-chain-b-recovery) (`421,200` / `450,695` gas for three / four keys). Sequence used less gas and calldata but required `307 B` / `349 B` of archived update links in the tested flow. Publishing those links on Chain A would change the archive requirement. glaux relies on public logs and transaction inputs and recovers in one transaction. The cost of the two approaches on public networks remains open.
 - **Long-history compaction and archive dependency.** Without a trusted checkpoint, an untouched network copy must replay every historical classical block in `updateNonce` order; local Foundry curves measured on an already-anchored clone ([`replay-cost-curve.md`](replay-cost-curve.md)) show that `k = 100` fits EIP-7825 (`16.77M`) on `0x100` while `k = 255` requires multi-transaction chunking (`4` txs at chunk `64` on `0x100`; `19` txs at chunk `14` on `P256SoftVerifier`). Birth cost on an untouched copy, live rollup L1 data fees, and archive-free public recovery remain open.
 - **Consumer hardware for SLH-DSA and correlated reserve placement.** Until consumer hardware wallets hold FIPS 205 SLH-DSA keys, reserve custody on paper or isolated software reintroduces secret backup trade-offs, and placing reserve keys alongside daily phone/cloud credentials correlates their loss ([post-quantum design](post-quantum.md)).
+
+## Historical prototype cost baselines (archived)
+
+These historical prototype measurements, dated 2026-11-04 USD baselines, pre-integration derived design deltas, and `v0.2.0` Osaka `2^24` tables were moved out of normative [Specification §4](spec/spec-part-01.md#4-cost-measurement) to separate historical baselines from normative qualification rules. None of these tables qualifies any release build.
+
+**Historical economic snapshot (2026-11-04 10:17 UTC):** ETH/USD `$2,321.62` (Chainlink block `26340960`); fork blocks: Ethereum `26340955`, Base `53500022`, Arbitrum `521152218`; historical gas prices (2026-10-28 to 2026-11-04): Ethereum p50 `0.079188946 gwei`, p90 `0.648780869 gwei`; Base p50 `0.00605815825 gwei`; Arbitrum p50 `0.020012 gwei`. Arbitrum scenario estimates hold current L1 fees constant at zero; Arbitrum withdrawal remains `pending` gas-only without USD conversion.
+
+**Archived pre-integration size projection:** Earlier analytical projections estimated `GlauxAccount` at `19,499–20,514 B` before per-seat voting and the upgrade channel (`<= 22,474 B` after both, vs `24,740–26,150 B` without `GlauxCold`), `GlauxCold` at `14,528–16,630 B`, and `GlauxChecks` at `16,300–20,600 B` (from an initial `12,601 B` gate build). Actual frozen `v0.6.0` candidate sizes appear under [candidate contract sizes](#candidate-contract-sizes).
+
+### Historical prototype operation costs
+
+The table below reports gas frames (`historical-measurement`) from an earlier prototype that included an inline quantum canary (`B` variants) and an omit-reserve variant without the 32-byte tail (`DC0`). These frames do NOT include `BIRTH`/`BIRTHPQ` creation proofs, `validUntil`, the EIP-191 `0x00` envelope, or the mandatory 32 B configuration tail `X` ([Specification §5.3](spec/spec-part-02.md#53-configuration-commitment)). Signer pair shorthand: `D` = `P256_RAW`, `C` = `SECP256K1_RAW` (3 seats, or `DC4` for 4 seats), `E` = `SECP256K1_EIP712`, `K` = `SECP256K1_RAW`, `W` = `P256_WEBAUTHN`.
+
+| # | Operation | Safe ECDSA | Safe PK WK | Safe PK WW | DC B | DC4 B | DC3 B | DC0 | EE B | KK B | WK B | WW B |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | Creation + first ETH send | 388,549 | 517,086 | 643,138 | 132,743 | 133,521 | 132,743 | 129,233 | 129,519 | 128,277 | 139,870 | 151,483 |
+| 2 | ETH send | 65,578 | 84,680 | 101,237 | 64,419 | 65,239 | 64,431 | 63,704 | 61,213 | 59,971 | 71,552 | 83,125 |
+| 3 | ERC-20 send | 72,230 | 91,294 | 107,886 | 70,364 | 71,172 | 70,364 | 69,637 | 67,122 | 65,904 | 77,485 | 89,046 |
+| 4 | Approve + swap (bundled) | 103,295 | 122,335 | 138,901 | 97,944 | 98,763 | 97,956 | 97,241 | 94,738 | 93,507 | 105,077 | 116,639 |
+| 5 | Key change #1 | 87,726 | 104,787 | 230,874 | 59,596 | 60,466 | 59,620 | 58,917 | 57,030 | 55,183 | 66,753 | 89,882 |
+| 6 | ETH send after 1 change | 65,602 | 84,671 | 101,237 | 64,230 | 65,025 | 64,230 | 63,515 | 60,987 | 59,757 | 71,350 | 82,923 |
+| 7 | ERC-20 send after 1 change | 72,242 | 91,309 | 107,874 | 70,151 | 70,970 | 70,163 | 69,436 | 66,920 | 65,714 | 77,283 | 88,856 |
+| 8 | Approve + swap after 1 change | 103,307 | 122,335 | 138,877 | 97,742 | 98,549 | 97,754 | 97,039 | 94,536 | 93,305 | 104,875 | 116,449 |
+| 9 | Key change #2 | 87,738 | 104,778 | 230,874 | 59,430 | 60,252 | 59,430 | 58,715 | 56,816 | 54,970 | 66,515 | 89,692 |
+| 10 | ETH send after 2 changes | 65,590 | 84,683 | 101,249 | 64,230 | 65,037 | 64,206 | 63,515 | 61,011 | 59,781 | 71,350 | 82,923 |
+| 11 | ERC-20 send after 2 changes | 72,242 | 91,321 | 107,886 | 70,151 | 70,970 | 70,163 | 69,448 | 66,932 | 65,714 | 77,283 | 88,856 |
+| 12 | Approve + swap after 2 changes | 103,307 | 122,335 | 138,889 | 97,718 | 98,561 | 97,754 | 97,039 | 94,536 | 93,305 | 104,863 | 116,425 |
+
+- **Observed minimum prototype `Safe − glaux` differences (`ETH send`):** `1,159` (`DC B`), `339` (`DC4 B`), `1,147` (`DC3 B`), `1,874` (`DC0`), `4,365` (`EE B`), `5,607` (`KK B`) against Safe ECDSA; `13,128` (`WK B`) and `18,112` (`WW B`) against Safe passkey with matching WebAuthn count (`DC0` is retired). Derived prototype ETH-send L2 ratios vs Safe: `0.873` (Base), `0.882` (Optimism), `0.872` (Arbitrum).
+- **Historical deferred-delivery and ERC-4337 prototype frames:** Deferred replay prototype upper bounds: `98,165` gas (`k = 1`) and `128,914` gas (`k = 2`) vs derived Safe sums `153,328` and `241,054` gas. Historical `Safe + Safe4337Module` comparator values: `491,397` / `126,695` / `133,725` / `166,253` gas vs prototype `glaux` `DC`: `221,432` / `112,511` / `118,763` / `145,208` gas (`pending` on final build). Empty-calldata ETH reception: `23,740` gas vs `27,329` gas on Safe.
+- **Historical prototype optimisation deltas:** Lightweight `Executed` event (`-680` gas on `DC`; `63,559 → 62,855` on `DC4` with canary); unadopted `via-IR` experiment (`-596` gas on `DC4` ETH send `65,239 → 64,643`; `-629` gas on `DC` `64,419 → 63,790`).
+- **Historical prototype `(zero, non-zero)` byte counts (`DC B`):** `(22, 325)`, `(23, 292)`, `(58, 318)`, `(121, 411)`, `(3, 366)`, `(22, 293)`, `(59, 317)`, `(121, 411)`, `(0, 369)`, `(22, 293)`, `(59, 317)`, `(123, 409)`.
+
+### Historical `v0.2.0` Osaka `2^24` grid and creation scenario
+
+**Superseded analytical model:** Before integration, sizing used `G(k, q) = 3,007,773 + 3,150,121k + 1,493,387q − (2 + 2k + q) × 538,307` (`derived` + unknown `U`, placing `(3, 9)` at `16,747,400` gas and `(4, 6)` at `15,955,667` gas).
+
+**Measured `v0.2.0` Osaka grid (`measured`, local test bench):** Foundry `1.7.1`, `solc 0.8.28+commit.7893614a` (`via_ir = false`), `solc 0.8.21` (`P256Verifier`), `foundry.osaka.toml` (`isolate = true`), real `GlauxSlhVerifier`, `src/` commits `fa5b476` / `ef0267e`, `test/migra/MigraCapGrid2p24.t.sol` (`9/9` pass). `WITHIN_95_PCT` means `gasUsed <= 15,938,355` (95% of `2^24`).
+
+| `k` | Max `q` under `2^24` in model | Max `q` within 95% in model | Measured max `q` (`WITHIN_95_PCT`, `capLimit = ok`) |
+|---:|---:|---:|---:|
+| 0 | 0 | 0 | 0 |
+| 1 | 4 | 4 | 4 |
+| 2 | 8 | 8 | 8 |
+| 3 | 9 | 8 | 8 |
+| 4 | 6 | 5 | 6 |
+
+| `MIGRA (k, q)` | Verifications | `gasUsed` | Class | `capLimit` | Notes |
+|---|---:|---:|---|---|---|
+| `(0, 0)` | 2 | 2,043,765 | `WITHIN_95_PCT` | ok | `execGas` 1,768,025; `zeroFreeBound` 2,044,497 |
+| `(1, 0)` | 4 | 3,987,529 | `WITHIN_95_PCT` | ok | |
+| `(1, 4)` | 8 | 7,912,940 | `WITHIN_95_PCT` | ok | |
+| `(2, 0)` | 6 | 6,029,523 | `WITHIN_95_PCT` | ok | |
+| `(2, 8)` | 14 | 13,865,285 | `WITHIN_95_PCT` | ok | |
+| `(3, 0)` | 8 | 7,905,764 | `WITHIN_95_PCT` | ok | |
+| `(3, 8)` | 16 | 15,836,348 | `WITHIN_95_PCT` | ok | `zeroFreeBound` 15,842,732 |
+| `(3, 9)` | 17 | 16,831,512 | `OVER_2P24` | fail | |
+| `(3, 12)` | 20 | 19,782,969 | `OVER_2P24` | fail | |
+| `(4, 0)` | 10 | 9,961,990 | `WITHIN_95_PCT` | ok | |
+| `(4, 6)` | 16 | 15,749,596 | `WITHIN_95_PCT` | ok | `zeroFreeBound` 15,755,536 |
+| `(4, 7)` | 17 | 16,637,264 | `OVER_95_PCT` | fail | Fails under `2^24` due to 63/64 forwarding |
+| `(4, 8)` | 18 | 17,871,053 | `OVER_2P24` | fail | |
+| `(4, 16)` | 26 | 25,699,646 | `OVER_2P24` | fail | |
+
+Standalone `SEL_PQ_CERT` (`q = 4k`, `6k` verifications):
+
+| `k` | Verifications | `gasUsed` (`MODE_PQ = 0`) | `gasUsed` (`MODE_PQ = 1`) | Class | `capLimit` |
+|---:|---:|---:|---:|---|---|
+| 1 | 6 | 5,901,026 | 5,884,779 | `WITHIN_95_PCT` | ok |
+| 2 | 12 | 11,873,244 | 11,843,695 | `WITHIN_95_PCT` | ok |
+| 3 | 18 | 17,806,897 | 17,763,139 | `OVER_2P24` | fail |
+| 4 | 24 | 23,740,565 | 23,681,798 | `OVER_2P24` | fail |
+
+Conservative `INIT_RESERVE` (`n = 4`, worst-case WebAuthn `adLen = 255`, `cfLen = 1,966`): all `8` transitions `WITHIN_95_PCT`, `capLimit = ok`: `0→1` `1,221,773`; `0→2` `2,227,531`; `0→3` `3,142,030`; `0→4` `4,127,212`; `1→2` `1,197,592`; `1→3` `2,164,154`; `1→4` `3,297,800`; batched `0→1→2` `2,544,644`.
+
+Worst-case WebAuthn creation (`initialize` through `GlauxEntry`, `adLen = 255`, `cfLen = 1,966`, zero-free curve signatures): all `10` `(n, m)` cells `WITHIN_95_PCT`, `capLimit = ok`.
+
+| `n` | `m = 0` | `m = 1` | `m = 2` | `m = 3` | `m = 4` |
+|---:|---:|---:|---:|---:|---:|
+| 3 | 339,286 | 1,376,406 | 2,303,867 | 3,306,536 | 4,346,280 |
+| 4 | 413,306 | 1,459,141 | 2,446,085 | 3,396,118 | 4,357,715 |
+
+**SLH-DSA verification variance (`test/slh/SlhGas.t.sol`):** Across `39` account-shape signatures: `763,405`–`899,985` gas (spread `136,580`). Across `14` NIST ACVP pure-mode signatures: `783,519`–`892,309` gas (spread `108,790`). Asserted thresholds: account shape `807,410`; `fors4095` `831,765`; `fors0` `836,560`; `leaf0` `836,710`; `leaf511` `846,350`. Boundary cells `(3, 8)` and `(4, 6)` sit `95,623` and `182,819` gas below the 95% line by `zeroFreeBound`.
+
+**Derived creation cost scenario (`derived` + unknown `U`, 2026-11-04 prices):** Ethereum Safe baseline `388,549` gas (`$0.071–$0.585`), Base Safe `396,760` gas (`$0.0056–$0.0060`), Arbitrum Safe `396,772` gas (`$0.0184–$0.0186`); EOA first ETH send (`21,000` gas) `$0.0039–$0.0316` (Ethereum), `$0.0003` (Base), `$0.0010` (Arbitrum), excluding L1 data fees, operator fees, and relayer compensation.
+
+| `m` | Gas `Lean128s` (`×Safe` Ethereum) | Ethereum USD | Base USD | Arbitrum USD | Optimism |
+|---:|---|---:|---:|---:|---|
+| 0 | 183,413 (0.47) | 0.034–0.276 | 0.0026–0.0028 | 0.0085–0.0086 | `pending` |
+| 1 | 1,131,824 (2.91) | 0.208–1.705 | 0.0159–0.0170 | 0.0526–0.0530 | `pending` |
+| 2 | 2,080,235 (5.35) | 0.382–3.133 | 0.0293–0.0313 | 0.0966–0.0973 | `pending` |
+| 3 | 3,028,646 (7.79) | 0.557–4.562 | 0.0426–0.0456 | 0.1407–0.1417 | `pending` |
+| 4 | 3,977,057 (10.24) | 0.731–5.990 | 0.0559–0.0599 | 0.1848–0.1861 | `pending` |
+
+### Historical 2026-11-04 EOA and annual baselines
+
+All EOA cells below use `historical-measurement` gas frames and `derived` USD p50 at 2026-11-04 prices (`—` denotes not applicable because an EOA has no in-place rotation or fourth-key activation).
+
+| Network | Operation | Description | EOA gas | EOA USD p50 | Status (gas; USD) |
+|---|---|---|---:|---:|---|
+| ethereum | `open` | Creation + first ETH | 21,000 | 0.003860779 | `historical-measurement` (creation = 0); `derived` |
+| ethereum | `create` | Incremental creation | 0 | 0 | `derived` (no on-chain tx); `$0` |
+| ethereum | `eth` | ETH send | 21,000 | 0.003860779 | `historical-measurement`; `derived` |
+| ethereum | `erc20` | USDC send | 44,944 | 0.008262803 | `historical-measurement`; `derived` |
+| ethereum | `approve` | Approve USDC | 55,558 | 0.010214152 | `historical-measurement`; `derived` |
+| ethereum | `swap` | Swap after approve | 118,219 | 0.021734166 | `historical-measurement`; `derived` |
+| ethereum | `apswap` | Approve + swap (2 EOA txs) | 173,777 | 0.031948318 | `derived` (sum of 2 txs); `derived` |
+| ethereum | `dep_base` | Deposit L1→Base | 620,555 | 0.114086952 | `historical-measurement`; `derived` |
+| ethereum | `dep_arb` | Deposit L1→Arbitrum | 91,101 | 0.016748613 | `historical-measurement`; `derived` |
+| ethereum | `kc` | Key change | — | — | Not applicable |
+| ethereum | `act4` | Fourth key activation | — | — | Not applicable |
+| ethereum | `eth1` | ETH after 1 change | 21,000 | 0.003860779 | `historical-measurement`; `derived` |
+| ethereum | `erc20_1` | USDC after 1 change | 44,944 | 0.008262803 | `historical-measurement`; `derived` |
+| ethereum | `apswap1` | Approve + swap after 1 change | 173,777 | 0.031948318 | `derived` (sum of 2 txs); `derived` |
+| ethereum | `kc2` | Second key change | — | — | Not applicable |
+| base | `open` | Creation + first ETH | 21,000 | 0.000299372 | `historical-measurement` (creation = 0); `derived` |
+| base | `create` | Incremental creation | 0 | 0 | `derived` (no on-chain tx); `$0` |
+| base | `eth` | ETH send | 21,000 | 0.000299372 | `historical-measurement`; `derived` |
+| base | `erc20` | USDC send | 44,855 | 0.000637850 | `historical-measurement`; `derived` |
+| base | `approve` | Approve USDC | 55,437 | 0.000786726 | `historical-measurement`; `derived` |
+| base | `swap` | Swap after approve | 116,995 | 0.001652607 | `historical-measurement`; `derived` |
+| base | `apswap` | Approve + swap (2 EOA txs) | 172,432 | 0.002439333 | `derived` (sum of 2 txs); `derived` |
+| base | `wd_base` | Base→L1 withdrawal initiated | 116,353 | 0.001640455 | `historical-measurement`; `derived` |
+| base | `kc` | Key change | — | — | Not applicable |
+| base | `act4` | Fourth key activation | — | — | Not applicable |
+| base | `eth1` | ETH after 1 change | 21,000 | 0.000299372 | `historical-measurement`; `derived` |
+| base | `erc20_1` | USDC after 1 change | 44,855 | 0.000637850 | `historical-measurement`; `derived` |
+| base | `apswap1` | Approve + swap after 1 change | 172,432 | 0.002439333 | `derived` (sum of 2 txs); `derived` |
+| base | `kc2` | Second key change | — | — | Not applicable |
+| arbitrum | `open` | Creation + first ETH | 21,000 | 0.000975665 | `historical-measurement` (creation = 0); `derived` |
+| arbitrum | `create` | Incremental creation | 0 | 0 | `derived` (no on-chain tx); `$0` |
+| arbitrum | `eth` | ETH send | 21,000 | 0.000975665 | `historical-measurement`; `derived` |
+| arbitrum | `erc20` | USDC send | 44,855 | 0.002083975 | `historical-measurement`; `derived` |
+| arbitrum | `approve` | Approve USDC | 55,437 | 0.002575617 | `historical-measurement`; `derived` |
+| arbitrum | `swap` | Swap after approve | 124,910 | 0.005803351 | `historical-measurement`; `derived` |
+| arbitrum | `apswap` | Approve + swap (2 EOA txs) | 180,347 | 0.008378968 | `derived` (sum of 2 txs); `derived` |
+| arbitrum | `wd_arb` | Arbitrum→L1 withdrawal scenario | 77,583 | — | `pending` (gas RPC scenario estimate); no USD |
+| arbitrum | `kc` | Key change | — | — | Not applicable |
+| arbitrum | `act4` | Fourth key activation | — | — | Not applicable |
+| arbitrum | `eth1` | ETH after 1 change | 21,000 | 0.000975665 | `historical-measurement`; `derived` |
+| arbitrum | `erc20_1` | USDC after 1 change | 44,855 | 0.002083975 | `historical-measurement`; `derived` |
+| arbitrum | `apswap1` | Approve + swap after 1 change | 180,347 | 0.008378968 | `derived` (sum of 2 txs); `derived` |
+| arbitrum | `kc2` | Second key change | — | — | Not applicable |
+
+**Same-key-count Safe comparator snapshot (ETH send before key changes, 2026-11-04):**
+
+| Network | DC gas / USD p50 | DC4 gas / USD p50 | Safe 2/3 gas / USD p50 | Safe 2/4 gas / USD p50 |
+|---|---:|---:|---:|---:|
+| ethereum | 64,331 / 0.011827038 | 65,151 / 0.011977792 | 65,602 / 0.012060707 | 65,578 / 0.012056295 |
+| base | 64,343 / 0.000917389 | 65,163 / 0.000929411 | 73,837 / 0.001050596 | 73,849 / 0.001050767 |
+| arbitrum | 64,343 / 0.002989392 | 65,163 / 0.003027490 | 73,849 / 0.003431044 | 73,837 / 0.003430486 |
+
+**Historical annual usage profiles (Year 1 and Year 2, 2026-11-04 snapshot; gas / USD p50 / `×EOA` USD ratio):**
+
+| Network | Year | Profile | EOA gas / USD | DC gas / USD / ×EOA | DC4 gas / USD / ×EOA | WK gas / USD / ×EOA | WW gas / USD / ×EOA |
+|---|---:|---|---:|---:|---:|---:|---:|
+| ethereum | 1 | minimum | 21,000 / 0.003860779 | 129,902 / 0.023882046 / 6.185810 | 191,874 / 0.035275390 / 9.136857 | 137,029 / 0.025192321 / 6.525190 | 148,642 / 0.027327332 / 7.078190 |
+| ethereum | 1 | light | 743,218 / 0.136638133 | 1,324,229 / 0.243455053 / 1.781750 | 1,397,585 / 0.256941307 / 1.880451 | 1,431,232 / 0.263127195 / 1.925723 | 1,616,321 / 0.297155186 / 2.174760 |
+| ethereum | 1 | medium | 3,667,980 / 0.674345802 | 5,573,307 / 1.024633770 / 1.519449 | 5,684,037 / 1.044991109 / 1.549637 | 6,008,534 / 1.104648792 / 1.638104 | 6,725,519 / 1.236464076 / 1.833576 |
+| ethereum | 1 | heavy | 18,339,900 / 3.371729008 | 27,366,027 / 5.031152136 / 1.492158 | 27,671,781 / 5.087363982 / 1.508829 | 29,513,798 / 5.426012620 / 1.609267 | 33,005,855 / 6.068015569 / 1.799675 |
+| ethereum | 2 | minimum | 21,000 / 0.003860779 | 64,154 / 0.011794497 / 3.054952 | 64,937 / 0.011938449 / 3.092238 | 71,274 / 0.013103485 / 3.394000 | 82,847 / 0.015231143 / 3.945095 |
+| ethereum | 2 | light | 743,218 / 0.136638133 | 1,255,772 / 0.230869464 / 1.689642 | 1,267,772 / 0.233075624 / 1.705788 | 1,362,613 / 0.250511823 / 1.833396 | 1,547,818 / 0.284561140 / 2.082589 |
+| ethereum | 2 | medium | 3,667,980 / 0.674345802 | 5,496,026 / 1.010425918 / 1.498379 | 5,544,716 / 1.019377411 / 1.511654 | 5,930,503 / 1.090303055 / 1.616831 | 6,648,156 / 1.222241148 / 1.812484 |
+| ethereum | 2 | heavy | 18,339,900 / 3.371729008 | 27,242,762 / 5.008490280 / 1.485437 | 27,482,828 / 5.052625608 / 1.498527 | 29,386,711 / 5.402648102 / 1.602338 | 32,882,316 / 6.045303339 / 1.792939 |
+| base | 1 | minimum | 21,000 / 0.000299372 | 129,902 / 0.001847992 / 6.172892 | 191,898 / 0.002733911 / 9.132148 | 137,029 / 0.001950185 / 6.514250 | 148,642 / 0.002115549 / 7.066619 |
+| base | 1 | light | 739,994 / 0.010523124 | 1,321,137 / 0.018817811 / 1.788234 | 1,394,397 / 0.019868932 / 1.888121 | 1,428,008 / 0.020349981 / 1.933835 | 1,613,025 / 0.022984624 / 2.184201 |
+| base | 1 | medium | 3,649,704 / 0.051892075 | 5,555,595 / 0.079123162 / 1.524764 | 5,665,773 / 0.080715699 / 1.555453 | 5,990,258 / 0.085354621 / 1.644849 | 6,706,955 / 0.095560500 / 1.841524 |
+| base | 1 | heavy | 18,248,520 / 0.259460376 | 27,277,515 / 0.388492340 / 1.497309 | 27,580,413 / 0.392911234 / 1.514340 | 29,422,418 / 0.419242268 / 1.615824 | 32,913,035 / 0.468949266 / 1.807402 |
+| base | 2 | minimum | 21,000 / 0.000299372 | 64,154 / 0.000914707 / 3.055418 | 64,937 / 0.000926205 / 3.093824 | 71,274 / 0.001016801 / 3.396445 | 82,847 / 0.001181597 / 3.946918 |
+| base | 2 | light | 739,994 / 0.010523124 | 1,252,596 / 0.017844897 / 1.695779 | 1,264,620 / 0.018021270 / 1.712540 | 1,359,413 / 0.019376300 / 1.841307 | 1,544,522 / 0.022012248 / 2.091798 |
+| base | 2 | medium | 3,649,704 / 0.051892075 | 5,477,894 / 0.078020276 / 1.503510 | 5,526,728 / 0.078736533 / 1.517313 | 5,912,371 / 0.084249096 / 1.623545 | 6,629,592 / 0.094462410 / 1.820363 |
+| base | 2 | heavy | 18,248,520 / 0.259460376 | 27,152,102 / 0.386712469 / 1.490449 | 27,392,888 / 0.390244186 / 1.504061 | 29,296,051 / 0.417448861 / 1.608912 | 32,789,496 / 0.467195986 / 1.800645 |
+| arbitrum | 1 | minimum | 21,000 / 0.000975665 | 129,890 / 0.006034723 / 6.185238 | 191,898 / 0.008915631 / 9.138000 | 137,041 / 0.006366960 / 6.525762 | 148,642 / 0.006905946 / 7.078190 |
+| arbitrum | 1 | light | 755,824 / 0.035115779 | 1,336,931 / 0.062114161 / 1.768839 | 1,410,323 / 0.065523972 / 1.865941 | 1,443,706 / 0.067074955 / 1.910109 | 1,628,867 / 0.075677583 / 2.155088 |
+| arbitrum | 1 | medium | 3,744,684 / 0.173978990 | 5,650,419 / 0.262519933 / 1.508917 | 5,761,185 / 0.267666150 / 1.538497 | 6,084,554 / 0.282689957 / 1.624851 | 6,801,923 / 0.316019107 / 1.816421 |
+| arbitrum | 1 | heavy | 18,723,420 / 0.869894951 | 27,751,683 / 1.289350392 / 1.482191 | 28,057,473 / 1.303557475 / 1.498523 | 29,893,754 / 1.388871566 / 1.596597 | 33,387,923 / 1.551211565 / 1.783217 |
+| arbitrum | 2 | minimum | 21,000 / 0.000975665 | 64,154 / 0.002980611 / 3.054952 | 64,937 / 0.003016990 / 3.092238 | 71,262 / 0.003310851 / 3.393429 | 82,823 / 0.003847978 / 3.943952 |
+| arbitrum | 2 | light | 755,824 / 0.035115779 | 1,268,282 / 0.058924711 / 1.678012 | 1,280,426 / 0.059488924 / 1.694080 | 1,375,075 / 0.063886341 / 1.819306 | 1,559,968 / 0.072476518 / 2.063930 |
+| arbitrum | 2 | medium | 3,744,684 / 0.173978990 | 5,572,298 / 0.258890411 / 1.488056 | 5,621,564 / 0.261179322 / 1.501212 | 6,006,631 / 0.279069635 / 1.604042 | 6,722,988 / 0.312351767 / 1.795342 |
+| arbitrum | 2 | heavy | 18,723,420 / 0.869894951 | 27,624,122 / 1.283423875 / 1.475378 | 27,867,068 / 1.294711209 / 1.488354 | 29,767,351 / 1.382998850 / 1.589846 | 33,256,476 / 1.545104503 / 1.776197 |
+
+### Historical derived design deltas
+
+All entries below summarize pre-integration design deltas relative to the historical prototype upper-bound baseline (which included an inline quantum canary); every delta is `derived` or `estimate` (`pending` final integrated measurement):
+
+| # | Design delta | Section | Estimated spend delta (gas) | Estimation basis |
+|---:|---|---|---:|---|
+| 1 | Canary removal | [Specification §6.1](spec/spec-part-02.md#61-reserve-at-creation) | `<= 0` (removes instructions and first-spend external read) | Prototype source comparison |
+| 2 | `validUntil` (`5 B`) in calldata and digest | [Specification §5.6](spec/spec-part-02.md#56-compact-calldata-format), [§5.7](spec/spec-part-02.md#57-signature-domains) | `~+110` (`80` calldata + hash + check) | `16 gas` per non-zero byte (`estimate`) |
+| 3 | EIP-191 `0x00` envelope | [Specification §5.7](spec/spec-part-02.md#57-signature-domains) | `~+60` (`54 B` Keccak-256) | `30 + 6/word` Keccak cost (`estimate`) |
+| 4 | Lightweight `Executed` event | [Specification §4.5](spec/spec-part-01.md#45-cost-optimisations-considered) | `-680` | Prototype differential measurement |
+| 5 | Overflow checks, reserved bits, canonical value encoding | [Specification §5.4](spec/spec-part-02.md#54-state-word), [§5.6](spec/spec-part-02.md#56-compact-calldata-format) | `~+50–80` | Instruction `estimate` |
+| 6 | Signer `REPLACE`: `+97 B` (`op` + 3 words), event, PQ anchor read; one `Discover` `LOG2` per `REPLACE`/`ADD` block | [Specification §7.4](spec/spec-part-03.md#74-key-replacement-and-deferred-delivery), [§7.10](spec/spec-part-03.md#710-errors-and-events) | `pending` (`Discover`: `+1,125` per `REPLACE`/`ADD` block, `0` on `REMOVE`, `INIT_RESERVE`, and curve spend) | Full-frame measurement required; `LOG2` = `375 + 2 × 375` gas (`derived`) |
+| 7 | `32 B` tail `X` always present (even without reserve) | [Specification §5.3](spec/spec-part-02.md#53-configuration-commitment) | `+715` without reserve (`DC B − DC0`); `0` with reserve | Prototype `DC B` vs `DC0` frames |
+| 8 | Hybrid `initialize` + `Configured` + `n` `Discover` logs in first op, extended `GlauxEntry` prefix, two storage slots, single forwarding `CALL` | [Specification §5.8](spec/spec-part-02.md#58-atomic-creation-with-full-proofs), [§7.10](spec/spec-part-03.md#710-errors-and-events) | `pending` (`Discover`: `+3,375` at `n = 3`, `+4,500` at `n = 4` on birth; `0` on curve spend) | Full-frame birth measurement required (`derived`) |
+| 9 | Renamed typehashes; account moved to EIP-191 envelope | [Specification §5.7](spec/spec-part-02.md#57-signature-domains) | `~0` | Structural equivalence (`estimate`) |
+| 10 | ERC-4337 `expectedConfig` + `expectedUpdateNonce` (`+34 B`) parsed/checked in both phases | [Specification §7.2](spec/spec-part-03.md#72-erc-4337-spending) | `pending` (`0` on native path) | ERC-4337 measurement required |
+| 11 | `INIT_RESERVE`/certificate also write PQ anchor; module forwarding checks code and advances packed epoch | [Specification §5.5](spec/spec-part-02.md#55-write-invariants), [§6.5](spec/spec-part-02.md#65-spending-after-migra) | `pending` | Cold-path measurement required |
+| 12 | `pqRoot` as first field of PQ spend digest | [Specification §5.7](spec/spec-part-02.md#57-signature-domains), [§7.8](spec/spec-part-03.md#78-migra-spending-and-module-replacement) | `0` on curve spend; PQ spend: `0 B` extra calldata, `+6` gas Keccak list cost | Keccak `30 + 6/word` (`derived`) |
+| 13 | PQ openings against PQ anchor only | [Specification §5.6](spec/spec-part-02.md#56-compact-calldata-format), [§7.7](spec/spec-part-03.md#77-post-quantum-certificate-and-conservative-addition) | `0` on curve spend; PQ ops: `-(33 + 32n) B` per opening and fewer Keccak calls | Grammar [§5.6](spec/spec-part-02.md#56-compact-calldata-format) |
+| 14 | Ordinary key possession proofs at creation | [Specification §5.8](spec/spec-part-02.md#58-atomic-creation-with-full-proofs) | `pending` full frame (analytical per-seat model: `4,905` kind 3, `5,526` kind 4, `9,471` kind 1, `16,486`–`51,384` kind 2) | Calldata `16/B`, `P-256` `6,900`, `ecrecover` `3,000`, Keccak |
+| 15 | Post-quantum proofs at creation, conservative additions, and certificates | [Specification §5.8](spec/spec-part-02.md#58-atomic-creation-with-full-proofs), [§6.2](spec/spec-part-02.md#62-reserve-vector-and-epoch) | Final format: `7,889 B` per fingerprint; `pending` full frame | Format size and [§6.6](spec/spec-part-02.md#66-post-quantum-cost-references) |
+| 16 | `ROTATED` and `commitmentHigh` from hybrid `initialize`, decoder/self-call, and birth in 4337 validation | [Specification §5.4](spec/spec-part-02.md#54-state-word), [§7.2](spec/spec-part-03.md#72-erc-4337-spending) | `pending` | Full-frame measurement required |
+| 17 | Signed `minCallGas` (`uint32`) per `Calls` element and gas guard before each `CALL` | [Specification §7.1](spec/spec-part-03.md#71-native-spending) | `+4 B` per `Calls` element; gas `pending` | Calldata layout and full-frame measurement |
+| 18 | Per-seat voting | [Specification §5.7](spec/spec-part-02.md#57-signature-domains) | `0 B` calldata; `+192` gas Keccak list cost; `+132 B` prototype bytecode; full delta `pending` | Keccak list cost and prototype bytecode delta |
+
+For `DC4` ETH send (`derived` estimate combining rows 1–5): `65,239 + 110 + 60 − 680 + 80 ≈ 64,810` gas (vs `65,578` gas for Safe ECDSA 2-of-4), rising by ~276 gas with zero-free signatures.

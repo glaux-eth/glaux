@@ -36,7 +36,7 @@ Calls execute via `CALL` only (never `DELEGATECALL`). A revert in any call rolls
 
 The bytecode constants are `B_CALL = 2,600 + 2,600 + 9,000 + 25,000 + 256 = 39,456` gas and `B_NEW = 250,000` gas. `CALL` charges `25,000` gas only when transferring positive value to an empty recipient per EIP-161 (empty code, zero nonce, zero balance), and EIP-150 subtracts the pre-call charge before applying the `63/64` rule; EIP-150, EIP-161, and EIP-7702 gas assumptions remain `pending` live command verification. `B_NEW` applies to every recipient that the account cannot prove non-empty from `BALANCE` and `EXTCODESIZE`. Its `250,000 - 36,641 = 213,359`-gas margin over the current worst case below keeps the guard an upper bound if a fork reprices account creation. A recipient with a nonzero nonce, zero balance, and no code is not empty under EIP-161 but is still charged `B_NEW`: the guard overstates, and never understates, the cost. A value transfer to a target with a balance or code, and every zero-value call, keeps `B_CALL`. Because an EIP-7702 designator (`0xef0100 || addr`) counts as non-empty code, cold delegated-target access and new-account creation are mutually exclusive. With `41` gas measured in the local path (`derived` from isolated probe measurement), the worst case is `max(2,600 + 2,600 + 9,000, 2,600 + 9,000 + 25,000) + 41 = 36,641` gas, leaving a `39,456 - 36,641 = 2,815`-gas margin. For a recipient with code, the worst case is `2,600 + 2,600 + 9,000 + 41 = 14,241` gas; the `39,456 - 14,241 = 25,215`-gas margin buffers against network/fork variations in pre-dispatch costs (`pending` per network and fork, [§3](spec-part-01.md#3-assumptions)).
 
-Expected gas: rows 2–4, 6–8, and 10–12 of [§4.2](spec-part-01.md#42-operation-cost-comparison) (`historical-measurement`) adjusted by the derived design deltas of [§4.6](spec-part-01.md#46-derived-design-deltas). Historical prototype example (`DC B`, `historical-measurement`): ETH send `64,419` gas, Base execution ratio `0.873×` Safe.
+Expected gas: rows 2–4, 6–8, and 10–12 of the [archived prototype operation costs](../evidence.md#historical-prototype-operation-costs) (`historical-measurement`) adjusted by the derived design deltas of [§4.6](spec-part-01.md#46-derived-design-deltas). Historical prototype example (`DC B`, `historical-measurement`): ETH send `64,419` gas, Base execution ratio `0.873×` Safe.
 
 ### 7.2 ERC-4337 spending
 
@@ -590,56 +590,11 @@ Execution-only `derived` model (`pending` verification on future module code): f
 
 ### 8.3 Alternatives and estimated margins
 
-**(i) Packing module address into `STATE_SLOT` (rejected / non-viable in current layout).** Packing the target into `STATE_SLOT` would save the target `SLOAD` (`2,600` gas without a separate hash read, or `4,700 + ε` with an expected-hash slot). However, [§5.4](spec-part-02.md#54-state-word) uses all 256 bits (`192` commitment, `40` spend nonce, `16` `updateNonce`, `8` flags), leaving no room for a 160-bit address. Hybrid accounts use all commitment bits from initialization onward. Native PQ birth leaves those bits zero and `ROTATED` clear, but both modes share the layout. Truncating the hybrid commitment weakens collision resistance and the full expected codehash cannot fit in `STATE_SLOT` either. This option is rejected without altering commitment, anchor, or layout; reopening it would require layout parity, forced-collision, overflow, and pre/post-upgrade rotation tests across all indices, plus fresh review. The "ideal without hash" row below is a non-implementable counterfactual.
+**(i) Packing module address into `STATE_SLOT` (rejected / non-viable in current layout).** Packing the target into `STATE_SLOT` would save the target `SLOAD` (`2,600` gas without a separate hash read, or `4,700 + ε` with an expected-hash slot). However, [§5.4](spec-part-02.md#54-state-word) uses all 256 bits (`192` commitment, `40` spend nonce, `16` `updateNonce`, `8` flags), leaving no room for a 160-bit address. Hybrid accounts use all commitment bits from initialization onward. Native PQ birth leaves those bits zero and `ROTATED` clear, but both modes share the layout. Truncating the hybrid commitment weakens collision resistance and the full expected codehash cannot fit in `STATE_SLOT` either. This option is rejected without altering commitment, anchor, or layout; reopening it would require layout parity, forced-collision, overflow, and pre/post-upgrade rotation tests across all indices, plus fresh review.
 
-**(ii) Full replacement body (required architecture).** Separate slots and preserved guards, zero duplicate signature verification or nonce updates, and in-place target replacement preserve the account address and PQ authority while preventing hop accumulation. Without optimisations, dispatch overhead is `6,800 + ε` gas, yielding a negative execution-only margin against Safe ECDSA on Ethereum for `DC` and `DC4`; the full replacement path MUST be measured under [§8.6](#86-qualification-tests-and-evidence) and preserve the obligations of [§7](#7-operations).
+**(ii) Full replacement body (required architecture).** Separate slots and preserved guards, zero duplicate signature verification or nonce updates, and in-place target replacement preserve the account address and PQ authority while preventing hop accumulation. Without optimisations, dispatch overhead is `6,800 + ε` gas; the full replacement path MUST be measured under [§8.6](#86-qualification-tests-and-evidence) and preserve the obligations of [§7](#7-operations).
 
-**(iii) Historical prototype optimisations applied to (ii).** The lightweight `Executed` event and `via-IR` compilation are the only numeric estimates transferable from the historical prototype (`DC`: `-680` and `-629` = `-1,309` gas; `DC4`: `-704` and `-596` = `-1,300` gas; [§4.5](spec-part-01.md#45-cost-optimisations-considered)), measured separately in the prototype with unverified composition (`pending`). Because the lightweight event is already adopted in this specification, these reductions are relative to the earlier prototype, NOT an additional discount on the current design. For `WK` and `WW`, no specific measurements exist (`0` saving conservatively assumed). Assembly first-selector dispatch carries zero credited numeric saving without measurement; compact tail encoding remains excluded ([§4.5](spec-part-01.md#45-cost-optimisations-considered)) with no seat-parity trade-off; `via-IR` requires full differential parity ([§11.4](spec-part-04.md#114-independent-oracle-and-parity)); the lightweight event preserves digest and chain-recovery methods.
-
-| Lever or composite delta | Gas vs earlier prototype | Derived USD (Ethereum p50 / p90 / Base p50 / Arbitrum p50) | Evidence / provenance |
-|---|---:|---|---|
-| Event `DC` | -680 | -0.000125016 / -0.001024231 / -0.000009564 / -0.000031593 | `historical-measurement` (prototype) |
-| `via-IR` `DC` | -629 | -0.00011564 / -0.000947414 / -0.000008847 / -0.000029224 | `historical-measurement` (prototype) |
-| Event `DC4` | -704 | -0.000129428 / -0.001060381 / -0.000009902 / -0.000032708 | `historical-measurement` ([§4.5](spec-part-01.md#45-cost-optimisations-considered)) |
-| `via-IR` `DC4` | -596 | -0.000109573 / -0.000897709 / -0.000008383 / -0.00002769 | `historical-measurement` (prototype) |
-| `(iii)` on `DC`: `6,800 - 1,309`, plus `ε` | 5,491 | 0.001009502 / 0.008270669 / 0.000077229 / 0.000255113 | `derived` ([§8.2](#82-cost-method-and-comparators) + prototype `DC`, composition `pending`) |
-| `(iii)` on `DC4`: `6,800 - 1,300`, plus `ε` | 5,500 | 0.001011157 / 0.008284225 / 0.000077356 / 0.000255531 | `derived` ([§8.2](#82-cost-method-and-comparators) + prototype `DC4`, composition `pending`) |
-| `(iii)` `WK`/`WW`: no saving demonstrated, plus `ε` | 6,800 | 0.001250157 / 0.010242314 / 0.00009564 / 0.00031593 | `derived` ([§8.2](#82-cost-method-and-comparators); `pending` on `WK`/`WW`) |
-
-**Diagnostic execution-only margins for `DC` / `DC4` / `WK` / `WW`.** The baseline below is the historical prototype ETH-send margin `Safe - glaux` (NOT the current build), subtracting the forwarding delta: Ethereum `DC` `65,578 - 64,419`, `DC4` `65,578 - 65,239`, `WK` `84,680 - 71,552` (against Safe passkey), and `WW` `101,237 - 83,125` (against Safe passkey; 3-seat and 4-seat Safe passkey benchmarks remain `pending`, and `DC4` is compared conservatively against historical Safe 2-of-3 without claiming parity with Safe 2-of-4, which requires dedicated 4-seat measurement per [§4.4](spec-part-01.md#44-network-and-release-qualification)). On L2s, `DC4` models `DC + 820` gas (`32` non-zero bytes and frame difference) while keeping `DC`'s L1 data share constant (`X4` extra L1 calldata share `pending` measurement), so the `DC4` L2 row is an analytical scenario rather than a guaranteed lower bound. Base figures are gas equivalents `derived` from the prototype L1 share (not re-sampled historical fees), and Arbitrum conditionally holds L1 fees at zero. All other operations and matrix cells remain `pending` (ETH send does not prove full-matrix coverage). Post-upgrade margins shrink further by `ε` and current-design deltas ([§4.6](spec-part-01.md#46-derived-design-deltas)), excluded from the figures below.
-
-Each cell reports `gas margin; USD` in the row's network (`Ethereum p50 / p90`; `Base p50`; `Arbitrum p50`). Negative margins indicate gas/USD above the historical Safe comparator (`derived` diagnostic execution-only scenarios, NOT verified `p50` total margins):
-
-| Network / scenario | `DC` margin gas; USD | `DC4` margin gas; USD | `WK` margin gas; USD | `WW` margin gas; USD |
-|---|---|---|---|---|
-| ethereum / Un-upgraded, prototype baseline | 1,159; 0.000213078 / 0.001745712 | 339; 0.000062324 / 0.000510609 | 13,128; 0.002413539 / 0.019773691 | 18,112; 0.00332983 / 0.027280704 |
-| ethereum / Minimal 1-slot model (4,700 gas) | -3,541; -0.000651001 / -0.005333534 | -4,361; -0.000801755 / -0.006568637 | 8,428; 0.001549459 / 0.012694444 | 13,412; 0.002465751 / 0.020201458 |
-| ethereum / `(i)` non-viable ideal, no hash | -1,441; -0.000264923 / -0.002170467 | -2,261; -0.000415677 / -0.003405569 | 10,528; 0.001935537 / 0.015857512 | 15,512; 0.002851829 / 0.023364526 |
-| ethereum / `(i)` with hash / altered layout | -3,541; -0.000651001 / -0.005333534 | -4,361; -0.000801755 / -0.006568637 | 8,428; 0.001549459 / 0.012694444 | 13,412; 0.002465751 / 0.020201458 |
-| ethereum / `(ii)` full body, complete guards | -5,641; -0.001037079 / -0.008496602 | -6,461; -0.001187833 / -0.009731704 | 6,328; 0.001163382 / 0.009531377 | 11,312; 0.002079673 / 0.017038391 |
-| ethereum / `(iii)` `(ii)` + event/`via-IR` | -4,332; -0.000796424 / -0.006524956 | -5,161; -0.000948833 / -0.007773615 | 6,328; 0.001163382 / 0.009531377 | 11,312; 0.002079673 / 0.017038391 |
-| base / Un-upgraded, prototype baseline | 9,362; 0.000131674 | 8,542; 0.000120141 | 24,960; 0.000351056 | 33,639; 0.000473124 |
-| base / Minimal 1-slot model (4,700 gas) | 4,662; 0.00006557 | 3,842; 0.000054037 | 20,260; 0.000284952 | 28,939; 0.00040702 |
-| base / `(i)` non-viable ideal, no hash | 6,762; 0.000095106 | 5,942; 0.000083573 | 22,360; 0.000314488 | 31,039; 0.000436556 |
-| base / `(i)` with hash / altered layout | 4,662; 0.00006557 | 3,842; 0.000054037 | 20,260; 0.000284952 | 28,939; 0.00040702 |
-| base / `(ii)` full body, complete guards | 2,562; 0.000036034 | 1,742; 0.000024501 | 18,160; 0.000255416 | 26,839; 0.000377484 |
-| base / `(iii)` `(ii)` + event/`via-IR` | 3,871; 0.000054445 | 3,042; 0.000042785 | 18,160; 0.000255416 | 26,839; 0.000377484 |
-| arbitrum / Un-upgraded, prototype baseline | 9,430; 0.00043812 | 8,610; 0.000400023 | 24,992; 0.001161135 | 33,676; 0.001564596 |
-| arbitrum / Minimal 1-slot model (4,700 gas) | 4,730; 0.000219757 | 3,910; 0.00018166 | 20,292; 0.000942772 | 28,976; 0.001346232 |
-| arbitrum / `(i)` non-viable ideal, no hash | 6,830; 0.000317324 | 6,010; 0.000279226 | 22,392; 0.001040338 | 31,076; 0.001443799 |
-| arbitrum / `(i)` with hash / altered layout | 4,730; 0.000219757 | 3,910; 0.00018166 | 20,292; 0.000942772 | 28,976; 0.001346232 |
-| arbitrum / `(ii)` full body, complete guards | 2,630; 0.00012219 | 1,810; 0.000084093 | 18,192; 0.000845205 | 26,876; 0.001248666 |
-| arbitrum / `(iii)` `(ii)` + event/`via-IR` | 3,939; 0.000183007 | 3,110; 0.000144491 | 18,192; 0.000845205 | 26,876; 0.001248666 |
-
-**Additional prototype lever: EIP-2930 access list (`pending`, not adopted).** Prototype estimates for `A` showed `-200` gas for `glaux` and `-100` gas for Safe alongside `56` extra L1 calldata bytes, yielding only a `+100`-gas relative difference (not `+200` in extra margin). That estimate does not represent a measured upgraded path or a free read for `B`: while preserving threshold and authority, it alters the transaction envelope and MUST be tested for intrinsic list cost, access warmth, and L1 fees per network. This access-list option was considered and remains unadopted. If the prototype estimate transferred to all four pairs, scenario `(ii)` would gain `100` gas of relative margin before additional L1 data fees and checks. Actual costs and margins for all four pairs remain `pending`.
-
-| Historical access-list hypothesis (not credited) | Gas | Derived USD (Ethereum p50 / p90 / Base p50 / Arbitrum p50) | Evidence |
-|---|---:|---|---|
-| Delta `glaux` `A` | -200 | -0.000036769 / -0.000301245 / -0.000002813 / -0.000009292 | `estimate` (prototype difference) |
-| Delta Safe | -100 | -0.000018385 / -0.000150622 / -0.000001406 / -0.000004646 | `estimate` (prototype difference) |
-| Relative margin delta (hypothetical for `DC`/`DC4`/`WK`/`WW`) | 100 | 0.000018385 / 0.000150622 / 0.000001406 / 0.000004646 | `estimate` (unmeasured) |
-
-An earlier analytical optimised `DC` proxy was also evaluated: `52,292` gas on Ethereum (`59,092 + ε` with `6,800 + ε` dispatch; `derived` USD `0.009613709 / 0.078763394 / 0.000735473 / 0.0024295` and `0.010863866 / 0.089005708 / 0.000831114 / 0.00274543` in [§4.1](spec-part-01.md#41-measurement-method) order). That figure is NOT a compliant solution cost: it assumed compact calldata, `500` gas for hashing/memory, and a single non-zero word without proving feasibility, omitted required openings, guards, and invariants. The proxy was not extended to `DC4`, `WK`, `WW`, or annual profiles. The optimised annual profile was explicitly withdrawn. An upgrade cannot be funded by unproven savings or an address change; unmeasured levers belong in benchmark exploration, not in admitted figures, and [§5](spec-part-02.md#5-account-model)–[§7](#7-operations) remain unchanged.
+**(iii) Historical prototype optimisations and diagnostic margins.** Historical prototype optimisation deltas (`Executed` event, `via-IR` experiment), diagnostic execution-only margins against the historical Safe baseline, and the unadopted EIP-2930 access-list hypothesis are preserved in [Appendix A](#appendix-a--historical-upgrade-margin-estimates). Any EIP-2930 access-list envelope remains unadopted and, if ever reconsidered, MUST be tested for intrinsic list cost, access warmth, and L1 fees per network. None of those historical estimates substitutes for full-path measurement on the release build.
 
 ### 8.4 Required design and cost model
 
@@ -652,7 +607,7 @@ Delta_Safe(o, r, h) = (C_reference(o, r) - C_Safe_same_keys(o, r)) + D_dispatch(
 
 Here `C_Safe_same_keys(o, r)` is the same-key-count Safe technical comparator for that cell ([§4.2](spec-part-01.md#42-operation-cost-comparison)), `D_dispatch` includes all reads, hash checks, and forwarding, `S_body` is a **saving measured in the same benchmark** (never an automatic sum of historical prototype steps), and `D_spec` includes [§4.6](spec-part-01.md#46-derived-design-deltas). Total and worst-case gas MUST be measured regardless of sign. In execution gas, the dispatch estimate alone is `6,800 + ε` (USD in [§8.2](#82-cost-method-and-comparators)); total costs MUST use the full per-sample transaction formula rather than execution gas alone.
 
-Against the historical prototype Ethereum ETH-send baseline, offsetting the `6,800`-gas dispatch overhead beyond the un-upgraded margin corresponds to derived execution-only differences from that comparator of `6,800 - 1,159 = 5,641` gas (`$0.001037079` p50 / `$0.008496602` p90 `derived`) for `DC` and `6,800 - 339 = 6,461` gas (`$0.001187833` p50 / `$0.009731704` p90 `derived`) for `DC4`, plus `ε` and specification deltas (NOT a pre-existing available saving). On Base and Arbitrum, scenario `(ii)` lies below the historical Safe baseline (`DC`: `+2,562` / `+2,630` gas; `DC4`: `+1,742` / `+1,810` gas, [§8.3](#83-alternatives-and-estimated-margins)) before `ε`, `X4`, and new L1 calldata shares (`pending`, with no margin guaranteed).
+Against the historical prototype Ethereum ETH-send baseline, offsetting the `6,800`-gas dispatch overhead beyond the un-upgraded margin corresponds to derived execution-only differences from that comparator of `6,800 - 1,159 = 5,641` gas (`$0.001037079` p50 / `$0.008496602` p90 `derived`) for `DC` and `6,800 - 339 = 6,461` gas (`$0.001187833` p50 / `$0.009731704` p90 `derived`) for `DC4`, plus `ε` and specification deltas (NOT a pre-existing available saving). On Base and Arbitrum, scenario `(ii)` lies below the historical Safe baseline (`DC`: `+2,562` / `+2,630` gas; `DC4`: `+1,742` / `+1,810` gas, [Appendix A](#appendix-a--historical-upgrade-margin-estimates)) before `ε`, `X4`, and new L1 calldata shares (`pending`, with no margin guaranteed).
 
 Annual usage profiles (`Σ weights × C_upgraded(o, r, h)`) MUST also be measured separately per year, network, and configuration—including birth, fourth-key addition, and expected key changes—and compared against the primary seed-phrase EOA annual profiles ([§4.4](spec-part-01.md#44-network-and-release-qualification)). Cost independence from `h` CANNOT be inferred from hop count alone: future modules can consume more gas within the single hop, so **every version** MUST repeat the full measurement and qualification suite.
 
@@ -719,12 +674,14 @@ After an upgrade, the two-slot forwarding overhead ([§8.2](#82-cost-method-and-
 
 No application-specific references appear in the contract or in this specification. The table below distinguishes **expected** support (derived from key-type interfaces in [§5.2](spec-part-02.md#52-key-types)) from **verified** compatibility (live-tested on actual devices and measured on the final integrated build).
 
+**Signer-pair shorthand:** `DC` = `P256_RAW` (`1`) + `SECP256K1_RAW` (`3`) on `n = 3` seats; `DC4` = `P256_RAW` (`1`) + `SECP256K1_RAW` (`3`) on `n = 4` seats; `WK` = `P256_WEBAUTHN` (`2`) + `SECP256K1_RAW` (`3`); `WW` = two `P256_WEBAUTHN` (`2`) keys; `EE` = two `SECP256K1_EIP712` (`4`) keys; `KK` = two `SECP256K1_RAW` (`3`) keys (`B` suffix denotes the historical prototype canary variant).
+
 | Example configuration | Expected key types | Expected PQ reserve | Historical prototype reference (covered pair only) | Verification status |
 |---|---|---|---|---|
 | Device with hardware `P-256` enclave + `secp256k1` key in keychain + passkey | 1, 3, 2 | Yes on devices signing `SLH-DSA` in software | `DC`: `0.982×` Safe L1 (`historical-measurement`); passkey pairs: `WK` | `(1,3)` prototype-measured only; `(1,2)` `pending` |
 | Three distinct wallets (MetaMask, Ledger, Trezor) | 4, 4, 4 | Normally no (hardware without `SLH-DSA` today) | `EE`: `0.933×` Safe L1 (`historical-measurement` predating the readable `kind = 4` structs; re-measurement required) | Live EIP-712 `chainId`-less domain signing and field-level display of the readable `kind = 4` structs ([§5.7](spec-part-02.md#57-signature-domains)) `pending` verification |
 | Software wallet with client-managed key | 3 | Yes if client generates `SLH-DSA` | `KK`: `0.914×` Safe L1 (`historical-measurement`) | `(3,3)` prototype-measured; final build `pending` |
-| YubiKey only (FIDO2) | 2, 2, 2 | No (accepted by specification) | `WW`: `1.268×` Safe ECDSA L1, `0.840×` Safe passkey with matching WebAuthn count (`historical-measurement`) | `clientDataJSON` prefix on real hardware `pending` verification |
+| YubiKey only (FIDO2) | 2, 2, 2 | No (accepted by specification) | `WW`: `1.268×` Safe ECDSA L1, `0.821×` Safe passkey with matching WebAuthn count (`historical-measurement`) | `clientDataJSON` prefix on real hardware `pending` verification |
 | YubiKey via PIV (raw `P-256` hash signing) | 1 | No | `DC` covers `(1,3)` only; `(1,1)` and `(1,2)` `pending` | `pending` live verification |
 | Passkey in a password manager (Google, 1Password, Bitwarden, etc.) | 2 | No | `WK B`: `1.091×` Safe ECDSA L1, `0.845×` Safe passkey with matching WebAuthn count (`historical-measurement`) | `clientDataJSON` prefix on real managers `pending` verification |
 | NFC tag or card signing raw `P-256` or `secp256k1` | 1 or 3 | No | `DC`/`KK` for `(1,3)`/`(3,3)` only; other pairs `pending` | `pending` live verification |
@@ -733,3 +690,62 @@ No application-specific references appear in the contract or in this specificati
 **Compatibility rules:** Every combination of key types is permitted by the contract, including identical types across all seats. Post-quantum reserve availability depends on the chosen hardware: the client MUST require a reserve for every device capable of supporting `SLH-DSA`, whereas the contract does not certify hardware capability. `m = 0` or `m = 1` is permitted with explicitly disclosed reduced PQ protection; a device replacement can add reserve fingerprints conservatively while `m < 2` ([§6.2](spec-part-02.md#62-reserve-vector-and-epoch), [§7.5](#75-device-replacement)).
 
 Hardware capability entries in the table above represent **expected** support based on key-type interfaces and remain `pending` live verification on current devices and wallet firmware. On networks without precompile `0x100`, pairs using `P-256` cost `4–11×` Safe in the historical prototype measurements ([§4.4](spec-part-01.md#44-network-and-release-qualification)); all other pairs require dedicated measurement. No single example certifies an entire configuration: full qualification requires measuring the complete 10-pair matrix ([§4.2](spec-part-01.md#42-operation-cost-comparison)) across `n = 3` and `n = 4` and reporting full `glaux`/Safe/EOA gas and USD comparisons ([§4.4](spec-part-01.md#44-network-and-release-qualification)); missing combinations remain `pending`.
+
+---
+
+## Appendix A — Historical upgrade margin estimates
+
+Informative historical tables moved from [§8.3](#83-alternatives-and-estimated-margins). All values below are `historical-measurement`, `derived`, or `estimate` figures from the pre-integration prototype and 2026-11-04 pricing snapshot; they do NOT qualify any release build.
+
+### Historical prototype optimisations applied to `(ii)`
+
+The lightweight `Executed` event and `via-IR` compilation were the only numeric estimates transferable from the historical prototype (`DC`: `-680` and `-629` = `-1,309` gas; `DC4`: `-704` and `-596` = `-1,300` gas; [§4.5](spec-part-01.md#45-cost-optimisations-considered)), measured separately in the prototype with unverified composition (`pending`). Because the lightweight event is already adopted in this specification, these reductions are relative to the earlier prototype, NOT an additional discount on the current design. For `WK` and `WW`, no specific measurements exist (`0` saving conservatively assumed). Assembly first-selector dispatch carries zero credited numeric saving without measurement; compact tail encoding remains excluded ([§4.5](spec-part-01.md#45-cost-optimisations-considered)) with no seat-parity trade-off; `via-IR` requires full differential parity ([§11.4](spec-part-04.md#114-independent-oracle-and-parity)); the lightweight event preserves digest and chain-recovery methods.
+
+| Lever or composite delta | Gas vs earlier prototype | Derived USD (Ethereum p50 / p90 / Base p50 / Arbitrum p50) | Evidence / provenance |
+|---|---:|---|---|
+| Event `DC` | -680 | -0.000125016 / -0.001024231 / -0.000009564 / -0.000031593 | `historical-measurement` (prototype) |
+| `via-IR` `DC` | -629 | -0.00011564 / -0.000947414 / -0.000008847 / -0.000029224 | `historical-measurement` (prototype) |
+| Event `DC4` | -704 | -0.000129428 / -0.001060381 / -0.000009902 / -0.000032708 | `historical-measurement` ([§4.5](spec-part-01.md#45-cost-optimisations-considered)) |
+| `via-IR` `DC4` | -596 | -0.000109573 / -0.000897709 / -0.000008383 / -0.00002769 | `historical-measurement` (prototype) |
+| `(iii)` on `DC`: `6,800 - 1,309`, plus `ε` | 5,491 | 0.001009502 / 0.008270669 / 0.000077229 / 0.000255113 | `derived` ([§8.2](#82-cost-method-and-comparators) + prototype `DC`, composition `pending`) |
+| `(iii)` on `DC4`: `6,800 - 1,300`, plus `ε` | 5,500 | 0.001011157 / 0.008284225 / 0.000077356 / 0.000255531 | `derived` ([§8.2](#82-cost-method-and-comparators) + prototype `DC4`, composition `pending`) |
+| `(iii)` `WK`/`WW`: no saving demonstrated, plus `ε` | 6,800 | 0.001250157 / 0.010242314 / 0.00009564 / 0.00031593 | `derived` ([§8.2](#82-cost-method-and-comparators); `pending` on `WK`/`WW`) |
+
+### Diagnostic execution-only margins for `DC` / `DC4` / `WK` / `WW`
+
+The baseline below is the historical prototype ETH-send margin `Safe - glaux` (NOT the current build), subtracting the forwarding delta: Ethereum `DC` `65,578 - 64,419`, `DC4` `65,578 - 65,239`, `WK` `84,680 - 71,552` (against Safe passkey), and `WW` `101,237 - 83,125` (against Safe passkey; 3-seat and 4-seat Safe passkey benchmarks remain `pending`, and `DC4` is compared conservatively against historical Safe 2-of-3 without claiming parity with Safe 2-of-4, which requires dedicated 4-seat measurement per [§4.4](spec-part-01.md#44-network-and-release-qualification)). The "(i) non-viable ideal, no hash" row is a non-implementable counterfactual. On L2s, `DC4` models `DC + 820` gas (`32` non-zero bytes and frame difference) while keeping `DC`'s L1 data share constant (`X4` extra L1 calldata share `pending` measurement), so the `DC4` L2 row is an analytical scenario rather than a guaranteed lower bound. Base figures are gas equivalents `derived` from the prototype L1 share (not re-sampled historical fees), and Arbitrum conditionally holds L1 fees at zero. Post-upgrade margins shrink further by `ε` and current-design deltas ([§4.6](spec-part-01.md#46-derived-design-deltas)), excluded from the figures below.
+
+Each cell reports `gas margin; USD` in the row's network (`Ethereum p50 / p90`; `Base p50`; `Arbitrum p50`). Negative margins indicate gas/USD above the historical Safe comparator (`derived` diagnostic execution-only scenarios, NOT verified `p50` total margins):
+
+| Network / scenario | `DC` margin gas; USD | `DC4` margin gas; USD | `WK` margin gas; USD | `WW` margin gas; USD |
+|---|---|---|---|---|
+| ethereum / Un-upgraded, prototype baseline | 1,159; 0.000213078 / 0.001745712 | 339; 0.000062324 / 0.000510609 | 13,128; 0.002413539 / 0.019773691 | 18,112; 0.00332983 / 0.027280704 |
+| ethereum / Minimal 1-slot model (4,700 gas) | -3,541; -0.000651001 / -0.005333534 | -4,361; -0.000801755 / -0.006568637 | 8,428; 0.001549459 / 0.012694444 | 13,412; 0.002465751 / 0.020201458 |
+| ethereum / `(i)` non-viable ideal, no hash | -1,441; -0.000264923 / -0.002170467 | -2,261; -0.000415677 / -0.003405569 | 10,528; 0.001935537 / 0.015857512 | 15,512; 0.002851829 / 0.023364526 |
+| ethereum / `(i)` with hash / altered layout | -3,541; -0.000651001 / -0.005333534 | -4,361; -0.000801755 / -0.006568637 | 8,428; 0.001549459 / 0.012694444 | 13,412; 0.002465751 / 0.020201458 |
+| ethereum / `(ii)` full body, complete guards | -5,641; -0.001037079 / -0.008496602 | -6,461; -0.001187833 / -0.009731704 | 6,328; 0.001163382 / 0.009531377 | 11,312; 0.002079673 / 0.017038391 |
+| ethereum / `(iii)` `(ii)` + event/`via-IR` | -4,332; -0.000796424 / -0.006524956 | -5,161; -0.000948833 / -0.007773615 | 6,328; 0.001163382 / 0.009531377 | 11,312; 0.002079673 / 0.017038391 |
+| base / Un-upgraded, prototype baseline | 9,362; 0.000131674 | 8,542; 0.000120141 | 24,960; 0.000351056 | 33,639; 0.000473124 |
+| base / Minimal 1-slot model (4,700 gas) | 4,662; 0.00006557 | 3,842; 0.000054037 | 20,260; 0.000284952 | 28,939; 0.00040702 |
+| base / `(i)` non-viable ideal, no hash | 6,762; 0.000095106 | 5,942; 0.000083573 | 22,360; 0.000314488 | 31,039; 0.000436556 |
+| base / `(i)` with hash / altered layout | 4,662; 0.00006557 | 3,842; 0.000054037 | 20,260; 0.000284952 | 28,939; 0.00040702 |
+| base / `(ii)` full body, complete guards | 2,562; 0.000036034 | 1,742; 0.000024501 | 18,160; 0.000255416 | 26,839; 0.000377484 |
+| base / `(iii)` `(ii)` + event/`via-IR` | 3,871; 0.000054445 | 3,042; 0.000042785 | 18,160; 0.000255416 | 26,839; 0.000377484 |
+| arbitrum / Un-upgraded, prototype baseline | 9,430; 0.00043812 | 8,610; 0.000400023 | 24,992; 0.001161135 | 33,676; 0.001564596 |
+| arbitrum / Minimal 1-slot model (4,700 gas) | 4,730; 0.000219757 | 3,910; 0.00018166 | 20,292; 0.000942772 | 28,976; 0.001346232 |
+| arbitrum / `(i)` non-viable ideal, no hash | 6,830; 0.000317324 | 6,010; 0.000279226 | 22,392; 0.001040338 | 31,076; 0.001443799 |
+| arbitrum / `(i)` with hash / altered layout | 4,730; 0.000219757 | 3,910; 0.00018166 | 20,292; 0.000942772 | 28,976; 0.001346232 |
+| arbitrum / `(ii)` full body, complete guards | 2,630; 0.00012219 | 1,810; 0.000084093 | 18,192; 0.000845205 | 26,876; 0.001248666 |
+| arbitrum / `(iii)` `(ii)` + event/`via-IR` | 3,939; 0.000183007 | 3,110; 0.000144491 | 18,192; 0.000845205 | 26,876; 0.001248666 |
+
+### Unadopted EIP-2930 access-list hypothesis and withdrawn proxy
+
+Prototype estimates for `A` showed `-200` gas for `glaux` and `-100` gas for Safe alongside `56` extra L1 calldata bytes, yielding `+100` gas of relative difference before additional L1 data fees and checks.
+
+| Historical access-list hypothesis (not credited) | Gas | Derived USD (Ethereum p50 / p90 / Base p50 / Arbitrum p50) | Evidence |
+|---|---:|---|---|
+| Delta `glaux` `A` | -200 | -0.000036769 / -0.000301245 / -0.000002813 / -0.000009292 | `estimate` (prototype difference) |
+| Delta Safe | -100 | -0.000018385 / -0.000150622 / -0.000001406 / -0.000004646 | `estimate` (prototype difference) |
+| Relative margin delta (hypothetical for `DC`/`DC4`/`WK`/`WW`) | 100 | 0.000018385 / 0.000150622 / 0.000001406 / 0.000004646 | `estimate` (unmeasured) |
+
+An earlier analytical optimised `DC` proxy was also evaluated: `52,292` gas on Ethereum (`59,092 + ε` with `6,800 + ε` dispatch; `derived` USD `0.009613709 / 0.078763394 / 0.000735473 / 0.0024295` and `0.010863866 / 0.089005708 / 0.000831114 / 0.00274543` in [§4.1](spec-part-01.md#41-measurement-method) order). That figure is NOT a compliant solution cost: it assumed compact calldata, `500` gas for hashing/memory, and a single non-zero word without proving feasibility, and omitted required openings, guards, and invariants. The optimised annual profile was explicitly withdrawn. An upgrade cannot be funded by unproven savings or an address change; [§5](spec-part-02.md#5-account-model)–[§7](#7-operations) remain unchanged.

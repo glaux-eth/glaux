@@ -4,7 +4,7 @@ The 22 entries below describe the account mechanisms defined in the [specificati
 
 The status line of each entry names what remains open for that mechanism. The audit and deployment status of the project as a whole is tracked in the [README](../README.md#status). See [milestones](milestones.md) and [evidence](evidence.md) for the full release scope, open evidence gates, and roadmap.
 
-**Cost method.** No historical prototype or pre-release gas, fee or ratio figures appear here; the only bytecode sizes cited are the frozen `v0.6.0` core runtime sizes in [section 19](#19-an-immutable-core-with-no-administrator). Where costs apply, comparable-operation measurements are pending publication. Release measurements run on the integrated release build under isolated execution, comparing the same operations against an equivalent Safe 2-of-3 account (Safe ECDSA for non-WebAuthn pairs; matching Safe passkey configurations for WebAuthn pairs) and an ordinary single-key wallet, recording execution gas, calldata, base-layer data fees and operator fees per network and fork, with the software P-256 path measured separately ([Specification §4.1](spec/spec-part-01.md#41-measurement-method)–[§4.4](spec/spec-part-01.md#44-network-and-release-qualification), [Specification §11.5](spec/spec-part-04.md#115-gas)). Ongoing fee reduction — including on rollups where base-layer data fees dominate — is a public roadmap item ([milestones](milestones.md)).
+**Cost method.** Release-build comparable-operation measurements remain pending publication across the primitives below ([Specification §1.1](spec/spec-part-01.md#11-intent), [§4](spec/spec-part-01.md#4-cost-measurement), [cost comparison](comparison.md#cost-comparison)). No historical prototype gas or USD ratio figures appear in this catalogue; the only bytecode sizes cited are the frozen `v0.6.0` core runtime sizes in [section 19](#19-an-immutable-core-with-no-administrator). Published local and testnet measurements that already exist live in [the Issue #46 multi-testnet recovery bundle](proofs/issue-46/README.md), [comparative recovery fixtures](e8-comparative-fixtures.md), [replay cost curves](replay-cost-curve.md), and [evidence](evidence.md). Release measurements will run on the integrated release build under isolated execution, comparing equivalent operations against Safe 2-of-3/2-of-4 and a single-key EOA per network and fork, with the software P-256 path reported separately ([Specification §4.1](spec/spec-part-01.md#41-measurement-method)–[§4.4](spec/spec-part-01.md#44-network-and-release-qualification), [§11.5](spec/spec-part-04.md#115-gas)). Ongoing fee reduction — including on rollups where base-layer data fees dominate — is tracked in [milestones](milestones.md).
 
 **Prior-art classes.** Prior-art research reviewed nine core account mechanisms against public sources and an independent cross-check. Every entry carries one of five classes:
 
@@ -67,8 +67,6 @@ The status line of each entry names what remains open for that mechanism. The au
 
 **Status.** Implemented since `v0.1.0`; canonical deployment and network admission are on the public roadmap ([milestones](milestones.md)).
 
-**Cost.** Comparable-operation measurements pending publication ([cost comparison](comparison.md#cost-comparison)).
-
 **Prior art.** Known technique: glaux uses deterministic `CREATE2` deployment where the account address commits to the initial configuration. Public precedents include:
 
 - Safe proxy factory: <https://raw.githubusercontent.com/safe-global/safe-smart-account/main/contracts/proxies/SafeProxyFactory.sol> (accessed 2026-11-13)
@@ -101,8 +99,6 @@ The status line of each entry names what remains open for that mechanism. The au
 
 **Status.** Implemented since `v0.1.0` (reference core contracts, `GlauxEntry`, `GlauxSlhVerifier`, and test harness; creation, replacement, certificates, `MIGRA`, post-quantum spends, and module rotation); formal cryptographic qualification remains open ([milestones](milestones.md)).
 
-**Cost.** Comparable-operation measurements pending publication ([cost comparison](comparison.md#cost-comparison)).
-
 **Prior art.** Known technique: glaux uses atomic initialization inside the first operation together with per-key proofs at setup. Public precedents include:
 
 - ChillDKG (BIP FROST DKG): <https://github.com/BlockstreamResearch/bip-frost-dkg> (accessed 2026-11-13)
@@ -132,8 +128,6 @@ The status line of each entry names what remains open for that mechanism. The au
 - The threat model assumes one holder controlling all three or four keys; keys held by different people or supplied by third parties sit outside the analysed model, and general signature independence for correlated or third-party keys remains an open question before an audit ([Specification §10.1](spec/spec-part-04.md#101-assets-and-adversaries), [Specification §10.2](spec/spec-part-04.md#102-guarantees)).
 
 **Status.** Implemented since `v0.1.0`.
-
-**Cost.** Comparable-operation measurements pending publication ([cost comparison](comparison.md#cost-comparison)).
 
 **Prior art.** Known technique: glaux uses a fixed two-of-n threshold of equal keys across heterogeneous signature types. Public precedents include:
 
@@ -170,8 +164,6 @@ The status line of each entry names what remains open for that mechanism. The au
 
 **Status.** The four verifiers are implemented in `v0.1.0`; real-device compatibility testing remains open ([milestones](milestones.md)).
 
-**Cost.** Comparable-operation measurements pending publication ([cost comparison](comparison.md#cost-comparison)).
-
 **Prior art.** Known technique: glaux uses heterogeneous classical signature types inside a single threshold account. Public precedents include:
 
 - Porto/Ithaca account: <https://raw.githubusercontent.com/ithacaxyz/account/main/src/IthacaAccount.sol> (accessed 2026-11-13)
@@ -198,8 +190,6 @@ The status line of each entry names what remains open for that mechanism. The au
 - Two compromised classical keys can still spend in a four-key account, just as in a three-key account ([Specification §10.1](spec/spec-part-04.md#101-assets-and-adversaries)).
 
 **Status.** Implemented since `v0.1.0`.
-
-**Cost.** Comparable-operation measurements pending publication ([cost comparison](comparison.md#cost-comparison)).
 
 **Prior art.** Known technique: glaux uses quorum-authorized key addition with an incoming-key proof of possession under a fixed threshold. Public precedents include the threshold designs cited in [section 3](#3-any-two-of-three-or-four-equal-keys) and:
 
@@ -231,8 +221,6 @@ The status line of each entry names what remains open for that mechanism. The au
 
 **Status.** Implemented since `v0.1.0`.
 
-**Cost.** Comparable-operation measurements pending publication ([cost comparison](comparison.md#cost-comparison)).
-
 **Prior art.** Not assessed: outside the scope of the prior-art research. The prior-art review assessed deterministic `CREATE2` commitment to initial configuration ([section 1](#1-same-address-on-every-evm-network-by-construction)) and history-based recovery ([section 9](#9-recovery-from-the-chain-without-a-project-server)), not the internal commitment and state-word layout itself.
 
 ---
@@ -255,8 +243,6 @@ The status line of each entry names what remains open for that mechanism. The au
 - A possession proof authenticates registration of the specified message; it does not prove cryptographic independence of signatures from correlated or third-party keys, nor does it guarantee future availability of the private key ([Specification §3](spec/spec-part-01.md#3-assumptions), [Specification §5.3](spec/spec-part-02.md#53-configuration-commitment), [Specification §10.2](spec/spec-part-04.md#102-guarantees)).
 
 **Status.** Classical and post-quantum possession proofs at creation, in reserve additions, and in certificates are implemented in `v0.1.0`; formal cryptographic qualification remains open ([milestones](milestones.md)).
-
-**Cost.** Comparable-operation measurements pending publication ([cost comparison](comparison.md#cost-comparison)).
 
 **Prior art.** Known technique: glaux uses on-chain proofs of possession for incoming keys at creation and rotation. Public precedents include:
 
@@ -291,8 +277,6 @@ The status line of each entry names what remains open for that mechanism. The au
 
 **Status.** Classical key changes and combined lazy delivery with spending are implemented in `v0.1.0` ([milestones](milestones.md)).
 
-**Cost.** Comparable-operation measurements pending publication ([cost comparison](comparison.md#cost-comparison)).
-
 **Prior art.** Known technique: glaux uses chain-agnostic, counter-ordered configuration synchronization delivered lazily across networks. Public precedents include:
 
 - Sequence Light State Sync: <https://sequence.xyz/blog/sequence-wallet-light-state-sync-full-merkle-wallets> (accessed 2026-11-13)
@@ -319,13 +303,10 @@ The status line of each entry names what remains open for that mechanism. The au
 
 - With a single key, nothing can be recovered. Built-in recovery requires two keys of the same group (two classical keys before MIGRA, or two keys of the post-quantum reserve to authorize MIGRA and post-quantum spending) ([Specification §1.3](spec/spec-part-01.md#13-non-goals), [Specification §6.2](spec/spec-part-02.md#62-reserve-vector-and-epoch), [§6.4](spec/spec-part-02.md#64-migra)–[§6.5](spec/spec-part-02.md#65-spending-after-migra), [Specification §7.9](spec/spec-part-03.md#79-recovery)); see [keys left and what can be recovered](client-guidance.md#keys-left-and-what-can-be-recovered).
 - Recovery from the chain requires accessible on-chain history: RPC endpoints that prune logs or transactions can hide needed data, and authorizations that were never published on chain cannot be reconstructed from chain data alone ([Specification §7.9](spec/spec-part-03.md#79-recovery), [Specification §10.4](spec/spec-part-04.md#104-limits-and-qualification-gates)).
-- `publishConfig` must be sent on its own, never batched with value or other calls, because a concurrent first publication of the same state reverts the batch with `Duplicate` ([Specification §10.5](spec/spec-part-04.md#105-client-and-contract-obligations)).
-- Native `n = 0` accounts cannot publish a classical opening. `ROTATED` stays clear, so `publishConfig` reverts even before the first certificate.
-- After a post-quantum certificate is applied inside MIGRA or in post-quantum mode, `publishConfig` fails with `BadConfig` because the classical commitment is no longer updated; post-quantum state is read via `pqRoot()` and events instead ([Specification §7.9](spec/spec-part-03.md#79-recovery)).
+- Send `publishConfig` standalone, never batched ([client guidance](client-guidance.md#9-send-publishconfig-on-its-own)).
+- Native `n = 0` accounts and copies after a post-MIGRA certificate cannot call `publishConfig`; read post-quantum state via `pqRoot()` and events ([Specification §7.9](spec/spec-part-03.md#79-recovery)).
 
 **Status.** On-chain recovery paths (`publishConfig`, events and calldata replay) are implemented in `v0.1.0`. The alpha TypeScript client SDK `@glaux-eth/sdk` (`0.12.0`, [TypeScript SDK](sdk.md#recovery)) was introduced in `v0.4.0` with recovery descriptors, chain reconstruction, and authenticated discovery; the SDK now offers offline multichain planning through `planMultichainFanout` and the Python recovery CLI offers `plan-exit`. A full end-user recovery UI remains on the roadmap ([milestones](milestones.md)).
-
-**Cost.** Comparable-operation measurements pending publication ([cost comparison](comparison.md#cost-comparison)).
 
 **Prior art.** Known technique: glaux uses on-chain event and calldata history to reconstruct account state and replay configuration changes. Public precedents include:
 
@@ -360,8 +341,6 @@ The status line of each entry names what remains open for that mechanism. The au
 
 **Status.** Implemented since `v0.1.0` (creation with post-quantum fingerprints, conservative reserve additions, certificates, and MIGRA); formal cryptographic qualification remains open ([milestones](milestones.md)).
 
-**Cost.** Comparable-operation measurements pending publication ([cost comparison](comparison.md#cost-comparison)).
-
 **Prior art.** Combination of known elements: glaux combines classical spending keys with a separately governed post-quantum reserve committed into the account address at creation. Related public precedents include:
 
 - Bitcoin fallback proposal (bitcoindev, 2024-12-15): <https://groups.google.com/g/bitcoindev/c/8O857bRSVV8> (accessed 2026-11-13)
@@ -394,8 +373,6 @@ The status line of each entry names what remains open for that mechanism. The au
 - Signing two conflicting certificates from the same root forks networks; before MIGRA, a standalone certificate opens the classical commitment and can be delayed by classical rotations (though MIGRA with pending certificates attached does not depend on the classical commitment) ([Specification §6.7](spec/spec-part-02.md#67-consequences-of-broken-curves), [Specification §10.4](spec/spec-part-04.md#104-limits-and-qualification-gates)).
 
 **Status.** Reserve additions and certificates are implemented in `v0.1.0`; formal cryptographic qualification remains open ([milestones](milestones.md)).
-
-**Cost.** Comparable-operation measurements pending publication ([cost comparison](comparison.md#cost-comparison)).
 
 **Prior art.** Combination of known elements: glaux combines pre-committed fallback keys with independent threshold rotation and epoch-ordered certificates. Related public precedents include:
 
@@ -430,8 +407,6 @@ The status line of each entry names what remains open for that mechanism. The au
 
 **Status.** Implemented since `v0.1.0` (post-quantum threshold migration and permanent classical spend cutoff); formal cryptographic qualification remains open ([milestones](milestones.md)).
 
-**Cost.** Comparable-operation measurements pending publication ([cost comparison](comparison.md#cost-comparison)).
-
 **Prior art.** Combination of known elements: glaux combines a chain-agnostic, threshold-authorized migration with permanent disabling of classical paths at the same address. Related public precedents include:
 
 - Sei SIP-5: <https://github.com/sei-protocol/sips/blob/main/sips/sip-5.md> (accessed 2026-11-20)
@@ -459,8 +434,6 @@ The status line of each entry names what remains open for that mechanism. The au
 
 **Status.** Built-in post-quantum spending and optional module management are implemented since `v0.1.0`. Opt-in daily PQ modules exist in `src/modules/` for the local test bench, with builders in `@glaux-eth/sdk` `0.12.0`. Qualification of a production everyday post-quantum scheme remains open ([milestones](milestones.md)).
 
-**Cost.** Comparable-operation measurements pending publication ([cost comparison](comparison.md#cost-comparison)).
-
 **Prior art.** Not assessed: outside the scope of the prior-art research.
 
 ---
@@ -483,8 +456,6 @@ The status line of each entry names what remains open for that mechanism. The au
 - Slot-bound voting does not by itself close the general question of signature independence for correlated keys or keys supplied by a third party; non-transferability of votes against a second adversarial key remains an open assurance item before an audit ([Specification §3](spec/spec-part-01.md#3-assumptions), [Specification §10.2](spec/spec-part-04.md#102-guarantees), [Specification §10.4](spec/spec-part-04.md#104-limits-and-qualification-gates)).
 
 **Status.** Implemented since `v0.1.0` ([Specification §5.2](spec/spec-part-02.md#52-key-types), [Specification §5.7](spec/spec-part-02.md#57-signature-domains)); formal cryptographic qualification remains open ([milestones](milestones.md)).
-
-**Cost.** Comparable-operation measurements pending publication ([cost comparison](comparison.md#cost-comparison)).
 
 **Prior art.** Not assessed: outside the scope of the prior-art research.
 
@@ -512,8 +483,6 @@ The status line of each entry names what remains open for that mechanism. The au
 
 **Status.** Implemented since `v0.1.0`; per-network and per-fork gas-bound qualification and comparative fee measurements remain pending ([milestones](milestones.md)).
 
-**Cost.** Comparable-operation measurements pending publication ([cost comparison](comparison.md#cost-comparison)).
-
 **Prior art.** Not assessed: outside the scope of the prior-art research.
 
 ---
@@ -540,8 +509,6 @@ The status line of each entry names what remains open for that mechanism. The au
 - After MIGRA, classical ERC-4337 validation is closed: `validateUserOp` delegates only to an admissible post-quantum module (EntryPoint caller, `ANCHORED` set, `LOCK` clear), and otherwise returns `1`. Execution uses a module selector. The classical `execute4337WithCallGas` selector reverts with `BadState()` ([Specification §6.4](spec/spec-part-02.md#64-migra), [Specification §6.5](spec/spec-part-02.md#65-spending-after-migra), [Specification §7.2](spec/spec-part-03.md#72-erc-4337-spending)).
 
 **Status.** Implemented since `v0.1.0`; runtime bundler acceptance per network is on the public roadmap ([milestones](milestones.md)).
-
-**Cost.** Comparable-operation measurements pending publication ([cost comparison](comparison.md#cost-comparison)).
 
 **Prior art.** Published standard: glaux implements ERC-4337 (glaux-specific validation bindings were not assessed for prior art). Public references:
 
@@ -651,9 +618,7 @@ The v0.6.0 candidate runtimes are `GlauxAccount` 22,956 B, `GlauxChecks` 21,687 
 - On networks without `0x100`, software P-256 verification is substantially more expensive than precompile verification; the software path must be qualified and measured separately per network ([Specification §4.4](spec/spec-part-01.md#44-network-and-release-qualification), [milestones](milestones.md)).
 - Runtime ERC-4337 bundler support for `0x100` during validation is not established ([milestones](milestones.md)).
 
-**Status.** Implemented since `v0.1.0`; qualification of networks without the `0x100` precompile is on the public roadmap ([milestones](milestones.md)).
-
-**Cost.** Comparable-operation measurements pending publication ([cost comparison](comparison.md#cost-comparison)). The software P-256 path will be reported separately.
+**Status.** Implemented since `v0.1.0`; qualification of networks without the `0x100` precompile is on the public roadmap ([milestones](milestones.md)). The software P-256 path is measured and reported separately per network ([Specification §4.4](spec/spec-part-01.md#44-network-and-release-qualification)).
 
 **Prior art.** Not assessed: outside the scope of the prior-art research. The precompile interface follows a published standard:
 
@@ -681,8 +646,6 @@ The v0.6.0 candidate runtimes are `GlauxAccount` 22,956 B, `GlauxChecks` 21,687 
 - Activation and updated-account operating costs are unmeasured ([Specification §8.4](spec/spec-part-03.md#84-required-design-and-cost-model), [Specification §8.5](spec/spec-part-03.md#85-first-and-subsequent-upgrade-costs)).
 
 **Status.** The core upgrade channel shipped in `v0.5.0` and remains in the frozen `v0.6.0` core. `GlauxCoreReplacementV2` shipped as an opt-in target in `v0.11.0`. Replacement core qualification remains open.
-
-**Cost.** Comparable-operation measurements pending publication ([cost comparison](comparison.md#cost-comparison)).
 
 **Prior art.** Explicitly outside the scope of the prior-art research; not presented as a glaux-specific mechanism.
 

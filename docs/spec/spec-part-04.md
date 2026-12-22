@@ -1,6 +1,6 @@
 # glaux Specification — Part 4: Threat Model, Property Tests, and Boundaries
 
-> **Scope note:** This document is Part 4 of the public `glaux` specification, covering [`§10`](#10-threat-model) ([`§10.1`](#101-assets-and-adversaries)–[`§10.6`](#106-additional-protocol-obligations)), [`§11`](#11-property-tests) ([`§11.1`](#111-calldata-parser)–[`§11.5`](#115-gas), including [`§11.3-bis`](#113-bis-reserve-and-wrapper-qualification)), and [`§14`](#14-specification-boundaries). Sections 12 and 13 (internal migration phase tracking and future-iteration inventories) are intentionally omitted from the public specification.
+> **Scope note:** This document is Part 4 of the public `glaux` specification, covering [`§10`](#10-threat-model) ([`§10.1`](#101-assets-and-adversaries)–[`§10.6`](#106-additional-protocol-obligations)), [`§11`](#11-property-tests) ([`§11.1`](#111-calldata-parser)–[`§11.5`](#115-gas), including [`§11.3-bis`](#113-bis-reserve-and-wrapper-qualification)), and [`§14`](#14-specification-boundaries). Sections 12 and 13 (non-normative rollout phase tracking and future-iteration inventories) are intentionally omitted from the public specification.
 >
 > **Normative language:** The key words `MUST` and `MUST NOT` in this document are to be interpreted as described in RFC 2119. Normative cross-references to other parts point to [Part 1](spec-part-01.md), [Part 2](spec-part-02.md), and [Part 3](spec-part-03.md).
 
@@ -44,22 +44,7 @@ No account guarantee depends on a specific client application ([§0.1](spec-part
 
 ### 10.3 Changes from earlier versions
 
-| Topic | Initial delegated prototype | Monolithic `CREATE2` draft | Current specification |
-|---|---|---|---|
-| Address model | EIP-7702 delegation without root key | Monolithic full-code `CREATE2` deployment | Minimal EIP-1167 clone via the canonical `CREATE2` factory; no EOA private key ([§5.1](spec-part-02.md#51-components-and-addresses)) |
-| Birth key exposure | Closed by construction | — | Does not exist |
-| Same-nonce equivocation | Present | Present | Present: cross-chain branching limit ([§10.4](#104-limits-and-qualification-gates)) |
-| Public artifact availability | Present | Present | Present: lost artifact limit, plus single-publication `publishConfig` per configuration state ([§10.4](#104-limits-and-qualification-gates)) |
-| Proof of possession | On-chain registration proof | Registration-time proof | On-chain at creation and rotation; zero operational wrapper paths from zero state ([§7.2](spec-part-03.md#72-erc-4337-spending)); adaptive vote non-transferability open ([§10.2](#102-guarantees)) |
-| P-256 precompile absence | Rejected at setup | Runtime probes | Software verifier fallback where `0x100` is absent, decided by a two-vector presence probe ([§5.2](spec-part-02.md#52-key-types)); malformed returns rejected |
-| Irreversible code upgrades | Present | — | Governed by the upgrade channel requirements ([§8.1](spec-part-03.md#81-upgrade-requirements)) |
-| Signature expiration | Closed | — | Closed ([§5.7](spec-part-02.md#57-signature-domains)) |
-| Nonce-less ERC-1271 | Accepted | — | Accepted ([§7.3](spec-part-03.md#73-message-signatures)) |
-| Poisoned storage | Client-side handling | — | Not applicable (no EIP-7702 pre-existing storage) |
-| Hostile RPC | Accepted | — | Accepted: mitigated via independent RPC checks ([§10.5](#105-client-and-contract-obligations)) |
-| ERC-4337 fee cap | Enforced in SDK | — | Enforced client-side ([§10.5](#105-client-and-contract-obligations)) |
-| Post-quantum protection | None | Per-spend shadow commitments | Native PQ-only birth or dormant `SLH-DSA-SHA2-128s` reserve from birth + `MIGRA` ([§6](spec-part-02.md#6-post-quantum-reserve)) |
-| Roles, delays, vetoes, L1 registry | — | Present in early drafts | Absent |
+The historical comparison table contrasting the initial delegated prototype, the monolithic `CREATE2` draft, and the current specification is preserved in [Appendix A](#appendix-a--historical-design-comparison) at the end of this part.
 
 ### 10.4 Limits and qualification gates
 
@@ -398,7 +383,7 @@ Additionally, ERC-4337 birth and `AA10` front-run tests MUST separately report E
 
 ### 11.4 Independent oracle and parity
 
-- **Independent Python reference oracle:** A Python reference implementation written by an author from a different provider than the Solidity author (written from this specification without copying Solidity code) MUST cover calldata grammar ([§5.6](spec-part-02.md#56-compact-calldata-format)), configuration commitment ([§5.3](spec-part-02.md#53-configuration-commitment)), signature digests ([§5.7](spec-part-02.md#57-signature-domains)), state word ([§5.4](spec-part-02.md#54-state-word)), and state transitions ([§7](spec-part-03.md#7-operations)). For every curve opening, compare byte-for-byte across Solidity, the Python oracle, and the SDK: `d_F`, `i`, `h`, `vote_A`, and the effective signed message per key kind (recording `subject` in `CONFIG`, verifying `PQRESERVEKEY` against the `CONFIG` base digest in `op = 4`, and including a negative fixture passing a voter digest in its place). For `kind = 4`, additionally compare the domain separator, every readable `structHash` of [§5.7](spec-part-02.md#57-signature-domains) (including the `bytes32[4] newKeyIds` word and `oldPqRoot` of `GlauxReserveConfigVote`), and the final typed-data digest, and confirm that no `kind = 4` vector is derived from a `GlauxAuthorize` envelope. Regenerate signatures, challenges, typed data, blocks, and signed prefixes across digest, signature, state-machine, sequence, reserve, wrapper, and client vectors, updating dependent manifests and checksums while preserving independent checks for `BIRTH`, candidate proofs, and PQ proofs on identical inputs. In every vector and sequence step whose prefix must pass PQ verification, use a genuine Pure `SLH-DSA-SHA2-128s` signature over that family's digest with empty context and deterministic seed-derived fixture keys verified by the oracle (placeholder proofs are permitted only as explicitly declared negatives; in negatives testing another cause, all preceding proofs MUST remain genuine). Regenerate corpus and manifest, then replay all `INIT_RESERVE` cases including bundled paths.
+- **Independent Python reference oracle:** A Python reference implementation written by an independent author (written from this specification without copying Solidity code) MUST cover calldata grammar ([§5.6](spec-part-02.md#56-compact-calldata-format)), configuration commitment ([§5.3](spec-part-02.md#53-configuration-commitment)), signature digests ([§5.7](spec-part-02.md#57-signature-domains)), state word ([§5.4](spec-part-02.md#54-state-word)), and state transitions ([§7](spec-part-03.md#7-operations)). For every curve opening, compare byte-for-byte across Solidity, the Python oracle, and the SDK: `d_F`, `i`, `h`, `vote_A`, and the effective signed message per key kind (recording `subject` in `CONFIG`, verifying `PQRESERVEKEY` against the `CONFIG` base digest in `op = 4`, and including a negative fixture passing a voter digest in its place). For `kind = 4`, additionally compare the domain separator, every readable `structHash` of [§5.7](spec-part-02.md#57-signature-domains) (including the `bytes32[4] newKeyIds` word and `oldPqRoot` of `GlauxReserveConfigVote`), and the final typed-data digest, and confirm that no `kind = 4` vector is derived from a `GlauxAuthorize` envelope. Regenerate signatures, challenges, typed data, blocks, and signed prefixes across digest, signature, state-machine, sequence, reserve, wrapper, and client vectors, updating dependent manifests and checksums while preserving independent checks for `BIRTH`, candidate proofs, and PQ proofs on identical inputs. In every vector and sequence step whose prefix must pass PQ verification, use a genuine Pure `SLH-DSA-SHA2-128s` signature over that family's digest with empty context and deterministic seed-derived fixture keys verified by the oracle (placeholder proofs are permitted only as explicitly declared negatives; in negatives testing another cause, all preceding proofs MUST remain genuine). Regenerate corpus and manifest, then replay all `INIT_RESERVE` cases including bundled paths.
 - **Continuous integration parity:** Solidity-vs-Python parity vectors MUST be generated and run on every CI execution; any silent skip MUST fail the run.
 - **Legacy vs. `via-IR` pipeline parity:** If `via-IR` is adopted ([§4.5](spec-part-01.md#45-cost-optimisations-considered)), the entire test suite MUST pass with identical outcomes under both legacy and `via-IR` compiler pipelines.
 
@@ -449,3 +434,26 @@ For every test item below, record exact inputs, return outcome, pre/post state, 
 - **Unverified measurements and pending qualification requirements:** Does not supply live measurements of the final integrated build: all derived design deltas ([§4.6](spec-part-01.md#46-derived-design-deltas)) remain unverified until measured via CI benchmarks ([§11.5](#115-gas)). Open qualification requirements include formal cryptographic analysis (replacing historical prototype confidence), real hardware and browser probes, separate verification of the Arbitrum gas-only withdrawal figure, the complete 10-pair and `Safe 1.4.1` comparator matrix, full annual usage cost disclosures, and qualification of the executable upgrade specification and its full maintenance and publication costs. Packing the target into the current layout was ruled out; an event or via-IR alone is insufficient, and the optimized model remains unqualified. Measure first and subsequent upgrades separately in USD, including code and hash checks. Annual profiles cover bounded numbers of new authorizations. Low post-quantum fees are not guaranteed.
 - **No client UI/SDK specification:** Defines normative client obligations only ([§10.5](#105-client-and-contract-obligations)), not client architecture or user-interface design.
 - **Repository documentation and future schemes:** Does not author repository guides, changelogs, or project trackers, and does not specify future post-quantum algorithms (such as ML-DSA or STARK aggregation) beyond their exclusion from the base contract ([§1.3](spec-part-01.md#13-non-goals), [§6.1](spec-part-02.md#61-reserve-at-creation)).
+
+---
+
+## Appendix A — Historical design comparison
+
+Informative comparison moved from [§10.3](#103-changes-from-earlier-versions) contrasting the initial delegated prototype, the monolithic `CREATE2` draft, and the current specification.
+
+| Topic | Initial delegated prototype | Monolithic `CREATE2` draft | Current specification |
+|---|---|---|---|
+| Address model | EIP-7702 delegation without root key | Monolithic full-code `CREATE2` deployment | Minimal EIP-1167 clone via the canonical `CREATE2` factory; no EOA private key ([§5.1](spec-part-02.md#51-components-and-addresses)) |
+| Birth key exposure | Closed by construction | — | Does not exist |
+| Same-nonce equivocation | Present | Present | Present: cross-chain branching limit ([§10.4](#104-limits-and-qualification-gates)) |
+| Public artifact availability | Present | Present | Present: lost artifact limit, plus single-publication `publishConfig` per configuration state ([§10.4](#104-limits-and-qualification-gates)) |
+| Proof of possession | On-chain registration proof | Registration-time proof | On-chain at creation and rotation; zero operational wrapper paths from zero state ([§7.2](spec-part-03.md#72-erc-4337-spending)); adaptive vote non-transferability open ([§10.2](#102-guarantees)) |
+| P-256 precompile absence | Rejected at setup | Runtime probes | Software verifier fallback where `0x100` is absent, decided by a two-vector presence probe ([§5.2](spec-part-02.md#52-key-types)); malformed returns rejected |
+| Irreversible code upgrades | Present | — | Governed by the upgrade channel requirements ([§8.1](spec-part-03.md#81-upgrade-requirements)) |
+| Signature expiration | Closed | — | Closed ([§5.7](spec-part-02.md#57-signature-domains)) |
+| Nonce-less ERC-1271 | Accepted | — | Accepted ([§7.3](spec-part-03.md#73-message-signatures)) |
+| Poisoned storage | Client-side handling | — | Not applicable (no EIP-7702 pre-existing storage) |
+| Hostile RPC | Accepted | — | Accepted: mitigated via independent RPC checks ([§10.5](#105-client-and-contract-obligations)) |
+| ERC-4337 fee cap | Enforced in SDK | — | Enforced client-side ([§10.5](#105-client-and-contract-obligations)) |
+| Post-quantum protection | None | Per-spend shadow commitments | Native PQ-only birth or dormant `SLH-DSA-SHA2-128s` reserve from birth + `MIGRA` ([§6](spec-part-02.md#6-post-quantum-reserve)) |
+| Roles, delays, vetoes, L1 registry | — | Present in early drafts | Absent |
