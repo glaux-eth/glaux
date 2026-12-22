@@ -2,7 +2,7 @@
 
 This page walks through the lifecycle of a personal glaux account from creation through key rotations, device and cloud loss, independent recovery, and later use on an untouched network. Sections 1 to 4 follow a hybrid account (classical keys plus a post-quantum reserve). A native post-quantum account (`n = 0`, no classical key) follows the shorter path in [Native post-quantum accounts](#native-post-quantum-accounts-n--0). Normative byte layouts and validation rules live in the [Specification](spec/README.md).
 
-End-to-end recovery with a separately implemented client on real devices and qualified networks remains open work in [evidence](evidence.md).
+A software-signer multi-testnet recovery demonstration across Ethereum Sepolia and Arbitrum Sepolia is published in [docs/proofs/issue-46/](proofs/issue-46/README.md). End-to-end recovery with real signing devices and on qualified networks remains open work in [evidence](evidence.md).
 
 ## 1. Account creation (`3` or `4` classical keys)
 
@@ -42,7 +42,7 @@ sequenceDiagram
   Note over U,G: Same address, new active keys (E, F, C, D)
 ```
 
-*Intended end-to-end exit workflow ([evidence](evidence.md)). A local independent recovery CLI prototype (`scripts/recovery/cli.py`, schema `glaux.recovery-descriptor.v1`) exercises this flow and untouched-chain recovery across two local Anvil instances (`scripts/recovery/tests/test_e2e_anvil.py`); real hardware signers and public testnets remain pending qualification.*
+*End-to-end exit workflow ([evidence](evidence.md)). The independent recovery CLI (`scripts/recovery/cli.py`, schema `glaux.recovery-descriptor.v1`) exercises this flow and untouched-chain recovery across two local Anvil instances (`scripts/recovery/tests/test_e2e_anvil.py`), and a software-signer demonstration across Ethereum Sepolia and Arbitrum Sepolia is published in [docs/proofs/issue-46/](proofs/issue-46/README.md); real hardware signers and full network qualification remain open.*
 
 Step by step:
 

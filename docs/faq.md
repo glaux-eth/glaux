@@ -264,7 +264,7 @@ The immutable core and entry contract have no administrator. A holder can author
 
 ### What remains open for `v0.12.0`?
 
-The [testnet milestone](milestones.md#v0120-testnet-milestone) tracks pending live cost measurements, bundler testing, recovery, interoperability and SDK publication. See [open items after v0.1.0](milestones.md#open-items-after-v010) for broader qualification and audit work.
+The [testnet milestone](milestones.md#v0120-testnet-milestone) records the published [#46 software-signer recovery bundle](proofs/issue-46/README.md), [#47 read-only bundler and ERC-6492 probes](proofs/issue-47/live-v060-matrix.md), and `@glaux-eth/sdk` `0.12.0` npm publication (`latest` and `alpha` dist-tags), and tracks remaining live cost measurements, funded bundler admission and inclusion, and physical-device qualification. See [open items after v0.1.0](milestones.md#open-items-after-v010) for broader qualification and audit work.
 
 ### What is the licence, and how can I contribute?
 

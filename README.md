@@ -1,6 +1,6 @@
 # glaux
 
-**One Ethereum address with two-key recovery, revocable modules and an optional post-quantum reserve on today’s EVM.**
+**One Ethereum address with two-key recovery, revocable modules and a built-in post-quantum reserve on today’s EVM** (optional in the contract at `m = 0..4`; required by compliant clients wherever the device supports `SLH-DSA`).
 
 - **No seed phrase, EOA master key, MPC or admin.** The EVM verifies any 2 of 3 or 4 equal classical keys on-chain. [Device qualification](docs/device-testing.md) is pending.
 - **Sign each key change once** and apply it on any compatible chain without a waiting period or vendor server.
@@ -89,7 +89,7 @@ Everything the core needs already exists on Ethereum L1 and EVM L2s: `ecrecover`
 Core `MIGRA`, `pqSpend`, `pqCert`, `SEL_UPGRADE`, and post-quantum creation use the **native transaction path** (`GlauxEntry` or direct account calls).
 Under [ERC-7562](docs/pq-aa-matrix.md#scenarios-and-public-mempool-limits), a packed UserOperation must fit in `8,192 B` and each account and paymaster verification gas limit must be below `500,000`. ERC-4337 is optional for classical daily spending and opt-in modules. The native transaction path is outside those limits.
 
-- `GlauxSlhVerifier` is `2,058 B` of runtime, keeps no storage, calls only the SHA-256 precompile and is tested against the NIST ACVP vectors for FIPS 205 ([Specification §6.1](docs/spec/spec-part-02.md#61-reserve-at-creation)).
+- `GlauxSlhVerifier` is `2,058 B` of runtime, keeps no storage, calls only the SHA-256 precompile and is tested against the NIST ACVP vectors for FIPS 205 ([contract sizes](docs/evidence.md#candidate-contract-sizes), [ACVP test evidence](docs/evidence.md#release-v040-local-measurements)).
 - **Experimental R&D.** The transparent STARK contracts (`StarkBatchAggregator`, `Poseidon2DeepFriBatchVerifier`) use Keccak-256 Merkle commitments and field arithmetic, with no pairings and no trusted setup. [Poseidon2 verifier](docs/poseidon2-deep-fri.md)
 - The core does not depend on protocol proposals such as EIP-7851. For the proposed [`IPostQuantumAccount` interface](https://github.com/ethereum/ERCs/pull/2327), `GlauxPqAccountFactsLens` already reports whether an account's post-quantum reserve is dormant or active ([Post-quantum comparison](docs/comparison.md#post-quantum-comparison)).
 - **Experimental R&D.** Opt-in contracts target draft EIP-7851 and EIP-8151 to move an existing EOA to a post-quantum-only glaux account at the same address, disabling its `secp256k1` key one chain at a time. The [Hegotá runbook](docs/hegota-devnet1-runbook.md) is a pre-launch snapshot. The local simulation runs a PQ canary before retiring the EOA key. Two reserve keys must successfully authorize a spend with an empty batch. [Same-address EOA migration](docs/eip7851-migration.md)
@@ -107,7 +107,7 @@ These examples illustrate how to combine compatible signers. Every configuration
 
 ## TypeScript SDK for wallet builders
 
-Install [`@glaux-eth/sdk`](docs/sdk.md#package) with `npm install @glaux-eth/sdk@alpha`, and the standalone Solidity verifier with `npm install @glaux-eth/slh-dsa-verifier`. The SDK's only runtime dependencies are `@noble/curves` and `@noble/hashes`. The [offline demo](docs/sdk.md#multi-testnet-example) derives the same address on four simulated networks and checks network-specific signatures.
+Install [`@glaux-eth/sdk`](docs/sdk.md#package) with `npm install @glaux-eth/sdk`, and the standalone Solidity verifier with `npm install @glaux-eth/slh-dsa-verifier`. The SDK's only runtime dependencies are `@noble/curves` and `@noble/hashes`. The [offline demo](docs/sdk.md#multi-testnet-example) derives the same address on four simulated networks and checks network-specific signatures.
 
 1. **Verify before funding.** Check a counterfactual address and every classical and `SLH-DSA` birth proof offline, either with the SDK CLI (`glaux-sdk verify-address`) or independently with the standard-library-only Python [`verify_address.py --proofs all`](scripts/tools/verify_address.py). `preflightGuards` checks destinations for lookalike addresses and EIP-7702 delegate pins, and `auditPasskeyRpIds` flags passkeys that share a relying party ID before two seats end up in one failure domain. [Address verification](docs/client-guidance.md#14-verify-counterfactual-addresses-and-all-birth-proofs-offline-before-funding)
 2. **Recover and resume without a vendor server.** Discover accounts and rebuild state from published chain history, restore and resume a `GlauxVault`, and plan delivery across networks. Supply `commitmentHigh` for each copy to detect divergent classical histories even when counters and reserve roots match. Recovery descriptors export as AES-256-GCM encrypted backups (`glaux.encrypted-backup.v1`) that any client can open with the secret. An [independent intent verifier](sdk/src/intent/verifier.ts) decodes account calldata and flags risks such as unlimited approvals before signing. The SDK supports EIP-5792 wallet calls and EntryPoint v0.7 operations with v0.8 and v0.9 hashing. [Recovery](docs/sdk.md#recovery)
@@ -139,7 +139,7 @@ See the [shared addresses and verification commands](docs/multichain.md#live-tie
 
 The [six shared contracts](deploy/glaux-k1-testnet-candidate.json) use deterministic `CREATE2` deployment through `NICK`. The candidate uses role-specific salts in the `glaux/deploy/v1/` namespace. Canonical deployment awaits a post-audit ceremony. Each holder's clone uses the creation configuration commitment as its `CREATE2` salt. [Deployment rules](docs/spec/spec-part-02.md#51-components-and-addresses)
 
-Constructors check dependency code hashes (`CHECKS_HASH`, `COLD_HASH`, `P256_SOFT_HASH` and `SLH_VERIFIER_HASH`). All 42 entries in [`codehash.lock`](codehash.lock) have identical Prague and Osaka bytecode, including `StarkBatchAggregatorV2`, `Poseidon2DeepFriBatchVerifier` and the five [EOA migration](docs/eip7851-migration.md) entries. [Release bytecode evidence](docs/evidence.md#v0110-module-and-client-evidence)
+Constructors check dependency code hashes (`CHECKS_HASH`, `COLD_HASH`, `P256_SOFT_HASH` and `SLH_VERIFIER_HASH`). CI checks that all 42 entries in [`codehash.lock`](codehash.lock) have identical Prague and Osaka bytecode, including `StarkBatchAggregatorV2`, `Poseidon2DeepFriBatchVerifier` and the five [EOA migration](docs/eip7851-migration.md) entries. The recorded [`v0.11.0` evidence](docs/evidence.md#v0110-module-and-client-evidence) covers 41 entries and predates `StarkBatchAggregatorV2`.
 
 | Contract | Role |
 |---|---|
@@ -194,11 +194,11 @@ These are local test-bench results. Each figure applies to the scope named.
 
 | Check | `v0.11.0` result |
 |---|---|
-| Lock entries with identical Prague and Osaka bytecode | 41/41 |
+| Lock entries with identical Prague and Osaka bytecode (`v0.11.0` snapshot; current [`codehash.lock`](codehash.lock) has 42 entries) | 41/41 |
 | Prague LCOV branch coverage outside inline assembly | 100.00% across all 31 executable `src/` files (1,217/1,217 branches) |
 | Strict Osaka size suite (`GlauxSize`) | 39/39 tests |
 
-After `v0.11.0`, the targeted mutation catalog grew from 83 module mutants to 119 targets by adding 29 core and 7 `GlauxCoreReplacementV2` upgrade targets. Local Foundry runs killed 29/29 core targets and 7/7 upgrade targets.
+After `v0.11.0`, the targeted mutation catalog grew from 83 module mutants to 124 targets (88 module, 29 core, and 7 `GlauxCoreReplacementV2` upgrade targets). Local Foundry runs killed 29/29 core targets and 7/7 upgrade targets.
 
 See [assurance status](docs/assurance-status.md) for reproduction commands and audit scope, and [evidence](docs/evidence.md) for the full qualification matrix.
 
@@ -246,9 +246,9 @@ The [CI workflow](.github/workflows/ci.yml) also checks `CHECKS_HASH`, Prague an
 
 ## Related repositories
 
-- [slh-dsa-verifier](https://github.com/glaux-eth/slh-dsa-verifier) packages the standalone Solidity verifier (`v0.1.0`).
+- [slh-dsa-verifier](https://github.com/glaux-eth/slh-dsa-verifier) packages the standalone Solidity verifier (`v0.2.0`; core `GlauxSlhVerifier.sol` unchanged from `v0.1.0`).
 - [fips205-evm-bench](https://github.com/glaux-eth/fips205-evm-bench) benchmarks FIPS 205 verification on the EVM.
-- [pq-stark-prover](https://github.com/glaux-eth/pq-stark-prover) (`v0.5.0`, preserving the frozen `v0.3.1` Mainnet batch verifier) explores batched signature verification and blinded Zero-DKG STARK threshold quorums (`ERC-8569` `0xcf61b5e4`).
+- [pq-stark-prover](https://github.com/glaux-eth/pq-stark-prover) (`v0.5.1`, preserving the frozen `v0.3.1` Mainnet batch verifier) explores batched signature verification and blinded Zero-DKG STARK threshold quorums (`ERC-8569` `0xcf61b5e4`).
 - [glaux-eth/.github](https://github.com/glaux-eth/.github) lists the organization’s projects.
 
 ## Documentation

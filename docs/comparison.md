@@ -25,7 +25,7 @@ glaux targets personal self-custody. The core requires no vendor cosignature. If
 
 ERC-7579 is off by default. An active module can move funds under its own rules. The core checks protected state when a module returns. Revocation takes effect separately on each network. [Module activation and limits](overview.md#opt-in-erc-7579-modularity-glaux7579adapter)
 
-The contracts are network independent: no constructor reads the chain ID, so the same deployment manifest and initial configuration produce the same `CREATE2` clone address on every eligible EVM network, verifiable offline with all classical and `SLH-DSA` birth proofs using `python3 -I -S scripts/tools/verify_address.py --proofs all` or the SDK's `glaux-sdk verify-address` ([Specification §5.1](spec/spec-part-02.md#51-components-and-addresses), [§5.3](spec/spec-part-02.md#53-configuration-commitment)). Account creation is planned on Ethereum, Base, Optimism, and Arbitrum. The final set depends on deployment and support.
+The contracts are network independent: no constructor reads the chain ID, so the same deployment manifest and initial configuration produce the same `CREATE2` clone address on every eligible EVM network, verifiable offline with all classical and `SLH-DSA` birth proofs using `python3 -I -S scripts/tools/verify_address.py --proofs all` or the SDK's `glaux-sdk verify-address` ([Specification §5.1](spec/spec-part-02.md#51-components-and-addresses), [§5.3](spec/spec-part-02.md#53-configuration-commitment)). Account creation is planned on Ethereum, Base, and Arbitrum. The final set depends on deployment and support.
 
 ### Why glaux rejects EIP-7702 as a root authority
 

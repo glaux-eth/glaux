@@ -302,6 +302,51 @@ SDK_STALE_CLAIMS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
+# First SDK version whose npm publication is recorded. Older package versions keep the npm guard inactive.
+SDK_NPM_PUBLISHED = (0, 12, 0)
+CLAUSE_BREAK_RE = re.compile(r"[.!?](?=\s|$)|;")
+VERSION_TRIPLE_RE = re.compile(r"(?<![\d.])(\d+)\.(\d+)\.(\d+)(?!\d)")
+# Promotion of the `latest` dist-tag is a separate open item, so a publication "to latest" never matches.
+_NPM_PUBLICATION = (
+    r"(?:\bnpm\s+(?:(?:registry|alpha|channel|package)\s+)*(?:publication|publishing|release)\b"
+    r"|\b(?:publication|publishing|release)\s+(?:of\s+[^;]{1,60}?\s+)?(?:to|on)\s+(?:the\s+)?(?:public\s+)?npm\b"
+    r"|\bSDK\s+publication\b)(?!\s+latest\b)"
+)
+_NPM_OPEN = (
+    r"(?:pending|open|outstanding|planned|incomplete|unpublished|a\s+publication-stage\s+item"
+    r"|not\s+(?:yet\s+)?(?:complete|completed|done|published))\b"
+)
+# Stop at another predicate or a contrast, so "publication is complete, while promotion remains open" passes.
+_NPM_BOUNDARY = (
+    r"(?:\b(?:is|are|was|were|has|have|while|whereas|although|but)\b"
+    r"|\b(?:to|on|under|of)\s+(?:the\s+)?(?:npm\s+)?latest\b)"
+)
+_NOT_PUBLISHED = r"(?:unpublished|(?:not|never)\s+(?:(?:yet|currently|been)\s+)*published)"
+SDK_NPM_PENDING_RE = re.compile(
+    rf"{_NPM_PUBLICATION}(?:(?!{_NPM_BOUNDARY})[^;]){{0,120}}?"
+    rf"\b(?:remains?|is|are|stays?)\s+(?:(?:still|currently)\s+)?{_NPM_OPEN}"
+    rf"|{_NPM_PUBLICATION}(?:\s*\([^)]*\))?\s*[:|(–—-]+\s*{_NPM_OPEN}"
+    r"|\b(?:pending|open|outstanding|planned|awaits?|awaiting)\s+"
+    rf"(?:(?:the|its|first|SDK|@glaux-eth/sdk|v?\d+\.\d+\.\d+)\s+)*{_NPM_PUBLICATION}"
+    r"|(?:@glaux-eth/sdk|\bSDK\b|(?<![\w.])0\.12\.0\b)"
+    r"(?:(?!\b(?:that|which|whose|if|when)\b)[^;|]){0,60}?"
+    rf"\b(?:is|are|was|remains?|stays?|has|have)\s+(?:(?:still|currently)\s+)?{_NOT_PUBLISHED}\b(?![^;]*\blatest\b)"
+    rf"|\b(?:{_NOT_PUBLISHED}|not\s+(?:(?:yet|currently)\s+)?available)\s+(?:on|to)\s+(?:the\s+)?npm\b(?!\s+latest\b)"
+    r"|\bno\s+(?:public\s+)?(?:client\s+)?(?:SDK|package)\b[^;]{0,40}?\bpublished\s+(?:on|to)\s+(?:the\s+)?npm\b",
+    re.IGNORECASE,
+)
+
+# The network list of a planned-creation sentence, up to a semicolon or a contrasting clause.
+PLANNED_CREATION_RE = re.compile(
+    r"\bcreation\s+(?:is|remains)\s+(?:(?:currently|also)\s+)?planned\s+(?:on|for|across)\b"
+    r"(?P<networks>(?:(?!\b(?:while|whereas|but|although)\b)[^;])*)",
+    re.IGNORECASE,
+)
+OPTIMISM_MAINNET_RE = re.compile(r"\b(?i:Optimism)\b(?!\s+Sepolia\b)|\bOP\b(?!\s+(?:Sepolia|Stack)\b)")
+
+PUBLIC_ABI_COUNT_RE = re.compile(r"\bPublic ABI functions \(13\)")
+THIRTEENTH_ABI_FUNCTION_RE = re.compile(r"\bthirteenth\s+(?:public\s+)?ABI\s+function\b", re.IGNORECASE)
+
 README_REQUIRED_TOKENS: tuple[str, ...] = (
     "COLD_HASH",
     "CHECKS_HASH",
@@ -1008,14 +1053,16 @@ def _markdown_prose_blocks(lines: list[tuple[int, str]]) -> list[tuple[int, str]
     return blocks
 
 
-def _prose_sentences(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
+def _prose_sentences(
+    lines: list[tuple[int, str]], break_re: re.Pattern[str] = SENTENCE_BREAK_RE
+) -> list[tuple[int, str]]:
     sentences = []
     for line_no, block in _markdown_prose_blocks(lines):
         prose = MARKDOWN_LINK_TEXT_RE.sub(
             lambda match: match[1] + "\n" * (match[0].count("\n") - match[1].count("\n")), block
         )
         start = 0
-        for boundary in (*SENTENCE_BREAK_RE.finditer(prose), None):
+        for boundary in (*break_re.finditer(prose), None):
             end = boundary.start() if boundary else len(prose)
             raw = prose[start:end]
             if raw.strip():
@@ -1057,6 +1104,79 @@ def _check_sdk_versions(repo_root: Path, md_files: list[Path], latest_version: s
                 findings.append(Finding(
                     "SDK_VERSION_DRIFT", rel, line_no + before.count("\n"),
                     f"SDK {found} is out of date (sdk/package.json: {version})",
+                ))
+    return findings
+
+
+def _plain_prose(text: str) -> str:
+    return " ".join(MARKDOWN_EMPHASIS_RE.sub("", text).split())
+
+
+def _current_lines(rel: str, lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """Drop the released sections of CHANGELOG.md, which record past states."""
+    if rel != "CHANGELOG.md":
+        return lines
+    released = (index for index, (_, line) in enumerate(lines) if CHANGELOG_VERSION_RE.match(line))
+    return lines[:next(released, len(lines))]
+
+
+def _check_sdk_npm_status(repo_root: Path, md_files: list[Path]) -> list[Finding]:
+    """Reject claims that the published SDK still awaits npm publication."""
+    package = repo_root / SDK_PACKAGE_PATH
+    if not package.is_file():
+        return []
+    # _check_sdk_versions reports a missing or invalid version.
+    version = VERSION_TRIPLE_RE.match(str(json.loads(package.read_text(encoding="utf-8")).get("version")))
+    if version is None or tuple(map(int, version.groups())) < SDK_NPM_PUBLISHED:
+        return []
+    findings = []
+    for path in md_files:
+        rel = path.relative_to(repo_root).as_posix()
+        lines = _current_lines(rel, _strip_fences(path.read_text(encoding="utf-8").splitlines()))
+        for line_no, raw_clause in _prose_sentences(lines, CLAUSE_BREAK_RE):
+            clause = _plain_prose(raw_clause)
+            # A clause about a later version can accurately say that its publication is open.
+            if any(tuple(map(int, found)) > SDK_NPM_PUBLISHED for found in VERSION_TRIPLE_RE.findall(clause)):
+                continue
+            if SDK_NPM_PENDING_RE.search(clause):
+                findings.append(Finding(
+                    "SDK_NPM_STATUS", rel, line_no,
+                    "@glaux-eth/sdk 0.12.0 is published on npm under alpha; only latest promotion remains open",
+                ))
+    return findings
+
+
+def _check_planned_networks(repo_root: Path, md_files: list[Path]) -> list[Finding]:
+    """Keep Optimism mainnet out of planned account-creation network lists."""
+    findings = []
+    for path in md_files:
+        rel = path.relative_to(repo_root).as_posix()
+        lines = _current_lines(rel, _strip_fences(path.read_text(encoding="utf-8").splitlines()))
+        for line_no, sentence in _prose_sentences(lines):
+            planned = PLANNED_CREATION_RE.search(_plain_prose(sentence))
+            if planned and OPTIMISM_MAINNET_RE.search(planned["networks"]):
+                findings.append(Finding(
+                    "PLANNED_NETWORK_DRIFT", rel, line_no,
+                    "planned account creation covers Ethereum, Base, and Arbitrum, not Optimism mainnet",
+                ))
+    return findings
+
+
+def _check_public_abi_ordinal(repo_root: Path) -> list[Finding]:
+    """With 13 public ABI functions listed, a further one would be the fourteenth."""
+    listing = repo_root / "docs/spec/spec-part-02.md"
+    if not listing.is_file():
+        return []
+    if not PUBLIC_ABI_COUNT_RE.search(_plain_prose(listing.read_text(encoding="utf-8"))):
+        return []
+    findings = []
+    for path in sorted((repo_root / "docs/spec").rglob("*.md")):
+        lines = _strip_fences(path.read_text(encoding="utf-8").splitlines())
+        for line_no, sentence in _prose_sentences(lines):
+            if THIRTEENTH_ABI_FUNCTION_RE.search(_plain_prose(sentence)):
+                findings.append(Finding(
+                    "SPEC_ABI_COUNT", path.relative_to(repo_root).as_posix(), line_no,
+                    "'thirteenth ABI function' contradicts the 13 public ABI functions listed in §5.10",
                 ))
     return findings
 
@@ -1210,10 +1330,88 @@ def _mutation_counts(source: str) -> dict[str, int]:
     }
 
 
+def _mutation_total(source: str) -> int:
+    """Size ALL_MUTANTS from its literal catalogs. Scripts without it define only CATALOG."""
+    values = {}
+    for statement in ast.parse(source).body:
+        if isinstance(statement, ast.Assign):
+            targets = statement.targets
+        elif isinstance(statement, ast.AnnAssign):
+            targets = [statement.target]
+        else:
+            continue
+        values.update({target.id: statement.value for target in targets if isinstance(target, ast.Name)})
+
+    def size(node: ast.expr | None) -> int:
+        if isinstance(node, ast.Name):
+            return size(values[node.id])
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return size(node.left) + size(node.right)
+        if isinstance(node, (ast.List, ast.Tuple)):
+            return sum(size(entry.value) if isinstance(entry, ast.Starred) else 1 for entry in node.elts)
+        raise ValueError("ALL_MUTANTS must combine literal mutant catalogs")
+
+    return size(values["ALL_MUTANTS" if "ALL_MUTANTS" in values else "CATALOG"])
+
+
+LOCK_ENTRIES_RE = re.compile(
+    r"(?<![\w./-])(?P<count>\d+)(?:/(?P<total>\d+))?\s+"
+    r"(?:(?:noncanonical|non-canonical|locked|lock|pinned|current|codehash\.lock)\s+)*entries\b",
+    re.IGNORECASE,
+)
+# "N entries" is a lock count only beside the lock file, its entries, or the two-profile bytecode check.
+LOCK_CONTEXT_RE = re.compile(
+    r"\bcodehash\.lock\b|\block(?:ed)?\s+entries\b|\bpins\s+(?:all\s+)?\d+\s+entries\b"
+    r"|\bPrague\b.*\bOsaka\b|\bOsaka\b.*\bPrague\b",
+    re.IGNORECASE,
+)
+# The release must qualify the count itself. "Core frozen at v0.6.0" elsewhere in the sentence does not.
+LOCK_SNAPSHOT_BEFORE_RE = re.compile(
+    r"\bv\d+\.\d+\.\d+\s+(?:snapshot|release|evidence|tag|measurements?|results?)\b[^(),;|]*$"
+    r"|(?:^|[(;])\s*(?:at|in|as\s+of)\s+v\d+\.\d+\.\d+\b,?[^(),;|]*$",
+    re.IGNORECASE,
+)
+LOCK_SNAPSHOT_AFTER_RE = re.compile(
+    r"^[^(),;|]{0,80}?\b(?:at|in|for|from|as\s+of)\s+(?:(?:the|release|tag)\s+)*v\d+\.\d+\.\d+\b", re.IGNORECASE
+)
+MUTATION_TOTAL_RE = re.compile(
+    r"\bmutation\s+catalog\b[^.;|]{0,80}?\b(?:lists|contains|has|covers|to|of)\s+(\d+)\s+"
+    r"(?:(?:mutation|targeted)\s+)?(?:targets|mutants)\b",
+    re.IGNORECASE,
+)
+RETIRED_MUTATION_TOTAL = 119
+RETIRED_MUTATION_RE = re.compile(
+    rf"\b{RETIRED_MUTATION_TOTAL}\s+(?:[\w-]+\s+){{0,2}}(?:mutants?|mutations?|targets?)\b"
+    rf"|\b(?:mutants?|mutation\s+(?:catalog|targets?|count))\b[^.;|]{{0,30}}?\b{RETIRED_MUTATION_TOTAL}\b",
+    re.IGNORECASE,
+)
+
+
+def _stale_lock_counts(block: list[tuple[int, str]], expected: int) -> list[tuple[int, int]]:
+    """Return (line, count) for lock totals that differ from the live lock and name no release."""
+    sentences = [(line_no, _plain_prose(sentence)) for line_no, sentence in _prose_sentences(block)]
+    if not LOCK_CONTEXT_RE.search(" ".join(sentence for _, sentence in sentences)):
+        return []
+    stale = []
+    for line_no, sentence in sentences:
+        for match in LOCK_ENTRIES_RE.finditer(sentence):
+            if LOCK_SNAPSHOT_BEFORE_RE.search(sentence[:match.start()]):
+                continue
+            if LOCK_SNAPSHOT_AFTER_RE.match(sentence[match.end():]):
+                continue
+            cited = {int(count) for count in match.groups() if count is not None}
+            stale.extend((line_no, count) for count in sorted(cited - {expected}))
+    return stale
+
+
+def _stale_mutation_totals(prose: str, expected: int) -> list[int]:
+    cited = {int(count) for count in MUTATION_TOTAL_RE.findall(prose)}
+    if RETIRED_MUTATION_RE.search(prose):
+        cited.add(RETIRED_MUTATION_TOTAL)
+    return sorted(cited - {expected})
+
+
 COUNT_CLAIMS = (
-    (("README.md", "docs/evidence.md", "docs/milestones.md"), "lock entries",
-     r"\b(\d+)(?:/(\d+))?\s+(?:locked entries|entries match on Prague and Osaka"
-     r"|(?:noncanonical )?entries in (?:\[)?codehash\.lock|noncanonical\s+\[?codehash\.lock.*?\s+entries)\b"),
     (("README.md", "docs/evidence.md", "docs/milestones.md"), "size tests",
      r"\b(\d+)/(\d+)\s+(?:strict Osaka size checks|tests\s*\|\s*$|passed\s+\(\d+\s+GlauxSizeTest)"
      r"|size checks\s+\((\d+)/(\d+)\)|\b(\d+)-test strict Osaka size suite"),
@@ -1252,20 +1450,30 @@ def _check_release_counts(repo_root: Path, md_files: list[Path], latest_version:
                        "non-core size entries": len(artifacts) - 6})
     if mutation.is_file():
         try:
-            counts.update(_mutation_counts(mutation.read_text(encoding="utf-8")))
+            source = mutation.read_text(encoding="utf-8")
+            counts.update(_mutation_counts(source))
+            counts["mutation catalog"] = _mutation_total(source)
         except (KeyError, SyntaxError, ValueError) as exc:
             findings.append(Finding("RELEASE_COUNT_DRIFT", mutation.relative_to(repo_root).as_posix(), 1, str(exc)))
 
     for path in md_files:
         rel = path.relative_to(repo_root).as_posix()
         claims = [(label, pattern) for paths, label, pattern in COUNT_CLAIMS if rel in paths and label in counts]
-        if not claims:
-            continue
-        lines = _strip_fences(path.read_text(encoding="utf-8").splitlines())
+        lines = _current_lines(rel, _strip_fences(path.read_text(encoding="utf-8").splitlines()))
         historical = _historical_release_lines(lines, latest_version)
         for line_no, block in _markdown_prose_blocks(lines):
             if line_no in historical:
                 continue
+            if "lock entries" in counts:
+                numbered = list(enumerate(block.split("\n"), start=line_no))
+                for stale_line, cited in _stale_lock_counts(numbered, counts["lock entries"]):
+                    findings.append(Finding("RELEASE_COUNT_DRIFT", rel, stale_line,
+                                            f"lock entries: found {cited}, expected {counts['lock entries']}"))
+            if "mutation catalog" in counts:
+                plain = _plain_prose(MARKDOWN_LINK_TEXT_RE.sub(r"\1", block))
+                for cited in _stale_mutation_totals(plain, counts["mutation catalog"]):
+                    findings.append(Finding("RELEASE_COUNT_DRIFT", rel, line_no,
+                                            f"mutation catalog: found {cited}, expected {counts['mutation catalog']}"))
             prose = MARKDOWN_EMPHASIS_RE.sub("", block)
             for label, pattern in claims:
                 for match in re.finditer(pattern, prose, re.IGNORECASE):
@@ -1383,6 +1591,9 @@ def check_repo(repo_root: Path) -> list[Finding]:
     findings.extend(_check_factual_regressions(root))
     findings.extend(_check_stale_claims(root, md_files, latest_version))
     findings.extend(_check_sdk_versions(root, md_files, latest_version))
+    findings.extend(_check_sdk_npm_status(root, md_files))
+    findings.extend(_check_planned_networks(root, md_files))
+    findings.extend(_check_public_abi_ordinal(root))
     findings.extend(_check_release_counts(root, md_files, latest_version))
     return findings
 

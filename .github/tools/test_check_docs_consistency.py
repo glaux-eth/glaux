@@ -1401,6 +1401,185 @@ class ReleaseCoherenceTests(unittest.TestCase):
         self.assertIn("§1.20", findings[0].message)
         self.assertIn("§553", findings[1].message)
 
+    def add_unreleased(self, notes: str) -> None:
+        changelog = (self.root / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.write("CHANGELOG.md", changelog.replace("## [0.1.1]", f"## [Unreleased]\n\n{notes}\n\n## [0.1.1]", 1))
+
+    def test_sdk_npm_publication_cannot_return_to_pending(self) -> None:
+        self.write("sdk/package.json", json.dumps({"version": "0.12.0"}))
+        stale = (
+            "`@glaux-eth/sdk` ships in `sdk/`; npm publication and a full end-user wallet remain open.",
+            "The npm publication of `@glaux-eth/sdk` `0.12.0` is still pending.",
+            "Publication of `0.12.0` to npm remains\nopen.",
+            "npm publication and `latest` promotion remain open.",
+            "[SDK npm publication (#5)](https://example.com/5) remains a publication-stage item.",
+            "Device tests and the pending SDK npm publication block the release.",
+            "| SDK npm publication | Open |",
+            "- SDK npm publication: pending",
+            "`@glaux-eth/sdk` `0.12.0` is unpublished.",
+            "`@glaux-eth/sdk` has not yet been published.",
+            "Version `0.12.0` is not published on npm.",
+            "No public client SDK is published on npm yet.",
+        )
+        for claim in stale:
+            with self.subTest(stale=claim):
+                self.write("docs/milestones.md", f"# Milestones\n\n{claim}\n")
+                self.assertEqual(
+                    [(f.path, f.line) for f in self.findings("SDK_NPM_STATUS")], [("docs/milestones.md", 3)]
+                )
+        valid = (
+            "Published `@glaux-eth/sdk` `0.12.0` on the npm `alpha` channel. Promotion of the npm `latest` dist-tag "
+            "(currently `0.1.0-alpha.0`) remains open.",
+            "Promoting `latest` from `0.1.0-alpha.0` to `0.12.0` remains open.",
+            "Publication of `0.12.0` to the npm `latest` tag remains open.",
+            "npm publication is complete, while `latest` promotion remains open.",
+            "| [#5](https://example.com/5) SDK npm publication | Published on `alpha`. `latest` promotion is open. |",
+            "`@glaux-eth/sdk` `0.12.0` is on the `alpha` channel; `latest` still points to `0.1.0-alpha.0`.",
+            "Publication of `@glaux-eth/sdk` `0.13.0` to npm remains open.",
+            "The SDK cannot rebuild authorizations that were never published.",
+            "Canonical salts remain unpublished.",
+            "```text\nSDK npm publication remains open.\n```",
+        )
+        for text in valid:
+            with self.subTest(valid=text):
+                self.write("docs/milestones.md", f"# Milestones\n\n{text}\n")
+                self.assertEqual(self.findings("SDK_NPM_STATUS"), [])
+
+    def test_sdk_npm_guard_scope_covers_unreleased_notes_only(self) -> None:
+        claim = "SDK npm publication remains open."
+        _append_release_notes(self.root / "CHANGELOG.md", claim + "\n")
+        self.write("sdk/package.json", json.dumps({"version": "0.12.0"}))
+        self.assertEqual(self.findings("SDK_NPM_STATUS"), [])
+        self.add_unreleased(claim)
+        self.assertEqual([f.path for f in self.findings("SDK_NPM_STATUS")], ["CHANGELOG.md"])
+        # Before the published version, or without a package, the claim can be accurate.
+        self.write("sdk/package.json", json.dumps({"version": "0.11.0"}))
+        self.assertEqual(self.findings("SDK_NPM_STATUS"), [])
+        (self.root / "sdk/package.json").unlink()
+        self.assertEqual(gate.check_repo(self.root), [])
+
+    def test_planned_creation_excludes_optimism_mainnet(self) -> None:
+        stale = (
+            "Account creation is planned on Ethereum, Base, Optimism, and Arbitrum.",
+            "Account creation is planned on **Ethereum, Base,\nOP Mainnet, and Arbitrum**; the final set can change.",
+            "Creation is planned for Ethereum, Base, Arbitrum, and OP Mainnet.",
+            "Account creation is planned on Ethereum, Base, OP, and Arbitrum.",
+        )
+        for claim in stale:
+            with self.subTest(stale=claim):
+                self.write("docs/multichain.md", f"# Networks\n\n{claim}\n")
+                self.assertEqual(
+                    [(f.path, f.line) for f in self.findings("PLANNED_NETWORK_DRIFT")], [("docs/multichain.md", 3)]
+                )
+        valid = (
+            "Account creation is planned on **Ethereum, Base, and Arbitrum**; Optimism has historical measurements.",
+            "Creation is planned for Ethereum, Base, and Arbitrum, while Optimism appears only in benchmarks.",
+            "Account creation is planned on Ethereum Sepolia, Base Sepolia, Arbitrum Sepolia, and OP Sepolia.",
+            "The core is live on Ethereum, Base, Arbitrum and OP Sepolia.",
+            "Historical measurements recorded the P-256 precompile on Ethereum, Base, Optimism and Arbitrum.",
+        )
+        for text in valid:
+            with self.subTest(valid=text):
+                self.write("docs/multichain.md", f"# Networks\n\n{text}\n")
+                self.assertEqual(self.findings("PLANNED_NETWORK_DRIFT"), [])
+        _append_release_notes(self.root / "CHANGELOG.md", stale[0] + "\n")
+        self.assertEqual(self.findings("PLANNED_NETWORK_DRIFT"), [])
+
+    def test_lock_totals_follow_the_live_lock_in_every_document(self) -> None:
+        self.write("codehash.lock", json.dumps({"contracts": [{"name": f"C{i}"} for i in range(42)]}))
+        stale = (
+            "[`codehash.lock`](../codehash.lock) pins 41 entries.",
+            "The core is frozen at `v0.6.0` and [`codehash.lock`](../codehash.lock) pins 41 entries.",
+            "| Frozen core | `codehash.lock` pins 41 entries (41 at `v0.11.0`), all `canonical: false`. |",
+            "| Prague and Osaka bytecode | Creation and runtime bytecode matched for all 41 entries. |",
+            "| Bytecode (`v0.11.0` snapshot; current `codehash.lock` has 41 entries) | 41/41 |",
+            "Prague and Osaka bytecode matched for 41/41 lock entries.",
+            "The verifier is one of the 41 noncanonical `codehash.lock` entries.",
+        )
+        for claim in stale:
+            with self.subTest(stale=claim):
+                self.write("docs/assurance-status.md", f"# Assurance\n\n{claim}\n")
+                self.assertEqual(
+                    [(f.path, f.line, f.message) for f in self.findings("RELEASE_COUNT_DRIFT")],
+                    [("docs/assurance-status.md", 3, "lock entries: found 41, expected 42")],
+                )
+        valid = (
+            "`codehash.lock` pins 42 entries (41 at `v0.11.0`, plus one aggregator), all `canonical: false`.",
+            "| Prague and Osaka bytecode | Creation and runtime bytecode matched for all 41 entries at `v0.11.0`. |",
+            "| Bytecode (`v0.11.0` snapshot; current `codehash.lock` has 42 entries) | 41/41 |",
+            "CI checks all 42 entries in `codehash.lock`. The recorded `v0.11.0` evidence covers 41 entries.",
+            "At `v0.11.0`, `codehash.lock` pinned 41 entries.",
+            "The size suite covers 25 non-core `codehash.lock` entries.",
+            "The ring holds 16 entries per row.",
+            "## v0.1.0 module and client evidence\n\n41/41 entries match on Prague and Osaka.",
+        )
+        for text in valid:
+            with self.subTest(valid=text):
+                self.write("docs/assurance-status.md", f"# Assurance\n\n{text}\n")
+                self.assertEqual(self.findings("RELEASE_COUNT_DRIFT"), [])
+
+        _append_release_notes(self.root / "CHANGELOG.md", "The release has 41 locked entries.\n")
+        self.assertEqual(self.findings("RELEASE_COUNT_DRIFT"), [])
+        self.add_unreleased("The new contract brings `codehash.lock` to 41 entries.")
+        self.assertEqual([f.path for f in self.findings("RELEASE_COUNT_DRIFT")], ["CHANGELOG.md"])
+        (self.root / "codehash.lock").unlink()
+        self.assertEqual(self.findings("RELEASE_COUNT_DRIFT"), [])
+
+    def test_mutation_total_reads_all_catalogs_and_rejects_retired_count(self) -> None:
+        script = "scripts/tools/run_mutation_campaign.py"
+        catalogs = (
+            'raise SystemExit("the gate must not run this script")\n'
+            'CATALOG: tuple = (\n    Mutant(mutant_id="a", path="src/modules/A.sol"),\n'
+            '    Mutant(mutant_id="b", path="src/modules/A.sol"),\n)\n'
+            'CORE_CATALOG: tuple = (Mutant(mutant_id="c", path="src/Core.sol"),)\n'
+            'UPGRADE_CATALOG = [Mutant(mutant_id="d", path="src/upgrades/U.sol")]\n'
+        )
+        self.write(script, catalogs + "ALL_MUTANTS = (*CATALOG, *CORE_CATALOG, *UPGRADE_CATALOG)\n")
+        stale = (
+            ("The mutation catalog lists 119 targets.", 119),
+            ("The catalog now has 119 targeted mutants.", 119),
+            ("Local runs killed 119/119 mutants.", 119),
+            ("The [mutation catalog](../README.md) grew from 1 module mutant to 3 targets.", 3),
+        )
+        for claim, cited in stale:
+            with self.subTest(stale=claim):
+                self.write("docs/faq.md", f"# FAQ\n\n{claim}\n")
+                self.assertEqual(
+                    [(f.path, f.line, f.message) for f in self.findings("RELEASE_COUNT_DRIFT")],
+                    [("docs/faq.md", 3, f"mutation catalog: found {cited}, expected 4")],
+                )
+        for text in (
+            "The mutation catalog lists 4 targets, including 2 mutants across 1 module sources.",
+            "The mutation catalog grew from 1 module mutants to 4 targets (2 module, 1 core and 1 upgrade).",
+            "The suite has 119 unit tests.",
+            "## v0.1.0 module and client evidence\n\nThe mutation catalog lists 119 targets.",
+        ):
+            with self.subTest(valid=text):
+                self.write("docs/faq.md", f"# FAQ\n\n{text}\n")
+                self.assertEqual(self.findings("RELEASE_COUNT_DRIFT"), [])
+
+        self.write("docs/faq.md", "# FAQ\n\nThe mutation catalog lists 4 targets.\n")
+        self.write(script, catalogs + "ALL_MUTANTS = CATALOG + CORE_CATALOG\n")
+        self.assertEqual(
+            [f.message for f in self.findings("RELEASE_COUNT_DRIFT")], ["mutation catalog: found 4, expected 3"]
+        )
+        self.write(script, catalogs + "ALL_MUTANTS = load_mutants()\n")
+        self.assertEqual([f.path for f in self.findings("RELEASE_COUNT_DRIFT")], [script])
+        (self.root / script).unlink()
+        self.assertEqual(self.findings("RELEASE_COUNT_DRIFT"), [])
+
+    def test_spec_abi_ordinal_follows_the_public_function_list(self) -> None:
+        claim = "The birth self-call uses `SEL_INIT`, adding no {} ABI\nfunction.\n"
+        part_3 = "docs/spec/spec-part-03.md"
+        self.write(part_3, "# Part 03\n\n" + claim.format("thirteenth"))
+        self.assertEqual(self.findings("SPEC_ABI_COUNT"), [])
+        self.write("docs/spec/spec-part-02.md", "# Part 02\n\n- **Public ABI functions (12):** `state()`.\n")
+        self.assertEqual(self.findings("SPEC_ABI_COUNT"), [])
+        self.write("docs/spec/spec-part-02.md", "# Part 02\n\n- **Public ABI functions (13):** `state()`.\n")
+        self.assertEqual([(f.path, f.line) for f in self.findings("SPEC_ABI_COUNT")], [(part_3, 3)])
+        self.write(part_3, "# Part 03\n\n" + claim.format("fourteenth"))
+        self.assertEqual(self.findings("SPEC_ABI_COUNT"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

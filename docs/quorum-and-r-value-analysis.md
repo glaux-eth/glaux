@@ -1,6 +1,6 @@
 # Quorum Independence, Vote Non-Transferability, and `r`-Value Analysis
 
-This pre-audit security analysis closes two standing questions in the frozen `v0.6.0` core (`GlauxAccount`, `GlauxCold`, `GlauxChecks`, `GlauxEntry`, `GlauxSlhVerifier`, `P256Verifier`, carried through `v0.11.0`):
+This internal pre-audit security analysis addresses two standing questions in the frozen `v0.6.0` core (`GlauxAccount`, `GlauxCold`, `GlauxChecks`, `GlauxEntry`, `GlauxSlhVerifier`, `P256Verifier`, carried through `v0.12.0`); the analysis is published internally while independent external review remains open (see [README.md](../README.md#operational-limits) and [SECURITY.md](../SECURITY.md#out-of-scope-and-declared-limits)):
 
 1. Re-examination of the evaluated-and-not-adopted pairwise cross-signature `r`-value comparison ([Specification §10.4](spec/spec-part-04.md#104-limits-and-qualification-gates)).
 2. Quorum independence, adaptive vote non-transferability across all ten unordered classical key-type pairs, and the exact boundary between on-chain enforcement and mandatory client invariants ([threat model](threat-model.md#correlated-key-quorum-and-third-party-supplied-key-assurance)).

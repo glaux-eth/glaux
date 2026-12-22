@@ -9,7 +9,7 @@ The full technical reference is in [docs/sdk.md](https://github.com/glaux-eth/gl
 ## Installation
 
 ```bash
-npm install @glaux-eth/sdk@alpha
+npm install @glaux-eth/sdk
 ```
 
 The MIT-licensed package is published on the npm `alpha` channel. Pin an exact version in production builds. The standalone Solidity SLH-DSA verifier is a separate package:
@@ -301,7 +301,7 @@ Use `validatePqSeedEnvelope` to parse a stored envelope, `unsealPqSeed` to recov
 ## Security and status
 
 - **Testnet candidate.** The frozen core is deployed on four Sepolia testnets for testing. EIP-5792 requires a manifest with a deployment record for the configured network.
-- **SLH-DSA counter uniqueness.** `LocalSlhSigner` counts every signature in a `SlhCounterStore` and persists the new count before it uses the key. Never copy an SLH-DSA secret key or its counter state to a second device, process or backup that can sign on its own. Never restore an older copy of the counter store. Treat the key and its count like one-time-signature (OTS/WOTS+) state: two copies that sign independently lose track of the key's cumulative use. `InMemorySlhCounterStore` is for tests only.
+- **SLH-DSA usage tracking (stateless signatures).** Pure `SLH-DSA-SHA2-128s` is stateless: the signature counter never enters the signature, so losing or rolling back the counter does not expose the secret key or invalidate future signatures. `LocalSlhSigner` increments and persists a `SlhCounterStore` before signing only to track cumulative invocations toward the key's lifetime signing budget (`q_s`). Use a shared, durable `SlhCounterStore` across any installation using the same key, and never restore stale counter copies or let copies sign with independent counters. `LocalSlhSigner` enforces no upper bound; [Specification §6.1](https://github.com/glaux-eth/glaux/blob/main/docs/spec/spec-part-02.md#61-reserve-at-creation) requires evidence of enforced per-installation limits and bounded installation count before PQ qualification, so this remains an open qualification requirement. `InMemorySlhCounterStore` is for tests only.
 - **Journal before signing.** Route every configuration change, post-quantum certificate, MIGRA, post-quantum module change and core upgrade through `guardBeforeSign` with a durable `JournalStore`. Two different authorizations for the same counter or root fork the account across networks.
 - **Message signatures are authorizations.** An ERC-1271 or ERC-6492 signature leaves no nonce on chain. Its `validUntil` is the latest time it can be valid: before then, validity still depends on the account's current configuration commitment and quorum at the verification block. Keep expiries short and show the user what they sign.
 - **Untrusted inputs.** Decoders and the manifest loader are strict and fail closed. Providers are treated as untrusted: read state from independent endpoints before signing.

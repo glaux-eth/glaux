@@ -10,7 +10,7 @@ The [`v0.11.0` measurements](evidence.md#v0110-module-and-client-evidence) cover
 
 | Check | Evidence or configuration | Reproduce |
 |---|---|---|
-| Frozen core | Six contracts frozen at `v0.6.0` (`d7dfcb46`). [`codehash.lock`](../codehash.lock) pins 41 entries, all `canonical: false`. | `.venv/bin/python scripts/tools/codehash_lock.py --check --out cache/codehash-default` |
+| Frozen core | Six contracts frozen at `v0.6.0` (`d7dfcb46`). [`codehash.lock`](../codehash.lock) pins 42 entries (41 at `v0.11.0`, plus `StarkBatchAggregatorV2`), all `canonical: false`. | `.venv/bin/python scripts/tools/codehash_lock.py --check --out cache/codehash-default` |
 | Prague and Osaka bytecode | Creation and runtime bytecode matched for all 41 entries at `v0.11.0`. | `.venv/bin/python scripts/tools/profile_bytecode_identity.py --a cache/codehash-default --b cache/codehash-osaka` |
 | Differential tests against the Python oracle | 15,057 vectors across 64 parity files | `forge test --offline --match-path 'test/parity/ParityRead.t.sol'` |
 | SLH-DSA differential and NIST ACVP tests | Included in the CI Solidity runs | `forge test --offline --match-path 'test/slh/*.t.sol'` |
@@ -24,7 +24,7 @@ The [`v0.11.0` measurements](evidence.md#v0110-module-and-client-evidence) cover
 
 **Fuzz campaigns.** The [local runner](../scripts/tools/run_seeded_fuzz.py) derives its default seed from Git HEAD. The [workflow](../.github/workflows/fuzz-assurance.yml) combines the commit and run ID for nightly runs. Manual runs can specify a seed. The job summary records the commit, seed and per-profile counts when a report is available. [Long campaigns remain open](milestones.md#before-any-mainnet-use).
 
-**Deployment records.** The [readiness check](../scripts/tools/verify_v012_release_readiness.py) compares committed records with the manifest offline. By default it lists all five operator items as `operator-live-pending`, including #46 and #47. See the [testnet milestone](milestones.md#v0120-testnet-milestone) for published evidence. [Live verification](multichain.md#verify-the-records-and-runtime-code) needs an RPC endpoint.
+**Deployment records.** The [readiness check](../scripts/tools/verify_v012_release_readiness.py) compares committed deployment records with the manifest offline only; because it does not inspect published proof bundles or npm registry state, its default output reports all five operator items as `operator-live-pending`. The published [#46 recovery bundle](#published-testnet-proofs) and [#47 probe bundle](#published-testnet-proofs) appear directly below, and `@glaux-eth/sdk` `0.12.0` is published on the npm `alpha` channel (2026-12-21); see the [testnet milestone](milestones.md#v0120-testnet-milestone) for the full item-by-item breakdown. [Live verification](multichain.md#verify-the-records-and-runtime-code) needs an RPC endpoint.
 
 ### Published testnet proofs
 
