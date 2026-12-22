@@ -1,121 +1,51 @@
 # glaux
 
-**One Ethereum address with two-key recovery, revocable modules and a built-in post-quantum reserve on today’s EVM** (optional in the contract at `m = 0..4`; required by compliant clients wherever the device supports `SLH-DSA`).
+**Delegate convenience. Depend on no one.**
 
-- **No seed phrase, EOA master key, MPC or admin.** The EVM verifies any 2 of 3 or 4 equal classical keys on-chain. [Device qualification](docs/device-testing.md) is pending.
-- **Sign each key change once** and apply it on any compatible chain without a waiting period or vendor server.
-- **Recover on a new L2.** With matching contracts and enough gas, deploy at the same address, replay signed changes and spend in [one transaction](docs/proofs/issue-46/README.md). [Local Osaka tests](docs/replay-cost-curve.md) fit 100 mixed P-256 rotations and a spend on an already initialized account. Creation costs extra.
-- **Public recovery data.** Your address and creation record (`BirthSegment`) grant no spending power. Keep access to independent signers and [save any missing or unpublished history](docs/client-guidance.md#5-store-public-artifacts-outside-the-signing-devices).
-- **Build post-quantum protection into your address.** Classical keys can never alter or remove a reserve of two or more FIPS 205 `SLH-DSA` keys.
-- **Stateless `SLH-DSA`** means no signing state to lose and zero PQ verification gas on daily hybrid spends.
-- **Start `100% PQ-only` (`n = 0`) from block 0.** Two of your PQ keys control spending and core upgrades (`SEL_UPGRADE`) through a [`2,058 B` zero-storage Solidity verifier](src/GlauxSlhVerifier.sol).
-- **Module safeguards.** The core checks the module code hash, blocks EIP-7702 delegates (`0xef0100`) and guards eight core slots. An active module can still move funds.
-- **Unplug a broken module in `O(1)`** without calling `onUninstall` — ERC-7579 is off by default.
-- **No original app, cloud vendor or bundler required.** Pay native gas even at creation and receive ETH even from 2,300-gas transfers.
-- **Verify before depositing a single wei.** [`verify_address.py`](#build-and-verify) checks your address and every birth proof offline with Python’s standard library alone.
-- **Hegotá prototypes are included.** The [`127 B` migration shell](docs/eip7851-migration.md) tests PQ spending before switching an EOA at the same address (draft EIP-7851 and EIP-8151), and the [SDK verifies EIP-8141 frame receipts](docs/sdk.md#built-in-client-safeguards).
+Glaux is a personal Ethereum smart account for individuals, with no seed phrase and no vendor or server. Designed first for everyday use on a smartphone, it stays open to any mix of phone keys, passkeys, security keys, and hardware wallets. Any two of your keys can act, and none is a master key. Change your phone or wallet app and keep the same address.
+
+A seed phrase creates a single point of failure: restoring it never revokes a stolen copy, and splitting funds across multiple seeds only multiplies backups. Glaux lets you replace lost or compromised keys on-chain while keeping one address across networks.
 
 ## Status
 
-**`v0.12.0` · Testnets only · Do not use real funds.** This reference release has `canonical: false`. External audit and network qualification are pending. [Security policy](SECURITY.md) · [Evidence](docs/evidence.md) · [Deployments](#testnet-deployments)
-
-## Quick links
-
-- **Try locally** · [Survival simulator](docs/survival-simulator/) · [Device probe](docs/device-probe/README.md) · [Offline SDK demo](docs/sdk.md#multi-testnet-example)
-- **Follow a guide** · [Recover an account](docs/recovery-walkthrough.md) · [Verify an address](#build-and-verify) · [Agent Pocket spending allowance](docs/recipes/agent-pocket.md)
-- **Explore the design** · [Core guarantees](docs/overview.md#core-safety-and-engineering-guarantees) · [Client safeguards](docs/sdk.md#built-in-client-safeguards) · [Protocol specification](docs/spec/README.md)
+**`v0.12.0` · Testnets only · Unaudited (external audit pending) · Physical devices untested · Do not hold real funds.** Reference candidate (`canonical: false`). [Security policy](SECURITY.md) · [Evidence](docs/evidence.md) · [Testnet deployments](#testnet-deployments)
 
 [![ci](https://github.com/glaux-eth/glaux/actions/workflows/ci.yml/badge.svg)](https://github.com/glaux-eth/glaux/actions/workflows/ci.yml)
 [![Licence: MIT](https://img.shields.io/badge/Licence-MIT-blue.svg)](docs/licences.md)
 
-## How recovery works
+## Three everyday situations
 
-### Why a fourth key matters
+- **Changing your phone across networks.** Register three or four equal keys at creation (or enroll a fourth key later), such as `A+B` for daily smartphone use and an independent `C+D` pair kept offline. Replace a lost or retired key once and keep the same address across compatible chains. Deliver the signed change immediately on active networks, or apply it lazily on any other network together with the next spend ([concepts](docs/concepts.md), [recovery walkthrough](docs/recovery-walkthrough.md)).
+- **Wallet app disappears.** No vendor server or original app is required. Rebuild public history and prepare catch-up transactions with any compatible client or the zero-server static page in [apps/recovery-web](apps/recovery-web/README.md) (which never asks for private keys or seed phrases), paying only native gas.
+- **Assets arrive on a network you have never used.** Anyone can add a compatible network without permission ([add a chain](docs/add-a-chain.md)). Once the core contracts are deployed there, a single transaction deploys the account at the same address, replays signed key changes in order, and sends funds.
 
-Use `A+B` for daily spending. If you lose both, a `2-of-3` account has only one classical key left. With a fourth key, `C+D` can replace both lost keys, one at a time. Keep that pair independent of your phone, sync account and original app.
+For example, suppose an account holds funds on Ethereum, Base, and Arbitrum, and the phone is replaced. Two surviving keys sign one replacement and deliver it immediately on Base. When funds are later spent on Arbitrum, the wallet submits `updateAndSpend` with the already-signed replacement and the spend in one transaction, with no second signature for the key change. Because all six pairs in a four-key set share equal authority in the core, keeping both daily keys (`A+B`) usable from one unlocked device or sync account forms a **single compromise domain**; keeping `C+D` independent protects against loss ([fourth-key rules](docs/spec/spec-part-03.md#76-fourth-key-addition-and-removal)).
 
-```mermaid
-flowchart TD
-  subgraph Daily["A+B · Daily access"]
-    A["A · Phone secure element"]
-    B["B · Synced passkey"]
-  end
-  subgraph Exit["C+D · Independent exit"]
-    C["C · Hardware wallet"]
-    D["D · Roaming FIDO2 key"]
-  end
-  A --> G["Any 2 of 4 equal classical keys"]
-  B --> G
-  C --> G
-  D --> G
-  G --> W["Same deterministic CREATE2 address"]
-```
+## What sets glaux apart
 
-**All six classical pairs have equal authority in the core.** If one unlocked device or sync account can use both daily keys, `A+B` form a single compromise domain. Anyone controlling both can spend through the core even during a module freeze. The independent pair protects against loss.
+- **Built-in post-quantum reserve (`SLH-DSA`, FIPS 205).** Optional in the contract (`m = 0..4`) and required by compliant clients wherever the device supports it, with two custody profiles: a hardware-backed device keystore or encrypted backup with no paper seed phrase, or separate offline media. Stateless `SLH-DSA-SHA2-128s` means no signing state to lose and zero post-quantum verification gas on daily hybrid spends. Accounts can also start post-quantum-only (`n = 0`, `m = 2..4`) from block 0 through the `2,058 B` zero-storage Solidity verifier ([`GlauxSlhVerifier.sol`](src/GlauxSlhVerifier.sol)). Classical keys can never alter or remove a reserve of two or more post-quantum keys; two reserve keys authorize chain-agnostic `MIGRA` to retire classical signing or `SEL_UPGRADE` to replace the core at the same address ([post-quantum design](docs/post-quantum.md)).
+- **Everyday ergonomics on today's EVM.** Each account is a deterministic 52-byte `CREATE2` EIP-1167 clone that receives ETH even from 2,300-gas transfers. Batch approve-and-swap calls atomically in one transaction ([primitives](docs/primitives.md)), sign gasless two-key logins via `ERC-1271` and, before deployment, `ERC-6492` (only for accounts without post-quantum fingerprints), verify `P-256` on the native precompile (`0x100`) with a pinned MIT software fallback (`P256Verifier`), and use `ERC-4337` optionally while keeping native transactions outside mempool limits. Mix raw `P-256`, WebAuthn `P-256`, raw `secp256k1`, and readable EIP-712 `secp256k1` keys in one quorum ([keys and signatures](docs/keys-and-signatures.md)).
+- **Daily budget for an AI agent (`Agent Pocket`).** Add opt-in spending caps, delays, and an emergency freeze for automation keys without exposing the main signing quorum ([Agent Pocket recipe](docs/recipes/agent-pocket.md)).
+- **Contained, revocable modules (`ERC-7579`).** Modules ship off by default. When an opt-in module or `Glaux7579Adapter` is active, the immutable core verifies the module code hash, checks eight protected storage slots on every return, blocks EIP-7702 delegation targets (`0xef0100`), and lets two holder keys unplug a module in `O(1)` without calling `onUninstall` ([module controls](docs/overview.md#opt-in-erc-7579-modularity-glaux7579adapter)).
+- **Future-ready without waiting for a hard fork.** Everything in the core runs on today's EVM using `ecrecover`, the SHA-256 precompile, and `0x100` (with software fallback). Experimental opt-in research also explores same-address EOA-to-PQ migration under draft EIP-7851 and EIP-8151 ([local simulation](docs/eip7851-migration.md)) and transparent STARK signature batching in [`pq-stark-prover`](https://github.com/glaux-eth/pq-stark-prover) ([Poseidon2 verifier](docs/poseidon2-deep-fri.md)).
 
-You can enroll the fourth key at creation, add it later (`ADD`), or remove slot 3 (`REMOVE`). [Fourth-key rules](docs/spec/spec-part-03.md#76-fourth-key-addition-and-removal)
+## Security at a glance
 
-### Recover on a chain you’ve never used
+Core native authorization guarantees from [Specification §10.1](docs/spec/spec-part-04.md#101-assets-and-adversaries):
 
-Suppose someone sends assets to your address on another L2 after you replace `A+B`. The L2 has the same core contracts, but your account has never made a transaction there.
+| Adversary | Guarantee | Non-guarantee |
+| --- | --- | --- |
+| One stolen classical key | Cannot spend funds or change configuration (threshold 2). | — |
+| Remote attacker with no keys | No authority beyond what is committed in the address or signed by a valid quorum. | May deploy or initialize the clone, deposit funds, or submit valid public authorizations. |
+| Two stolen classical keys | Cannot replace or remove a post-quantum reserve at `m >= 2`. | Full control over classical spending and classical configuration (and can add fingerprints when `m < 2`). |
+| Relayer, bundler, or paymaster | Cannot forge signatures, alter a signed batch, or reorder key changes (strict `updateNonce + 1`). | Censorship and transaction delay within `validUntil`. |
+| Adversary breaking classical curves | Cannot alter committed post-quantum fingerprints; `MIGRA` disables classical paths on that network and survives classical key rotations. | Can spend balances until `MIGRA` lands on each network (per-chain race). |
 
-1. **Rebuild the history.** Give a compatible client your account address or `BirthSegment`. It can recover published proofs and changes from accessible chain logs and transaction calldata. Supply saved copies for missing history and any unpublished changes. [What to back up](docs/client-guidance.md#5-store-public-artifacts-outside-the-signing-devices)
-2. **Prepare the updates in order.** Each replacement omits the chain ID. Deliver changes immediately with `config` on every known funded network. For a network you discover later, collect the same signed changes in order.
-3. **Sign the spend for this L2.** `GlauxEntry` can deploy the account from the creation proofs and forward `updateAndSpend` to apply deferred changes and spend with your current keys in one transaction. The [two-chain recovery test](scripts/recovery/tests/test_e2e_anvil.py) exercises this case locally.
-
-**How much history fits?** The [local Osaka replay tests](docs/replay-cost-curve.md) on `v0.4.0` measured an already initialized account. With the P-256 precompile, 100 mixed P-256 rotations and a spend fit in one transaction. A history of 255 took four chunks of up to 64. Allow extra gas for creation on a new network.
-
-The [recovery walkthrough](docs/recovery-walkthrough.md) covers missing proofs, lost keys and pruned history. See the [wallet comparison](docs/comparison.md) and [historical recovery fixtures](docs/e8-comparative-fixtures.md) for other account models.
-
-## How glaux works
-
-Each account is a 52-byte EIP-1167-derived clone for one holder. Its `CREATE2` address depends on the initial configuration and deployment, so changing keys preserves the address. There is no account-wide seed phrase, administrator, vendor cosigner, global pause switch, protocol fee or underlying EOA private key.
-
-- **Hybrid (`n = 3` or `4`, `m = 0..4`).** Any two classical keys authorize everyday spending. With at least two `SLH-DSA-SHA2-128s` reserve keys, the holder can retire classical signing via `MIGRA` on each network or replace the core at the same address.
-- **Post-quantum from creation (`n = 0`, `m = 2..4`).** Start directly in `MODE_PQ` with two to four `SLH-DSA-SHA2-128s` keys. Two sign each built-in spend. The account has no classical signing keys.
-
-### Signing keys
-
-Mix raw P-256, WebAuthn P-256, raw `secp256k1` and `secp256k1` with a readable EIP-712 envelope in the same quorum. This lets a phone, a passkey, a security key and a hardware wallet share one account. The core checks the user presence (`UP`) and user verification (`UV`) flags on every WebAuthn signature. [Key types and device limits](docs/keys-and-signatures.md)
-
-- **Live possession proofs.** Every key enrolled in the core (at birth, on `REPLACE`/`ADD`, or in `INIT_RESERVE`/`pqCert`) must provide a signature that the contract verifies before enrollment. Modules define their own enrollment rules ([Specification §5.8](docs/spec/spec-part-02.md#58-atomic-creation-with-full-proofs)).
-- **Holder-controlled core replacement.** Two current reserve keys can replace the core at the same address (`SEL_UPGRADE`). The signed authorization pins the destination's runtime code hash and an expiry, the destination must return the expected layout sentinel, and dispatch adds one forwarding hop. There is no global administrator ([Core upgrade channel](docs/overview.md#core-upgrade-channel)).
-- **Contained modules.** Modules are off by default. When one is active, the core checks eight protected storage slots on every return (`_moduleFrameFault`), rejects EIP-7702 delegation targets (`0xef0100`), and lets the holder's keys revoke the module in `O(1)` without calling its `onUninstall` ([Module controls](docs/overview.md#opt-in-erc-7579-modularity-glaux7579adapter)).
-
-### Works on today's EVM, with no hard fork
-
-Everything the core needs already exists on Ethereum L1 and EVM L2s: `ecrecover`, the SHA-256 precompile, and the P-256 precompile at `0x100` (EIP-7951 / RIP-7212) where a network has it, with the pinned software `P256Verifier` where it does not. Native `n = 0` post-quantum-only accounts, the dormant `SLH-DSA-SHA2-128s` reserve, `MIGRA` and the post-quantum core replacement are ordinary contract calls. None of them waits for a post-quantum precompile, a new transaction type or a protocol upgrade.
-
-Core `MIGRA`, `pqSpend`, `pqCert`, `SEL_UPGRADE`, and post-quantum creation use the **native transaction path** (`GlauxEntry` or direct account calls).
-Under [ERC-7562](docs/pq-aa-matrix.md#scenarios-and-public-mempool-limits), a packed UserOperation must fit in `8,192 B` and each account and paymaster verification gas limit must be below `500,000`. ERC-4337 is optional for classical daily spending and opt-in modules. The native transaction path is outside those limits.
-
-- `GlauxSlhVerifier` is `2,058 B` of runtime, keeps no storage, calls only the SHA-256 precompile and is tested against the NIST ACVP vectors for FIPS 205 ([contract sizes](docs/evidence.md#candidate-contract-sizes), [ACVP test evidence](docs/evidence.md#release-v040-local-measurements)).
-- **Experimental R&D.** The transparent STARK contracts (`StarkBatchAggregator`, `Poseidon2DeepFriBatchVerifier`) use Keccak-256 Merkle commitments and field arithmetic, with no pairings and no trusted setup. [Poseidon2 verifier](docs/poseidon2-deep-fri.md)
-- The core does not depend on protocol proposals such as EIP-7851. For the proposed [`IPostQuantumAccount` interface](https://github.com/ethereum/ERCs/pull/2327), `GlauxPqAccountFactsLens` already reports whether an account's post-quantum reserve is dormant or active ([Post-quantum comparison](docs/comparison.md#post-quantum-comparison)).
-- **Experimental R&D.** Opt-in contracts target draft EIP-7851 and EIP-8151 to move an existing EOA to a post-quantum-only glaux account at the same address, disabling its `secp256k1` key one chain at a time. The [Hegotá runbook](docs/hegota-devnet1-runbook.md) is a pre-launch snapshot. The local simulation runs a PQ canary before retiring the EOA key. Two reserve keys must successfully authorize a spend with an empty batch. [Same-address EOA migration](docs/eip7851-migration.md)
-
-## One account, every custody profile
-
-These examples illustrate how to combine compatible signers. Every configuration in the [physical device matrix](docs/device-testing.md#hardware-qualification-matrix) is still `untested`. See [custody profiles](docs/client-guidance.md#custody-profiles) for WebAuthn `rpId` and device requirements.
-
-| Custody profile | Example devices | What you get | Key boundaries |
-|---|---|---|---|
-| **Everyday mobile + independent exit (`2-of-4`)** | `A`: phone secure element + `B`: synced passkey for daily use; `C`: hardware wallet + `D`: roaming FIDO2 security key stored offline. | Smooth daily access without a vendor cosigner; if your phone, cloud account, and original wallet app all vanish, `C+D` replace `A+B` at the same address. Pair with `GlauxClassicalPolicyModule` for daily caps, delays, and freeze. | If one unlocked phone or sync account can trigger both `A` and `B`, they form a **single compromise domain** (covering loss, not unlocked-phone theft, since core keys retain full authority). |
-| **Zero-seed offline FIDO2 vault (`2-of-3` or `2-of-4`)** | Three or four roaming FIDO2 security keys (such as YubiKeys) stored offline in separate locations. | No paper seed phrases, no split backups; losing or exposing one key neither moves nor locks funds. | WebAuthn binds credentials to an `rpId`, requires user presence/verification, blind-signs without showing full calldata, and needs separate `SLH-DSA` keys for a PQ reserve. |
-| **Cypherpunk / hardware-wallet or mixed quorum (`2-of-3` or `2-of-4`)** | Three or four hardware wallets with independent seeds, or two hardware wallets + two security keys. | Readable role-specific EIP-712 fields (`GlauxSpendVote`, `GlauxConfigVote`); losing one device never requires touching its seed backup. | Each hardware wallet retains its internal seed; call batches appear as `callsHash`, and chainless EIP-712 prompts depend on each hardware wallet's firmware. |
-| **Native `100% PQ-only` vault (`n = 0`, `m = 2..4`)** | Two to four `SLH-DSA-SHA2-128s` keys (`m >= 3` tolerates losing one key), plus optional `MODE_PQ` policy module. | No classical account keys from block 0. Two-key `pqSpend`, reserve rotation (`pqCert`), and `SEL_UPGRADE` without `MIGRA`. | Native creation uses `GlauxEntry` (outside ERC-4337 mempool limits) and emits no `Discover` log; retain the address or `BirthSegment`; formal QROM analysis remains open. |
-
-## TypeScript SDK for wallet builders
-
-Install [`@glaux-eth/sdk`](docs/sdk.md#package) with `npm install @glaux-eth/sdk`, and the standalone Solidity verifier with `npm install @glaux-eth/slh-dsa-verifier`. The SDK's only runtime dependencies are `@noble/curves` and `@noble/hashes`. The [offline demo](docs/sdk.md#multi-testnet-example) derives the same address on four simulated networks and checks network-specific signatures.
-
-1. **Verify before funding.** Check a counterfactual address and every classical and `SLH-DSA` birth proof offline, either with the SDK CLI (`glaux-sdk verify-address`) or independently with the standard-library-only Python [`verify_address.py --proofs all`](scripts/tools/verify_address.py). `preflightGuards` checks destinations for lookalike addresses and EIP-7702 delegate pins, and `auditPasskeyRpIds` flags passkeys that share a relying party ID before two seats end up in one failure domain. [Address verification](docs/client-guidance.md#14-verify-counterfactual-addresses-and-all-birth-proofs-offline-before-funding)
-2. **Recover and resume without a vendor server.** Discover accounts and rebuild state from published chain history, restore and resume a `GlauxVault`, and plan delivery across networks. Supply `commitmentHigh` for each copy to detect divergent classical histories even when counters and reserve roots match. Recovery descriptors export as AES-256-GCM encrypted backups (`glaux.encrypted-backup.v1`) that any client can open with the secret. An [independent intent verifier](sdk/src/intent/verifier.ts) decodes account calldata and flags risks such as unlimited approvals before signing. The SDK supports EIP-5792 wallet calls and EntryPoint v0.7 operations with v0.8 and v0.9 hashing. [Recovery](docs/sdk.md#recovery)
-3. **Record each authorization before signing.** `guardBeforeSign` reserves a position in the journal and rejects a conflicting payload for the same position. On one host, have every signer share the same Node `FileJournalStore` path on a local filesystem that supports atomic rename and directory `fsync`. [Anti-equivocation journal](docs/sdk.md#anti-equivocation-journal)
+See [docs/threat-model.md](docs/threat-model.md) for the full adversary analysis and [keys left and what can be recovered](docs/client-guidance.md#keys-left-and-what-can-be-recovered) for the complete key-recovery matrix.
 
 ## Testnet deployments
 
-The [candidate manifest](deploy/glaux-k1-testnet-candidate.json) records the six frozen `v0.6.0` core contracts (`d7dfcb46`) at identical `CREATE2` addresses on four Sepolia testnets. The 2026-12-17 records include transaction hashes and verified runtime code hashes. Ethereum, Arbitrum and Base Sepolia reused the existing `P256Verifier` and `GlauxSlhVerifier` deployments.
+The [candidate manifest](deploy/glaux-k1-testnet-candidate.json) records the six frozen `v0.6.0` core contracts (`d7dfcb46`, `canonical: false`) at identical `CREATE2` addresses on four Sepolia testnets. See the [shared addresses and verification commands](docs/multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false).
 
 | Network | Chain ID | Deployment record |
 | --- | ---: | --- |
@@ -124,182 +54,81 @@ The [candidate manifest](deploy/glaux-k1-testnet-candidate.json) records the six
 | Base Sepolia | 84532 | [84532.json](deploy/chains/84532.json) |
 | OP Sepolia | 11155420 | [11155420.json](deploy/chains/11155420.json) |
 
-See the [shared addresses and verification commands](docs/multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false).
+### Published live proofs and device probe
 
-- [Issue #46](docs/proofs/issue-46/README.md) used software signers to recover on Ethereum Sepolia and apply both changes at creation on Arbitrum Sepolia. [Recovery runbook](docs/recovery-proof-runbook.md)
-- [Issue #47](docs/proofs/issue-47/live-v060-matrix.md) recorded read-only gas estimates and valid deployless ERC-6492 checks on all four testnets. Six of eight network and bundler pairs returned verification gas below 500,000. Neither Ethereum Sepolia probe did.
+- **Multi-testnet recovery ([Issue #46](docs/proofs/issue-46/README.md)).** Software signers simulated losing `A+B` on Ethereum Sepolia and delivered both signed replacements plus a spend atomically at creation on Arbitrum Sepolia with real testnet gas (`86,112` gas initial spend, `124,651` gas first key replacement, `448,249` gas atomic delivery on Arbitrum Sepolia; [runbook](docs/recovery-proof-runbook.md)).
+- **Bundler and deployless ERC-6492 probes ([Issue #47](docs/proofs/issue-47/live-v060-matrix.md)).** Read-only probes across all four Sepolia testnets recorded valid deployless ERC-6492 checks on all four networks and verification gas below `500,000` on six of eight network-bundler pairs (neither Ethereum Sepolia probe met the `500,000` cap). Live UserOperation admission, inclusion, and third-party verifier checks remain open ([PQ-AA matrix](docs/pq-aa-matrix.md)).
+- **Test your own phone.** Every entry in the [hardware qualification matrix](docs/device-testing.md#hardware-qualification-matrix) is still `untested`. Run the zero-backend [device compatibility probe](docs/device-probe/README.md) with an unfunded throwaway wallet and share the JSON report on [Issue #26](https://github.com/glaux-eth/glaux/issues/26).
 
-[Operator acceptance](docs/milestones.md#v0120-testnet-milestone) still requires per-network cost evidence, live UserOperation submission, admission and inclusion results, and third-party verifier tests. [Physical device testing](docs/device-testing.md) and formal [quantum random oracle model analysis](docs/post-quantum.md) remain open.
+### TypeScript SDK and verifier packages
 
-[Release `v0.12.0`](CHANGELOG.md#0120---2026-12-18) adds OP Sepolia records, [chain qualification tools](docs/add-a-chain.md), [device probes](docs/device-probe/README.md) and offline recovery and interoperability tools. The SDK adds stealth meta-address retirement and stricter ML-KEM key validation, sweep checks and journal handling.
+Install the client SDK and standalone Solidity verifier from npm:
 
-## Architecture at a glance
+```bash
+npm install @glaux-eth/sdk
+npm install @glaux-eth/slh-dsa-verifier
+```
 
-### Frozen core and account clone
+`@glaux-eth/slh-dsa-verifier` (`0.2.0`) is a separate Solidity package. `@glaux-eth/sdk` (`0.12.0`, runtime dependencies `@noble/curves` and `@noble/hashes` only) ships with:
 
-The [six shared contracts](deploy/glaux-k1-testnet-candidate.json) use deterministic `CREATE2` deployment through `NICK`. The candidate uses role-specific salts in the `glaux/deploy/v1/` namespace. Canonical deployment awaits a post-audit ceremony. Each holder's clone uses the creation configuration commitment as its `CREATE2` salt. [Deployment rules](docs/spec/spec-part-02.md#51-components-and-addresses)
+- **Offline pre-deposit checks:** verify counterfactual addresses and every classical and `SLH-DSA` birth proof (`glaux-sdk verify-address`), screen destinations for lookalikes and EIP-7702 delegates (`preflightGuards`), and catch shared passkey relying-party IDs (`auditPasskeyRpIds`).
+- **Server-free recovery:** rebuild account state from chain history, export AES-256-GCM recovery descriptors (`glaux.encrypted-backup.v1`), decode calldata risks before signing via the [independent intent verifier](sdk/src/intent/verifier.ts), and support EIP-5792 and EntryPoint v0.7 (v0.8/v0.9 operation hashes are for off-chain tooling only; the account accepts v0.7).
+- **Write-before-sign journal:** `guardBeforeSign` reserves each authorization slot in a shared local `FileJournalStore` to block conflicting updates at the same counter.
 
-Constructors check dependency code hashes (`CHECKS_HASH`, `COLD_HASH`, `P256_SOFT_HASH` and `SLH_VERIFIER_HASH`). CI checks that all 42 entries in [`codehash.lock`](codehash.lock) have identical Prague and Osaka bytecode, including `StarkBatchAggregatorV2`, `Poseidon2DeepFriBatchVerifier` and the five [EOA migration](docs/eip7851-migration.md) entries. The recorded [`v0.11.0` evidence](docs/evidence.md#v0110-module-and-client-evidence) covers 41 entries and predates `StarkBatchAggregatorV2`.
-
-| Contract | Role |
-|---|---|
-| `GlauxAccount` | The clone delegates to this immutable implementation. It handles classical spending, `pqSpend`, ERC-4337 and ERC-1271. It guards module calls, enforces revocation and intercepts `SEL_UPGRADE` ([Specification §5.10](docs/spec/spec-part-02.md#510-dispatch-and-standard-interfaces)). |
-| `GlauxCold` | Immutable cold runtime reached by fixed `DELEGATECALL`. Serves classical configuration changes (including `OP_SET_MODULE = 5`), `SEL_PUBLISH`, reserve certificates (`pqCert`), `MIGRA`, post-quantum module changes (`SEL_PQ_MODULE`), staged `updateAndSpend`, classical and `n = 0` PQ birth proofs, and both upgrade tags ([Specification §5.1](docs/spec/spec-part-02.md#51-components-and-addresses)). |
-| `GlauxChecks` | Stateless verification contract reached via `STATICCALL`. Evaluates grammar, digests, openings, quorum predicates, upgrade authorization, and scheme classification, hosts the SLH-DSA driver, and serves the static ERC-1271 relay ([Specification §5.6](docs/spec/spec-part-02.md#56-compact-calldata-format)). |
-| Account clone | EIP-1167-derived minimal proxy deployed at the holder's `CREATE2` address. Returns immediately on empty calldata so 2,300-gas transfers succeed, and delegates all other calls to `GlauxAccount` ([Specification §5.1](docs/spec/spec-part-02.md#51-components-and-addresses), [§5.9](docs/spec/spec-part-02.md#59-receiving-assets)). |
-| `GlauxEntry` | Stateless, permissionless entry contract. Deploys the clone if absent, initializes it with creation proofs (hybrid or `n = 0` PQ-only), and forwards the first outgoing operation atomically in one transaction. Serves as the ERC-4337 factory and passes local ERC-6492 end-to-end tests (`test/entry/GlauxErc6492E2E.t.sol`; live third-party verifier testing pending) ([Specification §5.1](docs/spec/spec-part-02.md#51-components-and-addresses), [§5.8](docs/spec/spec-part-02.md#58-atomic-creation-with-full-proofs), [§7.3](docs/spec/spec-part-03.md#73-message-signatures)). |
-| `P256Verifier` (`P256SoftVerifier` in the specification) | The core uses this pinned MIT software fallback only if the P-256 precompile (`0x100`, EIP-7951 / RIP-7212) rejects the signature and fails a two-vector probe. The probe expects acceptance of a known valid vector and rejection of a modified digest ([Specification §5.1](docs/spec/spec-part-02.md#51-components-and-addresses), [§5.2](docs/spec/spec-part-02.md#52-key-types)). |
-| `GlauxSlhVerifier` | Stateless verifier for Pure SLH-DSA-SHA2-128s (FIPS 205). Glaux passes an empty context and a 32-byte digest. The `2,058 B` runtime keeps no storage, calls only the SHA-256 precompile and is tested against NIST ACVP vectors ([Specification §5.1](docs/spec/spec-part-02.md#51-components-and-addresses), [§6.1](docs/spec/spec-part-02.md#61-reserve-at-creation)). |
-
-### Opt-in contracts (experimental R&D, off by default)
-
-<details>
-<summary>Module inventory, activation rules and experimental verification results</summary>
-
-The contracts below shipped by `v0.11.0` and are outside the frozen core audit scope. Each is pinned in `codehash.lock` with `canonical: false` and needs its own audit and qualification before use. [Module evidence](docs/evidence.md#v0110-module-and-client-evidence)
-
-| Contract | Role and limits |
-|---|---|
-| `Glaux7579Adapter` `1.1.0` | ERC-7579 adapter for validators, executors and hooks. Only aggregators authorized through `setAggregator` can participate. `uninstallModule` calls the submodule's `onUninstall`. `forceUninstallModule` skips that callback. [ERC-7579 interop](docs/erc7579-interop.md) |
-| `GlauxClassicalPolicyValidator` | Installs as both validator and hook in the adapter. Validation avoids `TIMESTAMP` and `TSTORE`. |
-| `GlauxCoreReplacementV2` | An opt-in [core upgrade](docs/post-quantum.md#core-upgrade-channel) target with a pluggable `IPqCoreVerifier`. |
-| `FalconSessionValidator` | Validator inside the adapter for bounded Falcon-512 sessions. It requires a separate verifier. |
-| `GlauxClassicalPolicyModule` | Anti-theft policy before `MIGRA`. Caps immediate spending per asset and counterparty over a rolling 24 hours. Approvals must start from zero and count against the cap until a full day after revocation. Larger transfers can queue for 1 hour to 30 days. An optional guardian can freeze module spending (`emergencyFreeze`) or cancel a queued transfer. Each role has its own cancellation fee ring (`EMERGENCY_FEE_RING_TAG`). A freeze bypasses every ring. Two classical keys can still spend through the core. |
-| `GlauxPqDailyModule` | In `MODE_PQ`, checks EIP-712 daily authorizations with per-operation limits and fixed-period token and fee caps. [Daily spending](docs/pq-daily-aggregation.md) |
-| `GlauxPqPolicyModule` | In `MODE_PQ`, applies rolling 24-hour spending and fee limits, a delay queue for allowlisted transfers and an emergency freeze. The daily operating key and the reserve can both freeze spending. Only the reserve can lift the freeze or replace the operating key (`setAuthority`), so a compromised daily key can be retired without moving funds. |
-| `StarkBatchAggregator` | Experimental EntryPoint v0.7 `IAggregator`. Checks batch membership against a registered root and relies on an external proof verifier. Its constructor pins `SCHEME_ID` to `0x01` for SLH-DSA-SHA2-128s (used in the Poseidon2 integration test) or `0x03` for the experimental `P2SPX-C-GL8-128s` companion verifier. [Batch design](docs/pq-stark-aggregator-spec.md) |
-| `Poseidon2DeepFriBatchVerifier` | Standalone experimental STARK verifier using Goldilocks `Fp²` DEEP-ALI with deduplicated Merkle FRI and a Keccak-256 transcript, with no pairings. `11,225 B` runtime, identical on Prague and Osaka. The `1.02M` to `1.73M` gas measurements cover three parameter sets on the earlier `verifyProof` interface, before the switch to `verifyExperimentalPreimageProof`. It proves knowledge of a Poseidon2 preimage of a pinned commitment, is not zero-knowledge and can disclose its witness. It does not verify SLH-DSA signatures and must never authorize spending on its own. [Design and measurements](docs/poseidon2-deep-fri.md) |
-| `GlauxStarkDailyValidator` | ERC-7579 validator that checks the operation's signer IDs against the account's enrolled keys and threshold before returning the pinned aggregator. It adopts the aggregator's immutable `SCHEME_ID` at deployment. |
-| `TransparentFriBatchVerifier` | **Experimental. Anyone can prove an arbitrary header.** Checks Goldilocks FRI proximity and boundary openings with configurable proof-of-work grinding. It cannot authenticate `SLH-DSA` signatures and must never authorize spending on its own. |
-| `GlauxKeystoreAnchor` | Records ordered L1 checkpoints for reserve rotations and migration. Two current `SLH-DSA` keys authorize each step. [Keystore proofs](docs/l1-l2-keystore-proofs.md) |
-| `GlauxL2KeystoreAdapter` | Advances an L2 mirror with account and storage Merkle Patricia proofs. The OP Stack and Arbitrum oracles authenticate an L1 state root through rollup derivation. Wait for the destination L2 block containing the import to reach finality before relying on the checkpoint. `effectiveStateWithBlock` identifies the proven L1 block. A newer checkpoint may exist. [Finality requirements](docs/l1-l2-keystore-proofs.md#5-what-proves-ethereum-finality) |
-| `GlauxPqAccountFactsLens`, `GlauxPqAccountFactsShim`, `GlauxPqAccountFactsAdapter` | A standalone reader, single-account shim and ERC-7579 fallback handler expose `isPqMode()` and `pqRoot()` under the proposed [`IPostQuantumAccount` interface](https://github.com/ethereum/ERCs/pull/2327), so a client can tell a dormant reserve (classical spending still active) from an active post-quantum mode. Installed modules need separate checks. |
-| `Glaux7851Shell`, `Glaux7851Migration`, `Glaux8151VouchModule`, `Glaux7851AccountFactsLens` | Same-address EOA migration under draft EIP-7851 and EIP-8151. One EOA-signed transaction writes a two-to-four-key `SLH-DSA` configuration, proves it with a live `pqSpend`, then executes `SETSELFDELEGATE` (`0xA7`) to delegate permanently to an ordinary glaux clone (`0xef0101`). The module supports call-scoped vouches inside `pqSpend` and relayable vouches authorized by the live reserve. The lens checks the module pin before reporting migrated accounts. Measured only in a local simulation, per chain. [EOA migration](docs/eip7851-migration.md) |
-
-**Spending controls.** The three `MODULE_SLOT` spending modules (`GlauxClassicalPolicyModule`, `GlauxPqDailyModule` and `GlauxPqPolicyModule`) bind gas fields and ERC-4337 paymaster data to the signature. For supported token calls they accept an empty successful return or a single 32-byte word equal to one. Both slot-based policy modules apply freezes at validation and cap their cost at one operation per unfreeze. `GlauxClassicalPolicyValidator` gates execution through its ERC-7579 hook when installed in `Glaux7579Adapter`.
-
-**Reserve updates.** Deliver signed certificates in root order, 1–4 per `pqCert` call or 0–4 at the start of `MIGRA`. A reserve with three or four independent keys can lose one and still authorize migration or an upgrade. [Reserve rules](docs/spec/spec-part-02.md#62-reserve-vector-and-epoch)
-
-**Activation and revocation.** Two classical votes can set a module with `OP_SET_MODULE = 5` through standalone `config` only. `updateAndSpend` rejects it. Post-quantum authorization can select a module at `n = 0` creation, during `MIGRA` or via `SEL_PQ_MODULE`. The frozen core can record the hash of a module starting with `0xef0100` in storage. At forwarding time it rejects that prefix on every module route. A fresh `initPolicyHash` isolates a new adapter activation on the base core. An upgraded copy preserves `INIT_POLICY_SLOT` and relies on epoch rotation. [Module lifecycle](docs/overview.md#opt-in-erc-7579-modularity-glaux7579adapter)
-
-**Companion proof on Ethereum Mainnet.** The 2026-12-16 [verification-only demo](docs/post-quantum.md#transparent-stark-prover-and-verifier) verified 128 FIPS 205 `SLH-DSA-SHA2-128s` signatures in a four-layer recursive STARK (`L0 → L1a → L1b → L2`) for **38,277 gas per signature** including calldata. The [`SlhRecursiveBatchVerifier` contract verified on Etherscan](https://etherscan.io/address/0xF54f7a39d4851849eb87039f0E59B0539dC6C7b9#code) ran on synthetic operation hashes in the unaudited demo. [`glaux-eth/pq-stark-prover v0.3.1`](https://github.com/glaux-eth/pq-stark-prover/releases/tag/v0.3.1) preserves the demo bytecode from `v0.3.0` and reports 388/388 Foundry tests passing across 28 suites on each fork. [Companion release evidence](https://github.com/glaux-eth/pq-stark-prover/blob/v0.3.1/docs/evidence-v3.md)
-
-**Verification limits.** No STARK verifier, proof program or parameter set is qualified. The local [FRI](scripts/stark/fri_batch_prover.py) and [DEEP-FRI](scripts/stark/deep_fri_prover.py) experiments cannot authenticate SLH-DSA signatures. The archived [Falcon-512 benchmark](https://github.com/glaux-eth/pq-compact-module) remains a separate reference. Local tests use mocks and fixtures for its interface.
-
-</details>
-
-### Assurance at a glance
-
-These are local test-bench results. Each figure applies to the scope named.
-
-| Check | `v0.11.0` result |
-|---|---|
-| Lock entries with identical Prague and Osaka bytecode (`v0.11.0` snapshot; current [`codehash.lock`](codehash.lock) has 42 entries) | 41/41 |
-| Prague LCOV branch coverage outside inline assembly | 100.00% across all 31 executable `src/` files (1,217/1,217 branches) |
-| Strict Osaka size suite (`GlauxSize`) | 39/39 tests |
-
-After `v0.11.0`, the targeted mutation catalog grew from 83 module mutants to 124 targets (88 module, 29 core, and 7 `GlauxCoreReplacementV2` upgrade targets). Local Foundry runs killed 29/29 core targets and 7/7 upgrade targets.
-
-See [assurance status](docs/assurance-status.md) for reproduction commands and audit scope, and [evidence](docs/evidence.md) for the full qualification matrix.
-
-See the [architecture walkthrough](docs/overview.md), [mechanism catalogue](docs/primitives.md) and [protocol specification](docs/spec/README.md).
-
-## Design boundaries and threat model
-
-The following boundaries are permanent design choices of the contract layer. Full adversary analysis and operational rules live in [docs/threat-model.md](docs/threat-model.md) and [docs/client-guidance.md](docs/client-guidance.md).
-
-**No single-key recovery.** The table describes the base core. After a core upgrade, check the replacement implementation’s rules. Recovery requires two distinct keys from the applicable group. Before `MIGRA` (on hybrid accounts), two classical keys authorize classical spending and key changes. Two distinct current `SLH-DSA` reserve keys authorize chain-agnostic `MIGRA` and core replacement (`SEL_UPGRADE`), which can activate before `MIGRA`. After `MIGRA`—and from block 0 on native `n = 0` PQ-only accounts—two current reserve keys authorize built-in `SLH-DSA` spending and module changes ([Specification §6.4](docs/spec/spec-part-02.md#64-migra), [§6.5](docs/spec/spec-part-02.md#65-spending-after-migra), [§8](docs/spec/spec-part-03.md#8-code-upgrades), [Keys left and what can be recovered](docs/client-guidance.md#keys-left-and-what-can-be-recovered)).
-
-| Keys still usable | Recovery | How |
-|---|---|---|
-| Two or more classical keys | yes | On the base core before `MIGRA`, replace lost classical keys with `REPLACE` and deliver the signed change on each network using the published history and gas on that network ([Specification §7.9](docs/spec/spec-part-03.md#79-recovery)). |
-| Zero or one classical key and two or more reserve keys | yes | With two distinct current SLH-DSA reserve keys, authorize chain-agnostic `MIGRA` (if not already in `MODE_PQ` or born `n = 0`) and core replacement (`SEL_UPGRADE`). In `MODE_PQ`, spending uses built-in two-key SLH-DSA or an installed PQ module ([Specification §6.4](docs/spec/spec-part-02.md#64-migra), [§6.5](docs/spec/spec-part-02.md#65-spending-after-migra), [§8](docs/spec/spec-part-03.md#8-code-upgrades)). |
-| One classical key and fewer than two reserve keys | no | A classical key and a reserve key cannot combine to authorize a classical key change, `MIGRA`, or core replacement ([Specification §1.3](docs/spec/spec-part-01.md#13-non-goals), [§6.2](docs/spec/spec-part-02.md#62-reserve-vector-and-epoch), [§7.9](docs/spec/spec-part-03.md#79-recovery)). |
-| Any single key alone | no | Recovery requires two distinct keys from the same group ([Specification §1.3](docs/spec/spec-part-01.md#13-non-goals), [§6.2](docs/spec/spec-part-02.md#62-reserve-vector-and-epoch), [§7.9](docs/spec/spec-part-03.md#79-recovery)). |
-
-### Operational limits
-
-- **Lagging networks and equivocation.** Because key changes can be delivered immediately or deferred, old keys stay valid on any lagging network until undelivered changes arrive, and signing two conflicting changes for the same change counter forks the account across networks ([Specification §5.7](docs/spec/spec-part-02.md#57-signature-domains), [§7.4](docs/spec/spec-part-03.md#74-key-replacement-and-deferred-delivery), [§10.4](docs/spec/spec-part-04.md#104-limits-and-qualification-gates)).
-- **Post-quantum protection.** Formal QROM analysis remains open. On hybrid accounts, classical keys can spend until `MIGRA` lands on each network. There is no automatic alarm. A reserve needs at least two fingerprints for PQ authority. Creation with PQ proofs requires a native transaction because the proofs exceed standard ERC-4337 mempool limits. Accounts born with `n = 0` eliminate the classical window entirely from block 0 ([Specification §5.8](docs/spec/spec-part-02.md#58-atomic-creation-with-full-proofs), [§6.1](docs/spec/spec-part-02.md#61-reserve-at-creation), [§6.4](docs/spec/spec-part-02.md#64-migra), [§7.2](docs/spec/spec-part-03.md#72-erc-4337-spending), [§10.4](docs/spec/spec-part-04.md#104-limits-and-qualification-gates)).
-- **Minimal core with opt-in external policy modules.** The immutable core enforces no on-chain roles, spending limits, waiting periods, L1 registry, remote lock, vetoes, transaction privacy, MPC threshold signatures, or project-paid gas. Holders can select `Glaux7579Adapter` for validators and hooks, `GlauxClassicalPolicyModule` before `MIGRA`, or one of two `MODE_PQ` modules (`GlauxPqDailyModule` and `GlauxPqPolicyModule`). Caps, delays and emergency freezes apply only to operations routed through the relevant module. A delegated module runs in the account’s storage context and can move funds while active, so modules require independent audit and qualification ([Specification §1.3](docs/spec/spec-part-01.md#13-non-goals), [architectural rationale](docs/overview.md#architectural-rationale-and-contract-vs-client-boundary)).
-- **Submitters and network gas.** Someone must send each transaction on the network where the account acts. The account can bear the gas cost from its own native balance on that network through the ERC-4337 EntryPoint (unless a paymaster pays) or via a refund call in a native batch, with no cross-network gas payment ([Specification §7.1](docs/spec/spec-part-03.md#71-native-spending), [§7.2](docs/spec/spec-part-03.md#72-erc-4337-spending), [§10.4](docs/spec/spec-part-04.md#104-limits-and-qualification-gates)).
-- **Recovery requires chain history and account discovery data.** Server-free recovery requires the account address or `BirthSegment`, accessible on-chain events and calldata (or independently preserved off-chain copies), usable signers, and native gas. `Configured`, `KeyChanged`, and `PqChanged` carry no `indexed` fields; only `Discover(bytes32 indexed slotHash)`, emitted for each classical slot at birth and for each incoming key of `REPLACE` or `ADD`, lets a holder of one surviving classical key find candidate accounts by slot hash. Any contract can emit a spoofed `Discover`, and an installed module (`moduleEpoch > 0`, including one installed through `OP_SET_MODULE` while `MODE_PQ` is clear) can emit one from the account address. The recovery tooling therefore accepts a candidate only if, at one fixed block `B`, its code is the canonical 52-byte clone runtime, `ANCHORED` is set, `MODE_PQ` is clear, and the slot hash holds a seat in the active configuration rebuilt from signed birth and update calldata and checked against the stored commitment ([Specification §7.9](docs/spec/spec-part-03.md#79-recovery)). Without a locator or a surviving classical key, classical discovery requires a full-chain `topic0` scan and verification of candidate clones. The SDK and Python discovery functions exclude native `n = 0` and migrated copies. Retain the address, `BirthSegment`, or recovery descriptor for known-address reconstruction. Save unpublished changes separately. Pruned logs can block recovery, and pre-creation deposits become inaccessible if creation proofs can no longer be produced ([Specification §5.8](docs/spec/spec-part-02.md#58-atomic-creation-with-full-proofs), [§7.9](docs/spec/spec-part-03.md#79-recovery), [§10.4](docs/spec/spec-part-04.md#104-limits-and-qualification-gates)).
-- **Single-holder threat model and correlated or third-party keys.** The core security analysis assumes one holder controls the key seats. Two keys usable from one unlocked device or one sync account form a single compromise domain: someone who gains access to it can sign with both. Per-slot vote binding and the ten-pair on-chain quorum security theorem are analyzed alongside the information-theoretic boundary for correlated keys in [docs/quorum-and-r-value-analysis.md](docs/quorum-and-r-value-analysis.md), while external audit verification remains open ([Specification §3](docs/spec/spec-part-01.md#3-assumptions), [§5.7](docs/spec/spec-part-02.md#57-signature-domains), [§10.1](docs/spec/spec-part-04.md#101-assets-and-adversaries)–[§10.2](docs/spec/spec-part-04.md#102-guarantees)).
-- **Nonce-less ERC-1271 messages.** Signed ERC-1271 messages leave no on-chain nonce trace. Before expiry and `MIGRA`, the votes verify with a current opening whenever both signing slots hold their signed indices and typed key hashes; restoring those slots can make the same votes valid again. Changing an unrelated seat, the salt, or the reserve invalidates only the serialized opening, which a holder can rebuild using the original signer key preimages and configuration events ([Specification §7.3](docs/spec/spec-part-03.md#73-message-signatures)).
+See [docs/sdk.md](docs/sdk.md) and the [offline multi-testnet demo](docs/sdk.md#multi-testnet-example).
 
 ## Build and verify
 
-With the toolchain installed, `src/` builds offline using only sources under `src/`. A full checkout setup also fetches and verifies the pinned `account-abstraction` dependency for tests and installs the locked Python packages. The documented toolchain pins Foundry `1.7.1`, `solc 0.8.28` for the glaux contracts (`solc 0.8.21` for the vendored software P-256 verifier), and Python `3.12`, with canonical contract settings using the legacy compiler pipeline, EVM target `prague`, optimizer enabled with `10,000` runs, and `bytecode_hash = "none"` ([Specification §5.1](docs/spec/spec-part-02.md#51-components-and-addresses)). Deployed bytecode is reproducible from source alone, and a code-hash lock fails CI on unrecorded bytecode changes ([Specification §5.1](docs/spec/spec-part-02.md#51-components-and-addresses)).
-
-To verify a counterfactual glaux address and all its classical and `SLH-DSA` birth proofs completely offline before sending funds, run the zero-dependency verifier:
+Verify a counterfactual glaux address and all classical and `SLH-DSA` birth proofs offline using only Python's standard library:
 
 ```bash
 python3 -I -S -B scripts/tools/verify_address.py --proofs all \
   --init-hash "$GLAUX_INIT_HASH" birth-artifact.json
 ```
 
-Replace `birth-artifact.json` with the path to your birth artifact and set `GLAUX_INIT_HASH` to the independently verified clone initcode hash for the target deployment. **Check the certificate status even on exit `0`.** The example verifies the proofs but leaves the expected keys unchecked (`PARTIAL_VERIFIED`). For `VERIFIED`, supply independent expectations for every key and any initial module and policy. [Verification flags](docs/client-guidance.md#14-verify-counterfactual-addresses-and-all-birth-proofs-offline-before-funding)
+Replace `birth-artifact.json` with your birth artifact and set `GLAUX_INIT_HASH` to the independently verified clone initcode hash for the target deployment. **Check the certificate status even on exit `0`.** The command above checks every proof but leaves expected keys unchecked (`PARTIAL_VERIFIED`). Supply independent expectations for every key and any initial module and policy to obtain `VERIFIED` ([verification flags](docs/client-guidance.md#14-verify-counterfactual-addresses-and-all-birth-proofs-offline-before-funding)).
 
-Follow [BUILDING.md](BUILDING.md) to build and test a clean checkout. For `v0.11.0`, CI runs Solidity tests on Prague and Osaka, all `15,057` `ParityRead` oracle vectors, strict Osaka size checks and full-tree LCOV branch coverage. The main test steps exclude `541` methods on Prague and `616` on Osaka. The `GlauxCoreReplacementV2` validation trace runs separately at `-vvv`. Both return-guard tests also run at `-vvv` on each profile. [Solidity CI scope and exclusions](docs/evidence.md#current-ci-scope-and-exclusions)
+Core constructors pin dependency runtime code hashes (`CHECKS_HASH`, `COLD_HASH`, `P256_SOFT_HASH`, `SLH_VERIFIER_HASH`). The documented toolchain pins Foundry `1.7.1`, `solc 0.8.28` on the legacy pipeline (`solc 0.8.21` with `via_ir` for vendored `P256Verifier`), `evm_version = "prague"`, `10,000` optimizer runs, `bytecode_hash = "none"`, and Python `3.12`. Current [`codehash.lock`](codehash.lock) pins 42 entries with identical Prague and Osaka bytecode; strict Osaka size checks pass `39/39` (`GlauxSize`); the targeted mutation catalog lists 124 targets (88 module, 29 core, 7 `GlauxCoreReplacementV2` upgrade targets); and Prague LCOV branch coverage (`v0.11.0`) reached `100.00%` across all 31 executable `src/` files (`1,217/1,217` branches). CI runs Solidity suites on Prague and Osaka (excluding `541` methods on Prague and `616` on Osaka, with `GlauxCoreReplacementV2` and both return-guard traces run separately at `-vvv`), all `15,057` `ParityRead` oracle vectors, `CHECKS_HASH` and `codehash.lock` verification, documentation consistency, and tracked-tree hygiene.
 
-The [CI workflow](.github/workflows/ci.yml) also checks `CHECKS_HASH`, Prague and Osaka bytecode identity against `codehash.lock`, public documentation consistency, and tracked-tree hygiene. [Contribution requirements](CONTRIBUTING.md)
-
-## Related repositories
-
-- [slh-dsa-verifier](https://github.com/glaux-eth/slh-dsa-verifier) packages the standalone Solidity verifier (`v0.2.0`; core `GlauxSlhVerifier.sol` unchanged from `v0.1.0`).
-- [fips205-evm-bench](https://github.com/glaux-eth/fips205-evm-bench) benchmarks FIPS 205 verification on the EVM.
-- [pq-stark-prover](https://github.com/glaux-eth/pq-stark-prover) (`v0.5.1`, preserving the frozen `v0.3.1` Mainnet batch verifier) explores batched signature verification and blinded Zero-DKG STARK threshold quorums (`ERC-8569` `0xcf61b5e4`).
-- [glaux-eth/.github](https://github.com/glaux-eth/.github) lists the organization’s projects.
+See [BUILDING.md](BUILDING.md), [docs/assurance-status.md](docs/assurance-status.md), and [docs/evidence.md](docs/evidence.md).
 
 ## Documentation
 
-Reading paths
+**Reading paths**
 
 - **Account holder:** [docs/overview.md](docs/overview.md) → [docs/recovery-walkthrough.md](docs/recovery-walkthrough.md) → [docs/faq.md](docs/faq.md)
-- **Wallet integrator:** [docs/overview.md](docs/overview.md) → [docs/client-guidance.md](docs/client-guidance.md) → [docs/spec/](docs/spec/README.md)
-- **Security reviewer:** [docs/threat-model.md](docs/threat-model.md) → [docs/spec/](docs/spec/README.md) → [docs/evidence.md](docs/evidence.md)
+- **Wallet builder:** [docs/overview.md](docs/overview.md) → [docs/client-guidance.md](docs/client-guidance.md) → [docs/sdk.md](docs/sdk.md) → [docs/spec/README.md](docs/spec/README.md)
+- **Security reviewer:** [docs/threat-model.md](docs/threat-model.md) → [docs/spec/README.md](docs/spec/README.md) → [docs/evidence.md](docs/evidence.md)
 
-The English normative specification lives in [docs/spec/](docs/spec/README.md).
+**Guides and references**
 
-- [docs/overview.md](docs/overview.md) — technical overview of the account model, opt-in ERC-7579, `n = 0` PQ-only birth, architecture, and design choices.
-- [docs/recovery-walkthrough.md](docs/recovery-walkthrough.md) — step-by-step account lifecycle from birth through phone/cloud loss, independent recovery, and untouched networks.
-- [docs/evidence.md](docs/evidence.md) — public verification matrix, CI scope, and open empirical questions.
-- [docs/assurance-status.md](docs/assurance-status.md) — local and CI evidence, the pending external audit, pre-mainnet checks and post-v1 research.
-- [docs/concepts.md](docs/concepts.md) — core concepts: key slots, commitments, delivery policy, reserve, and MIGRA.
-- [docs/primitives.md](docs/primitives.md) — full catalogue of primitives, guarantees, declared limits, and prior-art references.
-- [docs/keys-and-signatures.md](docs/keys-and-signatures.md) — classical key types, device classes, WebAuthn rules, EIP-712 envelope, and signing domains.
-- [docs/multichain.md](docs/multichain.md) — deterministic addresses, immediate vs deferred delivery, lagging networks, and on-chain recovery.
-- [docs/post-quantum.md](docs/post-quantum.md) — post-quantum reserve, certificates, MIGRA, `n = 0` PQ-only birth, post-migration modules, and declared risks.
-- [docs/eip7851-migration.md](docs/eip7851-migration.md) — same-address migration of an existing EOA to a post-quantum-only account under draft EIP-7851 and EIP-8151: design, local simulation results, per-chain limits, and notes for implementers.
-- [docs/threat-model.md](docs/threat-model.md) — assets, adversaries, guarantees, declared limits, and open proof obligations.
-- [docs/client-guidance.md](docs/client-guidance.md) — safeguards, optional Independent Exit Profile, recovery descriptor, opt-in ERC-7579, `n = 0` PQ birth, offline address verification, and operational rules for wallets integrating glaux.
-- [docs/sdk.md](docs/sdk.md) — technical reference for the TypeScript client SDK `@glaux-eth/sdk` (`0.12.0`, [`sdk/`](sdk/README.md)).
-- [docs/pq-daily-aggregation.md](docs/pq-daily-aggregation.md) — stateless post-quantum daily authorization with the opt-in `GlauxPqDailyModule` and `GlauxPqPolicyModule`.
-- [docs/pq-stark-aggregator-spec.md](docs/pq-stark-aggregator-spec.md) — experimental batch aggregation with `StarkBatchAggregator` and the limits of FRI verification.
-- [docs/poseidon2-deep-fri.md](docs/poseidon2-deep-fri.md) — the experimental Poseidon2 DEEP-ALI and Merkle FRI verifier: statement, transcript, proof layout and local gas measurements.
-- [docs/pq-aa-matrix.md](docs/pq-aa-matrix.md) — read-only PQ-AA probes and pending live admission and inclusion checks.
-- [Agent Pocket recipe](docs/recipes/agent-pocket.md) — set a spending allowance for an automation key.
-- [docs/erc7579-interop.md](docs/erc7579-interop.md) — ERC-7579 module interoperability through `Glaux7579Adapter`.
-- [docs/bundler-and-erc6492.md](docs/bundler-and-erc6492.md) — ERC-4337 bundler qualification procedure and ERC-6492 verification.
-- [docs/recovery-proof-runbook.md](docs/recovery-proof-runbook.md) — public recovery proof runbook: collection and verification procedure.
-- [docs/l1-l2-keystore-proofs.md](docs/l1-l2-keystore-proofs.md) — L1 checkpoints, L2 proof verification and the limits of keystore mirroring.
-- [docs/replay-cost-curve.md](docs/replay-cost-curve.md) — long-history replay cost curve.
-- [docs/e8-comparative-fixtures.md](docs/e8-comparative-fixtures.md) — comparative untouched-network recovery fixtures across four smart-account stacks.
-- [Wallet comparison](docs/comparison.md) covers signing authority, recovery across networks and fees.
-- [docs/whitepaper.md](docs/whitepaper.md) — technical whitepaper.
-- [docs/milestones.md](docs/milestones.md) — public roadmap, release phases, open items after `v0.1.0`, and open problems.
-- [docs/faq.md](docs/faq.md) — short answers to common questions.
-- [docs/glossary.md](docs/glossary.md) — public terms and definitions.
-- [docs/licences.md](docs/licences.md) — licences of contracts, vendored dependencies, and test-only material.
+- **Core design:** [overview](docs/overview.md), [concepts](docs/concepts.md), [primitives](docs/primitives.md), [keys and signatures](docs/keys-and-signatures.md), [multichain](docs/multichain.md), [FAQ](docs/faq.md), [glossary](docs/glossary.md), [whitepaper](docs/whitepaper.md), [survival simulator](docs/survival-simulator/).
+- **Recovery and builders:** [recovery walkthrough](docs/recovery-walkthrough.md), [zero-server recovery page](apps/recovery-web/README.md), [TypeScript SDK](docs/sdk.md), [client guidance](docs/client-guidance.md), [Agent Pocket recipe](docs/recipes/agent-pocket.md), [add a chain](docs/add-a-chain.md), [recovery proof runbook](docs/recovery-proof-runbook.md), [replay cost curve](docs/replay-cost-curve.md).
+- **Post-quantum and modules:** [post-quantum design](docs/post-quantum.md), [PQ daily modules](docs/pq-daily-aggregation.md), [ERC-7579 interop](docs/erc7579-interop.md), [bundler and ERC-6492](docs/bundler-and-erc6492.md), [PQ-AA matrix](docs/pq-aa-matrix.md), [L1–L2 keystore proofs](docs/l1-l2-keystore-proofs.md), [EIP-7851/8151 EOA migration](docs/eip7851-migration.md), [Hegotá runbook](docs/hegota-devnet1-runbook.md), [STARK batch aggregator](docs/pq-stark-aggregator-spec.md), [Poseidon2 DEEP-FRI verifier](docs/poseidon2-deep-fri.md).
+- **Specification, security, and comparisons:** [protocol specification](docs/spec/README.md), [threat model](docs/threat-model.md), [quorum and r-value analysis](docs/quorum-and-r-value-analysis.md), [assurance status](docs/assurance-status.md), [evidence](docs/evidence.md), [device testing](docs/device-testing.md), [wallet comparison](docs/comparison.md), [comparative recovery fixtures](docs/e8-comparative-fixtures.md), [milestones](docs/milestones.md), [licences](docs/licences.md).
+
+### Related repositories
+
+- [slh-dsa-verifier](https://github.com/glaux-eth/slh-dsa-verifier) — standalone Solidity verifier package (`v0.2.0`; core `GlauxSlhVerifier.sol` unchanged from `v0.1.0`).
+- [fips205-evm-bench](https://github.com/glaux-eth/fips205-evm-bench) — FIPS 205 verification benchmarks on the EVM.
+- [pq-stark-prover](https://github.com/glaux-eth/pq-stark-prover) (`v0.5.1`, preserving the frozen `v0.3.1` Mainnet batch verifier) — batched signature verification and blinded Zero-DKG STARK threshold quorums (`ERC-8569` `0xcf61b5e4`).
+- [glaux-eth/.github](https://github.com/glaux-eth/.github) — organization profile and repository index.
+
+## Operational limits
+
+Permanent design boundaries of the contract layer:
+
+- **No single-key recovery.** Recovery requires two distinct keys from the same group (two classical keys before `MIGRA`, or two reserve `SLH-DSA` keys for `MIGRA`, `SEL_UPGRADE`, or `MODE_PQ` operations); a classical key and a reserve key never combine.
+- **Lagging networks and equivocation.** Old keys remain valid on lagging networks until undelivered changes arrive, and signing two conflicting changes at the same `updateNonce` forks the account across networks.
+- **Post-quantum scope.** Formal QROM analysis remains open; on hybrid accounts, classical keys can still spend until `MIGRA` lands on each network (native `n = 0` accounts eliminate that window from block 0).
+- **Active opt-in modules.** Modules are off by default, but an active delegated module runs in the account's storage context and can move funds until revoked.
+- **Chain history, discovery data, and native gas.** Server-free recovery requires the account address or `BirthSegment` (without a locator or a surviving classical key, discovery falls back to a full-chain `topic0` scan and clone verification; native `n = 0` accounts emit no `Discover` logs, and key-based discovery excludes migrated copies), accessible chain history or saved public artifacts, usable signers, and native gas on the target network.
+
+Full boundary details live in [docs/threat-model.md](docs/threat-model.md) and [docs/client-guidance.md](docs/client-guidance.md).
 
 ## Licence
 
-The glaux contract source is licensed under MIT ([Specification §1.2](docs/spec/spec-part-01.md#12-requirements)). Vendored Solidity and direct Python dependencies carry permissive licences except test-only tooling:
-
-- `forge-std` (tests) is MIT or Apache-2.0. `p256-verifier` is MIT and is compiled for tests and deployment as the core’s pinned software fallback (`P256SoftVerifier` in the specification). The [licence inventory](docs/licences.md) lists the MIT test-only dependency used through `account-abstraction` and imported directly by the [annual cost comparison](test/comparison/) and [PQ spend cost matrix](test/gas/PqSpendUsdMatrix.t.sol).
-- `account-abstraction` `v0.7.0` is excluded from the committed release tree. CI fetches and verifies it for tests only. Its package-root licence is GPL-3.0, and sources used in tests carry GPL-3.0, GPL-3.0-only, and LGPL-3.0-only identifiers.
-- Python tooling: `eth-account`, `web3`, `eth-abi`, `eth-utils`, `pytest`, `ruff` (MIT); `cryptography` (Apache-2.0 or BSD-3-Clause); external Solidity compilers are GPL-3.0, and transitive Python licences (`certifi` MPL-2.0, `typing-extensions`/`bitarray`/`aiohappyeyeballs` PSF-2.0, `regex` Apache-2.0 and CNRI-Python, `pycryptodome` BSD and Public Domain, `cffi` MIT-0) are detailed in [docs/licences.md](docs/licences.md).
-- Two test-only exceptions apply: the NIST ACVP test vectors (used to test the SLH-DSA verifier, [Specification §11.3-bis](docs/spec/spec-part-04.md#113-bis-reserve-and-wrapper-qualification)) and the Unlicense file in `account-abstraction`.
+Contract sources under `src/` are licensed under MIT ([Specification §1.2](docs/spec/spec-part-01.md#12-requirements)). Vendored Solidity (`p256-verifier`, `forge-std`) and direct runtime dependencies carry permissive licences. The test-only `account-abstraction` `v0.7.0` dependency (GPL-3.0 / LGPL-3.0-only) is excluded from the committed release tree and fetched only for tests; full dependency licences and test-only exceptions (NIST ACVP vectors and one Unlicense file) live in [docs/licences.md](docs/licences.md).
 
 No patent review has been performed; this is not legal advice.
 
