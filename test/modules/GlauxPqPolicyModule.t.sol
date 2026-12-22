@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity =0.8.28;
 
+import {stopAtTimestamp} from "./ValidationOpcodes.sol";
 import {Test} from "forge-std/Test.sol";
 import {IEntryPoint} from "account-abstraction/interfaces/IEntryPoint.sol";
 import {PackedUserOperation as AAUserOp} from "account-abstraction/interfaces/PackedUserOperation.sol";
@@ -856,6 +857,45 @@ contract GlauxPqPolicyModuleProdFrameTest is PolicyProdFixture {
 // ================================================================================================== validation
 
 /// @notice Operation shape, fee ceiling, signature verdicts, prefund and the one-use execution ticket.
+contract PolicyValidationWindowTest is PolicyProdFixture {
+    function test_op011PaidValidationWithoutTimestamp() public {
+        PolicyCall[] memory calls = _one(_native(PAYEE, 1));
+        ep.run(_signed(1, _proposeData(calls)), 0);
+        vm.etch(address(policy), stopAtTimestamp(address(policy)));
+        core.configure(address(policy), EPOCH, G.ANCHORED | G.MODE_PQ);
+        assertEq(ep.validate(_signedSpend(2, calls), 1), _accepted());
+        assertEq(ep.validate(_signed(3, _cancelData(1)), 1), _accepted());
+        uint48 eta = uint48(START + DELAY);
+        PackedUserOperation memory op = _op(4, _executeData(1, calls));
+        uint48 until = eta - 1;
+        op.signature = abi.encodePacked(until, verifier.proofFor(_digest(op, until), AUTH));
+        _expectValidate(op, _err(GlauxPqPolicyModule.NotExecutable.selector));
+        until = uint48(eta + EXPIRY + 1);
+        op.signature = abi.encodePacked(until, verifier.proofFor(_digest(op, until), AUTH));
+        assertEq(ep.validate(op, 1), (uint256(eta) << 208) | ((eta + EXPIRY) << 160));
+        assertEq(ep.validate(_signed(5, _freezeData()), 1), _accepted());
+    }
+
+    function test_rollingFeeReleaseUsesLatestRequiredExpiry() public {
+        PolicyConfig memory config = _config();
+        config.maxPeriodFeeWei = MAX_FEE;
+        core.configure(_deployModule(config, _rules()), EPOCH + 1, G.ANCHORED | G.MODE_PQ);
+        _setAuthority(AUTH);
+        bytes memory data = _spendData(_one(_native(PAYEE, 1)));
+        for (uint256 i; i < 2; ++i) {
+            PackedUserOperation memory small = _op(i, data);
+            small.gasFees = bytes32(uint256(PRICE / 2));
+            uint48 until = uint48(START + 10 - i);
+            small.signature = abi.encodePacked(until, verifier.proofFor(_digest(small, until), AUTH));
+            assertEq(ep.validate(small, 0), uint256(until) << 160);
+        }
+        vm.warp(START + 9);
+        _expectValidate(_signed(2, data), _err(GlauxPqPolicyModule.FeeCapExceeded.selector));
+        vm.warp(START + 11);
+        assertEq(ep.validate(_signed(2, data), 0), _accepted() | ((START + 10 + DAY) << 208));
+    }
+}
+
 contract PolicyFeeValidationTest is PolicyProdFixture {
     function test_emergencyActionsBypassSaturatedFeeRing() public {
         ep.run(_signed(1, _proposeData(_one(_native(PAYEE, 2 ether)))), 0);
@@ -927,8 +967,8 @@ contract PolicyFeeValidationTest is PolicyProdFixture {
 
         vm.warp(START + DAY - 1);
         _expectValidate(_signed(10, _cancelData(1)), capped);
-        vm.warp(START + DAY);
-        assertEq(ep.run(_signed(10, _cancelData(1)), 0), _accepted(), "emergency entries expire after 24 hours");
+        vm.warp(START + 2 * DAY);
+        assertEq(ep.run(_signed(10, _cancelData(1)), 0), _accepted() | ((START + 2 * DAY) << 208));
     }
 
     function test_fullCancellationRingCannotBlockValidationFreeze() public {
@@ -948,8 +988,8 @@ contract PolicyFeeValidationTest is PolicyProdFixture {
         assertTrue(frozen, "freeze must take effect before execution");
         _expectValidate(_signed(12, _freezeData()), _err(GlauxPqPolicyModule.Frozen.selector));
         assertEq(_feeEntries(16), 8);
-        vm.warp(START + DAY);
-        assertEq(ep.run(_signed(13, _cancelData(1)), 0), _accepted());
+        vm.warp(START + 2 * DAY);
+        assertEq(ep.run(_signed(13, _cancelData(1)), 0), _accepted() | ((START + 2 * DAY) << 208));
     }
 
     /// @dev Fees recorded in the ring that starts `offset` words after the fee ring base: 0 regular, 16 emergency.
@@ -999,10 +1039,10 @@ contract PolicyFeeValidationTest is PolicyProdFixture {
         ep.validate(op, 1);
         assertEq(G.ENTRYPOINT.balance, before);
         vm.warp(START + DAY);
-        assertEq(ep.validate(_signed(3, data), 0), _accepted());
+        assertEq(ep.validate(_signed(3, data), 0), _accepted() | (uint256(_validUntil()) << 208));
         _expectValidate(_signed(4, data), _err(GlauxPqPolicyModule.FeeCapExceeded.selector));
         vm.warp(START + DAY + 1);
-        assertEq(ep.validate(_signed(4, data), 0), _accepted());
+        assertEq(ep.validate(_signed(4, data), 0), _accepted() | (uint256(_validUntil()) << 208));
     }
 
     function test_feeRingFullAndZeroPriceBypass() public {
@@ -1020,7 +1060,7 @@ contract PolicyFeeValidationTest is PolicyProdFixture {
         _sign(free);
         assertEq(ep.validate(free, 0), _accepted());
         vm.warp(START + DAY);
-        assertEq(ep.validate(_signed(9, data), 0), _accepted());
+        assertEq(ep.validate(_signed(9, data), 0), _accepted() | (uint256(_validUntil()) << 208));
     }
 }
 
@@ -1726,6 +1766,46 @@ contract GlauxPqPolicyModuleAccountTest is UpgradedKit {
         assertEq(POLICY_PAYEE.balance, paid + 3.25 ether);
     }
 
+    function test_entryPointEnforcesQueuedPolicyBounds() public {
+        (address account, EPqOpening memory reserve) = _polAccount();
+        _reserveSpend(
+            account, reserve, _selfCall(account, abi.encodeCall(GlauxPqPolicyModule.setAuthority, (POLICY_AUTH)))
+        );
+        PolicyCall[] memory calls = _policyCalls(2 ether);
+        AAUserOp memory op = _polOp(account, 2 ether);
+        op.gasFees = bytes32(uint256(1 gwei));
+        op.callData = abi.encodePacked(
+            GlauxPqPolicyModule.executeUserOp.selector, abi.encodeCall(IGlauxPqPolicyActions.proposeLargeSpend, (calls))
+        );
+        _signPolOp(op);
+        (bool ok, bytes memory reason) = flowHandleOps(op);
+        assertTrue(ok);
+        (, uint256 eta) = GlauxPqPolicyModule(account).largeSpend(0);
+        assertEq(eta, block.timestamp + 1 days);
+
+        op.nonce = 1;
+        op.callData = abi.encodePacked(
+            GlauxPqPolicyModule.executeUserOp.selector,
+            abi.encodeCall(IGlauxPqPolicyActions.executeLargeSpend, (0, calls))
+        );
+        _signPolOp(op, uint48(eta + 2 days));
+        bytes memory timeError = abi.encodeWithSelector(IEntryPoint.FailedOp.selector, 0, "AA22 expired or not due");
+        vm.warp(eta - 1);
+        (ok, reason) = flowHandleOps(op);
+        assertFalse(ok);
+        assertEq(reason, timeError);
+        uint256 snapshot = vm.snapshotState();
+        vm.warp(eta + 1 days + 1);
+        (ok, reason) = flowHandleOps(op);
+        assertFalse(ok);
+        assertEq(reason, timeError);
+        assertTrue(vm.revertToStateAndDelete(snapshot));
+        vm.warp(eta + 1 days);
+        (ok,) = flowHandleOps(op);
+        assertTrue(ok);
+        assertEq(POLICY_PAYEE.balance, 2 ether);
+    }
+
     function test_sponsoredSpendThroughEntryPoint() public {
         (address account, EPqOpening memory reserve) = _polAccount();
         _reserveSpend(
@@ -1761,9 +1841,13 @@ contract GlauxPqPolicyModuleAccountTest is UpgradedKit {
         installModule(account, address(policyModule), 1);
     }
 
-    function _polOp(address account, uint256 amount) private view returns (AAUserOp memory op) {
-        PolicyCall[] memory calls = new PolicyCall[](1);
+    function _policyCalls(uint256 amount) private pure returns (PolicyCall[] memory calls) {
+        calls = new PolicyCall[](1);
         calls[0] = PolicyCall(POLICY_PAYEE, amount, "");
+    }
+
+    function _polOp(address account, uint256 amount) private view returns (AAUserOp memory op) {
+        PolicyCall[] memory calls = _policyCalls(amount);
         op.sender = account;
         op.nonce = IEntryPoint(ENTRYPOINT).getNonce(account, 0);
         op.callData = abi.encodePacked(
@@ -1774,7 +1858,10 @@ contract GlauxPqPolicyModuleAccountTest is UpgradedKit {
     }
 
     function _signPolOp(AAUserOp memory op) private view {
-        uint48 validUntil = uint48(block.timestamp + 1 days);
+        _signPolOp(op, uint48(block.timestamp + 1 days));
+    }
+
+    function _signPolOp(AAUserOp memory op, uint48 validUntil) private view {
         bytes32 digest = GlauxPqPolicyModule(op.sender)
             .operationDigest(
                 op.nonce,

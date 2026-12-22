@@ -883,18 +883,24 @@ test("checkPqPolicyOperation applies _checkOperation and _admit in order", () =>
   assert.throws(() => check(expensive, true), refusal("Frozen"), "the freeze is checked before the fee");
 });
 
-test("rolling fees use the full amount, expire at WINDOW and skip zero debits", () => {
+test("rolling fees use the full amount, release WINDOW after validUntil and skip zero debits", () => {
   const maxPeriodFeeWei = 1n << 200n;
-  const period = { maxPeriodFeeWei, now: NOW };
+  const period = { maxPeriodFeeWei, validUntil: NOW };
   const debit = simulatePqPolicyFeeDebit({ ...period, fee: maxPeriodFeeWei - 1n });
   assert.ok(debit.ok);
   assert.equal(debit.slot, 7);
+  assert.equal(debit.release, 0n);
   assert.equal(debit.remaining, 1n);
   const next = { ...period, ring: debit.ring };
   assert.equal(simulatePqPolicyFeeDebit({ ...next, fee: 1n }).ok, true);
-  assert.deepEqual(simulatePqPolicyFeeDebit({ ...next, now: NOW + WINDOW - 1, fee: 2n }),
+  assert.deepEqual(simulatePqPolicyFeeDebit({ ...next, validUntil: NOW + WINDOW - 1, fee: 2n }),
     { ok: false, error: "FeeCapExceeded", used: maxPeriodFeeWei - 1n });
-  assert.equal(simulatePqPolicyFeeDebit({ ...next, now: NOW + WINDOW, fee: maxPeriodFeeWei }).ok, true);
+  const released = simulatePqPolicyFeeDebit({ ...next, validUntil: NOW + WINDOW, fee: maxPeriodFeeWei });
+  assert.ok(released.ok);
+  assert.equal(released.slot, 7);
+  assert.equal(released.release, BigInt(NOW + WINDOW));
+  assert.equal(released.remaining, 0n);
+  assert.throws(() => simulatePqPolicyFeeDebit({ ...period, validUntil: 0, fee: 1n }), CommitmentError);
   const full: PqPolicyFeeEntryParams[] = Array.from({ length: 8 }, () => ({ amount: 1n, timestamp: BigInt(NOW) }));
   assert.deepEqual(simulatePqPolicyFeeDebit({ ...period, ring: full, fee: 1n }), { ok: false, error: "WindowFull", used: 8n });
   const free = simulatePqPolicyFeeDebit({ ...period, ring: full, fee: 0 });
@@ -903,9 +909,29 @@ test("rolling fees use the full amount, expire at WINDOW and skip zero debits", 
   assert.throws(() => simulatePqPolicyFeeDebit({ ...period, ring: full.slice(1), fee: 1n }), CodecError);
 });
 
+test("a full fee ring evicts only what it needs, earliest release first", () => {
+  const ring = Array.from({ length: 8 }, (_, i) => ({ amount: 10n, timestamp: BigInt(NOW + 7 - i) }));
+  const params = { maxPeriodFeeWei: 80n, ring };
+  const one = simulatePqPolicyFeeDebit({ ...params, validUntil: NOW + WINDOW, fee: 10n });
+  assert.ok(one.ok);
+  assert.equal(one.slot, 7);
+  assert.equal(one.used, 80n);
+  assert.equal(one.release, BigInt(NOW + WINDOW));
+  assert.equal(one.remaining, 0n);
+  const two = simulatePqPolicyFeeDebit({ ...params, validUntil: NOW + WINDOW + 1, fee: 20n });
+  assert.ok(two.ok);
+  assert.equal(two.slot, 6);
+  assert.equal(two.release, BigInt(NOW + WINDOW + 1));
+  assert.equal(two.remaining, 0n);
+  assert.deepEqual(two.ring[7], { amount: 0n, timestamp: BigInt(NOW) });
+  assert.deepEqual(two.ring[6], { amount: 20n, timestamp: BigInt(NOW + WINDOW + 1) });
+  assert.deepEqual(simulatePqPolicyFeeDebit({ ...params, validUntil: NOW + WINDOW, fee: 20n }),
+    { ok: false, error: "FeeCapExceeded", used: 80n });
+});
+
 test("validation accumulates the operation fee across the epoch fee ring", () => {
   const params = { userOp, account: ACCOUNT, maxFeeWei: fee.maxFeeWei };
-  const period = { now: NOW, maxPeriodFeeWei: fee.maxFeeWei };
+  const period = { validUntil: NOW, maxPeriodFeeWei: fee.maxFeeWei };
   const { feeRing } = checkPqPolicyOperation({ ...params, period });
   assert.ok(feeRing);
   assert.equal(feeRing[7]!.amount, fee.maxFeeWei);
@@ -914,7 +940,7 @@ test("validation accumulates the operation fee across the epoch fee ring", () =>
 
 test("sponsorship and emergency actions bypass a full regular fee ring and keep the fee ceiling", () => {
   const ring = Array.from({ length: 8 }, () => ({ amount: 1n, timestamp: BigInt(NOW) }));
-  const period = { ring, now: NOW, maxPeriodFeeWei: BigInt(fee.maxFeeWei) + 8n };
+  const period = { ring, validUntil: NOW, maxPeriodFeeWei: BigInt(fee.maxFeeWei) + 8n };
   const params = { account: ACCOUNT, maxFeeWei: fee.maxFeeWei, period };
   assert.throws(() => checkPqPolicyOperation({ ...params, userOp }), refusal("WindowFull"));
   for (const op of [
@@ -930,8 +956,8 @@ test("sponsorship and emergency actions bypass a full regular fee ring and keep 
 
 test("only self-funded cancellations debit the emergency fee ring", () => {
   const full = Array.from({ length: 8 }, () => ({ amount: 1n, timestamp: BigInt(NOW) }));
-  const fullPeriod = { ring: full, now: NOW, maxPeriodFeeWei: BigInt(fee.maxFeeWei) + 8n };
-  const emergencyPeriod = { now: NOW, maxPeriodFeeWei: fee.maxFeeWei };
+  const fullPeriod = { ring: full, validUntil: NOW, maxPeriodFeeWei: BigInt(fee.maxFeeWei) + 8n };
+  const emergencyPeriod = { validUntil: NOW, maxPeriodFeeWei: fee.maxFeeWei };
   const params = { account: ACCOUNT, maxFeeWei: fee.maxFeeWei, queued: true };
   for (const data of [encodePqPolicyEmergencyFreezeCalldata(), encodePqPolicyCancelLargeSpendCalldata(1)]) {
     const op = { ...userOp, callData: encodePqPolicyUserOpCallData(data) };
@@ -950,7 +976,9 @@ test("only self-funded cancellations debit the emergency fee ring", () => {
     const spent = { ...emergencyPeriod, ring: emergencyFeeRing };
     assert.throws(() => checkPqPolicyOperation({ ...params, userOp: op, emergencyPeriod: spent }), refusal("FeeCapExceeded"));
     assert.throws(() => checkPqPolicyOperation({ ...params, userOp: op, emergencyPeriod: fullPeriod }), refusal("WindowFull"));
-    assert.equal(checkPqPolicyOperation({ ...params, userOp: op, emergencyPeriod: { ...spent, now: NOW + WINDOW } }).action, checked.action);
+    const later = checkPqPolicyOperation({ ...params, userOp: op, emergencyPeriod: { ...spent, validUntil: NOW + WINDOW } });
+    assert.equal(later.action, checked.action);
+    assert.equal(later.feeRelease, BigInt(NOW + WINDOW));
     // Sponsorship and a zero price cost the account nothing and debit neither ring.
     for (const free of [{ ...op, paymasterAndData }, { ...op, gasFees: packGasFees(10n ** 12n, 0) }]) {
       const result = checkPqPolicyOperation({ ...params, userOp: free, period: fullPeriod, emergencyPeriod: fullPeriod });
@@ -986,19 +1014,32 @@ test("the validation data intersects the signed interval with the queue window o
   assert.throws(() => pqPolicyValidationData({ action: "spend", validUntil: NOW, eta }), CodecError);
   assert.throws(() => pqPolicyValidationData({ action: "unfreeze" as never, validUntil: NOW }), CodecError);
   assert.throws(() => pqPolicyValidationData({ action: "spend", validUntil: 0 }), CommitmentError);
+  assert.throws(() => pqPolicyValidationData({ action: "executeLargeSpend", validUntil: eta - 1, eta, expiry: EXPIRY }), refusal("NotExecutable"));
+});
+
+test("a fee release raises validAfter and never passes validUntil", () => {
+  assert.deepEqual(pqPolicyValidationData({ action: "spend", validUntil: NOW + 10, feeRelease: NOW }), {
+    validAfter: BigInt(NOW),
+    validUntil: BigInt(NOW + 10),
+    validationData: (BigInt(NOW) << 208n) | (BigInt(NOW + 10) << 160n),
+  });
+  const queued = { action: "executeLargeSpend", validUntil: NOW + 20, eta: NOW, expiry: EXPIRY } as const;
+  assert.equal(pqPolicyValidationData({ ...queued, feeRelease: NOW + 5 }).validAfter, BigInt(NOW + 5));
+  assert.equal(pqPolicyValidationData({ ...queued, feeRelease: NOW - 5 }).validAfter, BigInt(NOW));
+  assert.equal(pqPolicyValidationData({ action: "emergencyFreeze", validUntil: NOW, feeRelease: 0n }).validAfter, 0n);
+  assert.throws(() => pqPolicyValidationData({ action: "spend", validUntil: NOW, feeRelease: NOW + 1 }), CommitmentError);
+  assert.throws(() => pqPolicyValidationData({ action: "emergencyFreeze", validUntil: NOW, feeRelease: 1 }), CodecError);
 });
 
 // ---------------------------------------------------------------------------------------------------------------
 // The delay queue, the views and the revert data.
 // ---------------------------------------------------------------------------------------------------------------
 
-test("the entire queue interval fits uint48 even when the signature ends before eta", () => {
+test("the entire queue interval fits uint48, and a signature ending before eta is not executable", () => {
   const eta = UINT48_MAX - 1n;
   const params = { action: "executeLargeSpend", validUntil: UINT48_MAX, eta, expiry: 1 } as const;
   assert.equal(pqPolicyValidationData(params).validationData, (eta << 208n) | (UINT48_MAX << 160n));
-  assert.deepEqual(pqPolicyValidationData({ ...params, validUntil: 1 }), {
-    validAfter: eta, validUntil: 1n, validationData: (eta << 208n) | (1n << 160n),
-  });
+  assert.throws(() => pqPolicyValidationData({ ...params, validUntil: 1 }), refusal("NotExecutable"));
   assert.throws(() => pqPolicyValidationData({ ...params, eta: 1n << 48n }), CodecError);
   assert.throws(() => pqPolicyValidationData({ ...params, expiry: 2 }), refusal("Overflow"));
   assert.throws(() => pqLargeSpendStatus({ eta, expiry: 2, now: 1 }), refusal("Overflow"));

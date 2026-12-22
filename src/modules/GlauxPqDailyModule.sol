@@ -225,7 +225,11 @@ contract GlauxPqDailyModule {
     // ------------------------------------------------------------------------------------------ ERC-4337
 
     /// @notice Validate a daily operation. Policy violations revert; a failed signature or proof returns 1.
-    /// @return validationData 0 (direct) or the pinned aggregator, with the signed expiry in bits 160 to 207.
+    /// @dev For a nonzero self-funded fee, sign an expiry in the intended budget period. The EntryPoint
+    /// enforces that period's start through the signed expiry, inclusive. This binds the debit to the actual
+    /// period without TIMESTAMP during validation (ERC-7562 OP-011). Only execution reads the time for asset caps.
+    /// @return validationData Direct (0) or aggregator in bits 0..159, signed expiry in 160..207 and the
+    /// fee period start in 208..255 (zero for sponsored or zero-price operations).
     function validateUserOp(PackedUserOperation calldata op, bytes32, uint256 missingAccountFunds)
         external
         returns (uint256 validationData)
@@ -234,7 +238,11 @@ contract GlauxPqDailyModule {
         Check memory c = _check(op);
         validationData = _verdict(op.signature, c.digest, c.root);
         if (validationData == 1) return 1;
-        if (c.maxOpFee != 0) _debitFee(c.epoch, c.maxOpFee);
+        if (c.maxOpFee != 0) {
+            uint256 period = c.validUntil / PERIOD;
+            _debitFee(c.epoch, c.maxOpFee, period);
+            validationData |= (period * PERIOD) << 208;
+        }
         if (missingAccountFunds != 0) {
             // The EntryPoint checks the resulting deposit.
             (bool paid,) = payable(G.ENTRYPOINT).call{value: missingAccountFunds}("");
@@ -369,10 +377,9 @@ contract GlauxPqDailyModule {
         _digestOf(c, p);
     }
 
-    function _debitFee(uint32 epoch, uint256 amount) private {
+    function _debitFee(uint32 epoch, uint256 amount, uint256 period) private {
         bytes32 periodSlot = _slot(FEE_PERIOD_TAG, epoch);
         bytes32 spentSlot = _slot(FEE_SPENT_TAG, epoch);
-        uint256 period = block.timestamp / PERIOD;
         uint256 spent = uint256(_load(periodSlot)) == period ? uint256(_load(spentSlot)) : 0;
         if (amount > MAX_PERIOD_FEE_WEI - spent) revert FeeCapExceeded();
         _store(periodSlot, bytes32(period));

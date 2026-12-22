@@ -461,7 +461,7 @@ test("every external function, public constant and immutable has its exact signa
     const name = match[1] as string;
     expected.set(name, `${name}()`);
   }
-  assert.equal(expected.size, 30);
+  assert.equal(expected.size, 29);
   assert.deepEqual(Object.keys(CLASSICAL_POLICY_SIGNATURES).sort(), [...expected.keys()].sort());
   for (const [name, signature] of expected) {
     assert.equal(CLASSICAL_POLICY_SIGNATURES[name as ClassicalPolicyMethod], signature, name);
@@ -526,7 +526,6 @@ test("numeric constants, call selectors and action kinds match the module", () =
     ["ROLE_GUARDIAN", BigInt(CLASSICAL_POLICY_ROLE_GUARDIAN)],
     ["RESERVED_TIMESTAMP", CLASSICAL_POLICY_RESERVED_TIMESTAMP],
     ["PAYMASTER_OFFSET", BigInt(CLASSICAL_POLICY_PAYMASTER_OFFSET)],
-    ["P256_ORDER", CLASSICAL_POLICY_P256_ORDER],
     ["FREEZE", BigInt(CLASSICAL_POLICY_ACTION_KINDS.emergencyFreeze)],
     ["CANCEL", BigInt(CLASSICAL_POLICY_ACTION_KINDS.cancelLargeSpend)],
     ["SPEND", BigInt(CLASSICAL_POLICY_ACTION_KINDS.spend)],
@@ -566,7 +565,8 @@ test("numeric constants, call selectors and action kinds match the module", () =
   assert.equal(CLASSICAL_POLICY_SIGNATURE_PREFIX_LENGTH, 13);
   assert.match(CONTRACT, /proof\.length < 64/);
   assert.equal(CLASSICAL_POLICY_AD_LEN_MAX, 255);
-  assert.match(CONTRACT, /uint8\(auth\[32\]\) & 5 != 5/);
+  assert.match(CONTRACT, /GlauxVerify\.p256\(digest, r, s, x, y, P256_VERIFIER\)/);
+  assert.match(CONTRACT, /GlauxVerify\.webauthn\(digest, tail\[1:split\], tail\[split:\], r, s, x, y, P256_VERIFIER\)/);
   assert.match(CONTRACT, /return 0xffffffff;/);
   assert.equal(CLASSICAL_POLICY_ERC1271_REJECTION, "0xffffffff");
 });

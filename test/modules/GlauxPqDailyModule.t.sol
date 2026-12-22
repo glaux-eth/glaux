@@ -2,6 +2,7 @@
 pragma solidity =0.8.28;
 
 import {VmSafe} from "forge-std/Vm.sol";
+import {stopAtTimestamp} from "./ValidationOpcodes.sol";
 import {Test} from "forge-std/Test.sol";
 import {IAggregator} from "account-abstraction/interfaces/IAggregator.sol";
 import {IEntryPoint} from "account-abstraction/interfaces/IEntryPoint.sol";
@@ -417,7 +418,11 @@ abstract contract DailyProdFixture is Test {
     }
 
     function _validUntil() internal view returns (uint40) {
-        return uint40(block.timestamp + 1 days);
+        return uint40((block.timestamp / PERIOD + 1) * PERIOD - 1);
+    }
+
+    function _paidValidationData() internal view returns (uint256) {
+        return ((block.timestamp / PERIOD * PERIOD) << 208) | (uint256(_validUntil()) << 160);
     }
 
     function _payload(uint64 nonce, DailyCall[] memory calls, DailyAssetLimit[] memory limits)
@@ -548,7 +553,7 @@ contract GlauxPqDailyModuleProdTest is DailyProdFixture {
         PackedUserOperation memory op = _signedOp(_payload(1, calls, _limits()));
         bytes32 frame = core.frame();
 
-        assertEq(ep.run(op, 0), uint256(_validUntil()) << 160, "direct verdict with the signed expiry");
+        assertEq(ep.run(op, 0), _paidValidationData(), "direct verdict with the signed expiry");
         assertEq(PAYEE.balance, 1 ether);
         assertEq(token.balanceOf(PAYEE), 100);
         assertEq(token.allowance(address(core), SPENDER), 50);
@@ -558,7 +563,7 @@ contract GlauxPqDailyModuleProdTest is DailyProdFixture {
     function test_aggregatedPathReturnsPinnedAggregator() public {
         PackedUserOperation memory op = _op(_payload(1, _one(_transfer(PAYEE, 5)), _limits()));
         op.signature = hex"01";
-        assertEq(ep.run(op, 0), uint256(uint160(aggregator)) | (uint256(_validUntil()) << 160));
+        assertEq(ep.run(op, 0), uint256(uint160(aggregator)) | _paidValidationData());
         assertEq(token.balanceOf(PAYEE), 5);
     }
 
@@ -583,7 +588,7 @@ contract GlauxPqDailyModuleProdTest is DailyProdFixture {
         assertEq(address(core).balance, balance, "prefund paid on refusal");
 
         _sign(op, _keys2());
-        assertEq(ep.run(op, 0), uint256(_validUntil()) << 160, "direct path without aggregator");
+        assertEq(ep.run(op, 0), _paidValidationData(), "direct path without aggregator");
         vm.etch(aggregator, code);
     }
 
@@ -595,7 +600,7 @@ contract GlauxPqDailyModuleProdTest is DailyProdFixture {
                 op.callData, op.accountGasLimits, op.preVerificationGas, op.gasFees, op.paymasterAndData
             );
         bytes memory proof = verifier.proofFor(SCHEME, digest, keys, QUORUM);
-        uint256 accepted = uint256(_validUntil()) << 160;
+        uint256 accepted = _paidValidationData();
 
         op.signature = "";
         assertEq(ep.validate(op, 0), 1, "empty signature");
@@ -664,7 +669,7 @@ contract GlauxPqDailyModuleFrameTest is DailyProdFixture {
     function ticketProbe(PackedUserOperation memory op) external {
         require(msg.sender == address(this), "self only");
         vm.prank(G.ENTRYPOINT);
-        assertEq(GlauxPqDailyModule(address(core)).validateUserOp(op, bytes32(0), 0), uint256(_validUntil()) << 160);
+        assertEq(GlauxPqDailyModule(address(core)).validateUserOp(op, bytes32(0), 0), _paidValidationData());
 
         _expectNoTicket(
             address(core),
@@ -704,7 +709,7 @@ contract GlauxPqDailyModuleFrameTest is DailyProdFixture {
         _install(_keys2());
         assertEq(ep.validate(op, 0), 1, "an authorization of the old epoch");
         _sign(op, _keys2());
-        assertEq(ep.validate(op, 0), uint256(_validUntil()) << 160, "re-signed under the new epoch");
+        assertEq(ep.validate(op, 0), _paidValidationData(), "re-signed under the new epoch");
     }
 
     function test_generationBumpInvalidatesAuthorizations() public {
@@ -777,6 +782,18 @@ contract GlauxPqDailyModuleFrameTest is DailyProdFixture {
 
 // ================================================================================================== policy
 
+contract DailyValidationWindowTest is DailyProdFixture {
+    function test_op011PaidValidationWithoutTimestamp() public {
+        vm.etch(address(module), stopAtTimestamp(address(module)));
+        core.configure(address(module), EPOCH, G.ANCHORED | G.MODE_PQ);
+        PackedUserOperation memory op = _transferOp(1, 1);
+        assertEq(ep.validate(op, 1), _paidValidationData());
+        op = _transferOp(2, 1);
+        op.signature = hex"01";
+        assertEq(ep.validate(op, 1), _paidValidationData() | uint160(aggregator));
+    }
+}
+
 contract DailyFeeAndTargetTest is DailyProdFixture {
     function test_sponsorshipBindsPaymasterAndSkipsExhaustedFeeBudget() public {
         for (uint64 i = 1; i <= 2; ++i) {
@@ -833,7 +850,7 @@ contract DailyFeeAndTargetTest is DailyProdFixture {
             op = _transferOp(i, 1);
             op.preVerificationGas = MAX_FEE / PRICE - VERIFICATION_GAS - CALL_GAS;
             _sign(op, _keys2());
-            assertEq(ep.validate(op, 0), uint256(_validUntil()) << 160);
+            assertEq(ep.validate(op, 0), _paidValidationData());
         }
         op = _transferOp(3, 1);
         uint256 before = G.ENTRYPOINT.balance;
@@ -850,7 +867,7 @@ contract DailyFeeAndTargetTest is DailyProdFixture {
         vm.startStateDiffRecording();
         uint256 result = ep.validate(op, 0);
         VmSafe.AccountAccess[] memory accesses = vm.stopAndReturnStateDiff();
-        assertEq(result, uint256(_validUntil()) << 160);
+        assertEq(result, _paidValidationData());
         for (uint256 i; i < accesses.length; ++i) {
             assertFalse(
                 accesses[i].kind == VmSafe.AccountAccessKind.Extcodesize && accesses[i].account == address(token)
@@ -909,7 +926,7 @@ contract GlauxPqDailyModuleProdPolicyTest is DailyProdFixture {
         DailyPayload memory p = _payload(1, _one(_transfer(PAYEE, 1)), _limits());
         p.maxFeeWei = (VERIFICATION_GAS + CALL_GAS + PRE_VERIFICATION_GAS) * PRICE;
         PackedUserOperation memory op = _signedOp(p);
-        uint256 accepted = uint256(_validUntil()) << 160;
+        uint256 accepted = _paidValidationData();
         assertEq(ep.validate(op, 0), accepted, "exactly at the ceiling");
 
         op.accountGasLimits = bytes32(((VERIFICATION_GAS + 1) << 128) | CALL_GAS);
@@ -936,7 +953,7 @@ contract GlauxPqDailyModuleProdPolicyTest is DailyProdFixture {
         _expectValidateRevert(op, capped);
         op.gasFees = bytes32(0);
         _sign(op, _keys2());
-        assertEq(ep.validate(op, 0), accepted, "zero price");
+        assertEq(ep.validate(op, 0), uint256(_validUntil()) << 160, "zero price");
 
         p.maxFeeWei = MAX_FEE + 1;
         _expectValidateRevert(_op(p), capped);
@@ -1651,6 +1668,35 @@ contract GlauxPqDailyModuleAccountTest is UpgradedKit {
         vm.etch(address(dailyAggregator), hex"");
         vm.prank(ENTRYPOINT);
         assertEq(IGlauxAccount(fresh).validateUserOp(op, bytes32(0), 0), 1, "removed aggregator");
+    }
+
+    function test_entryPointEnforcesPaidDailyPeriod() public {
+        (address account,) = _freshDailyAccount();
+        _fixtureSigners(account);
+        vm.deal(account, 1 ether);
+        uint256 until = block.timestamp + 1 days;
+        uint256 start = until / 1 days * 1 days;
+        AAUserOp memory op = _dailyOperation(account, 5);
+        op.gasFees = bytes32(uint256(1 gwei));
+        op.signature = _directWitness(op);
+        bytes memory timeError = abi.encodeWithSelector(IEntryPoint.FailedOp.selector, 0, "AA22 expired or not due");
+
+        vm.warp(start - 1);
+        (bool ok, bytes memory reason) = flowHandleOps(op);
+        assertFalse(ok);
+        assertEq(reason, timeError);
+        vm.warp(start);
+        _handle(op);
+        assertEq(dailyToken.balanceOf(DAILY_PAYEE), 5);
+
+        op.nonce = 1;
+        op.callData = _dailyOperation(account, 5).callData;
+        op.signature = _directWitness(op);
+        vm.warp(start + 1 days + 1);
+        (ok, reason) = flowHandleOps(op);
+        assertFalse(ok);
+        assertEq(reason, timeError);
+        assertEq(IEntryPoint(ENTRYPOINT).getNonce(account, 0), 1);
     }
 
     function test_sponsoredSpendThroughEntryPoint() public {
