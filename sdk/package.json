@@ -30,12 +30,22 @@
     },
     "./node": {
       "import": {
-        "types": "./dist/types/node/fileJournal.d.ts",
-        "default": "./dist/esm/node/fileJournal.js"
+        "types": "./dist/types/node/index.d.ts",
+        "default": "./dist/esm/node/index.js"
       },
       "require": {
-        "types": "./dist/cjs/node/fileJournal.d.ts",
-        "default": "./dist/cjs/node/fileJournal.js"
+        "types": "./dist/cjs/node/index.d.ts",
+        "default": "./dist/cjs/node/index.js"
+      }
+    },
+    "./viem": {
+      "import": {
+        "types": "./dist/types/viem/index.d.ts",
+        "default": "./dist/esm/viem/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/viem/index.d.ts",
+        "default": "./dist/cjs/viem/index.js"
       }
     },
     "./package.json": "./package.json"

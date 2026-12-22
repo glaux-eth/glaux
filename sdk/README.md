@@ -8,14 +8,25 @@ The full technical reference is in [docs/sdk.md](https://github.com/glaux-eth/gl
 
 ## Installation
 
-The MIT-licensed npm alpha was originally published for Glaux `v0.4.0`. Publication of `0.12.0` to the `alpha` channel is pending. Once published, use `npm install @glaux-eth/sdk@0.12.0` to install this exact release. To use the candidate now, build the SDK from the matching checkout.
+```bash
+npm install @glaux-eth/sdk@alpha
+```
+
+The MIT-licensed package is published on the npm `alpha` channel. Pin an exact version in production builds. The standalone Solidity SLH-DSA verifier is a separate package:
 
 ```bash
-npm --prefix sdk ci --ignore-scripts
-npm --prefix sdk run build
+npm install @glaux-eth/slh-dsa-verifier
 ```
 
 Node.js 20 or later. The package is dual ESM + CommonJS with TypeScript declarations, has no side effects on import, and depends only on `@noble/hashes` and `@noble/curves`.
+
+| Entry point | Contents |
+| --- | --- |
+| `@glaux-eth/sdk` | Everything listed under [Capabilities](#capabilities), with no filesystem import. |
+| `@glaux-eth/sdk/viem` | A viem-compatible smart account and a `fetch` bundler client. viem is not a dependency. |
+| `@glaux-eth/sdk/node` | `FileJournalStore` and `FileEip5792Store`, two durable stores for Node.js. |
+
+`@glaux-eth/sdk/viem` and `FileEip5792Store` ship in the first alpha after `0.12.0`. Until then, [build the SDK from a checkout](#development).
 
 ## Capabilities
 
@@ -204,6 +215,69 @@ npm ci --ignore-scripts
 npm run build
 node --import tsx examples/multi-testnet-demo.ts
 ```
+
+## viem smart account and bundler client
+
+`toGlauxViemSmartAccount` returns an object with the members of a viem `SmartAccount` for EntryPoint v0.7. `createGlauxBundlerClient` is a small JSON-RPC client that checks every answer. This example continues the [quickstart](#quickstart) with a viem `publicClient` on the network of the account.
+
+```ts
+import { ZERO_WORD, buildCurveOpening } from "@glaux-eth/sdk";
+import { createGlauxBundlerClient, toGlauxViemSmartAccount } from "@glaux-eth/sdk/viem";
+
+const [signer0, signer1] = signers;
+const smartAccount = await toGlauxViemSmartAccount({
+  client: publicClient,
+  address: account,
+  // The two seats that sign. `pqRoot` is zero because this birth has no post-quantum fingerprint.
+  opening: buildCurveOpening(
+    { n: 3, slotHashes: opening.slotHashes, pqRoot: ZERO_WORD, salt: ZERO_WORD }, 0, signer0, 1, signer1,
+  ),
+  signer0,
+  signer1,
+  impl: manifest.addresses.I,
+  birth, // `birth` and `entry` are needed until the account is initialized
+  entry: manifest.addresses.Entry,
+});
+const bundler = createGlauxBundlerClient({ url: bundlerUrl, chainId: await publicClient.getChainId() });
+
+const draft = {
+  sender: smartAccount.address,
+  nonce: await smartAccount.getNonce(),
+  ...(await smartAccount.getFactoryArgs()),
+  callData: await smartAccount.encodeCalls([{ to: recipient, value: 1n, minCallGas: 50_000 }]),
+  ...(await publicClient.estimateFeesPerGas()),
+  signature: await smartAccount.getStubSignature(),
+};
+const operation = { ...draft, ...(await bundler.estimateUserOperationGas(draft)) };
+const signature = await smartAccount.signUserOperation(operation);
+const hash = await bundler.sendUserOperation({ ...operation, signature });
+const { success, receipt } = await bundler.waitForUserOperationReceipt({ hash });
+```
+
+- Give the account to viem directly. Passing it through viem's `toSmartAccount` would wrap the ERC-6492 signature of an undeployed account twice.
+- The keys sign a gas budget for every call. Without `minCallGas` a call is simulated alone, so set it on a call that depends on an earlier call of its batch.
+- `signUserOperation` refuses a `callGasLimit` below `batchCallGasFloor(calls)`. If a bundler estimates less, raise the limit before signing.
+- A failed request throws `GlauxBundlerError`, whose `kind` is `network`, `timeout`, `http`, `rpc` or `response`. After any kind but `rpc`, the bundler may still hold the operation: look up its hash before signing another one.
+- `waitForUserOperationReceipt` also returns the receipt of an operation that reverted. Check `success`.
+
+## Durable EIP-5792 batches
+
+`GlauxEip5792Adapter` keeps submitted batches in memory. On Node.js, `FileEip5792Store` lets `wallet_getCallsStatus` keep answering for them after a restart.
+
+```ts
+import { GlauxEip5792Adapter } from "@glaux-eth/sdk";
+import { FileEip5792Store } from "@glaux-eth/sdk/node";
+
+const bundleStore = new FileEip5792Store("./private/bundles.json");
+const adapter = new GlauxEip5792Adapter({ chains, getAccountStatus, sendUserOperation, bundleStore });
+
+const { id } = await adapter.wallet_sendCalls(request);
+// After a restart, an adapter over the same file still knows the batch.
+const { status } = await adapter.wallet_getCallsStatus(id);
+for (const { bundle, status: last } of bundleStore.list()) console.log(bundle.id, last);
+```
+
+Create a private directory first, on a local filesystem that supports atomic rename and directory sync. Each write replaces the file, with mode `0600`, under a `.lock` file. The store refuses a corrupt file and a busy lock. After a crash, stop all writers before removing a stale lock. Pass `{ requireExisting: true }` when reopening a store so that a missing file is an error.
 
 ## Post-quantum reserve custody
 

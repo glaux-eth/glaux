@@ -17,10 +17,11 @@
  *
  * The adapter holds no key and sends nothing itself. It validates a request, resolves the gas budget of every call,
  * chooses the lane and hands the batch to a callback of the integrator, which signs and submits it. It then tracks
- * the batch in memory and reads its outcome from the chain: the anonymous `Executed(digest)` log of the account for
- * the native lane, the `UserOperationEvent` of the EntryPoint for the ERC-4337 lane, which emits no `Executed`.
+ * the batch and reads its outcome from the chain: the anonymous `Executed(digest)` log of the account for the native
+ * lane, the `UserOperationEvent` of the EntryPoint for the ERC-4337 lane, which emits no `Executed`.
  *
- * The registry of batches lives in memory and is lost with the adapter: an id it did not issue is unknown to it.
+ * The registry of batches lives in memory and is lost with the adapter, unless `options.bundleStore` gives it a
+ * durable `Eip5792BundleStore`. An id that neither holds is unknown to the adapter.
  */
 
 import { keccak_256 } from "@noble/hashes/sha3";
@@ -453,6 +454,12 @@ export interface GlauxEip5792AdapterOptions {
    * `CodecError`, and a later change of the object has no effect.
    */
   readonly estimateGasOptions?: EstimateSignedCallGasOptions;
+  /**
+   * Keeps the submitted batches beyond the life of the adapter. A batch is saved right after its submission. A
+   * failed save is not reported by `wallet_sendCalls`, since the batch is already sent and must not be sent twice:
+   * the next `wallet_getCallsStatus` of the batch saves it again and throws the error of the store if that fails.
+   */
+  readonly bundleStore?: Eip5792BundleStore;
 }
 
 interface GlauxEip5792BundleBase {
@@ -507,6 +514,29 @@ export interface GlauxEip5792UserOpBundle extends GlauxEip5792BundleBase {
 
 /** What the adapter remembers of a batch it submitted. */
 export type GlauxEip5792Bundle = GlauxEip5792NativeBundle | GlauxEip5792UserOpBundle;
+
+/** A batch in an `Eip5792BundleStore`. */
+export interface Eip5792BundleRecord {
+  readonly bundle: GlauxEip5792Bundle;
+  /** The last status recorded. The adapter reads the chain again for every answer and never relies on it. */
+  readonly status: Eip5792Status;
+}
+
+/**
+ * Where the adapter keeps the batches it submitted. Every method is synchronous, and a write is durable once the
+ * method returns. A method that fails must throw.
+ */
+export interface Eip5792BundleStore {
+  /** Add a batch as pending. The same batch again changes nothing; another batch under a known id is refused. */
+  save(bundle: GlauxEip5792Bundle): void;
+  get(id: string): Eip5792BundleRecord | undefined;
+  /** Record a status. An unknown id is refused. */
+  updateStatus(id: string, status: Eip5792Status): void;
+  /** Every batch, in the order they were saved. */
+  list(): readonly Eip5792BundleRecord[];
+  /** Remove a batch. It answers whether the store held it. */
+  delete(id: string): boolean;
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Values of a request.
@@ -569,7 +599,8 @@ function rpcChainId(value: unknown, name: string): bigint {
   return requireChainId(rpcUint(value, 256, name), name);
 }
 
-function bundleIdOf(value: unknown, name: string): Hex {
+/** The id of a batch in lowercase. Not part of the public interface. */
+export function bundleIdOf(value: unknown, name: string): Hex {
   if (typeof value !== "string" || !BUNDLE_ID_PATTERN.test(value) || value.length > 2 + 2 * BUNDLE_ID_LEN_MAX) {
     throw new CodecError(`${name} must be hex text of 1 to ${BUNDLE_ID_LEN_MAX} bytes`);
   }
@@ -584,6 +615,21 @@ function optionalFunction<T>(value: unknown, name: string): T | undefined {
     throw new CodecError(`${name} must be a function`);
   }
   return value as unknown as T;
+}
+
+const BUNDLE_STORE_METHODS = ["save", "get", "updateStatus", "list", "delete"] as const;
+
+function optionalBundleStore(value: unknown, name: string): Eip5792BundleStore | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const store = requireRecord(value, name);
+  for (const method of BUNDLE_STORE_METHODS) {
+    if (typeof store[method] !== "function") {
+      throw new CodecError(`${name}.${method} must be a function`);
+    }
+  }
+  return value as Eip5792BundleStore;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -670,6 +716,7 @@ const OPTION_FIELDS = [
   "sendUserOperation",
   "preferredLane",
   "estimateGasOptions",
+  "bundleStore",
 ] as const;
 const CHAIN_FIELDS = [
   "chainId",
@@ -1217,8 +1264,11 @@ export class GlauxEip5792Adapter {
   readonly #sendUserOperation: GlauxEip5792UserOpSender | undefined;
   readonly #preferredLane: Eip5792Lane;
   readonly #estimateOptions: EstimateSignedCallGasOptions | undefined;
-  /** The batches that were submitted, by id. */
+  readonly #store: Eip5792BundleStore | undefined;
+  /** The batches that this adapter submitted, by id. */
   readonly #bundles = new Map<Hex, GlauxEip5792Bundle>();
+  /** The ids of the submitted batches that the store failed to save. */
+  readonly #unsaved = new Set<Hex>();
   /** The ids of the batches that are being submitted. */
   readonly #reserved = new Set<Hex>();
   /** The transaction in which a user operation was last found, by batch id. */
@@ -1276,6 +1326,7 @@ export class GlauxEip5792Adapter {
     this.#preferredLane = preferred === undefined ? (hasNative ? "native" : "erc4337") : preferred;
 
     this.#estimateOptions = readEstimateGasOptions(fields["estimateGasOptions"], "options.estimateGasOptions");
+    this.#store = optionalBundleStore(fields["bundleStore"], "options.bundleStore");
   }
 
   /**
@@ -1467,6 +1518,8 @@ export class GlauxEip5792Adapter {
         },
       };
 
+      // A store that cannot be read refuses the batch here, before anything is signed.
+      this.#store?.list();
       const bundle =
         lane === "native"
           ? await this.#submitNative(chain, status, base, requestedId)
@@ -1478,6 +1531,12 @@ export class GlauxEip5792Adapter {
         throw new CodecError("the submitted hash does not match the reserved bundle id");
       }
       this.#bundles.set(bundle.id, bundle);
+      try {
+        this.#store?.save(bundle);
+      } catch {
+        // The batch is sent: an error here would invite the application to send it again. The next status retries.
+        this.#unsaved.add(bundle.id);
+      }
       return { id: bundle.id };
     } finally {
       submissionOpen = false;
@@ -1511,7 +1570,7 @@ export class GlauxEip5792Adapter {
    */
   async wallet_getCallsStatus(id: string): Promise<WalletGetCallsStatusResult> {
     const key = param(() => bundleIdOf(id, "id"));
-    const bundle = this.#bundles.get(key);
+    const bundle = this.#findBundle(key);
     if (bundle === undefined) {
       throw new Eip5792RpcError(EIP5792_ERR_UNKNOWN_BUNDLE, `no batch has the id ${key}`);
     }
@@ -1531,6 +1590,7 @@ export class GlauxEip5792Adapter {
         this.#receiptSponsorship.set(bundle.id, outcome.paymasterSponsored);
       }
     }
+    this.#recordStatus(bundle, outcome.status);
     const result: Mutable<WalletGetCallsStatusResult> = {
       version: EIP5792_VERSION,
       id: bundle.id,
@@ -1544,18 +1604,38 @@ export class GlauxEip5792Adapter {
     return result;
   }
 
-  /** What the adapter recorded of a batch it submitted: its lane, who pays its gas and what confirms it. */
+  /** What is recorded of a submitted batch: its lane, who pays its gas and what confirms it. */
   getBundle(id: string): GlauxEip5792Bundle | undefined {
     const key = bundleIdOf(id, "id");
-    const bundle = this.#bundles.get(key);
+    const bundle = this.#findBundle(key);
     const observed = this.#receiptSponsorship.get(key);
     return bundle?.lane === "erc4337" && observed !== undefined
       ? Object.freeze({ ...bundle, paymasterSponsored: observed })
       : bundle;
   }
 
+  #findBundle(id: Hex): GlauxEip5792Bundle | undefined {
+    return this.#bundles.get(id) ?? this.#store?.get(id)?.bundle;
+  }
+
+  /** Save a batch whose first save failed, then record a status that changed. A batch deleted since stays deleted. */
+  #recordStatus(bundle: GlauxEip5792Bundle, status: Eip5792Status): void {
+    const store = this.#store;
+    if (store === undefined) {
+      return;
+    }
+    if (this.#unsaved.has(bundle.id)) {
+      store.save(bundle);
+      this.#unsaved.delete(bundle.id);
+    }
+    const stored = store.get(bundle.id);
+    if (stored !== undefined && stored.status !== status) {
+      store.updateStatus(bundle.id, status);
+    }
+  }
+
   #reserveId(id: Hex): void {
-    if (this.#bundles.has(id) || this.#reserved.has(id)) {
+    if (this.#reserved.has(id) || this.#findBundle(id) !== undefined) {
       throw new Eip5792RpcError(EIP5792_ERR_DUPLICATE_ID, `the batch ${id} is already tracked or reserved`);
     }
     this.#reserved.add(id);
