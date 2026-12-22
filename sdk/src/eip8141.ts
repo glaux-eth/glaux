@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: MIT
 
-/** Per-frame checks for an EIP-8141 JSON-RPC transaction receipt. */
-import { type Hex, type Hex32, WORD_LENGTH, assertHex } from "./bytes.js";
+import { keccak_256 } from "@noble/hashes/sha3";
+
+import {
+  type Address, type BytesLike, type Hex, type Hex32, WORD_LENGTH,
+  assertHex, bytesToHex, concatBytes, hexToBytes,
+} from "./bytes.js";
+import { ZERO_ADDRESS, ZERO_WORD } from "./constants.js";
 import { CodecError } from "./errors.js";
-import { readPlainArray, readPlainObject } from "./strict.js";
+import { addressWord, readPlainArray, readPlainObject, requireAddress, requireBytes, requireWord, uintWord } from "./strict.js";
+
+const FRAME_TRANSACTION_TYPE = "0x6";
 
 /** Execution status 1 includes frames whose effects were later rolled back. */
 export type Eip8141FrameStatus = 0 | 1 | 2;
@@ -153,7 +160,7 @@ export function verifyEip8141FrameReceipt(
     throw new CodecError("receipt could not be inspected", { cause });
   }
   const tx = readPlainObject(receipt, fields, "receipt", "a transaction receipt");
-  if (tx.type !== "0x6") {
+  if (tx.type !== FRAME_TRANSACTION_TYPE) {
     throw new CodecError("EIP-8141 transaction type must be 0x6");
   }
   if (tx.to !== null) throw new CodecError("receipt.to must be null for a frame transaction");
@@ -210,4 +217,141 @@ export function verifyEip8141FrameReceipt(
     skippedFrames: Object.freeze(skipped),
     totalFrameGasUsed,
   });
+}
+
+/**
+ * Provisional DEFAULT_ACCOUNT address from open draft PR ethereum/EIPs#13003 (d85abe2).
+ * The draft leaves the Keystore address unassigned.
+ * @see https://github.com/ethereum/EIPs/pull/13003
+ */
+export const EIP8141_PR13003_DEFAULT_ACCOUNT = "0x0000000000000000000000000000000000008141";
+export const EIP8141_PR13003_KEYSTORE_ROWS_SLOT = 2n;
+export const EIP8141_PR13003_SET_DELEGATE_SELECTOR = "0x00";
+export const EIP8141_PR13003_VOUCH_SELECTOR = "0x02";
+export const EIP8141_PR13003_ERC1271_SELECTOR = "0x1626ba7e";
+
+const KEYSTORE_CONFIG_LENGTH = 12;
+
+export interface Eip8141Pr13003VerifyReference {
+  /** Raw key in frame.data. A PROOF claim also names the raw key. */
+  readonly key: Hex;
+  readonly keyId: Hex32;
+  readonly slot: Hex32;
+}
+
+export interface Eip8141Pr13003KeystoreRow {
+  /** A zero config marks a full key in this draft. */
+  readonly config: Hex;
+  readonly verifier: Address;
+}
+
+/** Storage read made on behalf of the delegated account, at the caller-supplied Keystore address. */
+export interface Eip8141Pr13003KeystoreRead {
+  readonly account: Address;
+  readonly keystore: Address;
+  readonly key: BytesLike;
+  readonly slot: Hex32;
+  readonly word: Hex32;
+}
+
+export interface Eip8141Pr13003DefaultAccountCall {
+  readonly kind: "erc1271" | "vouch" | "other";
+  readonly context: "frame" | "non-frame";
+}
+
+function pr13003KeyBytes(key: unknown): Uint8Array {
+  const bytes = requireBytes(key, "key");
+  if (bytes.length < 32 || bytes.length > 64) throw new CodecError("key must be 32 to 64 bytes");
+  return bytes;
+}
+
+/** Derive the draft's single storage slot for an account and a Keystore row ID. */
+export function deriveEip8141Pr13003KeystoreRowSlot(account: Address, keyId: Hex32): Hex32 {
+  const owner = addressWord(requireAddress(account, "account"));
+  const innerSlot = keccak_256(concatBytes(
+    hexToBytes(keyId, "keyId", WORD_LENGTH), uintWord(EIP8141_PR13003_KEYSTORE_ROWS_SLOT),
+  ));
+  return bytesToHex(keccak_256(concatBytes(owner, innerSlot)));
+}
+
+/** Encode VERIFY frame.data for an account already delegated to DEFAULT_ACCOUNT. */
+export function encodeEip8141Pr13003VerifyData(key: BytesLike): Hex {
+  return bytesToHex(pr13003KeyBytes(key));
+}
+
+/** Decode the raw VERIFY key and locate its row. The row ID hashes keys longer than 32 bytes. */
+export function decodeEip8141Pr13003VerifyData(account: Address, data: BytesLike): Eip8141Pr13003VerifyReference {
+  const key = pr13003KeyBytes(data);
+  const keyId = bytesToHex(key.length === WORD_LENGTH ? key : keccak_256(key));
+  return { key: bytesToHex(key), keyId, slot: deriveEip8141Pr13003KeystoreRowSlot(account, keyId) };
+}
+
+/** Decode one Keystore storage word. An empty row returns null. */
+export function decodeEip8141Pr13003KeystoreRow(word: BytesLike): Eip8141Pr13003KeystoreRow | null {
+  const row = requireWord(word, "row");
+  if (row === ZERO_WORD) return null;
+  const split = 2 + 2 * KEYSTORE_CONFIG_LENGTH;
+  return { config: row.slice(0, split) as Hex, verifier: `0x${row.slice(split)}` };
+}
+
+/**
+ * Encode the key-bearing set-delegate data for a SENDER self-frame to or from DEFAULT_ACCOUNT.
+ * Initial delegation also requires the EOA's ECDSA claim and a claim under the named full row.
+ * Handover to a wallet requires the claim under the current named full row.
+ */
+export function encodeEip8141Pr13003SetDelegateData(delegate: Address, key: BytesLike): Hex {
+  const address = requireAddress(delegate, "delegate");
+  if (address === ZERO_ADDRESS) throw new CodecError("delegate must be nonzero");
+  return `${EIP8141_PR13003_SET_DELEGATE_SELECTOR}${address.slice(2)}${encodeEip8141Pr13003VerifyData(key).slice(2)}`;
+}
+
+const KEYSTORE_READ_FIELDS = ["account", "keystore", "key", "slot", "word"];
+
+function readPr13003KeystoreRead(raw: Eip8141Pr13003KeystoreRead, name: string) {
+  const read = readPlainObject(raw, KEYSTORE_READ_FIELDS, name, "a Keystore read");
+  return {
+    account: requireAddress(read.account, `${name}.account`),
+    keystore: requireAddress(read.keystore, `${name}.keystore`),
+    key: bytesToHex(pr13003KeyBytes(read.key)),
+    slot: assertHex(read.slot, `${name}.slot`, WORD_LENGTH),
+    word: assertHex(read.word, `${name}.word`, WORD_LENGTH),
+  };
+}
+
+/**
+ * Compare the default code's row read with the Glaux wallet's row read for a same-account handover.
+ * Supply both reads from the same chain, with the account address used by the wallet during delegation.
+ * A true result establishes row and key continuity. The wallet's authorization policy is independent.
+ */
+export function verifyEip8141Pr13003Handover(
+  defaultAccount: Eip8141Pr13003KeystoreRead,
+  glauxWallet: Eip8141Pr13003KeystoreRead,
+): boolean {
+  const before = readPr13003KeystoreRead(defaultAccount, "defaultAccount");
+  const after = readPr13003KeystoreRead(glauxWallet, "glauxWallet");
+  const reference = decodeEip8141Pr13003VerifyData(before.account, before.key);
+  const row = decodeEip8141Pr13003KeystoreRow(before.word);
+  return row !== null && BigInt(row.config) === 0n && row.verifier !== ZERO_ADDRESS &&
+    before.keystore !== ZERO_ADDRESS && before.keystore === after.keystore &&
+    before.account === after.account && before.key === after.key &&
+    reference.slot === before.slot && before.slot === after.slot && before.word === after.word;
+}
+
+/**
+ * Identify the selector and transaction context of a call to an account on DEFAULT_ACCOUNT.
+ * Use the enclosing RPC transaction type for direct and nested calls, or null for a standalone call.
+ * Classification identifies dispatch by selector. Success also depends on the payload and authorization.
+ */
+export function classifyEip8141Pr13003DefaultAccountCall(
+  transactionType: Hex | null,
+  data: BytesLike,
+): Eip8141Pr13003DefaultAccountCall {
+  if (transactionType !== null && quantity(transactionType, "transactionType") > 0xffn) {
+    throw new CodecError("transactionType must fit in one byte");
+  }
+  const calldata = typeof data === "string" ? assertHex(data, "data") : bytesToHex(requireBytes(data, "data"));
+  let kind: Eip8141Pr13003DefaultAccountCall["kind"] = "other";
+  if (calldata.startsWith(EIP8141_PR13003_ERC1271_SELECTOR)) kind = "erc1271";
+  else if (calldata.startsWith(EIP8141_PR13003_VOUCH_SELECTOR)) kind = "vouch";
+  return { kind, context: transactionType === FRAME_TRANSACTION_TYPE ? "frame" : "non-frame" };
 }
