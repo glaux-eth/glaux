@@ -6,7 +6,7 @@ This page is the technical reference for `@glaux-eth/sdk`, the TypeScript client
 
 The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.12.0`. It targets the frozen `v0.6.0` core and supports the opt-in `src/modules/` suite shipped through `v0.11.0`. The [specification](spec/README.md) defines the core wire formats.
 
-The npm `alpha` channel first carried the SDK in `v0.4.0`. Publication of `0.12.0` to that channel is [pending](milestones.md#v0120-testnet-milestone). Once published, install the exact version with `npm install @glaux-eth/sdk@0.12.0`. To build from this checkout, use the commands below.
+The npm `alpha` channel first carried `@glaux-eth/sdk` `0.1.0-alpha.0` shipped with repository release `v0.4.0`. Version `0.12.0` was published to the npm `alpha` channel on 2026-12-21 (`npm install @glaux-eth/sdk@alpha`, or pin `npm install @glaux-eth/sdk@0.12.0`; the npm `latest` dist-tag still points to `0.1.0-alpha.0`). To build from this checkout, use the commands below.
 
 ```bash
 npm --prefix sdk ci --ignore-scripts
@@ -169,7 +169,7 @@ Kind 4 signs only readable typed data and refuses raw digests. Low-S normalizati
 
 **SLH-DSA is stateless.** [`LocalSlhSigner`](../sdk/src/signers/slhDsa.ts) counts signing invocations by public key fingerprint. Before signing a digest or a health check, it waits for `SlhCounterStore.incrementAndPersist(keyId)` to record the next count. Signing stops if the store fails or returns anything other than a positive `bigint`. The count never enters the signature. For spend replay protection, [`pqspendDigest`](../sdk/src/digests.ts) binds the chain ID and the account's on-chain `nonce`.
 
-Use a shared, durable [`SlhCounterStore`](../sdk/src/signers/types.ts) to track each key's [lifetime signing budget](spec/spec-part-02.md#61-reserve-at-creation) across all installations. Never roll it back or let copies sign with independent counters. The signer enforces no upper bound, and the [contract cannot observe cumulative use](spec/spec-part-04.md#104-limits-and-qualification-gates). The default `InMemorySlhCounterStore` loses its counts when the process exits. Use it only for tests.
+Use a shared, durable [`SlhCounterStore`](../sdk/src/signers/types.ts) to track each key's [lifetime signing budget](spec/spec-part-02.md#61-reserve-at-creation) across all installations. Never roll it back or let copies sign with independent counters. `LocalSlhSigner` enforces no upper bound, and the [contract cannot observe cumulative use](spec/spec-part-04.md#104-limits-and-qualification-gates); [Specification §6.1](spec/spec-part-02.md#61-reserve-at-creation) requires evidence of enforced per-installation limits and bounded installation count before PQ qualification, so this remains an open qualification requirement. The default `InMemorySlhCounterStore` loses its counts when the process exits. Use it only for tests.
 
 ### Encrypted reserve seeds
 

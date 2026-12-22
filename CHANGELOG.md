@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **Opt-in STARK batch aggregator v2 (#148).** Added [`src/modules/StarkBatchAggregatorV2.sol`](src/modules/StarkBatchAggregatorV2.sol) with `glaux.stark.op.v2` wire parity, bringing [`codehash.lock`](codehash.lock) to 42 entries (all `canonical: false`).
+- **Static browser recovery app (#149).** Added the zero-server static recovery interface in [`apps/recovery-web/`](apps/recovery-web/README.md).
+- **SDK viem adapter and persistent EIP-5792 store (#150).** Added the `@glaux-eth/sdk/viem` subpath adapter and `FileEip5792Store` in `@glaux-eth/sdk/node`.
+- **Published live testnet evidence (#137, #138, #139).** Published the [Issue #46](docs/proofs/issue-46/README.md) multi-testnet recovery bundle (software signers across Ethereum Sepolia and Arbitrum Sepolia) and the [Issue #47](docs/proofs/issue-47/live-v060-matrix.md) read-only four-Sepolia bundler and deployless ERC-6492 probe bundle.
+- **Testnet and Hegotá prep tooling (#140, #141, #145, #146).** Added `hegota-devnet-1` migration preparation and read-only live RPC probe tooling, the four-chain cost receipt collector, and `PUSH0`/`MCOPY`, SHA-256, `block_gas_limit`, and `--strict-p256` network qualification probes.
+
+### Changed
+
+- **ERC-7562 OP-011 compliance and cross-chain P-256 CREATE2 parity (#151).** Aligned opt-in modules and SDK helpers for ERC-7562 OP-011 compliance and cross-chain P-256 CREATE2 parity.
+- **SDK npm `alpha` publication and packaging (#143, #150).** Published `@glaux-eth/sdk` `0.12.0` on the npm `alpha` channel (`npm install @glaux-eth/sdk@alpha`) on 2026-12-21, and normalized the `glaux-sdk` bin path in `sdk/package.json`.
+- **Documentation and assurance split (#135, #136, #142, #144, #147).** Added [`docs/assurance-status.md`](docs/assurance-status.md), re-measured isolated `v0.6.0` Chain B recovery gas in [`docs/comparison.md`](docs/comparison.md) and [`docs/e8-comparative-fixtures.md`](docs/e8-comparative-fixtures.md), and reconciled factual documentation references.
+
 ## [0.12.0] - 2026-12-18
 
 **Pre-canonical testnet reference release.** The six-contract core stays frozen at `v0.6.0` (`d7dfcb46`). Ethereum, Arbitrum, Base and OP Sepolia share the six CREATE2 addresses and are recorded with `canonical: false`. An independent audit and full network qualification remain pending. [Release status](README.md#status)

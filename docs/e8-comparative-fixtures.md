@@ -6,7 +6,7 @@ This page records live two-chain local Anvil comparative measurements for four p
 |---|---|---|
 | Current `scripts/e8/manifest.json` | `v0.6.0` | Six pinned core contracts for new runs |
 | Scenario 1 and Scenario 2 | `v0.1.1` | Historical recovery gas, calldata and transaction counts |
-| Earlier deployment and WebAuthn notes | `v0.5.0` | Historical harness configuration |
+| WebAuthn and empty-recipient sub-scenarios | `v0.6.0` | Current harness specification; results pending |
 | [Isolated Chain B recovery](#isolated-chain-b-recovery) | `v0.6.0` | Both recovery transactions on Prague and Osaka |
 | Pending reruns | `v0.6.0` | Full two-chain Anvil comparison, WebAuthn and empty-recipient results |
 
@@ -91,7 +91,7 @@ Read the `GlauxEntry transaction gas` log or the outer `GlauxEntry::fallback` tr
 - **Authority-model difference:** Glaux, Sequence v3, and Safe enforce a `2-of-3` (Scenario 1) or `2-of-4` (Scenario 2) quorum. Coinbase Smart Wallet `MultiOwnable` enforces a fixed `1-of-n` threshold (`1`), meaning any single owner can rotate keys or spend unilaterally.
 - **Mandatory archive vs portable artifact bytes:** the tables separate *mandatory off-chain archive* bytes (data that cannot be reconstructed from Chain A public data in the tested flow) from *portable artifact* bytes (the full serialized bundle carried to Chain B, such as Glaux's optional pretty-printed JSON descriptor or Coinbase's ABI-encoded `UserOperation` pair).
 
-> **Measurement provenance:** the Scenario 1 and Scenario 2 tables below are the published `v0.1.1` run, in which the Glaux support contracts were still placed with `anvil_setCode` at fixed test-world addresses. The published measurements predate the harness that deploys the `v0.5.0` Nick CREATE2 DAG. The upstream Sequence v3, Safe, and Coinbase pins are unchanged since that run. Step 2 of [How to reproduce](#how-to-reproduce) runs the current pins. New results must be reported separately.
+> **Measurement provenance:** the Scenario 1 and Scenario 2 tables below are the published `v0.1.1` run, in which the Glaux support contracts were still placed with `anvil_setCode` at fixed test-world addresses. The published measurements predate the current harness that deploys the `v0.6.0` Nick CREATE2 DAG. The upstream Sequence v3, Safe, and Coinbase pins are unchanged since that run. Step 2 of [How to reproduce](#how-to-reproduce) runs the current `v0.6.0` pins. New results must be reported separately.
 
 ## Scenario 1: Three-key sequential retirement (`three_key_sequential_retirement`)
 
@@ -139,7 +139,7 @@ Each run uses one isolated Anvil chain (`chainId = 31337`) launched with `--hard
 
 | Stack | Authority | Measured steps | Reported metrics |
 |---|---|---|---|
-| **Glaux (`v0.5.0`)** | `2-of-3` / `2-of-4` WebAuthn (`P256_WEBAUTHN`) | `GlauxEntry` birth with `n` WebAuthn creation proofs + spend with two WebAuthn votes; steady-state spend; `REPLACE` of slot `0` with two votes and an incoming WebAuthn possession proof | `birth_and_spend_gas`, `spend_gas`, `replace_gas` |
+| **Glaux (`v0.6.0`)** | `2-of-3` / `2-of-4` WebAuthn (`P256_WEBAUTHN`) | `GlauxEntry` birth with `n` WebAuthn creation proofs + spend with two WebAuthn votes; steady-state spend; `REPLACE` of slot `0` with two votes and an incoming WebAuthn possession proof | `birth_and_spend_gas`, `spend_gas`, `replace_gas` |
 | **Coinbase (`v1.1.0`)** | `1-of-3` / `1-of-4` passkey owners (`MultiOwnable` threshold `1`) | `createAccount` with `n` passkey owners; two EntryPoint v0.6 `handleOps` spends, each signed by one passkey | `deploy_gas`, `first_spend_gas`, `spend_gas` |
 
 The live test requires the expected backend on each fork, every step to succeed, and the Osaka steady-state `spend_gas` to be lower than the Prague one for each stack and `n`. Per-operation gas is not a like-for-like security comparison: one passkey signature authorizes a Coinbase spend, while Glaux requires two votes. Results are not yet published; step 2 of [How to reproduce](#how-to-reproduce) prints them in the `webauthn_p256_backends` table of the Markdown summary.

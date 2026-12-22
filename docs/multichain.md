@@ -62,7 +62,7 @@ cast code "$ADDRESS" --rpc-url "$RPC_URL" | cast keccak
 cast receipt "$TX" --rpc-url "$RPC_URL" contractAddress status
 ```
 
-Full end-to-end testing, live recovery, cost benchmarks, bundler interoperability, and npm publication remain on the [`v0.12.0` roadmap](milestones.md#v0120-testnet-milestone).
+A software-signer recovery proof across Ethereum Sepolia and Arbitrum Sepolia ([Issue #46](proofs/issue-46/README.md)), read-only four-Sepolia bundler and ERC-6492 probes ([Issue #47](proofs/issue-47/live-v060-matrix.md)), and the `@glaux-eth/sdk` `0.12.0` npm `alpha` release (2026-12-21) are published. Live cost benchmarks, funded bundler submission and inclusion, physical-device qualification, and `latest` dist-tag promotion remain on the [`v0.12.0` roadmap](milestones.md#v0120-testnet-milestone).
 
 ## Address derivation
 

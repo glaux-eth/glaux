@@ -712,7 +712,7 @@ The v0.6.0 candidate runtimes are `GlauxAccount` 22,956 B, `GlauxChecks` 21,687 
 **Declared limits.**
 
 - Client safeguards hold only to the extent that the wallet software implements them.
-- The alpha TypeScript client SDK `@glaux-eth/sdk` implements write-before-sign journaling, per-call gas budgets, and strict decoders ([TypeScript SDK](sdk.md)). An earlier version is available on npm under the `alpha` tag, and no full end-user wallet client ships ([milestones](milestones.md)).
+- The alpha TypeScript client SDK `@glaux-eth/sdk` implements write-before-sign journaling, per-call gas budgets, and strict decoders ([TypeScript SDK](sdk.md)). Version `0.12.0` is published on npm under the `alpha` tag (`npm install @glaux-eth/sdk@alpha`; `latest` still points to `0.1.0-alpha.0`), and no full end-user wallet client ships ([milestones](milestones.md)).
 
 **Status.** Specified in the governing specification and [client guidance](client-guidance.md). Client SDK: alpha `@glaux-eth/sdk` `0.12.0` in [`sdk/`](../sdk/README.md); a full end-user wallet client is planned on the public roadmap ([milestones](milestones.md)).
 
