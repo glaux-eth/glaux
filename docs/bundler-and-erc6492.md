@@ -6,7 +6,7 @@ This page describes three pieces of evidence for the ERC-4337 and ERC-6492 paths
 2. A local validation matrix that runs `validateUserOp` and `execute4337WithCallGas` against the EntryPoint v0.7 runtime in the test bench.
 3. An end-to-end ERC-6492 suite that verifies signatures of counterfactual, deployed, rotated, and migrated accounts.
 
-On 2026-12-10 the SDK’s read-only ERC-6492 probe also verified a counterfactual signature against the live `GlauxEntry` address on each of the three Sepolia networks. Live ERC-4337 bundler acceptance and verification by third-party ERC-6492 services remain open. See the [deployment record](evidence.md#public-testnet-candidate-deployment-canonical-false). The client-side rules for choosing a creation path are in [client guidance](client-guidance.md#submitting-creation-native-path-erc-4337-and-erc-6492).
+The [2026-12-21 read-only probes](pq-aa-matrix.md) on `v0.6.0` verified a deployless ERC-6492 signature on all four Sepolia networks. ERC-4337 birth estimates met the verification gas limit only on Base, Arbitrum and OP Sepolia. On Ethereum Sepolia, Pimlico estimated `714,172` gas for raw P-256 and Candide returned `AA13`. Bundler admission and verification by third-party ERC-6492 services remain open. See the [earlier deployment record](evidence.md#public-testnet-candidate-deployment-canonical-false) and [client guidance](client-guidance.md#submitting-creation-native-path-erc-4337-and-erc-6492).
 
 ## Runtime bundler qualification probe
 
