@@ -21,6 +21,8 @@ No network is qualified for this protocol. The frozen core contracts remain unch
 
 ## 1. What a checkpoint adds
 
+**[Implemented]** Opt-in checkpoint anchor (`GlauxKeystoreAnchor`), L2 mirror (`GlauxL2KeystoreAdapter`), OP Stack and Arbitrum state-root oracles, and offline verifier (`scripts/tools/verify_l1_l2_proof.py`). **[Proposed / Research]** Native `syncFromL1` replacement-core reconciliation and reference-rollup bootstrap enrollment.
+
 A holder can already sign a change once and let anyone deliver it on each compatible copy.
 Classical configuration updates, PQ certificates (including new-key proofs) and `MIGRA`
 bind the account, omit `chainId` and have no expiry. Spending has separate chain and
@@ -68,6 +70,8 @@ write the new commitment and nonce together and reproduce recovery events such a
 `KeyChanged` and `Discover` where applicable. A PQ sequence number conveys none of this.
 
 ## 2. Identity and enrollment
+
+**[Implemented]** Account reconstruction, birth-opening verification, and counterfactual/birth-matching L1 clone enrollment in `GlauxKeystoreAnchor` and `scripts/tools/verify_l1_l2_proof.py`. **[Proposed / Research]** Reference-rollup bootstrap enrollment from settled L2 outputs.
 
 ### Reconstruct the account
 
@@ -156,6 +160,8 @@ have no sync authority or protection until they independently join. If no settle
 reference exists, use native creation and recovery first.
 
 ## 3. One PQ authorization rule for every L1 state
+
+**[Implemented]** Permissionless `enroll`, `publishCheckpoint`, commitment/vote rules, and single-slot head storage in `GlauxKeystoreAnchor`. **[Proposed / Research]** Atomic L1 handover with a qualified replacement core.
 
 `GlauxKeystoreAnchor` is an immutable, permissionless verifier with no administrative
 write path. A classical quorum can make the clone call arbitrary contracts.
@@ -256,6 +262,8 @@ Measure access costs separately from zero-to-nonzero and replacement writes.
 
 ### Atomic L1 handover
 
+**[Proposed / Research]** Handover between `GlauxKeystoreAnchor` and a qualified replacement core is a design specification; no replacement core currently implements it.
+
 The following handover rules apply to a qualified replacement core.
 Classify the L1 address **at execution** on enrollment, handover and every write.
 For an address with code, check the exact clone runtime, implementation code
@@ -304,6 +312,8 @@ revert. If the anchor write wins, the handover must use the new head. The existi
 base clone has no anchor hook. Until linked it can act locally and may diverge.
 
 ## 4. Destination acceptance and reconciliation
+
+**[Implemented]** Monotonic checkpoint import, L1 block refresh, and `effectiveStateWithBlock` in `GlauxL2KeystoreAdapter`. **[Proposed / Research]** Replacement-core cursor reconciliation and two-branch fork rejoining.
 
 The mirror accepts a newer checkpoint epoch from a strictly higher L1 block and
 keeps PQ mode latched. A proof of the same checkpoint hash at the same epoch
@@ -381,6 +391,8 @@ copy stays unsynchronized. No administrator can select the winning branch.
 
 ## 5. What proves Ethereum finality
 
+**[Implemented]** OP Stack (`GlauxOpStackL1StateRootOracle`) and Arbitrum (`GlauxArbitrumL1StateRootOracle`, `GlauxArbitrumL1BlockHashPusher`) header/root verification, bounded RLP header decoding (`GlauxL1Header`), and Ethereum account/storage MPT proof verification (`GlauxL2KeystoreAdapter`, `scripts/tools/verify_l1_l2_proof.py`, `@glaux-eth/sdk`).
+
 The OP Stack and Arbitrum oracles authenticate L1 roots through the destination
 rollup's derivation. A root can be cached and used within a destination block
 before Ethereum finalizes the associated data. A reorg that removes the
@@ -447,6 +459,8 @@ contains the latest update.
 
 ## 6. Optional provisional pause
 
+**[Proposed / Research]** No contract implements provisional classical pausing; `GlauxL2KeystoreAdapter` exposes only imported state and L1 block height.
+
 A future replacement core could use an authenticated OP origin
 ([§5](#5-what-proves-ethereum-finality)) to pause classical spending while the
 destination block is provisional. The current mirror exposes the imported state
@@ -479,6 +493,8 @@ The pause changes neither the finalized cursor nor mode, reserve or nonces.
 as a pause. A failed verifier call cannot be a prerequisite for native recovery.
 
 ## 7. Integration through a qualified replacement core
+
+**[Proposed / Research]** Core upgrade dispatch (`SEL_UPGRADE`) and the 8-slot return guard are implemented in the frozen `v0.6.0` core (`GlauxAccount`), and `GlauxCoreReplacementV2` provides an opt-in pluggable verifier core, but `syncFromL1(bytes)` and `GlauxL1SyncVerifier` remain design proposals.
 
 [`GlauxAccount`](../src/GlauxAccount.sol) pins `GlauxCold` by immutable address
 and constructor-checked runtime hash. Direct calls to the cold runtime revert.
@@ -539,6 +555,8 @@ only operations routed through it. It cannot enforce this protocol on the native
 entrypoints of an unmodified base copy.
 
 ## 8. Other delivery channels
+
+**[Implemented]** Arbitrum One and Nova L1-pusher and L2-oracle contracts (`GlauxArbitrumL1BlockHashPusher`, `GlauxArbitrumL1StateRootOracle`). **[Proposed / Research]** Scroll, Linea, ZKsync, ERC-7888, ERC-7786, and RIP-7755 adapters.
 
 Treat each route as a candidate for qualification. Pin the source chain, anchor,
 relay code, bridge version, canonical destination messenger or alias, receiver
@@ -644,6 +662,8 @@ Each integration needs an explicit adapter and compatibility tests. None is a
 dependency of the proposed OP proof path.
 
 ## 9. Measurements and qualification
+
+**[Implemented]** Baseline SLH-DSA byte/gas figures and frozen `v0.6.0` candidate runtime sizes. **[Proposed / Research]** Engineering gas/byte targets and pre-activation qualification checklist for full replacement-core sync.
 
 ### Baseline bytes and gas
 

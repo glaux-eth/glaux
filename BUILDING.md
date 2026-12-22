@@ -2,6 +2,19 @@
 
 Run these commands from the root of a clean `glaux-eth/glaux` checkout. Use Bash for the CI setup steps and stop if a command fails.
 
+## Build and run tests
+
+Once the prerequisites below, `lib/account-abstraction`, and `.venv` are installed, run the core build, strict size suite, Python suite, and SDK tests directly:
+
+```sh
+forge build --offline
+FOUNDRY_CONFIG=foundry.osaka.toml forge test --offline --out out-osaka --cache-path cache/osaka --match-path 'test/size/GlauxSize.t.sol'
+.venv/bin/python -m pytest scripts test/tools .github/tools -q -rs
+npm --prefix sdk run typecheck && npm --prefix sdk run build && GLAUX_PYTHON="$PWD/.venv/bin/python" npm --prefix sdk test
+```
+
+For clean-checkout verification, compiler-pin checks, and the full CI test matrix, follow the sections below.
+
 ## Prerequisites
 
 - **Foundry `v1.7.1`** and **Python `3.12`**.

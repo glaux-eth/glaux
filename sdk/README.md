@@ -28,6 +28,66 @@ Node.js 20 or later. The package is dual ESM + CommonJS with TypeScript declarat
 
 `@glaux-eth/sdk/viem` and `FileEip5792Store` ship in the first alpha after `0.12.0`. Until then, [build the SDK from a checkout](#development).
 
+## Quickstart
+
+This offline software-signing demonstration uses `WebAuthnP256Signer` with a local P-256 key. For browser passkeys use `BrowserWebAuthnSigner` with `navigator.credentials.get`.
+
+Derive the counterfactual address of a fresh 2-of-3 account offline. The candidate implementation is `0x91cc8b13a3860f6b35ddb2e6860825e833b0dc06` and its entry contract is `0x1338667649bbfb818ee6d9f938cf34c3f722b79f`. Both `CANDIDATE_INIT_HASH` and `deploymentInitHash(manifest)` give `0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6` for this candidate.
+
+```ts
+import {
+  P256RawSigner,
+  Secp256k1RawSigner,
+  TESTNET_CANDIDATE_K1_MANIFEST,
+  WebAuthnP256Signer,
+  ZERO_WORD,
+  birthDigest,
+  buildGlauxInitCode,
+  create2Address,
+  deploymentInitHash,
+  hashOpeningCommitment,
+  loadDeploymentManifest,
+} from "@glaux-eth/sdk";
+
+// Testing only: the candidate is not canonical, so loading it requires an explicit opt-in.
+const manifest = loadDeploymentManifest(TESTNET_CANDIDATE_K1_MANIFEST, { allowNonCanonical: true });
+
+// Supply test keys here. Use independent device-backed keys in a wallet.
+const signers = [new P256RawSigner(p256Key), new Secp256k1RawSigner(secpKey), new WebAuthnP256Signer(passkeyKey)];
+
+const opening = {
+  n: 3,
+  slotHashes: signers.map((signer) => signer.slotHash),
+  pqEpoch: 0,
+  keyIds: [ZERO_WORD, ZERO_WORD, ZERO_WORD, ZERO_WORD], // no post-quantum fingerprint in this example
+  salt: ZERO_WORD,
+};
+const c = hashOpeningCommitment(opening);
+const account = create2Address(c, deploymentInitHash(manifest));
+
+// Every key proves possession for this address before the address is shown to anyone.
+const curveProofs = await Promise.all(
+  signers.map(async (signer, index) => ({
+    key: { kind: signer.kind, key: signer.key },
+    sig: await signer.signDigest(birthDigest(account, c, index, signer.slotHash)),
+  })),
+);
+const birth = { opening, curveProofs, pqProofs: [] };
+
+// ERC-4337 initCode for the first user operation: entry || c || birthLen || BirthSegment.
+const initCode = buildGlauxInitCode(manifest.addresses.Entry, birth, account);
+```
+
+With CommonJS, use `const { loadDeploymentManifest } = require("@glaux-eth/sdk");`.
+
+From the repository’s `sdk/` directory, install the development dependencies and build the package to run the multichain demo. The demo uses simulated providers for the four recorded networks to exercise ERC-6492 signatures, codecs, sweep planning and EIP-5792 capabilities offline. [Demo source](https://github.com/glaux-eth/glaux/blob/main/sdk/examples/multi-testnet-demo.ts)
+
+```bash
+npm ci --ignore-scripts
+npm run build
+node --import tsx examples/multi-testnet-demo.ts
+```
+
 ## Capabilities
 
 | Area | What the SDK provides |
@@ -155,66 +215,6 @@ await guardBeforeSign(journal, { kind: "update", account, updateNonce, payloadHa
 Supply `updateIdentity` alongside `configDigest` to compare the full recovery identity too. Both cross-checks are read-only and fail if the requested file is missing or invalid. A failed check leaves the local reservation in place. **Serialize signing across tools and devices.** A check and a reservation in different files are separate operations.
 
 With `sign-update --rpc <url>`, the CLI checks a deployed account's live `state()` and refuses a target nonce at or below its current `updateNonce`. For `SET_MODULE`, it also requires nonempty runtime code matching `--module-code-hash` and rejects both `0xef01` and `0xef00` prefixes. Clearing the module skips the module code read. These checks use one block and recheck its hash before reserving. Without `--rpc`, signing remains offline and setting a nonzero module warns that its code was not checked on-chain.
-
-## Quickstart
-
-This offline software-signing demonstration uses `WebAuthnP256Signer` with a local P-256 key. For browser passkeys use `BrowserWebAuthnSigner` with `navigator.credentials.get`.
-
-Derive the counterfactual address of a fresh 2-of-3 account offline. The candidate implementation is `0x91cc8b13a3860f6b35ddb2e6860825e833b0dc06` and its entry contract is `0x1338667649bbfb818ee6d9f938cf34c3f722b79f`. Both `CANDIDATE_INIT_HASH` and `deploymentInitHash(manifest)` give `0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6` for this candidate.
-
-```ts
-import {
-  P256RawSigner,
-  Secp256k1RawSigner,
-  TESTNET_CANDIDATE_K1_MANIFEST,
-  WebAuthnP256Signer,
-  ZERO_WORD,
-  birthDigest,
-  buildGlauxInitCode,
-  create2Address,
-  deploymentInitHash,
-  hashOpeningCommitment,
-  loadDeploymentManifest,
-} from "@glaux-eth/sdk";
-
-// Testing only: the candidate is not canonical, so loading it requires an explicit opt-in.
-const manifest = loadDeploymentManifest(TESTNET_CANDIDATE_K1_MANIFEST, { allowNonCanonical: true });
-
-// Supply test keys here. Use independent device-backed keys in a wallet.
-const signers = [new P256RawSigner(p256Key), new Secp256k1RawSigner(secpKey), new WebAuthnP256Signer(passkeyKey)];
-
-const opening = {
-  n: 3,
-  slotHashes: signers.map((signer) => signer.slotHash),
-  pqEpoch: 0,
-  keyIds: [ZERO_WORD, ZERO_WORD, ZERO_WORD, ZERO_WORD], // no post-quantum fingerprint in this example
-  salt: ZERO_WORD,
-};
-const c = hashOpeningCommitment(opening);
-const account = create2Address(c, deploymentInitHash(manifest));
-
-// Every key proves possession for this address before the address is shown to anyone.
-const curveProofs = await Promise.all(
-  signers.map(async (signer, index) => ({
-    key: { kind: signer.kind, key: signer.key },
-    sig: await signer.signDigest(birthDigest(account, c, index, signer.slotHash)),
-  })),
-);
-const birth = { opening, curveProofs, pqProofs: [] };
-
-// ERC-4337 initCode for the first user operation: entry || c || birthLen || BirthSegment.
-const initCode = buildGlauxInitCode(manifest.addresses.Entry, birth, account);
-```
-
-With CommonJS, use `const { loadDeploymentManifest } = require("@glaux-eth/sdk");`.
-
-From the repository’s `sdk/` directory, install the development dependencies and build the package to run the multichain demo. The demo uses simulated providers for the four recorded networks to exercise ERC-6492 signatures, codecs, sweep planning and EIP-5792 capabilities offline. [Demo source](https://github.com/glaux-eth/glaux/blob/main/sdk/examples/multi-testnet-demo.ts)
-
-```bash
-npm ci --ignore-scripts
-npm run build
-node --import tsx examples/multi-testnet-demo.ts
-```
 
 ## viem smart account and bundler client
 

@@ -2,6 +2,17 @@
 
 Contributions to glaux are welcome through [GitHub issues](https://github.com/glaux-eth/glaux/issues) and [pull requests](https://github.com/glaux-eth/glaux/pulls).
 
+## Build and run tests
+
+With Foundry `1.7.1`, `solc 0.8.28`, `solc 0.8.21`, Python `3.12`, and `lib/account-abstraction` in place (see [BUILDING.md](BUILDING.md) for clean-checkout setup):
+
+```sh
+forge build --offline --sizes
+FOUNDRY_CONFIG=foundry.osaka.toml forge test --offline --out out-osaka --cache-path cache/osaka --match-path 'test/size/GlauxSize.t.sol'
+.venv/bin/python -m pytest scripts test/tools .github/tools -q -rs
+npm --prefix sdk run typecheck && npm --prefix sdk run build && GLAUX_PYTHON="$PWD/.venv/bin/python" npm --prefix sdk test
+```
+
 ## Before you start
 
 - Read [README.md](README.md), [docs/overview.md](docs/overview.md), [docs/threat-model.md](docs/threat-model.md), [docs/milestones.md](docs/milestones.md), and the normative specification in [docs/spec/](docs/spec/README.md).
