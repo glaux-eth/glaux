@@ -2,7 +2,7 @@
 
 This page tracks what is specified, what has been exercised in the local test bench, and which real-world demonstrations and measurements are still required before claiming production readiness.
 
-Release `v0.12.0` (2026-12-18) uses the frozen `v0.6.0` core (`d7dfcb46`). The core went live on [four Tier 1 testnets](multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false) on 2026-12-17 with `canonical: false`, and `@glaux-eth/sdk` `0.12.0` was published on the npm `alpha` channel on 2026-12-21 (`npm install @glaux-eth/sdk@alpha`; `latest` still points to `0.1.0-alpha.0`). Full release qualification remains open. [Operator acceptance and publication items](milestones.md#v0120-testnet-milestone)
+Release `v0.12.0` (2026-12-18) uses the frozen `v0.6.0` core (`d7dfcb46`). The core went live on [four Tier 1 testnets](multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false) on 2026-12-17 with `canonical: false`, and `@glaux-eth/sdk` `0.12.0` is published on npm (`npm install @glaux-eth/sdk`, `latest` and `alpha` dist-tags; initially published under `alpha` on 2026-12-21 and promoted to `latest` on 2026-12-22). Full release qualification remains open. [Operator acceptance and publication items](milestones.md#v0120-testnet-milestone)
 
 The [Issue #47 probes](pq-aa-matrix.md) on 2026-12-21 found ERC-4337 birth estimates below 500,000 gas on Base, Arbitrum and OP Sepolia. On [Ethereum Sepolia](proofs/issue-47/live-v060-11155111.json), Pimlico estimated `714,172` gas for raw P-256 and Candide returned `AA13`. Deployless ERC-6492 verification passed on all four. Funded submission and inclusion remain untested.
 

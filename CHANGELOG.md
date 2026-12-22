@@ -17,7 +17,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - **ERC-7562 OP-011 compliance and cross-chain P-256 CREATE2 parity (#151).** Aligned opt-in modules and SDK helpers for ERC-7562 OP-011 compliance and cross-chain P-256 CREATE2 parity.
-- **SDK npm `alpha` publication and packaging (#143, #150).** Published `@glaux-eth/sdk` `0.12.0` on the npm `alpha` channel (`npm install @glaux-eth/sdk@alpha`) on 2026-12-21, and normalized the `glaux-sdk` bin path in `sdk/package.json`.
+- **SDK npm publication and packaging (#143, #150).** Published `@glaux-eth/sdk` `0.12.0` on npm (`npm install @glaux-eth/sdk`, `latest` and `alpha` dist-tags; initially published under `alpha` on 2026-12-21 and promoted to `latest` on 2026-12-22), and normalized the `glaux-sdk` bin path in `sdk/package.json`.
 - **Documentation and assurance split (#135, #136, #142, #144, #147).** Added [`docs/assurance-status.md`](docs/assurance-status.md), re-measured isolated `v0.6.0` Chain B recovery gas in [`docs/comparison.md`](docs/comparison.md) and [`docs/e8-comparative-fixtures.md`](docs/e8-comparative-fixtures.md), and reconciled factual documentation references.
 
 ## [0.12.0] - 2026-12-18

@@ -130,7 +130,7 @@ The [offline readiness check](../scripts/tools/verify_v012_release_readiness.py)
 | [#4](https://github.com/glaux-eth/glaux/issues/4) ERC-4337 bundler testing | Record live simulation, admission and inclusion outcomes for each tested provider and profile. |
 | [#46](https://github.com/glaux-eth/glaux/issues/46) Live recovery | [Published bundle](proofs/issue-46/README.md) for recovery and ordered delivery across Ethereum and Arbitrum Sepolia with software signers. Physical signer qualification remains open under [#26](https://github.com/glaux-eth/glaux/issues/26). [Recovery runbook](recovery-proof-runbook.md) |
 | [#47](https://github.com/glaux-eth/glaux/issues/47) Live interoperability | [Published bundle](proofs/issue-47/live-v060-matrix.md) of read-only ERC-4337 gas estimates (Base, Arbitrum and OP Sepolia met the 500,000 gas limit; Ethereum Sepolia exceeded it at `714,172` for raw P-256) and deployless ERC-6492 checks on all four testnets. Funded submission, admission, inclusion and third-party verifiers remain open. [PQ-AA matrix](pq-aa-matrix.md) |
-| [#5](https://github.com/glaux-eth/glaux/issues/5) SDK npm publication | Published `@glaux-eth/sdk` `0.12.0` on the npm `alpha` channel on 2026-12-21 (`npm install @glaux-eth/sdk@alpha`). Promotion of the npm `latest` dist-tag (currently `0.1.0-alpha.0`) remains open. |
+| [#5](https://github.com/glaux-eth/glaux/issues/5) SDK npm publication | Published `@glaux-eth/sdk` `0.12.0` on npm (`latest` and `alpha` dist-tags; `npm install @glaux-eth/sdk`; initially published under `alpha` on 2026-12-21 and promoted to `latest` on 2026-12-22). |
 
 ## v0.13.0 milestone
 

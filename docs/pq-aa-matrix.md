@@ -50,7 +50,7 @@ study. Each gas figure is a returned `verificationGasLimit`.
 | Ethereum | `11155111` | Pimlico | 674,623 | 714,172 | 763,612 | Exceeds (3/3) |
 | Ethereum | `11155111` | Candide | `AA26` | `AA13` | `AA13` | Errors only, no estimates |
 
-> **Candide estimate caveat.** Across all three L2 networks and all three profiles, Candide returned identical flat values (`verificationGasLimit = 499,999`, `callGasLimit = 200,000`, `preVerificationGas = 100,000` in the raw JSON records). That uniform response reflects a static ceiling or default rather than a per-profile gas measurement, so Candide’s `PASS` cells confirm only the `< 500,000` threshold and do not measure actual execution gas.
+> **Candide estimate caveat.** Candide returned `verificationGasLimit = 499,999` for all three profiles on all three L2 networks. The raw P-256 JSON records for those networks also show identical `callGasLimit = 200,000` and `preVerificationGas = 100,000`. These uniform values are consistent with a static ceiling or default rather than a per-profile gas measurement. Candide’s `PASS` cells confirm only the `< 500,000` threshold and do not measure actual execution gas.
 
 Pimlico’s raw P-256 estimate fell by `29,664` gas on Base and Arbitrum
 relative to the `v0.4.0` baseline. OP Sepolia had no earlier measurement.

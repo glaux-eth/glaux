@@ -6,7 +6,7 @@ This page is the technical reference for `@glaux-eth/sdk`, the TypeScript client
 
 The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.12.0`. It targets the frozen `v0.6.0` core and supports the opt-in `src/modules/` suite shipped through `v0.11.0`. The [specification](spec/README.md) defines the core wire formats.
 
-The npm `alpha` channel first carried `@glaux-eth/sdk` `0.1.0-alpha.0` shipped with repository release `v0.4.0`. Version `0.12.0` was published to the npm `alpha` channel on 2026-12-21 (`npm install @glaux-eth/sdk@alpha`, or pin `npm install @glaux-eth/sdk@0.12.0`; the npm `latest` dist-tag still points to `0.1.0-alpha.0`). To build from this checkout, use the commands below.
+The initial npm package `@glaux-eth/sdk` `0.1.0-alpha.0` shipped with repository release `v0.4.0`. Version `0.12.0` is published on npm under both `latest` and `alpha` dist-tags (initially published under `alpha` on 2026-12-21 and promoted to `latest` on 2026-12-22; install with `npm install @glaux-eth/sdk`, or pin `npm install @glaux-eth/sdk@0.12.0`). To build from this checkout, use the commands below.
 
 ```bash
 npm --prefix sdk ci --ignore-scripts

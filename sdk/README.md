@@ -9,7 +9,7 @@ The full technical reference is in [docs/sdk.md](https://github.com/glaux-eth/gl
 ## Installation
 
 ```bash
-npm install @glaux-eth/sdk@alpha
+npm install @glaux-eth/sdk
 ```
 
 The MIT-licensed package is published on the npm `alpha` channel. Pin an exact version in production builds. The standalone Solidity SLH-DSA verifier is a separate package:
