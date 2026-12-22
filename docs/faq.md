@@ -216,7 +216,7 @@ Pure SLH-DSA-SHA2-128s (FIPS 205 final, empty context over the 32-byte digest) i
 
 ### Can glaux adopt cheaper everyday post-quantum schemes—such as ML-DSA or STARK aggregation—later?
 
-Yes, via the optional delegated module slot—set at native `n = 0` birth, during `MIGRA`, via `SEL_PQ_MODULE`, or before `MIGRA` via `OP_SET_MODULE`—without changing the address or disabling the built-in SLH-DSA fallback. The separate [`glaux-eth/pq-stark-prover`](https://github.com/glaux-eth/pq-stark-prover) repo demonstrated recursive verification of 128 SLH-DSA signatures on Ethereum Mainnet, while the local FRI verifier (`Poseidon2DeepFriBatchVerifier`) checks polynomial proximity only and cannot authenticate SLH-DSA signatures; qualified daily proof systems and ML-DSA integration remain open ([post-quantum design](post-quantum.md#optional-post-quantum-module)).
+Yes, via the optional delegated module slot—set at native `n = 0` birth, during `MIGRA`, via `SEL_PQ_MODULE`, or before `MIGRA` via `OP_SET_MODULE`—without changing the address or disabling the built-in SLH-DSA fallback. The separate [`glaux-eth/pq-stark-prover`](https://github.com/glaux-eth/pq-stark-prover) repo demonstrated recursive verification of 128 SLH-DSA signatures on Ethereum Mainnet, while the local experimental verifier (`Poseidon2DeepFriBatchVerifier`) checks a non-zero-knowledge [Poseidon2 preimage proof](poseidon2-deep-fri.md) and cannot authenticate SLH-DSA signatures; qualified daily proof systems and ML-DSA integration remain open ([post-quantum design](post-quantum.md#optional-post-quantum-module)).
 
 ### How many post-quantum fingerprints should I register, and what if my hardware cannot hold SLH-DSA keys?
 
