@@ -2,6 +2,7 @@
 pragma solidity =0.8.28;
 
 import "../lib/GlauxConstants.sol" as G;
+import {GlauxActivation} from "../lib/GlauxActivation.sol";
 import {GlauxState} from "../lib/GlauxState.sol";
 import {PackedUserOperation} from "../interfaces/PackedUserOperation.sol";
 import {
@@ -172,6 +173,8 @@ contract Glaux7579Adapter is IERC7579Account, IUserOpExecution, IGlauxValidatorC
         return c.state & G.UPGRADED != 0 ? c.schemeHash : c.moduleHash;
     }
 
+    /// @dev A migrated account is inert until bootstrapModules reveals the opening of its policy. The namespace then
+    /// depends on that opening, so records written before MIGRA cannot be in it. See GlauxActivation.
     function _frame() private view returns (Frame memory f) {
         CoreFrame memory c = _snapshot();
         GlauxState.requireAnchored(c.state);
@@ -180,7 +183,13 @@ contract Glaux7579Adapter is IERC7579Account, IUserOpExecution, IGlauxValidatorC
         if (address(this) == SELF || module != SELF || !GlauxState.admissible(module, expected)) revert G.NoModule();
         if (c.policy == bytes32(0)) revert InvalidPolicy();
         f.core = c;
-        f.ns = keccak256(abi.encode("erc7579.glaux.v1", c.state & G.MODE_PQ != 0, epoch, c.policy));
+        if (GlauxActivation.migrated(c.state)) {
+            (bool ok, bytes32 opening) = GlauxActivation.current(c.policy);
+            if (!ok) revert InvalidPolicy();
+            f.ns = keccak256(abi.encode("erc7579.glaux.v2", epoch, c.policy, opening));
+        } else {
+            f.ns = keccak256(abi.encode("erc7579.glaux.v1", c.state & G.MODE_PQ != 0, epoch, c.policy));
+        }
     }
 
     function _intact(Frame memory f) private view {
@@ -245,14 +254,26 @@ contract Glaux7579Adapter is IERC7579Account, IUserOpExecution, IGlauxValidatorC
         return GlauxState.admissible(module, m.records[typeId][module].codeHash);
     }
 
-    /// @dev Commit a fresh salted policy even when the initial module list is empty.
+    /// @dev Check the preimage of the signed policy. On a migrated account the policy commits to the chain, the account
+    /// and a secret opening, and this call is what reveals it.
+    function _open(bytes32 salt, bytes32 initsHash) private returns (Frame memory) {
+        bytes32 policy = GlauxState.loadWord(G.INIT_POLICY_SLOT);
+        bool ok;
+        if (GlauxActivation.migrated(GlauxState.loadState())) {
+            ok = GlauxActivation.reveal(policy, keccak256(abi.encode("glaux.7579.bootstrap.v2", salt, initsHash)));
+        } else {
+            ok = policy == keccak256(abi.encode("glaux.7579.bootstrap.v1", salt, initsHash));
+        }
+        if (!ok) revert InvalidPolicy();
+        return _frame();
+    }
+
+    /// @dev Commit a fresh salted policy even when the initial module list is empty. After MIGRA, call this only once
+    /// MIGRA is final on this chain: the salt must stay secret until then.
     function bootstrapModules(bytes32 salt, ModuleInit[] calldata inits) external guarded {
-        Frame memory f = _frame();
+        Frame memory f = _open(salt, keccak256(abi.encode(inits)));
         Modules storage m = _modules(f.ns);
-        if (
-            f.core.state & G.UPGRADED != 0 || m.bootstrapped
-                || f.core.policy != keccak256(abi.encode("glaux.7579.bootstrap.v1", salt, keccak256(abi.encode(inits))))
-        ) revert InvalidPolicy();
+        if (f.core.state & G.UPGRADED != 0 || m.bootstrapped) revert InvalidPolicy();
         m.bootstrapped = true;
         for (uint256 i; i < inits.length; ++i) {
             ModuleInit calldata item = inits[i];

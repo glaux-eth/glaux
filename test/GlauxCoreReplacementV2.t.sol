@@ -155,9 +155,20 @@ contract GlauxCoreReplacementV2Test is ReplacementFixture {
         U.GlauxCoreReplacementV2(payable(core)).v2PqExtension();
     }
 
+    /// @dev The registry answers only in its own storage: in an account frame the same slots would be account storage.
+    /// It takes no value, and it bounds an operation before reading the root that ends it.
+    function testRegistryPortGuards() public {
+        failed(a, abi.encodeCall(U.GlauxCoreReplacementV2.v2ExtensionOf, (a, root)), G.BadState.selector);
+        failed(core, abi.encodePacked(U.SEL_V2_REVOKE_PQ_EXT), G.BadEncoding.selector);
+        vm.deal(address(this), 1);
+        (bool ok, bytes memory out) = core.call{value: 1}(abi.encodePacked(U.SEL_V2_ENROLL_PQ_EXT));
+        assertFalse(ok);
+        assertEq(out, abi.encodePacked(G.BadState.selector));
+    }
+
     function testRuntimeIdentity() public view {
         bytes memory code = core.code;
-        assertLt(code.length, 18000);
+        assertLt(code.length, 20000);
         for (uint256 pc; pc < code.length; ++pc) {
             uint8 op = uint8(code[pc]);
             if (op >= 0x60 && op <= 0x7f) pc += op - 0x5f;

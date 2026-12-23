@@ -61,19 +61,24 @@ bytes32 constant V2_PQ_MSG_TYPEHASH = keccak256(
 // --- V2 Storage Slots (strictly disjoint from the 8 core-guarded slots) ---
 uint256 constant V2_PUBLISHED_SLOT = uint256(keccak256("glaux.v2.published")) - 1;
 uint256 constant V2_SCHEME_POLICY_SLOT = uint256(keccak256("glaux.v2.schemePolicy")) - 1;
-// Packs: verifier (bits 0..159) | schemeId (160..167) | extEpoch (168..199) | threshold (200..207)
-uint256 constant V2_PQ_EXT_WORD_SLOT = uint256(keccak256("glaux.v2.pqExt.word")) - 1;
-uint256 constant V2_PQ_EXT_VERIFIER_HASH_SLOT = uint256(keccak256("glaux.v2.pqExt.verifierHash")) - 1;
-uint256 constant V2_PQ_EXT_KEYS_ROOT_SLOT = uint256(keccak256("glaux.v2.pqExt.keysRoot")) - 1;
-// Stores exact PQ_ROOT_SLOT value at enrollment; auto-invalidated on ANY PQ_CERT rotation!
-uint256 constant V2_PQ_EXT_BOUND_ROOT_SLOT = uint256(keccak256("glaux.v2.pqExt.boundPqRoot")) - 1;
+
+// --- V2 PQ extension registry ---
+// The extension record is not account storage: a module that ran in the account before the upgrade could have
+// written any slot there. The record lives in the storage of the replacement core itself, three words at
+// keccak256(account, pqRoot), and changes only after two keys of that root have signed for that account.
+// A certificate that rotates the root therefore leaves the old record behind.
+// Word 0 packs: verifier (bits 0..159) | schemeId (160..167) | extEpoch (168..199) | threshold (200..207)
+// Word 1 is the verifier code hash.
+// Word 2 is the extension keys root, nonzero exactly while an extension is enrolled.
 
 contract GlauxCoreReplacementV2 is GlauxChecksBridge {
     address private immutable SELF;
     address private immutable P256_SOFT;
     address private immutable SLH_VERIFIER;
 
+    // Both are emitted by the replacement core, not by the account.
     event V2PqExtEnrolled(
+        address indexed account,
         uint32 indexed extEpoch,
         uint8 schemeId,
         address verifier,
@@ -82,10 +87,13 @@ contract GlauxCoreReplacementV2 is GlauxChecksBridge {
         bytes32 extKeysRoot,
         bytes32 boundPqRoot
     );
-    event V2PqExtRevoked(uint32 indexed extEpoch);
+    event V2PqExtRevoked(address indexed account, uint32 indexed extEpoch, bytes32 boundPqRoot);
 
     uint256 private constant READY = G.ANCHORED | G.UPGRADED;
     uint256 private constant PQ_CALLS_AT = 9 + G.PQ_OPENING_LEN + G.PQ_PAIR_LEN;
+    // Where the root that ends a registry operation sits: after the fields, the PqOpening and the two proofs.
+    uint256 private constant ENROLL_ROOT_AT = 94 + G.PQ_OPENING_LEN + G.PQ_PAIR_LEN;
+    uint256 private constant REVOKE_ROOT_AT = 8 + G.PQ_OPENING_LEN + G.PQ_PAIR_LEN;
     uint256 private constant STOP_ON_MODE_CHANGE = 1 << 255;
     uint256 private constant CALL_OVERHEAD = 39_456;
     uint256 private constant CALL_OVERHEAD_NEW_ACCOUNT = 250_000;
@@ -115,15 +123,19 @@ contract GlauxCoreReplacementV2 is GlauxChecksBridge {
     }
 
     fallback() external payable {
-        if (_direct()) _BadState();
+        bytes4 sel = msg.sig;
+        bool enroll = sel == SEL_V2_ENROLL_PQ_EXT;
+        bool change = enroll || sel == SEL_V2_REVOKE_PQ_EXT;
+        if (_direct()) {
+            // The registry is the only port of this contract in its own storage. It keeps no value.
+            if (!change || msg.value != 0) _BadState();
+            return _register(enroll);
+        }
         uint256 st = GlauxState.loadState();
         if (st & (READY | G.LOCK) != READY) _BadState();
-        bytes4 sel = msg.sig;
         if (sel == G.SEL_PUBLISH) return _publish(st);
         if (sel == G.SEL_PQ_CERT) return _certificates(st, false);
-        if (sel == SEL_V2_ENROLL_PQ_EXT || sel == SEL_V2_REVOKE_PQ_EXT) {
-            return _extensionChange(sel == SEL_V2_ENROLL_PQ_EXT);
-        }
+        if (change) return _toRegistry();
         if (st & G.MODE_PQ == 0) {
             if (sel == G.SEL_SPEND) return _spend(st, 4);
             if (sel == G.SEL_EXEC4337) return _execute4337(st);
@@ -681,10 +693,7 @@ contract GlauxCoreReplacementV2 is GlauxChecksBridge {
                 _compare(reply, local, 800);
                 if (st & G.MODE_PQ == 0) GlauxState.storeState(uint256(local[0]));
             }
-            if (!migrate || local[1] != root) {
-                GlauxState.storePqRoot(local[1]);
-                _store(V2_PQ_EXT_BOUND_ROOT_SLOT, 0);
-            }
+            if (!migrate || local[1] != root) GlauxState.storePqRoot(local[1]);
         }
     }
 
@@ -768,19 +777,77 @@ contract GlauxCoreReplacementV2 is GlauxChecksBridge {
         bytes32 bound;
     }
 
-    function _extension() private view returns (Extension memory e) {
-        uint256 word = uint256(GlauxState.loadWord(V2_PQ_EXT_WORD_SLOT));
+    function _slot(address account, bytes32 pqRoot) private pure returns (uint256 slot) {
+        assembly ("memory-safe") {
+            mstore(0, and(account, 0xffffffffffffffffffffffffffffffffffffffff))
+            mstore(32, pqRoot)
+            slot := keccak256(0, 64)
+        }
+    }
+
+    /// @dev Reads the storage of the frame it runs in, so only the frame of the replacement core may reach it.
+    /// `bound` is the root of the record while an extension is enrolled and zero otherwise.
+    function _record(uint256 slot, bytes32 pqRoot) private view returns (Extension memory e) {
+        uint256 word = uint256(GlauxState.loadWord(slot));
         e.verifier = address(uint160(word));
         e.scheme = uint8(word >> 160);
         e.epoch = uint32(word >> 168);
         e.threshold = uint8(word >> 200);
-        e.codeHash = GlauxState.loadWord(V2_PQ_EXT_VERIFIER_HASH_SLOT);
-        e.keys = GlauxState.loadWord(V2_PQ_EXT_KEYS_ROOT_SLOT);
-        e.bound = GlauxState.loadWord(V2_PQ_EXT_BOUND_ROOT_SLOT);
+        unchecked {
+            e.codeHash = GlauxState.loadWord(slot + 1);
+            e.keys = GlauxState.loadWord(slot + 2);
+        }
+        if (e.keys != 0) e.bound = pqRoot;
     }
 
-    function _active(Extension memory e) private view returns (bool) {
-        return e.bound != 0 && e.bound == GlauxState.loadPqRoot();
+    function _save(uint256 slot, Extension memory e) private {
+        uint256 word =
+            uint160(e.verifier) | uint256(e.scheme) << 160 | uint256(e.epoch) << 168 | uint256(e.threshold) << 200;
+        unchecked {
+            _store(slot, bytes32(word));
+            _store(slot + 1, e.codeHash);
+            _store(slot + 2, e.keys);
+        }
+    }
+
+    /// @notice The extension record of `account` under the reserve root `pqRoot`, read on the replacement core.
+    /// @dev `boundPqRoot` is `pqRoot` while an extension is enrolled under it and zero otherwise.
+    function v2ExtensionOf(address account, bytes32 pqRoot)
+        external
+        view
+        returns (
+            address verifier,
+            bytes32 verifierCodeHash,
+            uint8 schemeId,
+            uint32 extEpoch,
+            uint8 threshold,
+            bytes32 extKeysRoot,
+            bytes32 boundPqRoot
+        )
+    {
+        if (!_direct()) _BadState();
+        Extension memory e = _record(_slot(account, pqRoot), pqRoot);
+        // The seven words of the record in memory are the seven words of the reply.
+        assembly ("memory-safe") { return(e, 224) }
+    }
+
+    /// @dev The record of this account under its current reserve root, read from the replacement core. No slot of
+    /// the account takes part, so nothing written there before the upgrade can stand for an enrollment.
+    function _extension() private view returns (Extension memory e) {
+        address self = SELF;
+        bytes32 root = GlauxState.loadPqRoot();
+        bytes4 selector = this.v2ExtensionOf.selector;
+        assembly ("memory-safe") {
+            let buf := mload(0x40)
+            mstore(buf, selector)
+            mstore(add(buf, 4), address())
+            mstore(add(buf, 36), root)
+            let ok := staticcall(gas(), self, buf, 68, e, 224)
+            if iszero(and(ok, eq(returndatasize(), 224))) {
+                mstore(0, 0x8523b62a)
+                revert(28, 4)
+            }
+        }
     }
 
     function v2PqExtension()
@@ -799,25 +866,64 @@ contract GlauxCoreReplacementV2 is GlauxChecksBridge {
     {
         if (_direct()) _BadState();
         Extension memory e = _extension();
-        return (_active(e), e.verifier, e.codeHash, e.scheme, e.epoch, e.threshold, e.keys, e.bound);
+        return (e.bound != 0, e.verifier, e.codeHash, e.scheme, e.epoch, e.threshold, e.keys, e.bound);
     }
 
+    /// @dev Runs in the frame of the replacement core: the caller is the account that enrolls.
     function _reserved(address v) private view returns (bool reserved) {
-        address self = SELF;
         address checks = CHECKS;
         address slh = SLH_VERIFIER;
         assembly ("memory-safe") {
             v := and(v, 0xffffffffffffffffffffffffffffffffffffffff)
-            reserved := or(or(eq(v, address()), eq(v, self)), or(eq(v, checks), eq(v, slh)))
+            reserved := or(or(eq(v, caller()), eq(v, address())), or(eq(v, checks), eq(v, slh)))
         }
     }
 
-    function _extensionChange(bool enroll) private {
-        Extension memory old = _extension();
-        Extension memory e;
+    /// @dev The account frame holds no record. It hands the operation to the replacement core with the current
+    /// reserve root appended, and the core files the change under (this account, that root).
+    function _toRegistry() private {
+        address self = SELF;
+        bytes32 root = GlauxState.loadPqRoot();
+        assembly ("memory-safe") {
+            let buf := mload(0x40)
+            calldatacopy(buf, 0, calldatasize())
+            mstore(add(buf, calldatasize()), root)
+            if iszero(call(gas(), self, 0, buf, add(calldatasize(), 32), 0, 0)) {
+                returndatacopy(buf, 0, returndatasize())
+                revert(buf, returndatasize())
+            }
+        }
+    }
+
+    /// @dev Runs in the storage of the replacement core. The record belongs to the caller under the root that ends
+    /// the operation, and changes only when two keys of that root sign for the caller. Whoever can make an account
+    /// call this port, a module installed before the upgrade included, gains nothing without the reserve of that
+    /// account: its own keys open a record under its own root, which the account never reads.
+    function _register(bool enroll) private {
+        uint256 rootAt = enroll ? ENROLL_ROOT_AT : REVOKE_ROOT_AT;
+        unchecked {
+            if (rootAt + 32 != msg.data.length) _BadEncoding();
+        }
+        bytes32 root = _word(rootAt);
+        uint256 slot = _slot(msg.sender, root);
+        (Extension memory e, bytes32 structHash) = _successor(enroll, _record(slot, root), root);
+        _authorize(rootAt, root, GlauxDigest.wrapFor(msg.sender, structHash));
+        _save(slot, e);
+        if (enroll) {
+            emit V2PqExtEnrolled(msg.sender, e.epoch, e.scheme, e.verifier, e.codeHash, e.threshold, e.keys, root);
+        } else {
+            emit V2PqExtRevoked(msg.sender, e.epoch, root);
+        }
+    }
+
+    /// @dev The record that follows `old` under `root`, and the struct that the reserve signs for it.
+    function _successor(bool enroll, Extension memory old, bytes32 root)
+        private
+        view
+        returns (Extension memory e, bytes32 structHash)
+    {
         e.epoch = GlauxState.bumpEpoch(old.epoch);
         if (uint32(bytes4(_word(4))) != e.epoch) _BadState();
-        bytes32 root = GlauxState.loadPqRoot();
         if (enroll) {
             address v = address(bytes20(_word(8)));
             e.verifier = v;
@@ -825,33 +931,22 @@ contract GlauxCoreReplacementV2 is GlauxChecksBridge {
             e.scheme = _byte(60);
             e.threshold = _byte(61);
             e.keys = _word(62);
-            e.bound = root;
             if (e.scheme == 0 || e.threshold < 2 || e.keys == 0) _BadConfig();
             if (_reserved(v) || !GlauxState.admissible(v, e.codeHash)) _BadState();
-            bytes32 digest = GlauxDigest.wrap(
-                keccak256(
-                    abi.encode(V2_ENROLL_PQ_EXT_TYPEHASH, root, e.epoch, v, e.codeHash, e.scheme, e.threshold, e.keys)
-                )
+            structHash = keccak256(
+                abi.encode(V2_ENROLL_PQ_EXT_TYPEHASH, root, e.epoch, v, e.codeHash, e.scheme, e.threshold, e.keys)
             );
-            _authorize(94, root, digest);
-            emit V2PqExtEnrolled(e.epoch, e.scheme, v, e.codeHash, e.threshold, e.keys, root);
         } else {
-            if (!_active(old)) _BadState();
-            _authorize(8, root, GlauxDigest.wrap(keccak256(abi.encode(V2_REVOKE_PQ_EXT_TYPEHASH, root, e.epoch))));
-            emit V2PqExtRevoked(e.epoch);
+            if (old.bound == 0) _BadState();
+            structHash = keccak256(abi.encode(V2_REVOKE_PQ_EXT_TYPEHASH, root, e.epoch));
         }
-        uint256 word =
-            uint160(e.verifier) | uint256(e.scheme) << 160 | uint256(e.epoch) << 168 | uint256(e.threshold) << 200;
-        _store(V2_PQ_EXT_WORD_SLOT, bytes32(word));
-        _store(V2_PQ_EXT_VERIFIER_HASH_SLOT, e.codeHash);
-        _store(V2_PQ_EXT_KEYS_ROOT_SLOT, e.keys);
-        _store(V2_PQ_EXT_BOUND_ROOT_SLOT, e.bound);
     }
 
-    /// @dev Two distinct, nonzero members of the live opening imply at least two occupied slots.
-    function _authorize(uint256 p, bytes32 root, bytes32 digest) private view {
+    /// @dev Two distinct, nonzero members of the opening of `root` imply at least two occupied slots. The opening and
+    /// the two proofs end at `end`, which the caller has already bound to the length of the operation.
+    function _authorize(uint256 end, bytes32 root, bytes32 digest) private view {
         unchecked {
-            if (p + G.PQ_OPENING_LEN + G.PQ_PAIR_LEN != msg.data.length) _BadEncoding();
+            uint256 p = end - G.PQ_OPENING_LEN - G.PQ_PAIR_LEN;
             bytes32[4] memory ids = _ids(p + 4);
             uint32 epoch = uint32(bytes4(_word(p)));
             if (epoch == 0) _BadEncoding();
@@ -922,7 +1017,7 @@ contract GlauxCoreReplacementV2 is GlauxChecksBridge {
 
     function _extendedMessage(bytes32 hash, bytes calldata signature) private view returns (bool) {
         Extension memory e = _extension();
-        if (!_active(e) || signature.length < 6 || signature[0] != 0x01) return false;
+        if (e.bound == 0 || signature.length < 6 || signature[0] != 0x01) return false;
         uint40 expiry = uint40(bytes5(_word(_offset(signature) + 1)));
         if (expiry == 0 || block.timestamp > expiry) return false;
         bytes32 d = GlauxDigest.wrap(
@@ -936,7 +1031,7 @@ contract GlauxCoreReplacementV2 is GlauxChecksBridge {
     function _extendedSpend(uint256 st) private {
         unchecked {
             Extension memory e = _extension();
-            if (!_active(e)) _BadState();
+            if (e.bound == 0) _BadState();
             uint40 expiry = uint40(bytes5(_word(4)));
             GlauxCodec.checkValidUntil(expiry);
             uint256 callsAt = 12 + uint256(uint24(bytes3(_word(9))));

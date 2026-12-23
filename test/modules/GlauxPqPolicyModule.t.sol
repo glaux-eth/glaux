@@ -1700,6 +1700,7 @@ contract GlauxPqPolicyModuleAccountTest is UpgradedKit {
     uint32 private constant RESERVE_EPOCH = 1;
     address private constant POLICY_PAYEE = address(0x1001);
     bytes32 private constant POLICY_AUTH = keccak256("glaux.test.pqPolicy.authority");
+    bytes32 private constant POLICY_OPENING = keccak256("glaux.test.pqPolicy.opening");
     string private constant POLICY_FILE = "GlauxPqPolicyModule.t.sol:";
 
     PolicyProdVerifier private policyVerifier;
@@ -1839,6 +1840,12 @@ contract GlauxPqPolicyModuleAccountTest is UpgradedKit {
         }
         vm.store(account, bytes32(PQ_ROOT_SLOT), _root(reserve));
         installModule(account, address(policyModule), 1);
+        vm.store(
+            account,
+            bytes32(G.INIT_POLICY_SLOT),
+            keccak256(abi.encode("glaux.module.activation.v1", block.chainid, account, POLICY_OPENING))
+        );
+        GlauxPqPolicyModule(account).activate(POLICY_OPENING);
     }
 
     function _policyCalls(uint256 amount) private pure returns (PolicyCall[] memory calls) {
@@ -1909,12 +1916,16 @@ contract GlauxPqPolicyModuleAccountTest is UpgradedKit {
 
     function _polModuleSwap(address account, EPqOpening memory reserve, address module, uint32 nextEpoch) private {
         bytes32 codeHash = module.codehash;
+        bytes32 opening = keccak256(abi.encode(POLICY_OPENING, nextEpoch));
+        bytes32 initPolicy = keccak256(abi.encode("glaux.module.activation.v1", block.chainid, account, opening));
         bytes32 digest = wrapFor(
-            account, keccak256(abi.encode(G.PQMODULE_TYPEHASH, _root(reserve), nextEpoch, module, codeHash, bytes32(0)))
+            account, keccak256(abi.encode(G.PQMODULE_TYPEHASH, _root(reserve), nextEpoch, module, codeHash, initPolicy))
         );
-        bytes memory wire =
-            GlauxEncoder.opPqModule(reserve, module, codeHash, _reserveSig(0, digest), _reserveSig(2, digest));
+        bytes memory wire = GlauxEncoder.opPqModule(
+            reserve, module, codeHash, initPolicy, _reserveSig(0, digest), _reserveSig(2, digest)
+        );
         callOkValue(account, 0, wire);
+        GlauxPqPolicyModule(account).activate(opening);
     }
 
     function _reserveSig(uint8 index, bytes32 digest) private returns (EPqSig memory sig) {

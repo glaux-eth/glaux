@@ -2,6 +2,7 @@
 pragma solidity =0.8.28;
 
 import "../lib/GlauxConstants.sol" as G;
+import {GlauxActivation} from "../lib/GlauxActivation.sol";
 import {GlauxState} from "../lib/GlauxState.sol";
 import {PackedUserOperation} from "../interfaces/PackedUserOperation.sol";
 
@@ -99,6 +100,8 @@ contract PqDailyRulesCode {
 /// validation leaves a one-use transient ticket over (account, moduleEpoch, authorityGeneration, nonce, callsHash),
 /// which only the EntryPoint can consume. Every persistent word lives under a `glaux.pqDaily.*` namespace keyed by
 /// the module epoch. A module change by the reserve therefore drops the signer set, the generation and the budgets.
+/// On an account that reached PQ mode through MIGRA the namespace also depends on the opening of `initPolicyHash`, and
+/// the module is inert until `activate` reveals it. See GlauxActivation.
 contract GlauxPqDailyModule {
     struct Leg {
         address token;
@@ -284,6 +287,15 @@ contract GlauxPqDailyModule {
     }
 
     // ------------------------------------------------------------------------------------------ reserve
+
+    /// @notice Reveal the opening of `initPolicyHash` on a migrated account, before the first `setDailySigners`.
+    /// @dev Permissionless: only the opening that the reserve committed to is accepted. Call it once MIGRA is final.
+    function activate(bytes32 opening) external {
+        _epoch();
+        if (!GlauxActivation.reveal(GlauxState.loadWord(G.INIT_POLICY_SLOT), opening)) {
+            revert GlauxActivation.NotActivated();
+        }
+    }
 
     /// @notice Install the signer set of the current epoch and advance the authority generation, which invalidates
     /// every outstanding authorization and ticket. Only the account itself can call it, which in PQ mode means a
@@ -476,7 +488,7 @@ contract GlauxPqDailyModule {
     /// @dev A new period starts with the outstanding approvals already charged. Revoking removes the carry
     /// into future periods, but the full amount remains charged in the period of revocation.
     function _debit(uint32 epoch, Leg memory leg, uint256 cap) private {
-        bytes32 base = keccak256(abi.encode(SPENT_TAG, epoch, leg.token));
+        bytes32 base = keccak256(abi.encode(SPENT_TAG, GlauxActivation.space(epoch), leg.token));
         bytes32 next = bytes32(uint256(base) + 1);
         uint256 window = block.timestamp / PERIOD;
         bytes32 reservedSlot = bytes32(uint256(base) + 2);
@@ -484,7 +496,8 @@ contract GlauxPqDailyModule {
         uint256 spent = uint256(_load(base)) == window ? uint256(_load(next)) : reserved;
         if (leg.amount > cap - spent) revert PeriodLimitExceeded();
         if (leg.action == APPROVE) {
-            bytes32 pair = keccak256(abi.encode(APPROVAL_TAG, epoch, leg.token, leg.counterparty));
+            bytes32 pair =
+                keccak256(abi.encode(APPROVAL_TAG, GlauxActivation.space(epoch), leg.token, leg.counterparty));
             uint256 previous = uint256(_load(pair));
             if (previous != 0 && leg.amount != 0) revert ApprovalOutstanding();
             _store(pair, bytes32(leg.amount));
@@ -593,8 +606,8 @@ contract GlauxPqDailyModule {
         return headA < headB || (headA == headB && counterpartyA < counterpartyB);
     }
 
-    function _slot(bytes32 tag, uint32 epoch) private pure returns (bytes32) {
-        return keccak256(abi.encode(tag, epoch));
+    function _slot(bytes32 tag, uint32 epoch) private view returns (bytes32) {
+        return keccak256(abi.encode(tag, GlauxActivation.space(epoch)));
     }
 
     function _load(bytes32 slot) private view returns (bytes32 value) {

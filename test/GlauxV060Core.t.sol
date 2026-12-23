@@ -682,11 +682,14 @@ contract GlauxCoreConfigTest is CoreTestBase {
         moduleRecord(acct, target, epoch, target.codehash, policy);
     }
 
-    function bootstrapAdapter(ModuleInit[] memory inits) private returns (address adapter, bytes32 policy) {
+    function bootstrapAdapter(ModuleInit[] memory inits) private returns (address adapter, bytes32 policy, bytes32 ns) {
         adapter = vm.deployCode("Glaux7579Adapter.sol:Glaux7579Adapter", abi.encode(C));
-        policy = keccak256(abi.encode("glaux.7579.bootstrap.v1", SALT, keccak256(abi.encode(inits))));
+        bytes32 salt = keccak256("adapter bootstrap salt");
+        bytes32 bootstrapOpening = keccak256(abi.encode("glaux.7579.bootstrap.v2", salt, keccak256(abi.encode(inits))));
+        policy = keccak256(abi.encode("glaux.module.activation.v1", block.chainid, acct, bootstrapOpening));
         pqUpdate(true, 1, adapter, adapter.codehash, policy);
-        Glaux7579Adapter(payable(acct)).bootstrapModules(SALT, inits);
+        Glaux7579Adapter(payable(acct)).bootstrapModules(salt, inits);
+        ns = keccak256(abi.encode("erc7579.glaux.v2", uint32(1), policy, bootstrapOpening));
     }
 
     function deployFalcon() private returns (FalconSessionValidator) {
@@ -700,10 +703,10 @@ contract GlauxCoreConfigTest is CoreTestBase {
         address falcon = address(deployFalcon());
         ModuleInit[] memory inits = new ModuleInit[](1);
         inits[0] = ModuleInit(1, falcon, falcon.codehash, abi.encode(new FalconSessionValidator.SessionConfig[](0)));
-        (address adapter, bytes32 policy) = bootstrapAdapter(inits);
+        (address adapter, bytes32 policy, bytes32 expectedNs) = bootstrapAdapter(inits);
         assertNotEq(policy, bytes32(0));
         (bytes32 ns, uint64 generation) = Glaux7579Adapter(payable(acct)).validatorContext(falcon);
-        assertEq(ns, keccak256(abi.encode("erc7579.glaux.v1", true, uint32(1), policy)));
+        assertEq(ns, expectedNs);
         assertEq(generation, 1);
         assertTrue(IERC7579Account(acct).isModuleInstalled(1, falcon, ""));
 
@@ -732,8 +735,7 @@ contract GlauxCoreConfigTest is CoreTestBase {
         );
         ModuleInit[] memory inits = new ModuleInit[](1);
         inits[0] = ModuleInit(1, falcon, falcon.codehash, abi.encode(configs));
-        (address adapter, bytes32 policy) = bootstrapAdapter(inits);
-        bytes32 ns = keccak256(abi.encode("erc7579.glaux.v1", true, uint32(1), policy));
+        (address adapter, bytes32 policy, bytes32 ns) = bootstrapAdapter(inits);
         vm.deal(acct, 4);
         uint256 initial = recipient.balance;
         for (uint32 epoch; epoch <= 2; ++epoch) {
@@ -790,7 +792,7 @@ contract GlauxCoreConfigTest is CoreTestBase {
     }
 
     function testLockedSelfInstallAndReinstallFalconValidatorOnRealCore() public {
-        (address adapter,) = bootstrapAdapter(new ModuleInit[](0));
+        (address adapter,, bytes32 expectedNs) = bootstrapAdapter(new ModuleInit[](0));
         FalconSessionValidator falcon = deployFalcon();
         bytes32 session = keccak256("locked session");
         FalconSessionValidator.SessionConfig[] memory configs = new FalconSessionValidator.SessionConfig[](1);
@@ -811,6 +813,7 @@ contract GlauxCoreConfigTest is CoreTestBase {
         assertEq(contextGen, 0);
         Glaux7579Adapter account = Glaux7579Adapter(payable(acct));
         (bytes32 ns, uint64 generation) = account.validatorContext(address(falcon));
+        assertEq(ns, expectedNs);
         assertEq(generation, 1);
         // Even an installed validator cannot call back into the locked account to discover its context.
         state = GlauxAccount(payable(acct)).state();
