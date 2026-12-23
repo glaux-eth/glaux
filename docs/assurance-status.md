@@ -10,7 +10,7 @@ The [`v0.11.0` measurements](evidence.md#v0110-module-and-client-evidence) cover
 
 | Check | Evidence or configuration | Reproduce |
 |---|---|---|
-| Frozen core | Six contracts frozen at `v0.6.0` (`d7dfcb46`). [`codehash.lock`](../codehash.lock) pins 43 entries (41 at `v0.11.0`, plus `StarkBatchAggregatorV2` and `GlauxActivation`), all `canonical: false`. | `.venv/bin/python scripts/tools/codehash_lock.py --check --out cache/codehash-default` |
+| Frozen core | Six contracts frozen at `v0.6.0` (`d7dfcb46`). [`codehash.lock`](../codehash.lock) pins 44 entries (41 at `v0.11.0`, plus `StarkBatchAggregatorV2`, `GlauxActivation` and `GlauxStagioniEscrow`), all `canonical: false`. | `.venv/bin/python scripts/tools/codehash_lock.py --check --out cache/codehash-default` |
 | Prague and Osaka bytecode | Creation and runtime bytecode matched for all 41 entries at `v0.11.0`. | `.venv/bin/python scripts/tools/profile_bytecode_identity.py --a cache/codehash-default --b cache/codehash-osaka` |
 | Differential tests against the Python oracle | 15,057 vectors across 64 parity files | `forge test --offline --match-path 'test/parity/ParityRead.t.sol'` |
 | SLH-DSA differential and NIST ACVP tests | Included in the CI Solidity runs | `forge test --offline --match-path 'test/slh/*.t.sol'` |

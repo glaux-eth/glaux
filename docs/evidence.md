@@ -55,7 +55,7 @@ The mutation catalog expanded to 124 targets after `v0.11.0` (88 module, 29 core
 
 ## Experimental Poseidon2 verifier
 
-The [on-chain verifier](../src/modules/Poseidon2DeepFriBatchVerifier.sol) accounts for one of the 43 noncanonical [`codehash.lock`](../codehash.lock) entries. The
+The [on-chain verifier](../src/modules/Poseidon2DeepFriBatchVerifier.sol) accounts for one of the 44 noncanonical [`codehash.lock`](../codehash.lock) entries. The
 [vector tests](../test/modules/Poseidon2DeepFriBatchVerifier.t.sol) check two
 headers against one target. The [EntryPoint integration](../test/modules/Poseidon2DeepFriIntegration.t.sol)
 checks direct verifier rejection and uses a test-only bridge for two successful operations per batch.
@@ -173,7 +173,7 @@ The compiler size report below excludes constructor arguments from both initcode
 
 ## v0.6.0 pre-canonical candidate
 
-The deployment manifest records the frozen six-node NICK CREATE2 DAG and its four testnet deployments with `canonical: false`. The salts are `keccak256("glaux/deploy/v1/" || role)`. The supporting `F` and `V` addresses carry forward from the historical DAG. The other four nodes have new addresses. `Glaux7579Adapter` and `FalconSessionValidator` are optional modules outside the six-node core DAG (see the [v0.8.0 module sizes](#v080-module-sizes) and the `v0.11.0` 39-test strict Osaka size suite in [`test/size/GlauxSize.t.sol`](../test/size/GlauxSize.t.sol), which covers 25 non-core `codehash.lock` entries, including `Glaux7851ShellCode` and `GlauxL1Header`). `CompactModule v2` is available as an archived read-only benchmark reference in [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module).
+The deployment manifest records the frozen six-node NICK CREATE2 DAG and its four testnet deployments with `canonical: false`. The salts are `keccak256("glaux/deploy/v1/" || role)`. The supporting `F` and `V` addresses carry forward from the historical DAG. The other four nodes have new addresses. `Glaux7579Adapter` and `FalconSessionValidator` are optional modules outside the six-node core DAG (see the [v0.8.0 module sizes](#v080-module-sizes) and the 40-test strict Osaka size suite in [`test/size/GlauxSize.t.sol`](../test/size/GlauxSize.t.sol), which covers 26 non-core `codehash.lock` entries, including `Glaux7851ShellCode`, `GlauxL1Header` and `GlauxStagioniEscrow`). `CompactModule v2` is available as an archived read-only benchmark reference in [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module).
 
 | Role | Contract | Candidate address |
 |---|---|---|
@@ -310,7 +310,7 @@ Read-only ERC-6492 counterfactual `eth_call` probes against the earlier pre-`v0.
 The current [CI workflow](../.github/workflows/ci.yml) verifies reproducible `src/` bytecode (`codehash_lock.py`, identical across Prague and Osaka), runs the Python oracle and tool tests across four shards, checks documentation separately, and runs the offline Foundry test suite with explicit exclusions documented in [`test/pq/README.md`](../test/pq/README.md#expected-failures):
 
 - **Branch coverage and parity.** The [`v0.11.0` run](#v0110-module-and-client-evidence) measured Solidity branches outside inline assembly on Prague. The coverage run had zero failures and zero skips. The committed parity manifest lists 64 parity files with 15,057 vectors and 12 machine files, for 76 files total. [Coverage gate](../.github/tools/run_branch_coverage.py)
-- **Solidity CI scope and exclusions (`v0.11.0`).** CI runs the offline Solidity suites on Prague and Osaka, all `15,057` `ParityRead` oracle parity vectors (`64` parity files), strict Osaka EIP-170 and EIP-3860 size checks (`39/39`), and the `100%` LCOV branch coverage gate across `src/`. Applying the CI filters to the 4,805 methods listed by `forge test --list` excludes 541 from the main Prague step. The four groups overlap.
+- **Solidity CI scope and exclusions.** CI runs the offline Solidity suites on Prague and Osaka, all `15,057` `ParityRead` oracle parity vectors (`64` parity files), 40 strict Osaka EIP-170 and EIP-3860 size tests, and the `100%` LCOV branch coverage gate across `src/`. Applying the CI filters to the 4,805 methods listed by `forge test --list` for `v0.11.0` excludes 541 from the main Prague step. The four groups overlap.
 
   1. `ParityWrite`, the offline vector writer. CI runs `ParityRead` in full.
   2. Suites requiring the untracked `7,585`-file local PQB corpus. These include the matched `test/pqb-{migra,modlock,pqspend}/*` suites, `PqbPropsTest` (`136` methods and `3,262` mutation cases), `PqbKitParityTest`, `PqbReaderTest` and `test_presentVectorPreservesDirectReadBytes`. Local runs use the generated corpus.

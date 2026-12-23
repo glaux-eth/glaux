@@ -1455,6 +1455,20 @@ export {
 } from "./classicalPolicy.js";
 
 export {
+  type StagioniCommitmentParams,
+  type StagioniOpening,
+  type StagioniTrancheConfig,
+  encodeStagioniConfigureTranchesCalldata,
+  encodeStagioniFinalizeClaimCalldata,
+  encodeStagioniFundTrancheCalldata,
+  encodeStagioniHeartbeatRenewAllCalldata,
+  encodeStagioniOpenClaimCalldata,
+  encodeStagioniRevokeOrReclaimTrancheCalldata,
+  encodeStagioniVetoClaimCalldata,
+  stagioniCommitment,
+} from "./stagioni.js";
+
+export {
   type DeepFriElement,
   type DeepFriStatement,
   DEEP_FRI_CONSTANTS_DIGEST,
