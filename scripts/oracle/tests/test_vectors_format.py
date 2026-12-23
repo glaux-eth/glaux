@@ -457,6 +457,7 @@ SEPARATELY_OWNED = frozenset(
         "stark",
         "eip7851",
         "l1-headers",
+        "capability-fragments",
     }
 )
 
@@ -479,6 +480,8 @@ def corpus_files(root: Path) -> dict[str, bytes]:
     `stark` holds the DEEP-FRI proof vectors, with their own prover and parity tests.
     `l1-headers` holds recorded L1 execution header fixtures verified by
     `scripts/tools/test_verify_l1_l2_proof.py` and the Solidity oracle tests.
+    `capability-fragments` holds the Calendar-SHRINCS and leanSPHINCS-160 fixture
+    vector shared by `GlauxCapabilityFragmentAccount.t.sol` and the SDK test suite.
     """
     assert root.is_dir(), "committed/generated vector corpus is missing"
     return {

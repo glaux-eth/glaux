@@ -125,6 +125,9 @@ FRI_VERIFIER = "src/modules/TransparentFriBatchVerifier.sol"
 PQ_FACTS = "src/modules/GlauxPqAccountFactsLens.sol"
 MIGRATION = "src/modules/Glaux7851Migration.sol"
 VOUCH = "src/modules/Glaux8151VouchModule.sol"
+CAPABILITY_ACCOUNT = "src/modules/GlauxCapabilityFragmentAccount.sol"
+CALENDAR_VERIFIER = "src/modules/GlauxCalendarShrincsVerifier.sol"
+LEAN_SPHINCS = "src/modules/GlauxLeanSphincs160Verifier.sol"
 STAGIONI = "src/modules/GlauxStagioniEscrow.sol"
 
 POLICY_TESTS = "test/modules/GlauxPqPolicyModule.t.sol"
@@ -144,6 +147,7 @@ FRI_VERIFIER_TESTS = "test/modules/TransparentFriBatchVerifier.t.sol"
 PQ_FACTS_TESTS = "test/modules/GlauxPqAccountFactsLens.t.sol"
 MIGRATION_TESTS = "test/modules/eip7851/Glaux7851Migration.t.sol"
 VOUCH_TESTS = "test/modules/eip7851/Glaux8151Vouch.t.sol"
+CAPABILITY_TESTS = "test/modules/GlauxCapabilityFragmentAccount.t.sol"
 STAGIONI_TESTS = "test/modules/GlauxStagioniEscrow.t.sol"
 
 CATALOG: tuple[Mutant, ...] = (
@@ -1099,6 +1103,59 @@ CATALOG: tuple[Mutant, ...] = (
         test_path=VOUCH_TESTS,
         test_contracts=("VouchGuardsTest",),
         test_names=("test_exactSlotAndClear",),
+    ),
+    # ------------------------------------------------------------------ GlauxCapabilityFragmentAccount
+    Mutant(
+        mutant_id="capability-fragment-leaf-reuse",
+        path=CAPABILITY_ACCOUNT,
+        original=_i(8, "if (bits & mask != 0) revert LeafAlreadyUsed(epoch, replica, leaf);"),
+        replacement="",
+        guard="a fast calendar leaf cannot be reused on the same lane",
+        test_path=CAPABILITY_TESTS,
+        test_contracts=("GlauxCapabilityFragmentAccountTest",),
+        test_names=("testLeafReuseAndInvalidSignaturePrecedence",),
+    ),
+    Mutant(
+        mutant_id="capability-fragment-quorum-distinct",
+        path=CAPABILITY_ACCOUNT,
+        original=_i(12, "a.signer >= 3 || b.signer >= 3 || a.signer == b.signer"),
+        replacement=_i(12, "a.signer >= 3 || b.signer >= 3"),
+        guard="two distinct guardians must endorse a class root rotation",
+        test_path=CAPABILITY_TESTS,
+        test_contracts=("GlauxCapabilityFragmentAccountTest",),
+        test_names=("testQuorumBindsBothKeysAndEpoch",),
+    ),
+    # ------------------------------------------------------------------- GlauxCalendarShrincsVerifier
+    Mutant(
+        mutant_id="calendar-shrincs-disabled-root",
+        path=CALENDAR_VERIFIER,
+        original=_i(8, "return root != bytes20(0) && root != DISABLED_CALENDAR_ROOT;"),
+        replacement=_i(8, "return root != bytes20(0);"),
+        guard="the reserved disabled calendar root is rejected",
+        test_path=CAPABILITY_TESTS,
+        test_contracts=("GlauxCapabilityFragmentAccountTest",),
+        test_names=("testCalendarRejectsReservedRootsAndZeroParameters",),
+    ),
+    Mutant(
+        mutant_id="calendar-shrincs-padding",
+        path=CALENDAR_VERIFIER,
+        original=_i(8, "if (sig.length != 2260 || sig[0] != 0 || bytes6(sig[6:12]) != 0) return (false, 0, 0, 0);"),
+        replacement=_i(8, "if (sig.length != 2260 || sig[0] != 0) return (false, 0, 0, 0);"),
+        guard="calendar signature padding bytes must be zero",
+        test_path=CAPABILITY_TESTS,
+        test_contracts=("GlauxCapabilityFragmentAccountTest",),
+        test_names=("testInvalidCalendarCoordinatesAndPadding",),
+    ),
+    # -------------------------------------------------------------------- GlauxLeanSphincs160Verifier
+    Mutant(
+        mutant_id="lean-sphincs-profile-bound",
+        path=LEAN_SPHINCS,
+        original=_i(8, "if (index >> active != 0) return (false, 0);"),
+        replacement="",
+        guard="indices above the active profile depth are rejected",
+        test_path=CAPABILITY_TESTS,
+        test_contracts=("GlauxCapabilityFragmentAccountTest",),
+        test_names=("testAutomatedSignatureOutsideStandardProfile",),
     ),
     # --------------------------------------------------------------------------- GlauxStagioniEscrow
     Mutant(

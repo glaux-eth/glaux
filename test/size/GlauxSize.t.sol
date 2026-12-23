@@ -7,6 +7,7 @@ import {GlauxPqDailyModule, DailyConfig, DailyRule} from "../../src/modules/Glau
 import {GlauxPqPolicyModule, PolicyConfig, PolicyRule} from "../../src/modules/GlauxPqPolicyModule.sol";
 import {ClassicalPolicyConfig} from "../../src/modules/GlauxClassicalPolicyModule.sol";
 import {GlauxClassicalPolicyValidator} from "../../src/modules/GlauxClassicalPolicyValidator.sol";
+import {GlauxCapabilityFragmentAccount as FragmentAccount} from "../../src/modules/GlauxCapabilityFragmentAccount.sol";
 import {ChainCode} from "../base/ChainCode.sol";
 
 /// @notice Size limits of the deployed components: EIP-170 (runtime) and EIP-3860 (initcode), read from the compiled
@@ -520,5 +521,43 @@ contract Glaux7851SizeTest is CoreTestBase {
         assertEq(shell, predicted);
         address base = vm.deployCode("GlauxPqAccountFactsLens.sol:GlauxPqAccountFactsLens", abi.encode(IMPL));
         _bounded("Glaux7851AccountFactsLens.sol:Glaux7851AccountFactsLens", abi.encode(base, vouch.codehash));
+    }
+}
+
+/// @dev Keep these deployments in a separate suite so the size harness also fits under Osaka.
+contract GlauxFragmentSizeTest is Test {
+    function _deployModule(string memory artifact, bytes memory args) private returns (address deployed) {
+        assertLe(vm.getCode(artifact).length + args.length, 49_152, "initcode above EIP-3860");
+        deployed = deployCode(artifact, args);
+        assertGt(deployed.code.length, 0, "empty runtime");
+        assertLe(deployed.code.length, 24_576, "runtime above EIP-170");
+    }
+
+    function test_EIP170_EIP3860_fragmentVerifiers() public {
+        _deployModule("GlauxLeanSphincs160Verifier.sol:LeanSphincs160", "");
+        _deployModule("GlauxLeanSphincs160Verifier.sol:GlauxLeanSphincs160Verifier", "");
+        _deployModule("GlauxCalendarShrincsVerifier.sol:GlauxCalendarShrincsVerifier", "");
+    }
+
+    /// @dev The production runtime binds the EntryPoint immutable. Its hash is independent of spending policy.
+    function testRuntimeIdentity() public {
+        FragmentAccount.Key[3] memory guardians;
+        for (uint160 i; i < 3; ++i) {
+            guardians[i] = FragmentAccount.Key(bytes20("guardian"), bytes20(i + 1));
+        }
+        FragmentAccount.FragmentKey[] memory roots = new FragmentAccount.FragmentKey[](1);
+        roots[0] = FragmentAccount.FragmentKey(
+            bytes20("calendar"), 0, bytes20("root"), FragmentAccount.Key(bytes20("fallback"), bytes20("backup"))
+        );
+        FragmentAccount.Policy[] memory policies = new FragmentAccount.Policy[](1);
+        FragmentAccount.Limits memory limits = FragmentAccount.Limits(1 ether, 2 ether);
+        policies[0] = FragmentAccount.Policy(
+            address(0), 1 days, keccak256(abi.encodePacked(address(0), address(this))), limits, limits
+        );
+        string memory artifact = "GlauxCapabilityFragmentAccount.sol:GlauxCapabilityFragmentAccount";
+        address first = _deployModule(artifact, abi.encode(address(0x4337), guardians, roots, policies));
+        policies[0].epochDuration = 1 hours;
+        address second = _deployModule(artifact, abi.encode(address(0x4337), guardians, roots, policies));
+        assertEq(first.codehash, second.codehash);
     }
 }

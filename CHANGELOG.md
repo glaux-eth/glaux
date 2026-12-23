@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- **Experimental capability fragments.** The [opt-in account](src/modules/GlauxCapabilityFragmentAccount.sol) supports transfer-only spending classes, Calendar-SHRINCS signatures and a leanSPHINCS-160 fallback. The [SDK helpers](sdk/src/capabilityFragments.ts) encode transfers and guardian rotations. [`codehash.lock`](codehash.lock) now pins 48 entries (all `canonical: false`).
 - **Opt-in STARK batch aggregator v2 (#148).** Added [`src/modules/StarkBatchAggregatorV2.sol`](src/modules/StarkBatchAggregatorV2.sol) with `glaux.stark.op.v2` wire parity.
 - **Module activation after MIGRA.** Added [`GlauxActivation`](src/lib/GlauxActivation.sol) to bind module activation to the account and chain.
 - **Stagioni succession escrow.** Added [`GlauxStagioniEscrow`](src/modules/GlauxStagioniEscrow.sol) for opt-in ETH and ERC-20 tranches, with SDK helpers for commitments and calldata. The helpers refuse zero salts and terms that the escrow could never open.

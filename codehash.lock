@@ -98,6 +98,22 @@
       "canonical": false
     },
     {
+      "name": "GlauxCalendarShrincsVerifier",
+      "runtime_keccak": "0xf46cba79260200f872f3b80f5b2327e928b2782a3e69626bfb87dbaf9d5e2e6b",
+      "initcode_keccak": "0x3eafe870b21d76453f17c762f203e16f4cabc437301a6e8d33a47431c805a272",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
+      "name": "GlauxCapabilityFragmentAccount",
+      "runtime_keccak": "0xb872a0433456202f24645f568e50c3ba4e1edb009147a59ce7415d4af1d2f905",
+      "initcode_keccak": "0xdcaf52951e05a2ed125bea84d61aa1a66481858450a452f198b2d2d5ddab27b0",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
       "name": "GlauxChecks",
       "runtime_keccak": "0x364ebb73e7990e931e0676020aa9a0ed3c46f20da867db60023e891dee3f01e7",
       "initcode_keccak": "0x093bc92e82947146ad29ff0455c6dc58cf6f44e7f0740006c11bb03513a3d959",
@@ -210,6 +226,14 @@
       "canonical": false
     },
     {
+      "name": "GlauxLeanSphincs160Verifier",
+      "runtime_keccak": "0x1326b8a0b79b43a7d18c270c1547b5b7ad70f4cf12d066f7fa86b926cf951e50",
+      "initcode_keccak": "0x62bbd0bb05051e62c670326ca7701e1b68f3d520f0b09eead766163249981fef",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
       "name": "GlauxOpStackL1StateRootOracle",
       "runtime_keccak": "0x86237f89fdeb697310e78f8e939b46aca1abe0dac5f7598923ab12548a508a1e",
       "initcode_keccak": "0x708b9a1493ec2d4c3b72def1befca6f0aaaa7da74a5955cbd16ef620777dcf38",
@@ -291,6 +315,14 @@
     },
     {
       "name": "GlauxVerify",
+      "runtime_keccak": "0xf46cba79260200f872f3b80f5b2327e928b2782a3e69626bfb87dbaf9d5e2e6b",
+      "initcode_keccak": "0x3eafe870b21d76453f17c762f203e16f4cabc437301a6e8d33a47431c805a272",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
+      "name": "LeanSphincs160",
       "runtime_keccak": "0xf46cba79260200f872f3b80f5b2327e928b2782a3e69626bfb87dbaf9d5e2e6b",
       "initcode_keccak": "0x3eafe870b21d76453f17c762f203e16f4cabc437301a6e8d33a47431c805a272",
       "solc": "0.8.28+commit.7893614a",
