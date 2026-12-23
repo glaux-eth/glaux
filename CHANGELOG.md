@@ -8,8 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- **Experimental capability fragments.** The [opt-in account](src/modules/GlauxCapabilityFragmentAccount.sol) supports transfer-only spending classes, Calendar-SHRINCS signatures and a leanSPHINCS-160 fallback. The [SDK helpers](sdk/src/capabilityFragments.ts) encode transfers and guardian rotations. [`codehash.lock`](codehash.lock) now pins 47 entries (all `canonical: false`).
 - **Opt-in STARK batch aggregator v2 (#148).** Added [`src/modules/StarkBatchAggregatorV2.sol`](src/modules/StarkBatchAggregatorV2.sol) with `glaux.stark.op.v2` wire parity.
-- **Module activation after MIGRA.** Added [`GlauxActivation`](src/lib/GlauxActivation.sol) to bind module activation to the account and chain. [`codehash.lock`](codehash.lock) now pins 43 entries (all `canonical: false`).
+- **Module activation after MIGRA.** Added [`GlauxActivation`](src/lib/GlauxActivation.sol) to bind module activation to the account and chain.
 - **Static browser recovery app (#149).** Added the zero-server static recovery interface in [`apps/recovery-web/`](apps/recovery-web/README.md).
 - **SDK viem adapter and persistent EIP-5792 store (#150).** Added the `@glaux-eth/sdk/viem` subpath adapter and `FileEip5792Store` in `@glaux-eth/sdk/node`.
 - **Published live testnet evidence (#137, #138, #139).** Published the [Issue #46](docs/proofs/issue-46/README.md) multi-testnet recovery bundle (software signers across Ethereum Sepolia and Arbitrum Sepolia) and the [Issue #47](docs/proofs/issue-47/live-v060-matrix.md) read-only four-Sepolia bundler and deployless ERC-6492 probe bundle.

@@ -1507,3 +1507,16 @@ export {
   parseGovernancePolicyJson,
   parsePhysicalCustodyJson,
 } from "./coaLint.js";
+
+export {
+  type CapabilityFragmentEndorsement,
+  type CapabilityFragmentKey,
+  type CapabilityFragmentPolicy,
+  type CapabilityFragmentTransfer,
+  buildCapabilityFragmentProof,
+  encodeCapabilityFragmentExecute,
+  encodeCapabilityFragmentFallbackSignature,
+  encodeCapabilityFragmentFastSignature,
+  encodeRotateClassRoot,
+  rotationDigest,
+} from "./capabilityFragments.js";
