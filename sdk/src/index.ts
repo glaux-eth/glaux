@@ -1492,6 +1492,7 @@ export {
   type PolicyRotationVerdict,
   type PolicySideSummary,
   type PolicySignerRename,
+  type ReusedExposedShare,
   type SignerPowerComparison,
   type SignerPowerMetric,
   type WeightEscalation,

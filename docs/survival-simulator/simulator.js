@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /*
  * Glaux personal survival simulator.
  *
@@ -1562,6 +1563,9 @@
     const quarantined = parsed.keys.map((key) =>
       physicalKeyUsable(key, (copy) => (copy.exposedWith & compromisedMask) !== 0));
     const quarantinedKeys = parsed.keys.filter((_, i) => quarantined[i]).map((k) => k.id);
+    // A key marked lost cannot sign for the holder, but its copies still count as exposed. Only scenarios mark keys lost.
+    const unavailable = parsed.keys.map((key, i) => quarantined[i] || key.lost === true);
+    const unavailableKeys = parsed.keys.filter((_, i) => unavailable[i]).map((k) => k.id);
 
     const reachesExposure = (mask) => {
       let count = 0;
@@ -1602,7 +1606,7 @@
         const exposedKeys = [];
         for (let i = 0; i < parsed.keys.length; i++) {
           const key = parsed.keys[i];
-          if (!quarantined[i] && physicalKeyUsable(key, (copy) => (copy.lostWith & mask) === 0)) {
+          if (!unavailable[i] && physicalKeyUsable(key, (copy) => (copy.lostWith & mask) === 0)) {
             survivingKeys.push(key.id);
           }
           if (physicalKeyUsable(key, (copy) => (copy.exposedWith & mask) !== 0)) {
@@ -1644,7 +1648,7 @@
         let exposedCount = 0;
         for (let i = 0; i < parsed.keys.length; i++) {
           const key = parsed.keys[i];
-          if (!quarantined[i] && physicalKeyUsable(key, (copy) => (copy.lostWith & mask) === 0)) survivingCount += 1;
+          if (!unavailable[i] && physicalKeyUsable(key, (copy) => (copy.lostWith & mask) === 0)) survivingCount += 1;
           if (physicalKeyUsable(key, (copy) => (copy.exposedWith & mask) !== 0)) exposedCount += 1;
         }
         const recovered = survivingCount >= parsed.threshold;
@@ -1688,7 +1692,7 @@
         code: "UNRECOVERABLE",
         severity: "critical",
         message: "Quorum is unreachable even without additional domain losses.",
-        keys: Object.freeze(quarantinedKeys.slice())
+        keys: Object.freeze(unavailableKeys)
       }));
     }
     if (singlePointsOfFailure !== null && singlePointsOfFailure.length > 0) {
@@ -1760,7 +1764,74 @@
     });
   }
 
-  function auditScenarioGroup(seats, isClassical, extraCompromised) {
+  const seatDomainKey = (seatItem) =>
+    (seatItem.domain ? "dom:" + domainKey(seatItem.domain) : "seat:" + seatItem.id);
+
+  function readOptional(value, type, name) {
+    if (value !== undefined && typeof value !== type) throw new TypeError(name + " must be a " + type + ".");
+    return value;
+  }
+
+  function readAuditSeats(value, isClassical, name) {
+    const allowed = isClassical ? ["id", "device", "kind", "domain", "rpId", "state"] : ["id", "domain", "state"];
+    return readDenseArray(value, name).map((item, index) => {
+      const label = name + "[" + index + "]";
+      const fields = readAllowedObject(item, allowed, label);
+      if (!SEAT_STATES.includes(fields.state)) {
+        throw new Error(label + ".state must be one of " + SEAT_STATES.join(", ") + ".");
+      }
+      readOptional(fields.domain, "string", label + ".domain");
+      if (isClassical) {
+        if (!has(DEVICES, fields.device)) throw new Error(label + ".device is not a known device class.");
+        readOptional(fields.rpId, "string", label + ".rpId");
+      }
+      return fields;
+    });
+  }
+
+  /**
+   * Read a scenario strictly before `normalize`. That function replaces unknown values with defaults such as
+   * "usable", which keeps the page total but would let an audit call a malformed scenario safe.
+   */
+  function readAuditScenario(config) {
+    const fields = readAllowedObject(
+      config,
+      ["preset", "migrated", "classical", "pq", "policy", "artifacts", "networks"],
+      "scenario"
+    );
+    if (fields.classical === undefined) throw new Error("Missing field classical.");
+    if (fields.pq === undefined) throw new Error("Missing field pq.");
+    fields.classical = readAuditSeats(fields.classical, true, "classical");
+    fields.pq = readAuditSeats(fields.pq, false, "pq");
+    readOptional(fields.migrated, "boolean", "migrated");
+    if (fields.networks !== undefined) {
+      fields.networks = readAllowedObject(fields.networks, ["lagging", "untouched"], "networks");
+      readOptional(fields.networks.lagging, "boolean", "networks.lagging");
+      readOptional(fields.networks.untouched, "boolean", "networks.untouched");
+    }
+    return fields;
+  }
+
+  /** Domains compromised in either group, plus the declared ones. An unknown declared domain is an error. */
+  function compromisedScenarioDomains(s, extraCompromised) {
+    const known = new Set();
+    const hot = new Set();
+    for (const seatItem of s.classical.concat(s.pq)) {
+      const key = seatDomainKey(seatItem);
+      known.add(key);
+      if (seatItem.kind === 2 && seatItem.rpId) known.add("rpid:" + seatItem.rpId);
+      if (seatItem.state === "compromised") hot.add(key);
+    }
+    for (const domain of extraCompromised) {
+      const labelKey = "dom:" + domainKey(tag(domain));
+      const key = known.has(labelKey) ? labelKey : domain;
+      if (!known.has(key)) throw new Error("Unknown compromised domain " + JSON.stringify(domain) + ".");
+      hot.add(key);
+    }
+    return hot;
+  }
+
+  function auditScenarioGroup(seats, isClassical, hot) {
     if (seats.length < 2) return null;
     const domains = [];
     const keyToIndex = new Map();
@@ -1776,23 +1847,20 @@
       return idx;
     };
 
-    let compromisedMask = 0;
     const keys = seats.map((seatItem) => {
-      const rawDomain = seatItem.domain ? "dom:" + domainKey(seatItem.domain) : "seat:" + seatItem.id;
       const label = seatItem.domain || ("seat:" + seatItem.id);
-      const domBit = 1 << registerDomain(rawDomain, label);
+      const domBit = 1 << registerDomain(seatDomainKey(seatItem), label);
       let lostWith = domBit;
       const exposedWith = domBit;
       if (isClassical && seatItem.kind === 2 && seatItem.rpId) {
         const rpLabel = "rpid:" + seatItem.rpId;
         lostWith |= 1 << registerDomain(rpLabel, rpLabel);
       }
-      if (seatItem.state === "compromised") compromisedMask |= domBit;
-      return {id: seatItem.id, copies: [{lostWith, exposedWith}], shares: null};
+      return {id: seatItem.id, copies: [{lostWith, exposedWith}], shares: null, lost: seatItem.state === "lost"};
     });
-    for (const d of extraCompromised) {
-      const idx = keyToIndex.get("dom:" + domainKey(d)) ?? keyToIndex.get(d);
-      if (idx !== undefined) compromisedMask |= 1 << idx;
+    let compromisedMask = 0;
+    for (const [key, idx] of keyToIndex) {
+      if (hot.has(key)) compromisedMask |= 1 << idx;
     }
     return simulatePhysicalGeometry({threshold: 2, domains, domainIndex: keyToIndex, keys}, compromisedMask);
   }
@@ -1800,7 +1868,16 @@
   /**
    * Pure deterministic custody-domain geometry audit. Accepts either a direct physical custody layout
    * ({threshold, devices?, locations?, cloud_accounts?, keys}) over 1 to 16 domains, or a survival
-   * simulator scenario ({classical, pq, ...}). Fail-closed on malformed inputs.
+   * simulator scenario ({classical, pq, ...}).
+   *
+   * Malformed input and an unknown compromised domain throw. A well-formed scenario with an invalid number of seats
+   * returns `safe: false` with an INVALID_SCENARIO finding. In a scenario:
+   * - a lost seat no longer supports recovery, but stays exposed through its domain;
+   * - a compromised seat exposes its domain in both groups;
+   * - a seat without a domain label counts as its own independent domain, as in `evaluate`;
+   * - an rpId affects availability only;
+   * - a group with fewer than two seats has no quorum to audit and is reported as null;
+   * - after MIGRA, classical exposure still counts while a lagging or untouched network is declared.
    */
   function auditCustodyGeometry(config, options) {
     if (!isPlainObject(config)) throw new TypeError("config must be a plain object.");
@@ -1833,7 +1910,7 @@
       throw new Error("config must be a physical custody layout or a survival simulator scenario.");
     }
 
-    const normalized = normalize(config);
+    const normalized = normalize(readAuditScenario(config));
     if (normalized.errors.length > 0) {
       return Object.freeze({
         mode: "scenario",
@@ -1850,15 +1927,19 @@
     }
 
     const s = normalized.scenario;
-    const classical = auditScenarioGroup(s.classical, true, extraCompromised);
-    const pq = auditScenarioGroup(s.pq, false, extraCompromised);
+    const hot = compromisedScenarioDomains(s, extraCompromised);
+    const classical = auditScenarioGroup(s.classical, true, hot);
+    const pq = auditScenarioGroup(s.pq, false, hot);
     const findings = [];
     const activeClassical = s.classical.length > 0 && !s.migrated;
+    // Classical keys still authorize spending on copies where MIGRA has not landed. Their loss no longer matters there.
+    const staleClassical = s.migrated && (s.networks.lagging || s.networks.untouched);
+    const availabilityCodes = ["UNRECOVERABLE", "SINGLE_POINT_OF_FAILURE"];
+    const classicalFindings = classical === null || !(activeClassical || staleClassical) ? []
+      : classical.findings.filter((item) => activeClassical || !availabilityCodes.includes(item.code));
 
-    if (activeClassical && classical !== null) {
-      for (const item of classical.findings) {
-        findings.push(Object.freeze(Object.assign({group: "classical"}, item)));
-      }
+    for (const item of classicalFindings) {
+      findings.push(Object.freeze(Object.assign({group: "classical"}, item)));
     }
     if (pq !== null) {
       for (const item of pq.findings) {
@@ -1888,7 +1969,7 @@
       }
     }
 
-    const classicalSafe = !activeClassical || (classical !== null && classical.safe);
+    const classicalSafe = activeClassical ? classical !== null && classical.safe : classicalFindings.length === 0;
     const pqSafe = pq === null || pq.safe;
     const crossSafe = !findings.some((f) => f.code === "CROSS_GROUP_SHARED_DOMAIN");
     return Object.freeze({

@@ -43,7 +43,8 @@ export type PhysicalCustodyFindingCode =
   | "SINGLE_POINT_OF_FAILURE"
   | "SINGLE_POINT_OF_COMPROMISE"
   | "FURTHER_SINGLE_POINT_OF_COMPROMISE"
-  | "REUSED_EXPOSED_KEYS";
+  | "REUSED_EXPOSED_KEYS"
+  | "REUSED_EXPOSED_SHARES";
 
 /** Machine-readable finding code for governance policy rotation linting. */
 export type PolicyRotationFindingCode =
@@ -159,13 +160,22 @@ export interface PhysicalCustodyAnalysis {
   readonly findings: readonly CoaLintFinding<PhysicalCustodyFindingCode>[];
 }
 
+/** A share of a retained key that the declared incident exposed before the rotation. */
+export interface ReusedExposedShare {
+  readonly key: string;
+  readonly share: string;
+}
+
 /** Before/after comparison of a physical custody rotation. */
 export interface PhysicalCustodyComparison {
-  /** True only when `after.safe` holds and no exposed key ID from `before` is reused in `after`. */
+  /** True only when `after.safe` holds and no key or share ID exposed in `before` is reused in `after`. */
   readonly safe: boolean;
   readonly before: PhysicalCustodyAnalysis;
   readonly after: PhysicalCustodyAnalysis;
+  /** Keys fully exposed in `before` that `after` still counts as usable. */
   readonly reusedExposedKeys: readonly string[];
+  /** Exposed shares of keys that were not fully exposed in `before`, kept under the same key and share IDs. */
+  readonly reusedExposedShares: readonly ReusedExposedShare[];
   readonly findings: readonly CoaLintFinding<PhysicalCustodyFindingCode>[];
 }
 
@@ -293,8 +303,12 @@ const FACTORIALS: readonly bigint[] = (() => {
 })();
 
 function checkId(id: unknown, kind: string): string {
-  if (typeof id !== "string" || id.length === 0) {
-    throw new CodecError(`invalid ${kind} id ${JSON.stringify(id)}: use printable ASCII without spaces, \`,\` or \`=\``);
+  if (typeof id !== "string") {
+    // `JSON.stringify` throws a bare `TypeError` on a bigint or a cyclic object, so name only the type.
+    throw new CodecError(`invalid ${kind} id: expected a string, found ${typeof id}`);
+  }
+  if (id.length === 0) {
+    throw new CodecError(`invalid ${kind} id "": use printable ASCII without spaces, \`,\` or \`=\``);
   }
   for (let i = 0; i < id.length; i++) {
     const code = id.charCodeAt(i);
@@ -325,7 +339,12 @@ function readPlainRecord(value: unknown, name: string): readonly (readonly [stri
     if (typeof key === "symbol") {
       throw new CodecError(`${name} must not have a symbol key`);
     }
-    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    let descriptor: PropertyDescriptor | undefined;
+    try {
+      descriptor = Object.getOwnPropertyDescriptor(value, key);
+    } catch (cause) {
+      throw new CodecError(`${name}.${key} could not be read`, { cause });
+    }
     if (descriptor === undefined || !Object.hasOwn(descriptor, "value")) {
       throw new CodecError(`${name}.${key} must be a data property`);
     }
@@ -488,7 +507,8 @@ function parseStrictJsonAst(text: string): StrictJsonValue {
   if (typeof text !== "string") {
     throw new CodecError("JSON input must be a string");
   }
-  if (new TextEncoder().encode(text).length > COA_LINT_MAX_INPUT_BYTES) {
+  // UTF-8 is never shorter than the UTF-16 length, so refuse oversized text before encoding it.
+  if (text.length > COA_LINT_MAX_INPUT_BYTES || new TextEncoder().encode(text).length > COA_LINT_MAX_INPUT_BYTES) {
     throw new CodecError("JSON input exceeds the 1 MiB limit");
   }
 
@@ -674,14 +694,15 @@ function parseStrictJsonAst(text: string): StrictJsonValue {
   return root;
 }
 
-const DECIMAL_UINT_RE = /^(?:0|[1-9][0-9]*)$/;
+/** A canonical decimal integer of at most 20 digits, the length of `2^64 - 1`. */
+const DECIMAL_UINT_RE = /^(?:0|[1-9][0-9]{0,19})$/;
 
 function astToWholeU64(node: StrictJsonValue, what: string): bigint {
   if (node.kind !== "number") {
     throw new CodecError(`${what} must be a number`);
   }
   if (!DECIMAL_UINT_RE.test(node.raw)) {
-    throw new CodecError(`${what} must be a whole number from 0 to 2^64 - 1, found ${node.raw}`);
+    throw new CodecError(`${what} must be a whole number from 0 to 2^64 - 1, found ${node.raw.slice(0, 40)}`);
   }
   const value = BigInt(node.raw);
   if (value > COA_LINT_MAX_U64) {
@@ -896,12 +917,13 @@ function materializePhysicalLayout(parsed: ParsedPhysicalLayout): PhysicalCustod
         }),
       ),
     );
-  const keysRecord: Record<string, PhysicalKey> = {};
+  // Null prototypes: `__proto__` is a valid ID, and assigning it on an ordinary object would drop the entry.
+  const keysRecord = Object.create(null) as Record<string, PhysicalKey>;
   for (const key of parsed.keys) {
     const entry: { copies?: readonly PhysicalCopy[]; shares?: PhysicalShares } = {};
     if (key.copies.length > 0) entry.copies = copiesOut(key.copies);
     if (key.shares !== null) {
-      const partsRecord: Record<string, readonly PhysicalCopy[]> = {};
+      const partsRecord = Object.create(null) as Record<string, readonly PhysicalCopy[]>;
       for (let i = 0; i < key.shares.partIds.length; i++) {
         partsRecord[key.shares.partIds[i] as string] = copiesOut(key.shares.parts[i] as readonly ParsedCopy[]);
       }
@@ -1226,10 +1248,42 @@ export function analyzePhysicalCustody(
 }
 
 /**
+ * Shares exposed by the incident in `before` that `after` keeps under the same key and share IDs without counting
+ * them as exposed. Fully exposed keys are left to `reusedExposedKeys`.
+ */
+function findReusedExposedShares(
+  before: ParsedPhysicalLayout,
+  beforeMask: number,
+  after: ParsedPhysicalLayout,
+  afterMask: number,
+): readonly ReusedExposedShare[] {
+  const exposedBefore = (copy: ParsedCopy): boolean => (copy.exposedWith & beforeMask) !== 0;
+  const exposedAfter = (copy: ParsedCopy): boolean => (copy.exposedWith & afterMask) !== 0;
+  const beforeKeys = new Map(before.keys.map((key) => [key.id, key] as const));
+  const out: ReusedExposedShare[] = [];
+  for (const key of after.keys) {
+    const previous = beforeKeys.get(key.id);
+    if (previous === undefined || previous.shares === null || key.shares === null) continue;
+    if (keyUsable(previous, exposedBefore)) continue;
+    const { partIds, parts } = previous.shares;
+    const exposedIds = new Set(partIds.filter((_, i) => (parts[i] as readonly ParsedCopy[]).some(exposedBefore)));
+    for (let i = 0; i < key.shares.partIds.length; i++) {
+      const share = key.shares.partIds[i] as string;
+      if (exposedIds.has(share) && !(key.shares.parts[i] as readonly ParsedCopy[]).some(exposedAfter)) {
+        out.push(Object.freeze({ key: key.id, share }));
+      }
+    }
+  }
+  return Object.freeze(out);
+}
+
+/**
  * Compare a physical custody layout before and after rotation under optional declared incident domains.
  *
  * Flags `REUSED_EXPOSED_KEYS` whenever a key ID exposed by the incident in `before` is still counted as
- * usable in `after` — moving an exposed key to a new location does not end the exposure.
+ * usable in `after`: moving an exposed key to a new location does not end the exposure. Flags
+ * `REUSED_EXPOSED_SHARES` when a key was only partly exposed but keeps an exposed share. Give a key or a share a
+ * new ID only when the secret itself was replaced.
  */
 export function comparePhysicalCustody(
   before: PhysicalCustodyLayout,
@@ -1272,12 +1326,24 @@ export function comparePhysicalCustody(
       }),
     );
   }
+  const reusedExposedShares = findReusedExposedShares(parsedBefore, beforeMask, parsedAfter, afterMask);
+  if (reusedExposedShares.length > 0) {
+    findings.push(
+      Object.freeze({
+        code: "REUSED_EXPOSED_SHARES",
+        severity: "warning",
+        message: `Shares exposed before rotation are kept in the new layout: ${reusedExposedShares.map((s) => `${s.share} of ${s.key}`).join(", ")}. They still count toward the share threshold of an attacker.`,
+        keys: Object.freeze([...new Set(reusedExposedShares.map((s) => s.key))]),
+      }),
+    );
+  }
 
   return Object.freeze({
-    safe: afterResult.safe && reusedExposedKeys.length === 0,
+    safe: afterResult.safe && reusedExposedKeys.length === 0 && reusedExposedShares.length === 0,
     before: beforeResult,
     after: afterResult,
     reusedExposedKeys: Object.freeze(reusedExposedKeys),
+    reusedExposedShares,
     findings: Object.freeze(findings),
   });
 }
@@ -1364,7 +1430,8 @@ function parsePolicy(input: unknown, label = "policy"): ParsedPolicy {
 }
 
 function materializePolicy(parsed: ParsedPolicy): GovernancePolicy {
-  const weightsRecord: Record<string, number | bigint> = {};
+  // Null prototype: `__proto__` is a valid ID, and assigning it on an ordinary object would drop the weight.
+  const weightsRecord = Object.create(null) as Record<string, number | bigint>;
   for (const s of parsed.signers) {
     weightsRecord[s.id] = s.weight <= MAX_SAFE_WEIGHT_BIGINT ? Number(s.weight) : s.weight;
   }

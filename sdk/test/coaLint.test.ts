@@ -6,6 +6,7 @@ import {
   type GovernancePolicy,
   type PhysicalCustodyLayout,
   COA_LINT_MAX_DOMAINS,
+  COA_LINT_MAX_INPUT_BYTES,
   COA_LINT_MAX_SIGNERS,
   COA_LINT_MAX_U64,
   CodecError,
@@ -18,7 +19,7 @@ import {
 } from "../src/index.js";
 
 // ---------------------------------------------------------------------------------------------------------------
-// Embedded reference fixtures matching the Rust coa-lint corpus.
+// Embedded reference fixtures.
 // ---------------------------------------------------------------------------------------------------------------
 
 const FIXTURE_CLEAN_JSON = `{
@@ -288,6 +289,34 @@ test("comparePhysicalCustody detects reused exposed keys during rotation", () =>
   assert.equal(safeRotation.safe, true);
   assert.deepEqual(safeRotation.reusedExposedKeys, []);
   assert.deepEqual(safeRotation.findings, []);
+});
+
+test("comparePhysicalCustody detects an exposed share carried into the new layout", () => {
+  const at = (domain: string) => [{ lost_with: [domain], exposed_with: [domain] }];
+  const before: PhysicalCustodyLayout = {
+    threshold: 1,
+    locations: ["phone", "home", "bank"],
+    keys: { K: { shares: { threshold: 2, parts: { A: at("phone"), B: at("home"), C: at("bank") } } } },
+  };
+  const afterWith = (firstShare: string): PhysicalCustodyLayout => ({
+    threshold: 1,
+    locations: ["home", "bank", "safe"],
+    keys: { K: { shares: { threshold: 2, parts: { [firstShare]: at("safe"), B: at("home"), C: at("bank") } } } },
+  });
+  const incident = { compromisedDomains: ["phone"] };
+
+  // The attacker already holds share A, so home or bank alone would complete the key.
+  const moved = comparePhysicalCustody(before, afterWith("A"), incident);
+  assert.equal(moved.after.safe, true);
+  assert.deepEqual(moved.reusedExposedKeys, []);
+  assert.deepEqual(moved.reusedExposedShares, [{ key: "K", share: "A" }]);
+  assert.deepEqual(moved.findings.map((f) => f.code), ["REUSED_EXPOSED_SHARES"]);
+  assert.equal(moved.safe, false);
+
+  const reshared = comparePhysicalCustody(before, afterWith("A2"), incident);
+  assert.deepEqual(reshared.reusedExposedShares, []);
+  assert.equal(reshared.safe, true);
+  assert.equal(comparePhysicalCustody(before, afterWith("A")).safe, true);
 });
 
 test("full key copies and threshold shares act as alternative recovery and exposure paths", () => {
@@ -773,6 +802,45 @@ test("strict JSON parsers reject malformed JSON, duplicate keys, floats, and inv
 
   const badSharesThreshold = FIXTURE_SIX_SUPPORTS_JSON.replaceAll(`"threshold": 2,`, `"threshold": 3,`);
   assert.throws(() => parsePhysicalCustodyJson(badSharesThreshold), /shares threshold/);
+});
+
+test("parsed documents keep `__proto__` and `constructor` as ordinary IDs", () => {
+  const layout = parsePhysicalCustodyJson(`{
+    "threshold": 1,
+    "locations": ["a", "b"],
+    "keys": {"__proto__": {"shares": {"threshold": 2, "parts": {
+      "__proto__": [{"lost_with": ["a"], "exposed_with": ["a"]}],
+      "constructor": [{"lost_with": ["b"], "exposed_with": ["b"]}]
+    }}}}
+  }`);
+  const analysis = analyzePhysicalCustody(layout);
+  assert.deepEqual(analysis.keys, ["__proto__"]);
+  assert.deepEqual([analysis.allCompromise.matching, analysis.allCompromise.total], [1, 4]);
+
+  const policy = parseGovernancePolicyJson(
+    `{"signers":["__proto__","constructor"],"weights":{"__proto__":2,"constructor":1},"threshold":2}`,
+  );
+  const report = lintPolicyRotation(policy, policy);
+  assert.deepEqual(report.before.weights, [2n, 1n]);
+  assert.equal(report.before.winning, 2);
+  assert.equal(report.verdict, "pass");
+});
+
+test("oversized input and IDs of a foreign type raise CodecError", () => {
+  assert.throws(() => parseGovernancePolicyJson(" ".repeat(COA_LINT_MAX_INPUT_BYTES + 1)), /1 MiB limit/);
+  assert.throws(
+    () => parseGovernancePolicyJson(`{"signers":["A"],"threshold":${"9".repeat(100_000)}}`),
+    /whole number/,
+  );
+  assert.throws(() => parseGovernancePolicyJson(`{"signers":["A"],"threshold":18446744073709551616}`), /whole number/);
+  const cyclic: Record<string, unknown> = {};
+  cyclic["self"] = cyclic;
+  for (const from of [1n, cyclic, null, undefined]) {
+    assert.throws(
+      () => lintPolicyRotation(COUNCIL, ROTATION, { renames: [{ from: from as never, to: "L2" }] }),
+      CodecError,
+    );
+  }
 });
 
 test("invalid governance policies, renames, allowances, and options fail closed", () => {

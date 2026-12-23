@@ -454,6 +454,16 @@ Exit `0` prints the build, including `gasHash` and `maxOperationFeeWei`. Exit `1
 
 `encodeStarkPerOpSignature` produces the bare ABI body. `encodeStarkUserOpSignature(envelope, signature)` prepends the account envelope. Pass `{ sigPrefixLength: 60 }` to `decodeStarkPerOpSignature` for the adapter. The [daily module's aggregate format](pq-daily-aggregation.md#aggregate-path) accepts only `0x01` and uses a separate digest.
 
+## Custody and policy linter
+
+[`coaLint`](../sdk/src/coaLint.ts) runs offline and rejects malformed input with `CodecError`.
+
+- `analyzePhysicalCustody` enumerates every subset of up to 16 failure domains. `safe` is false when one domain can block recovery or expose a quorum, or when a declared incident reaches quorum or sits one domain away from it.
+- `comparePhysicalCustody` checks a rotation. It reports exposed keys and shares that the new layout keeps under the same ID. Change an ID only when the secret itself was replaced.
+- `lintPolicyRotation` compares two weighted policies over every coalition of up to 20 signers. It reports deadlocks, new winning coalitions and a drop in tolerated signer losses. `safe` is relative to the old policy and does not certify it.
+
+Weights are exact up to `2^64 - 1`. Pass a `bigint` above `Number.MAX_SAFE_INTEGER`, or parse the document with `parseGovernancePolicyJson`.
+
 ## Opt-in contracts and client checks
 
 Use `encodeErc6538RegisterKeysCall` for registration, `encodeErc5564AnnounceCall` for announcements and `buildClearStealthMetaAddressCall` to retire a scheme with an empty registration. [Stealth key checks](#receiving-and-verifying-results)
