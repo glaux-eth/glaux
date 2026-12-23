@@ -1358,6 +1358,19 @@ CORE_CATALOG: tuple[Mutant, ...] = (
         test_contracts=("GlauxVerifyWebAuthnNegativeTest",),
         test_names=("test_V09_upOff_rejected",),
     ),
+    # GlauxActivation
+    Mutant(
+        mutant_id="activation-chain-binding",
+        path="src/lib/GlauxActivation.sol",
+        original=_i(
+            8, 'return keccak256(abi.encode("glaux.module.activation.v1", block.chainid, address(this), opening));'
+        ),
+        replacement=_i(8, 'return keccak256(abi.encode("glaux.module.activation.v1", address(this), opening));'),
+        guard="a migrated module's activation commitment binds the current chain",
+        test_path="test/modules/Glaux7579AdapterPreseed.t.sol",
+        test_contracts=("Glaux7579AdapterPreseedTest",),
+        test_names=("testOpeningRevealedOnAnotherChainCannotActivate",),
+    ),
     # GlauxState
     Mutant(
         mutant_id="state-update-nonce-overflow",
@@ -1473,9 +1486,9 @@ UPGRADE_CATALOG: tuple[Mutant, ...] = (
     Mutant(
         mutant_id="upgrade-extension-root-invalidation",
         path="src/upgrades/GlauxCoreReplacementV2.sol",
-        original=_i(16, "_store(V2_PQ_EXT_BOUND_ROOT_SLOT, 0);"),
-        replacement="",
-        guard="changing the PQ root invalidates an enrolled extension",
+        original=_i(12, "mstore(32, pqRoot)"),
+        replacement=_i(12, "mstore(32, 0)"),
+        guard="each PQ root has a separate extension record for the account",
         test_path="test/GlauxCoreReplacementV2Pq.t.sol",
         test_contracts=("GlauxCoreReplacementV2ExtensionTest",),
         test_names=("testBoundRootAndRevocation",),

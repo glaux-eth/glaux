@@ -19,8 +19,8 @@
     },
     {
       "name": "Glaux7579Adapter",
-      "runtime_keccak": "0x078a845154871f999cfa6892194d338a94b97abc077ddcc3a283c205afdcd78b",
-      "initcode_keccak": "0x6ff412938de41f796ebf6c19e8a4373fe4331ef6c39d103d6a1b001e461c33d2",
+      "runtime_keccak": "0x39d68a3a6d01d65a38b1d2334dbf1c33fa38afb7f3e9eaeca3766c8ba494a638",
+      "initcode_keccak": "0xb482bf993cf1af77c2018b17014349b9528c35125df3e2f8a0150d9249595a89",
       "solc": "0.8.28+commit.7893614a",
       "via_ir": false,
       "canonical": false
@@ -69,6 +69,14 @@
       "name": "GlauxAccount",
       "runtime_keccak": "0x29cd13d6f3338dc42293daa7a3ffb17645dd3153014715beaba5a267a196478e",
       "initcode_keccak": "0x84e8539310037a8a19bc5f78b4cd5a2d854501783b5c863f4c97a95475b7d614",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
+      "name": "GlauxActivation",
+      "runtime_keccak": "0xf46cba79260200f872f3b80f5b2327e928b2782a3e69626bfb87dbaf9d5e2e6b",
+      "initcode_keccak": "0x3eafe870b21d76453f17c762f203e16f4cabc437301a6e8d33a47431c805a272",
       "solc": "0.8.28+commit.7893614a",
       "via_ir": false,
       "canonical": false
@@ -139,8 +147,8 @@
     },
     {
       "name": "GlauxCoreReplacementV2",
-      "runtime_keccak": "0x34dc0c443b740280360731f1b994a7fd63ab1949936c6d455ed3b49b709fd251",
-      "initcode_keccak": "0xef76eb4b520ffe46a1983cf58a5defe29846844cf7c1ee156cbdebf0930a3fb0",
+      "runtime_keccak": "0xee5a0e8b8e8dbe80d2fb67e8ab039b271f68f4a46ec6f6ba5745f59d1edc411e",
+      "initcode_keccak": "0x976c712fd7f04613c4cf3a0d62e565c69ae8872288e38eb0e4afc17b795f04ab",
       "solc": "0.8.28+commit.7893614a",
       "via_ir": false,
       "canonical": false
@@ -235,16 +243,16 @@
     },
     {
       "name": "GlauxPqDailyModule",
-      "runtime_keccak": "0xff455a81f268038c3f5406a3a7187592749c1a59009b1520330a0c3ecf784e08",
-      "initcode_keccak": "0x7a2b1dff7b38c0e49d07896ed3e6a4f7a9fd39bfcebdd698a92931a276eb9b4d",
+      "runtime_keccak": "0x82a92e4ecbbcd194c8338ab108d3385b34648f1edafb6f86c09b619fee0caec5",
+      "initcode_keccak": "0xc2b59404b8a31ccca5ad8f9211e3b372fe7a4d0810be8fc4bce6445445c3de88",
       "solc": "0.8.28+commit.7893614a",
       "via_ir": false,
       "canonical": false
     },
     {
       "name": "GlauxPqPolicyModule",
-      "runtime_keccak": "0x1a95bfbd1a5de2088b576bae2e519c457983c51e6f255acafe52385f214ba941",
-      "initcode_keccak": "0x6d97ed776be6f8687edf56af76b9ac69dcd4238409ee480ed0c97603e4da9ff4",
+      "runtime_keccak": "0x896016d0b3951c35335c47d12714d016b228fd6e5bfa9b83b6e89600f240d82c",
+      "initcode_keccak": "0xb8443d3d57f009c6276f581ce6da6039e8547fd3e6d0fa4d71fcfc0660287eeb",
       "solc": "0.8.28+commit.7893614a",
       "via_ir": false,
       "canonical": false
