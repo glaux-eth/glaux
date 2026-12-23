@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+//
 // Tests for docs/survival-simulator. Run from the repository root:
 //
 //   node --test scripts/tests/test_survival_simulator.mjs
@@ -817,4 +819,212 @@ test("new files carry no internal identifiers", () => {
     for (const pattern of patterns) assert.doesNotMatch(text, pattern, name + " matches " + pattern);
   }
   assert.doesNotMatch(RECIPE.replace(/`[^`]*`/g, ""), /\b(?:we|our|ours|ourselves|us)\b/i);
+});
+
+test("auditCustodyGeometry evaluates direct physical layouts with exact subset parity", () => {
+  assert.equal(S.MAX_CUSTODY_DOMAINS, 16);
+
+  const clean = S.auditCustodyGeometry({
+    threshold: 2,
+    locations: ["home", "bank_box", "office"],
+    keys: {
+      K1: { copies: [{ lost_with: ["home"], exposed_with: ["home"] }] },
+      K2: { copies: [{ lost_with: ["bank_box"], exposed_with: ["bank_box"] }] },
+      K3: { copies: [{ lost_with: ["office"], exposed_with: ["office"] }] },
+    },
+  });
+  assert.equal(clean.mode, "physical");
+  assert.equal(clean.safe, true);
+  assert.deepEqual(plain(clean.singlePointsOfFailure), []);
+  assert.deepEqual(plain(clean.singlePointsOfCompromise), []);
+  assert.deepEqual(plain(clean.allLoss), { matching: 4, total: 8, percent: 50 });
+
+  const fake = S.auditCustodyGeometry({
+    threshold: 2,
+    devices: ["phone"],
+    locations: ["home", "bank_box"],
+    cloud_accounts: ["icloud"],
+    keys: {
+      K1: { copies: [{ lost_with: ["phone", "home"], exposed_with: ["phone", "home"] }] },
+      K2: { copies: [{ lost_with: ["phone", "home", "icloud"], exposed_with: ["phone", "home", "icloud"] }] },
+      K3: { copies: [{ lost_with: ["bank_box"], exposed_with: ["bank_box"] }] },
+    },
+  });
+  assert.equal(fake.safe, false);
+  assert.deepEqual(plain(fake.singlePointsOfFailure), ["phone", "home"]);
+  assert.deepEqual(plain(fake.singlePointsOfCompromise), ["phone", "home"]);
+
+  const sixLayout = {
+    threshold: 2,
+    devices: ["phone"],
+    locations: ["home", "office", "bank_box", "offline_safe"],
+    cloud_accounts: ["icloud"],
+    keys: {
+      K1: { copies: [{ lost_with: ["phone"], exposed_with: ["phone"] }] },
+      K2: { copies: [{ lost_with: ["home"], exposed_with: ["home"] }] },
+      K3: { copies: [{ lost_with: ["office"], exposed_with: ["office"] }] },
+      K4: {
+        shares: {
+          threshold: 2,
+          parts: {
+            A: [
+              { lost_with: ["home"], exposed_with: ["home"] },
+              { lost_with: ["bank_box"], exposed_with: ["bank_box"] },
+            ],
+            B: [
+              { lost_with: ["offline_safe"], exposed_with: ["offline_safe"] },
+              { lost_with: ["icloud"], exposed_with: ["icloud"] },
+            ],
+          },
+        },
+      },
+    },
+  };
+  const sixBase = S.auditCustodyGeometry(sixLayout);
+  assert.equal(sixBase.safe, true);
+  assert.equal(sixBase.lossSurvival[2].recoverable, 15);
+  assert.equal(sixBase.lossSurvival[2].total, 15);
+  assert.equal(sixBase.lossSurvival[3].recoverable, 17);
+  assert.equal(sixBase.lossSurvival[3].total, 20);
+  assert.equal(sixBase.allLoss.matching, 44);
+  assert.equal(sixBase.allLoss.total, 64);
+
+  const sixPhone = S.auditCustodyGeometry(sixLayout, { compromisedDomains: ["phone"] });
+  assert.equal(sixPhone.safe, false);
+  assert.deepEqual(plain(sixPhone.quarantinedKeys), ["K1"]);
+  assert.deepEqual(plain(sixPhone.furtherPointsOfCompromise), ["home", "office"]);
+  assert.equal(sixPhone.lossSurvival[2].recoverable, 13);
+  assert.equal(sixPhone.lossSurvival[2].total, 15);
+  assert.equal(sixPhone.allLoss.matching, 34);
+  assert.equal(sixPhone.allLoss.total, 64);
+});
+
+test("auditCustodyGeometry evaluates survival simulator presets and fails closed on invalid inputs", () => {
+  const exit = S.auditCustodyGeometry(S.presetScenario("everyday-exit"));
+  assert.equal(exit.mode, "scenario");
+  assert.equal(exit.safe, false);
+  assert.deepEqual(plain(exit.classical.singlePointsOfFailure), []);
+  assert.deepEqual(plain(exit.classical.singlePointsOfCompromise), ["Phone + Cloud"]);
+  assert.equal(exit.pq.safe, true);
+
+  const vault = S.auditCustodyGeometry(S.presetScenario("fido2-vault"));
+  assert.equal(vault.safe, false);
+  assert.deepEqual(plain(vault.classical.singlePointsOfFailure), ["rpid:wallet.example"]);
+  assert.deepEqual(plain(vault.classical.singlePointsOfCompromise), []);
+
+  const native = S.auditCustodyGeometry(S.presetScenario("native-pq"));
+  assert.equal(native.safe, true);
+  assert.equal(native.classical, null);
+  assert.equal(native.pq.safe, true);
+  assert.deepEqual(plain(native.findings), []);
+
+  // Cross-group shared domain between classical and PQ reserve is flagged.
+  const cross = S.presetScenario("hardware-multisig");
+  cross.pq.push({ id: "P2", domain: "Hardware-1", state: "usable" });
+  const crossAudit = S.auditCustodyGeometry(cross);
+  assert.equal(crossAudit.safe, false);
+  assert.ok(plain(crossAudit.findings).some((f) => f.code === "CROSS_GROUP_SHARED_DOMAIN"));
+
+  // Fail-closed invalid inputs.
+  assert.throws(() => S.auditCustodyGeometry(null));
+  assert.throws(() => S.auditCustodyGeometry({}));
+  assert.throws(() => S.auditCustodyGeometry({
+    threshold: 1,
+    locations: Array.from({ length: 17 }, (_, i) => "D" + i),
+    keys: { K: { copies: [{ lost_with: ["D0"], exposed_with: [] }] } },
+  }));
+  assert.throws(() => S.auditCustodyGeometry({
+    threshold: 1,
+    locations: ["home"],
+    keys: { K: { copies: [{ lost_with: ["unknown"], exposed_with: [] }] } },
+  }));
+});
+
+// Four classical and three reserve seats, each in its own domain.
+function separated(changes = {}) {
+  const base = plain(S.presetScenario("hardware-multisig"));
+  base.pq.push({ id: "P2", domain: "PQ-Offline-3", state: "usable" });
+  return withStates(base, changes);
+}
+
+const codes = (audit) => plain(audit.findings).map((item) => item.group + ":" + item.code);
+
+test("auditCustodyGeometry does not count lost seats as recovery keys", () => {
+  assert.equal(S.auditCustodyGeometry(separated()).safe, true);
+  assert.equal(S.auditCustodyGeometry(separated({ D: "lost" })).safe, true);
+
+  const pair = S.auditCustodyGeometry(separated({ A: "lost", B: "lost" }));
+  assert.equal(pair.safe, false);
+  assert.deepEqual(plain(pair.classical.singlePointsOfFailure), ["Hardware-3", "Hardware-4"]);
+
+  const single = S.auditCustodyGeometry(separated({ A: "lost", B: "lost", C: "lost" }));
+  assert.equal(single.safe, false);
+  assert.equal(single.classical.recoverable, false);
+  assert.deepEqual(codes(single), ["classical:UNRECOVERABLE"]);
+  assert.deepEqual(plain(single.findings[0].keys), ["A", "B", "C"]);
+
+  // A lost seat stays exposed through its domain.
+  const shared = separated({ A: "compromised", B: "lost" });
+  shared.classical[1].domain = "hardware-1";
+  assert.equal(S.auditCustodyGeometry(shared).classical.compromisedReachesQuorum, true);
+});
+
+test("auditCustodyGeometry applies a compromised domain to both groups", () => {
+  const input = separated({ A: "compromised" });
+  input.migrated = true;
+  assert.equal(S.auditCustodyGeometry(input).safe, true);
+  input.pq[0].domain = "Hardware-1";
+  const audit = S.auditCustodyGeometry(input);
+  assert.deepEqual(plain(audit.pq.quarantinedKeys), ["P0"]);
+  assert.equal(audit.safe, false);
+  assert.ok(codes(audit).includes("pq:FURTHER_SINGLE_POINT_OF_COMPROMISE"));
+});
+
+test("auditCustodyGeometry keeps classical exposure after MIGRA while a copy can lag", () => {
+  const exposed = separated({ A: "compromised", B: "compromised" });
+  exposed.migrated = true;
+  assert.equal(S.auditCustodyGeometry(exposed).safe, true);
+  for (const field of ["lagging", "untouched"]) {
+    const input = plain(exposed);
+    input.networks[field] = true;
+    const audit = S.auditCustodyGeometry(input);
+    assert.equal(audit.safe, false, field);
+    assert.ok(codes(audit).includes("classical:COMPROMISED_QUORUM"), field);
+  }
+  // Losing the classical keys after MIGRA is not a finding.
+  const lost = separated({ A: "lost", B: "lost", C: "lost", D: "lost" });
+  lost.migrated = true;
+  lost.networks.lagging = true;
+  assert.equal(S.auditCustodyGeometry(lost).safe, true);
+});
+
+test("auditCustodyGeometry rejects unknown domains and malformed scenarios", () => {
+  const declared = S.auditCustodyGeometry(separated(), { compromisedDomains: [" hardware-1 "] });
+  assert.deepEqual(plain(declared.classical.quarantinedKeys), ["A"]);
+  assert.equal(declared.safe, false);
+  assert.throws(() => S.auditCustodyGeometry(separated(), { compromisedDomains: ["Hardware-9"] }),
+    /Unknown compromised domain/);
+
+  const broken = [
+    [(s) => { s.classical[0].state = "compromized"; }, /classical\[0\]\.state/],
+    [(s) => { delete s.pq[0].state; }, /pq\[0\]\.state/],
+    [(s) => { s.classical[0].domain = 42; }, /classical\[0\]\.domain/],
+    [(s) => { s.classical[0].device = "constructor"; }, /classical\[0\]\.device/],
+    [(s) => { s.classical[0].rpId = ["wallet.example"]; }, /classical\[0\]\.rpId/],
+    [(s) => { s.classical = "none"; }, /classical must be a plain array/],
+    [(s) => { delete s.classical; }, /Missing field classical/],
+    [(s) => { delete s.pq; }, /Missing field pq/],
+    [(s) => { s.migrated = "yes"; }, /migrated must be a boolean/],
+    [(s) => { s.networks.lagging = 1; }, /networks\.lagging must be a boolean/],
+    [(s) => { s.compromised = ["Hardware-1"]; }, /Unknown field "compromised"/],
+  ];
+  for (const [change, reason] of broken) {
+    const input = separated();
+    change(input);
+    assert.throws(() => S.auditCustodyGeometry(input), reason);
+  }
+
+  const count = S.auditCustodyGeometry(scenario({ n: 2, m: 3 }));
+  assert.equal(count.safe, false);
+  assert.equal(count.findings[0].code, "INVALID_SCENARIO");
 });

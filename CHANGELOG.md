@@ -14,6 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **SDK viem adapter and persistent EIP-5792 store (#150).** Added the `@glaux-eth/sdk/viem` subpath adapter and `FileEip5792Store` in `@glaux-eth/sdk/node`.
 - **Published live testnet evidence (#137, #138, #139).** Published the [Issue #46](docs/proofs/issue-46/README.md) multi-testnet recovery bundle (software signers across Ethereum Sepolia and Arbitrum Sepolia) and the [Issue #47](docs/proofs/issue-47/live-v060-matrix.md) read-only four-Sepolia bundler and deployless ERC-6492 probe bundle.
 - **Testnet and Hegotá prep tooling (#140, #141, #145, #146).** Added `hegota-devnet-1` migration preparation and read-only live RPC probe tooling, the four-chain cost receipt collector, and `PUSH0`/`MCOPY`, SHA-256, `block_gas_limit`, and `--strict-p256` network qualification probes.
+- **Custody and policy linter.** Added [`sdk/src/coaLint.ts`](sdk/src/coaLint.ts) to check physical custody layouts and policy rotations offline, and `auditCustodyGeometry` in the [survival simulator](docs/survival-simulator/simulator.js).
 
 ### Changed
 
