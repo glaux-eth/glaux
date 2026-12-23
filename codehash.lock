@@ -290,6 +290,14 @@
       "canonical": false
     },
     {
+      "name": "GlauxStagioniEscrow",
+      "runtime_keccak": "0x23c452050886d8fd46f4c9586c1167b8f59b9b2fa5a7bda1d3bac773a167dac2",
+      "initcode_keccak": "0x35753f851a2b49c91fbf8c3770b763b73498584722a0eeb192919b1b7689aa20",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
       "name": "GlauxStarkDailyValidator",
       "runtime_keccak": "0xb07fae17302e34c0c368c0957b08653104f26ba603d575cd8546ae97a3e42487",
       "initcode_keccak": "0x8db610c655b990013aeb0a12fd01d6221708c3d912cb863a6dc3ad28385673c2",

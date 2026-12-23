@@ -128,6 +128,7 @@ VOUCH = "src/modules/Glaux8151VouchModule.sol"
 CAPABILITY_ACCOUNT = "src/modules/GlauxCapabilityFragmentAccount.sol"
 CALENDAR_VERIFIER = "src/modules/GlauxCalendarShrincsVerifier.sol"
 LEAN_SPHINCS = "src/modules/GlauxLeanSphincs160Verifier.sol"
+STAGIONI = "src/modules/GlauxStagioniEscrow.sol"
 
 POLICY_TESTS = "test/modules/GlauxPqPolicyModule.t.sol"
 DAILY_TESTS = "test/modules/GlauxPqDailyModule.t.sol"
@@ -147,6 +148,7 @@ PQ_FACTS_TESTS = "test/modules/GlauxPqAccountFactsLens.t.sol"
 MIGRATION_TESTS = "test/modules/eip7851/Glaux7851Migration.t.sol"
 VOUCH_TESTS = "test/modules/eip7851/Glaux8151Vouch.t.sol"
 CAPABILITY_TESTS = "test/modules/GlauxCapabilityFragmentAccount.t.sol"
+STAGIONI_TESTS = "test/modules/GlauxStagioniEscrow.t.sol"
 
 CATALOG: tuple[Mutant, ...] = (
     # ------------------------------------------------------------------------------ GlauxPqPolicyModule
@@ -1154,6 +1156,74 @@ CATALOG: tuple[Mutant, ...] = (
         test_path=CAPABILITY_TESTS,
         test_contracts=("GlauxCapabilityFragmentAccountTest",),
         test_names=("testAutomatedSignatureOutsideStandardProfile",),
+    ),
+    # --------------------------------------------------------------------------- GlauxStagioniEscrow
+    Mutant(
+        mutant_id="stagioni-commitment-binding",
+        path=STAGIONI,
+        original=_i(
+            16,
+            "|| t.commitment != _commitmentOf(account, id, t.asset, amount, maturity, beneficiaryGlauxId, salt)",
+        ),
+        replacement="",
+        guard="a claim opening must match the committed chain, escrow, and parameters",
+        test_path=STAGIONI_TESTS,
+        test_contracts=("StagioniClaimsTest",),
+        test_names=("testCommitmentRejectsDifferentChain", "testCommitmentRejectsDifferentEscrow"),
+    ),
+    Mutant(
+        mutant_id="stagioni-maturity-gate",
+        path=STAGIONI,
+        original=_i(8, "if (block.timestamp < start + maturity) revert NotMature();"),
+        replacement="",
+        guard="a claim cannot open before the tranche inactivity maturity",
+        test_path=STAGIONI_TESTS,
+        test_contracts=("StagioniClaimsTest",),
+        test_names=("testVetoLocalOnlyAndCannotImmediatelyReopen",),
+    ),
+    Mutant(
+        mutant_id="stagioni-veto-resets-anchor",
+        path=STAGIONI,
+        original=_i(8, "tranches[msg.sender][id].anchor = uint64(block.timestamp);"),
+        replacement="",
+        guard="vetoing a pending claim resets the tranche anchor so it cannot immediately reopen",
+        test_path=STAGIONI_TESTS,
+        test_contracts=("StagioniClaimsTest",),
+        test_names=("testVetoLocalOnlyAndCannotImmediatelyReopen",),
+    ),
+    Mutant(
+        mutant_id="stagioni-contest-window",
+        path=STAGIONI,
+        original=_i(8, "if (block.timestamp < uint256(c.openedAt) + window) revert ContestedPeriod();"),
+        replacement="",
+        guard="finalization waits for the full contest window after opening",
+        test_path=STAGIONI_TESTS,
+        test_contracts=("StagioniCurveTest",),
+        test_names=("testFiveTranchesRenewAndSettle",),
+    ),
+    Mutant(
+        mutant_id="stagioni-same-block-heartbeat",
+        path=STAGIONI,
+        original=_i(8, "return c.openedAt > heartbeat;"),
+        replacement=_i(8, "return c.openedAt >= heartbeat;"),
+        guard="a heartbeat in the same block invalidates a pending claim",
+        test_path=STAGIONI_TESTS,
+        test_contracts=("StagioniClaimsTest",),
+        test_names=("testSameBlockRenewalCancels",),
+    ),
+    Mutant(
+        mutant_id="stagioni-transfer-from-return",
+        path=STAGIONI,
+        original=_i(
+            12,
+            "if (result.length != 0 && (result.length != 32 || uint256(bytes32(result)) != 1))"
+            " revert InvalidFunding();",
+        ),
+        replacement="",
+        guard="ERC-20 funding accepts only empty return data or ABI-encoded true",
+        test_path=STAGIONI_TESTS,
+        test_contracts=("StagioniReservesTest",),
+        test_names=("testMalformedTransferFromReturnRevertsFunding", "testFalseTransferFromRevertsFunding"),
     ),
 )
 

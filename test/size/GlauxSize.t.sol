@@ -245,6 +245,10 @@ contract GlauxSizeTest is Test {
         _deployModule("GlauxClassicalPolicyModule.sol:GlauxClassicalPolicyModule", abi.encode(config));
     }
 
+    function test_EIP170_EIP3860_stagioniEscrow() public {
+        _deployModule("GlauxStagioniEscrow.sol:GlauxStagioniEscrow", abi.encode(uint64(30 days)));
+    }
+
     function test_EIP170_EIP3860_classicalPolicyValidator() public {
         vm.etch(P256_SOFT_ADDR, vm.getDeployedCode(P256_SOFT_ARTIFACT));
         address validator = _deployModule(
