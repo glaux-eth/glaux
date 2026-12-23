@@ -1355,6 +1355,552 @@
     rebuild();
   }
 
+  const MAX_CUSTODY_DOMAINS = 16;
+
+  function isPlainObject(value) {
+    if (value === null || typeof value !== "object" || Array.isArray(value) || ArrayBuffer.isView(value)) {
+      return false;
+    }
+    const proto = Object.getPrototypeOf(value);
+    return proto === null ||
+      (Object.getPrototypeOf(proto) === null && Object.prototype.toString.call(value) === "[object Object]");
+  }
+
+  function ownPlainEntries(value, name) {
+    if (!isPlainObject(value)) throw new TypeError(name + " must be a plain object.");
+    const keys = Reflect.ownKeys(value);
+    const entries = [];
+    for (const key of keys) {
+      if (typeof key === "symbol") throw new TypeError(name + " must not have symbol keys.");
+      const desc = Object.getOwnPropertyDescriptor(value, key);
+      if (!desc || !Object.prototype.hasOwnProperty.call(desc, "value")) {
+        throw new TypeError(name + "." + key + " must be a data property.");
+      }
+      entries.push([key, desc.value]);
+    }
+    return entries;
+  }
+
+  function readAllowedObject(value, allowed, name) {
+    const entries = ownPlainEntries(value, name);
+    const out = Object.create(null);
+    for (const [key, fieldValue] of entries) {
+      if (!allowed.includes(key)) throw new Error("Unknown field " + JSON.stringify(key) + " in " + name + ".");
+      out[key] = fieldValue;
+    }
+    return out;
+  }
+
+  function readDenseArray(value, name) {
+    if (!Array.isArray(value)) throw new TypeError(name + " must be a plain array.");
+    const proto = Object.getPrototypeOf(value);
+    const grandProto = proto ? Object.getPrototypeOf(proto) : null;
+    if (!proto || !grandProto || Object.getPrototypeOf(grandProto) !== null) {
+      throw new TypeError(name + " must be a plain array.");
+    }
+    const keys = Reflect.ownKeys(value);
+    if (keys.length !== value.length + 1) {
+      throw new TypeError(name + " must be a dense array with no extra properties.");
+    }
+    const out = [];
+    for (let index = 0; index < value.length; index++) {
+      const desc = Object.getOwnPropertyDescriptor(value, index);
+      if (!desc || !Object.prototype.hasOwnProperty.call(desc, "value")) {
+        throw new TypeError(name + "[" + index + "] must be a data property.");
+      }
+      out.push(desc.value);
+    }
+    return out;
+  }
+
+  function checkStrictId(id, kind) {
+    if (typeof id !== "string" || id.length === 0) {
+      throw new Error("Invalid " + kind + " id: must be non-empty printable ASCII.");
+    }
+    for (let i = 0; i < id.length; i++) {
+      const code = id.charCodeAt(i);
+      if (code < 0x21 || code > 0x7e || code === 0x2c || code === 0x3d) {
+        throw new Error("Invalid " + kind + " id " + JSON.stringify(id) + ".");
+      }
+    }
+    return id;
+  }
+
+  function readStrictIdList(value, what, kind) {
+    const items = readDenseArray(value, what);
+    const ids = [];
+    const seen = new Set();
+    for (const item of items) {
+      if (typeof item !== "string") throw new TypeError(what + " must hold strings.");
+      const id = checkStrictId(item, kind);
+      if (seen.has(id)) throw new Error(what + " lists " + id + " twice.");
+      seen.add(id);
+      ids.push(id);
+    }
+    return ids;
+  }
+
+  function popcount32(value) {
+    let x = value >>> 0;
+    x -= (x >>> 1) & 0x55555555;
+    x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+    return (((x + (x >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
+  }
+
+  function maskDomains(domains, mask) {
+    const out = [];
+    for (let i = 0; i < domains.length; i++) {
+      if ((mask & (1 << i)) !== 0) out.push(domains[i]);
+    }
+    return Object.freeze(out);
+  }
+
+  function physicalKeyUsable(key, predicate) {
+    for (const copy of key.copies) {
+      if (predicate(copy)) return true;
+    }
+    if (key.shares !== null) {
+      let availableParts = 0;
+      for (const partCopies of key.shares.parts) {
+        for (const copy of partCopies) {
+          if (predicate(copy)) {
+            availableParts += 1;
+            break;
+          }
+        }
+      }
+      return availableParts >= key.shares.threshold;
+    }
+    return false;
+  }
+
+  function parsePhysicalCopies(value, domainIndex, what) {
+    const list = readDenseArray(value, what);
+    if (list.length === 0) throw new Error(what + ": copies must not be empty.");
+    return list.map((item, index) => {
+      const fields = readAllowedObject(item, ["lost_with", "exposed_with"], what + "[" + index + "]");
+      if (fields.lost_with === undefined) throw new Error(what + "[" + index + "]: missing field lost_with.");
+      if (fields.exposed_with === undefined) throw new Error(what + "[" + index + "]: missing field exposed_with.");
+      const lost = readStrictIdList(fields.lost_with, what + "[" + index + "].lost_with", "domain");
+      if (lost.length === 0) throw new Error(what + "[" + index + "]: lost_with must name at least one domain.");
+      const exposed = readStrictIdList(fields.exposed_with, what + "[" + index + "].exposed_with", "domain");
+      let lostWith = 0;
+      let exposedWith = 0;
+      for (const id of lost) {
+        const bit = domainIndex.get(id);
+        if (bit === undefined) throw new Error("Unknown domain " + JSON.stringify(id) + ".");
+        lostWith |= 1 << bit;
+      }
+      for (const id of exposed) {
+        const bit = domainIndex.get(id);
+        if (bit === undefined) throw new Error("Unknown domain " + JSON.stringify(id) + ".");
+        exposedWith |= 1 << bit;
+      }
+      return {lostWith, exposedWith};
+    });
+  }
+
+  function parsePhysicalThreshold(value, count, what) {
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > count) {
+      throw new RangeError(what + " threshold " + String(value) + " must be between 1 and " + count + ".");
+    }
+    return value;
+  }
+
+  function parsePhysicalGeometry(input) {
+    const fields = readAllowedObject(
+      input,
+      ["threshold", "keys", "devices", "locations", "cloud_accounts"],
+      "layout"
+    );
+    const domains = [];
+    const domainIndex = new Map();
+    for (const kind of ["devices", "locations", "cloud_accounts"]) {
+      if (fields[kind] !== undefined) {
+        for (const id of readStrictIdList(fields[kind], kind, "domain")) {
+          if (domainIndex.has(id)) throw new Error("Domain " + JSON.stringify(id) + " is declared twice.");
+          domainIndex.set(id, domains.length);
+          domains.push(id);
+        }
+      }
+    }
+    if (domains.length < 1 || domains.length > MAX_CUSTODY_DOMAINS) {
+      throw new RangeError("Expected 1 to " + MAX_CUSTODY_DOMAINS + " domains, found " + domains.length + ".");
+    }
+    if (fields.keys === undefined) throw new Error("Missing field keys.");
+    if (fields.threshold === undefined) throw new Error("Missing field threshold.");
+    const keyEntries = ownPlainEntries(fields.keys, "keys");
+    const threshold = parsePhysicalThreshold(fields.threshold, keyEntries.length, "layout");
+    const keys = keyEntries.map(([rawId, keyVal]) => {
+      const id = checkStrictId(rawId, "key");
+      const keyFields = readAllowedObject(keyVal, ["copies", "shares"], "key " + id);
+      const copies = keyFields.copies !== undefined
+        ? parsePhysicalCopies(keyFields.copies, domainIndex, "key " + id + ".copies")
+        : [];
+      let shares = null;
+      if (keyFields.shares !== undefined) {
+        const shareFields = readAllowedObject(keyFields.shares, ["threshold", "parts"], "key " + id + ".shares");
+        if (shareFields.parts === undefined) throw new Error("key " + id + ": missing field parts.");
+        if (shareFields.threshold === undefined) throw new Error("key " + id + ": missing field threshold.");
+        const partEntries = ownPlainEntries(shareFields.parts, "key " + id + ".shares.parts");
+        const shareThreshold = parsePhysicalThreshold(shareFields.threshold, partEntries.length, "shares");
+        const parts = partEntries.map(([rawPartId, partVal]) => {
+          const partId = checkStrictId(rawPartId, "share");
+          return parsePhysicalCopies(partVal, domainIndex, "key " + id + " share " + partId);
+        });
+        shares = {threshold: shareThreshold, parts};
+      }
+      if (copies.length === 0 && shares === null) {
+        throw new Error("key " + id + ": expected at least one full copy or a set of shares.");
+      }
+      return {id, copies, shares};
+    });
+    return {threshold, domains, domainIndex, keys};
+  }
+
+  function simulatePhysicalGeometry(parsed, compromisedMask) {
+    const quarantined = parsed.keys.map((key) =>
+      physicalKeyUsable(key, (copy) => (copy.exposedWith & compromisedMask) !== 0));
+    const quarantinedKeys = parsed.keys.filter((_, i) => quarantined[i]).map((k) => k.id);
+
+    const reachesExposure = (mask) => {
+      let count = 0;
+      for (const key of parsed.keys) {
+        if (physicalKeyUsable(key, (copy) => (copy.exposedWith & mask) !== 0)) count += 1;
+      }
+      return count >= parsed.threshold;
+    };
+
+    const compromisedReachesQuorum = reachesExposure(compromisedMask);
+    let furtherPointsOfCompromise = null;
+    if (!compromisedReachesQuorum) {
+      let furtherMask = 0;
+      for (let i = 0; i < parsed.domains.length; i++) {
+        if (reachesExposure(compromisedMask | (1 << i))) furtherMask |= 1 << i;
+      }
+      furtherPointsOfCompromise = maskDomains(parsed.domains, furtherMask);
+    }
+
+    const lossMatch = [0, 0, 0, 0];
+    const lossTotal = [0, 0, 0, 0];
+    const expMatch = [0, 0, 0];
+    const expTotal = [0, 0, 0];
+    let allLossMatch = 0;
+    let allLossTotal = 0;
+    let allExpMatch = 0;
+    let allExpTotal = 0;
+    const lossScenarios1 = [];
+    const lossScenarios2 = [];
+    const expScenarios1 = [];
+    const expScenarios2 = [];
+
+    const totalSubsets = 1 << parsed.domains.length;
+    for (let mask = 0; mask < totalSubsets; mask++) {
+      const size = popcount32(mask);
+      if (size === 1 || size === 2) {
+        const survivingKeys = [];
+        const exposedKeys = [];
+        for (let i = 0; i < parsed.keys.length; i++) {
+          const key = parsed.keys[i];
+          if (!quarantined[i] && physicalKeyUsable(key, (copy) => (copy.lostWith & mask) === 0)) {
+            survivingKeys.push(key.id);
+          }
+          if (physicalKeyUsable(key, (copy) => (copy.exposedWith & mask) !== 0)) {
+            exposedKeys.push(key.id);
+          }
+        }
+        const recovered = survivingKeys.length >= parsed.threshold;
+        const reached = exposedKeys.length >= parsed.threshold;
+        const domains = maskDomains(parsed.domains, mask);
+        const lossCase = Object.freeze({
+          domains,
+          survivingKeys: Object.freeze(survivingKeys),
+          keyCount: survivingKeys.length,
+          quorum: recovered
+        });
+        const expCase = Object.freeze({
+          domains,
+          exposedKeys: Object.freeze(exposedKeys),
+          keyCount: exposedKeys.length,
+          quorum: reached
+        });
+        if (size === 1) {
+          lossScenarios1.push(lossCase);
+          expScenarios1.push(expCase);
+        } else {
+          lossScenarios2.push(lossCase);
+          expScenarios2.push(expCase);
+        }
+        allLossTotal += 1;
+        allExpTotal += 1;
+        if (recovered) allLossMatch += 1;
+        if (reached) allExpMatch += 1;
+        lossTotal[size] += 1;
+        if (recovered) lossMatch[size] += 1;
+        expTotal[size] += 1;
+        if (reached) expMatch[size] += 1;
+      } else {
+        let survivingCount = 0;
+        let exposedCount = 0;
+        for (let i = 0; i < parsed.keys.length; i++) {
+          const key = parsed.keys[i];
+          if (!quarantined[i] && physicalKeyUsable(key, (copy) => (copy.lostWith & mask) === 0)) survivingCount += 1;
+          if (physicalKeyUsable(key, (copy) => (copy.exposedWith & mask) !== 0)) exposedCount += 1;
+        }
+        const recovered = survivingCount >= parsed.threshold;
+        const reached = exposedCount >= parsed.threshold;
+        allLossTotal += 1;
+        allExpTotal += 1;
+        if (recovered) allLossMatch += 1;
+        if (reached) allExpMatch += 1;
+        if (size < 4) {
+          lossTotal[size] += 1;
+          if (recovered) lossMatch[size] += 1;
+        }
+        if (size < 3) {
+          expTotal[size] += 1;
+          if (reached) expMatch[size] += 1;
+        }
+      }
+    }
+
+    const recoverable = lossMatch[0] !== 0;
+    const singlePointsOfFailure = recoverable
+      ? Object.freeze(lossScenarios1.filter((s) => !s.quorum).flatMap((s) => s.domains))
+      : null;
+    const singlePointsOfCompromise = Object.freeze(
+      expScenarios1.filter((s) => s.quorum).flatMap((s) => s.domains)
+    );
+    const compromisedDomains = maskDomains(parsed.domains, compromisedMask);
+    const findings = [];
+    if (compromisedReachesQuorum) {
+      findings.push(Object.freeze({
+        code: "COMPROMISED_QUORUM",
+        severity: "critical",
+        message: "Declared compromise (" + listIds(compromisedDomains) + ") reaches quorum (" +
+          listIds(quarantinedKeys) + ").",
+        domains: compromisedDomains,
+        keys: Object.freeze(quarantinedKeys.slice())
+      }));
+    }
+    if (!recoverable) {
+      findings.push(Object.freeze({
+        code: "UNRECOVERABLE",
+        severity: "critical",
+        message: "Quorum is unreachable even without additional domain losses.",
+        keys: Object.freeze(quarantinedKeys.slice())
+      }));
+    }
+    if (singlePointsOfFailure !== null && singlePointsOfFailure.length > 0) {
+      findings.push(Object.freeze({
+        code: "SINGLE_POINT_OF_FAILURE",
+        severity: "critical",
+        message: "Single domain loss breaks recovery: " + listIds(singlePointsOfFailure) + ".",
+        domains: singlePointsOfFailure
+      }));
+    }
+    if (singlePointsOfCompromise.length > 0) {
+      findings.push(Object.freeze({
+        code: "SINGLE_POINT_OF_COMPROMISE",
+        severity: "critical",
+        message: "Single domain compromise reaches quorum: " + listIds(singlePointsOfCompromise) + ".",
+        domains: singlePointsOfCompromise
+      }));
+    }
+    const hasFurtherRisk =
+      compromisedMask !== 0 && furtherPointsOfCompromise !== null && furtherPointsOfCompromise.length > 0;
+    if (hasFurtherRisk) {
+      findings.push(Object.freeze({
+        code: "FURTHER_SINGLE_POINT_OF_COMPROMISE",
+        severity: "warning",
+        message: "One additional compromised domain reaches quorum: " + listIds(furtherPointsOfCompromise) + ".",
+        domains: furtherPointsOfCompromise
+      }));
+    }
+
+    const safe =
+      recoverable &&
+      !compromisedReachesQuorum &&
+      singlePointsOfFailure !== null &&
+      singlePointsOfFailure.length === 0 &&
+      singlePointsOfCompromise.length === 0 &&
+      !hasFurtherRisk;
+
+    const pct = (m, t) => (t === 0 ? null : (100 * m) / t);
+    return Object.freeze({
+      mode: "physical",
+      safe,
+      threshold: parsed.threshold,
+      keys: Object.freeze(parsed.keys.map((k) => k.id)),
+      domains: Object.freeze(parsed.domains.slice()),
+      compromisedDomains,
+      quarantinedKeys: Object.freeze(quarantinedKeys),
+      recoverable,
+      compromisedReachesQuorum,
+      furtherPointsOfCompromise,
+      singlePointsOfFailure,
+      singlePointsOfCompromise,
+      lossSurvival: Object.freeze([0, 1, 2, 3].map((size) => Object.freeze({
+        domains: size,
+        recoverable: lossMatch[size],
+        total: lossTotal[size],
+        percent: pct(lossMatch[size], lossTotal[size])
+      }))),
+      compromiseQuorum: Object.freeze([1, 2].map((size) => Object.freeze({
+        domains: size,
+        reachesQuorum: expMatch[size],
+        total: expTotal[size],
+        percent: pct(expMatch[size], expTotal[size])
+      }))),
+      allLoss: Object.freeze({matching: allLossMatch, total: allLossTotal, percent: pct(allLossMatch, allLossTotal)}),
+      allCompromise: Object.freeze({matching: allExpMatch, total: allExpTotal, percent: pct(allExpMatch, allExpTotal)}),
+      lossScenarios: Object.freeze(lossScenarios1.concat(lossScenarios2)),
+      compromiseScenarios: Object.freeze(expScenarios1.concat(expScenarios2)),
+      findings: Object.freeze(findings)
+    });
+  }
+
+  function auditScenarioGroup(seats, isClassical, extraCompromised) {
+    if (seats.length < 2) return null;
+    const domains = [];
+    const keyToIndex = new Map();
+    const registerDomain = (rawKey, label) => {
+      const existing = keyToIndex.get(rawKey);
+      if (existing !== undefined) return existing;
+      const idx = domains.length;
+      if (idx >= MAX_CUSTODY_DOMAINS) {
+        throw new RangeError("Scenario exceeds " + MAX_CUSTODY_DOMAINS + " custody domains.");
+      }
+      keyToIndex.set(rawKey, idx);
+      domains.push(label);
+      return idx;
+    };
+
+    let compromisedMask = 0;
+    const keys = seats.map((seatItem) => {
+      const rawDomain = seatItem.domain ? "dom:" + domainKey(seatItem.domain) : "seat:" + seatItem.id;
+      const label = seatItem.domain || ("seat:" + seatItem.id);
+      const domBit = 1 << registerDomain(rawDomain, label);
+      let lostWith = domBit;
+      const exposedWith = domBit;
+      if (isClassical && seatItem.kind === 2 && seatItem.rpId) {
+        const rpLabel = "rpid:" + seatItem.rpId;
+        lostWith |= 1 << registerDomain(rpLabel, rpLabel);
+      }
+      if (seatItem.state === "compromised") compromisedMask |= domBit;
+      return {id: seatItem.id, copies: [{lostWith, exposedWith}], shares: null};
+    });
+    for (const d of extraCompromised) {
+      const idx = keyToIndex.get("dom:" + domainKey(d)) ?? keyToIndex.get(d);
+      if (idx !== undefined) compromisedMask |= 1 << idx;
+    }
+    return simulatePhysicalGeometry({threshold: 2, domains, domainIndex: keyToIndex, keys}, compromisedMask);
+  }
+
+  /**
+   * Pure deterministic custody-domain geometry audit. Accepts either a direct physical custody layout
+   * ({threshold, devices?, locations?, cloud_accounts?, keys}) over 1 to 16 domains, or a survival
+   * simulator scenario ({classical, pq, ...}). Fail-closed on malformed inputs.
+   */
+  function auditCustodyGeometry(config, options) {
+    if (!isPlainObject(config)) throw new TypeError("config must be a plain object.");
+    let extraCompromised = [];
+    if (options !== undefined) {
+      const optFields = readAllowedObject(options, ["compromisedDomains"], "options");
+      if (optFields.compromisedDomains !== undefined) {
+        const list = readDenseArray(optFields.compromisedDomains, "options.compromisedDomains");
+        for (const item of list) {
+          if (typeof item !== "string" || item.length === 0) {
+            throw new TypeError("options.compromisedDomains must hold non-empty strings.");
+          }
+        }
+        extraCompromised = list;
+      }
+    }
+
+    if (has(config, "keys") || has(config, "threshold")) {
+      const parsed = parsePhysicalGeometry(config);
+      let compromisedMask = 0;
+      for (const domain of extraCompromised) {
+        const bit = parsed.domainIndex.get(domain);
+        if (bit === undefined) throw new Error("Unknown compromised domain " + JSON.stringify(domain) + ".");
+        compromisedMask |= 1 << bit;
+      }
+      return simulatePhysicalGeometry(parsed, compromisedMask);
+    }
+
+    if (!has(config, "classical") && !has(config, "pq")) {
+      throw new Error("config must be a physical custody layout or a survival simulator scenario.");
+    }
+
+    const normalized = normalize(config);
+    if (normalized.errors.length > 0) {
+      return Object.freeze({
+        mode: "scenario",
+        safe: false,
+        errors: Object.freeze(normalized.errors.slice()),
+        classical: null,
+        pq: null,
+        findings: Object.freeze([Object.freeze({
+          code: "INVALID_SCENARIO",
+          severity: "critical",
+          message: normalized.errors.join(" ")
+        })])
+      });
+    }
+
+    const s = normalized.scenario;
+    const classical = auditScenarioGroup(s.classical, true, extraCompromised);
+    const pq = auditScenarioGroup(s.pq, false, extraCompromised);
+    const findings = [];
+    const activeClassical = s.classical.length > 0 && !s.migrated;
+
+    if (activeClassical && classical !== null) {
+      for (const item of classical.findings) {
+        findings.push(Object.freeze(Object.assign({group: "classical"}, item)));
+      }
+    }
+    if (pq !== null) {
+      for (const item of pq.findings) {
+        findings.push(Object.freeze(Object.assign({group: "pq"}, item)));
+      }
+    }
+    if (activeClassical && pq !== null) {
+      const classicalDomains = new Map();
+      for (const seatItem of s.classical) {
+        if (seatItem.domain) classicalDomains.set(domainKey(seatItem.domain), seatItem.domain);
+      }
+      const overlap = [];
+      for (const seatItem of s.pq) {
+        if (seatItem.domain && classicalDomains.has(domainKey(seatItem.domain))) {
+          const label = classicalDomains.get(domainKey(seatItem.domain));
+          if (!overlap.includes(label)) overlap.push(label);
+        }
+      }
+      if (overlap.length > 0) {
+        findings.push(Object.freeze({
+          group: "cross",
+          code: "CROSS_GROUP_SHARED_DOMAIN",
+          severity: "warning",
+          message: "Domain spans classical and reserve groups: " + listIds(overlap) + ".",
+          domains: Object.freeze(overlap)
+        }));
+      }
+    }
+
+    const classicalSafe = !activeClassical || (classical !== null && classical.safe);
+    const pqSafe = pq === null || pq.safe;
+    const crossSafe = !findings.some((f) => f.code === "CROSS_GROUP_SHARED_DOMAIN");
+    return Object.freeze({
+      mode: "scenario",
+      safe: classicalSafe && pqSafe && crossSafe,
+      errors: Object.freeze([]),
+      classical,
+      pq,
+      findings: Object.freeze(findings)
+    });
+  }
+
   const api = Object.freeze({
     SCHEMA,
     SOURCE,
@@ -1364,12 +1910,14 @@
     PRESET_IDS,
     SCENARIOS,
     SEAT_STATES,
+    MAX_CUSTODY_DOMAINS,
     normalize,
     presetScenario,
     verdictFor,
     evaluate,
     report,
-    applyScenario
+    applyScenario,
+    auditCustodyGeometry
   });
 
   root.GlauxSurvival = api;
