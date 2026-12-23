@@ -329,7 +329,7 @@
 
     // -------------------------------------------------------------- panel 3: calldata
 
-    async function readTarget(pack, signal) {
+    async function readTarget(pack, spend, signal) {
       if ($("target").value === "absent") {
         const chain = presetChain();
         if (!chain) G.fail("wrong-chain", "choose one of the four testnets in panel 1");
@@ -339,9 +339,7 @@
       const probe = await G.probeAccount(rpc, { address: pack.account, expectedChainId, signal });
       if (probe.code.kind === "empty") return { chainId: probe.chainId, anchored: false };
       if (probe.code.kind !== "glaux") G.fail("wrong-state", `The account address holds something else. ${describeCode(probe.code)}`);
-      const failed = probe.checks.find((check) => !check.ok);
-      if (failed) G.fail("wrong-state", `A check failed on the account: ${failed.label}.`);
-      return G.targetFromProbe(probe);
+      return G.targetFromProbe(probe, pack, { spend });
     }
 
     const describeCall = (call) =>
@@ -468,7 +466,7 @@
         const pack = G.parsePackage($("package").value);
         const spendText = $("spend").value.trim();
         const spend = spendText ? G.parseSpend(spendText) : undefined;
-        const target = await readTarget(pack, signal);
+        const target = await readTarget(pack, spend, signal);
         const plan = G.planTransactions(pack, target, { spend, now: Math.floor(Date.now() / 1000) });
         return renderPlan(pack, plan);
       });

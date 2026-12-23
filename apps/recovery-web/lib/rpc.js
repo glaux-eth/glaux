@@ -187,13 +187,13 @@
     ]);
     const pinned = G.CONTRACTS.find((item) => item.role === "I").codeHash;
     const module = decodeModule(moduleData);
-    const check = (label, ok) => result.checks.push({ label, ok });
+    const check = (label, ok, moduleOnly = false) => result.checks.push({ label, ok, moduleOnly });
     check("implementation code matches the v0.6.0 pin", G.keccakHex(implementationCode) === pinned);
     check("initHash() matches the v0.6.0 pin", initHash === G.INIT_HASH);
     check("isPqMode() agrees with state()", BigInt(modeWord) === (state.modePq ? 1n : 0n));
     if (module.address !== G.ZERO_ADDRESS) {
       const moduleCode = await readCode(rpc, module.address, tag, options);
-      check("module code matches the hash the account stores", G.keccakHex(moduleCode) === module.codeHash);
+      check("module code matches the hash the account stores", G.keccakHex(moduleCode) === module.codeHash, true);
     }
     return { ...result, anchored: state.anchored, state, pqRoot: root32, module };
   }

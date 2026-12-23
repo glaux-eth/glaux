@@ -747,6 +747,12 @@ describe("PQ reserve changes and MIGRA", () => {
     assert.deepEqual(inner(plan(pack(), chain(1, 2, { modePq: true }))), [pqCertInPqMode(3)]);
   });
 
+  test("raw MIGRA is refused once the account is in PQ mode", () => {
+    const raw = glaux.parsePackage(JSON.stringify({ commitment: C0, account_calldata: MIGRA_3 }));
+    assert.deepEqual(inner(plan(raw, chain(2, 3))), [MIGRA_3]);
+    assert.throws(() => plan(raw, chain(2, 3, { modePq: true })), code("wrong-state"));
+  });
+
   test("a spend goes with the updates after the last change, never with a migration", () => {
     const signed = glaux.parseSpend(SPEND);
     const spend = { ...signed, opening: { ...signed.opening, commitment: commitment(2, 3) } };
@@ -828,7 +834,15 @@ describe("PQ reserve changes and MIGRA", () => {
         d.pq_changes = [change(2, 0)];
         Object.assign(d, more);
       });
-    assert.deepEqual(inner(plan(glaux.parsePackage(data()))), [pqCertInPqMode(2)]);
+    const native = glaux.parsePackage(data());
+    assert.deepEqual(inner(plan(native)), [pqCertInPqMode(2)]);
+    const initialized = anchoredTarget({ modePq: true });
+    const target = { ...initialized, state: { ...initialized.state, pqRoot: root(1) } };
+    assert.deepEqual(inner(plan(native, target)), [pqCertInPqMode(2)]);
+    assert.throws(() => plan(native, { ...target, state: { ...target.state, pqEpoch: 2 } }), code("state-mismatch"));
+    assert.throws(() => glaux.planTransactions(native, freshTarget(), { spend: glaux.parseSpend(SPEND) }), code("wrong-state"));
+    const raw = glaux.parsePackage(JSON.stringify({ birth: born, account_calldata: MIGRA_2 }));
+    assert.throws(() => plan(raw), code("wrong-state"));
     assert.throws(() => glaux.parsePackage(data({ migra: MIGRA_2 })), code("migra-mismatch"));
   });
 
@@ -837,7 +851,23 @@ describe("PQ reserve changes and MIGRA", () => {
     const views = accountViews(stateWord({ commitment: commitment(1, 2), updateNonce: 1 }), root(2));
     const node = mockNode({ codes: { [data.account]: glaux.cloneRuntime(IMPLEMENTATION), [IMPLEMENTATION]: "0x6000" }, views });
     const probe = await glaux.probeAccount(rpcFor(node), { address: data.account });
-    assert.deepEqual(inner(plan(data, glaux.targetFromProbe(probe))), [pqCert(3, 1), config(2, 3)]);
+    assert.deepEqual(inner(plan(data, glaux.targetFromProbe({ ...probe, checks: [] }))), [pqCert(3, 1), config(2, 3)]);
+  });
+
+  test("an unavailable module does not block base recovery on a migrated copy", async () => {
+    const data = withMigra(MIGRA_2);
+    const views = accountViews(stateWord({ commitment: commitment(1, 2), updateNonce: 1, modePq: true }), root(2));
+    views[glaux.VIEWS["isPqMode()"]] = word(1);
+    views[glaux.VIEWS["module()"]] = "0x" + "00".repeat(12) + MODULE.slice(2) + join(word(1), word(2));
+    const node = mockNode({ codes: { [data.account]: glaux.cloneRuntime(IMPLEMENTATION), [IMPLEMENTATION]: "0x6000" }, views });
+    const probe = await glaux.probeAccount(rpcFor(node), { address: data.account });
+    assert.throws(() => glaux.targetFromProbe(probe, data), code("wrong-state"));
+
+    // The test RPC returns placeholder implementation code. Substitute a successful pin check for this copy.
+    const verified = { ...probe, checks: [{ ...probe.checks[0], ok: true }, ...probe.checks.slice(1)] };
+    assert.equal(verified.checks.at(-1).ok, false);
+    assert.throws(() => glaux.targetFromProbe(verified), code("wrong-state"));
+    assert.deepEqual(inner(plan(data, glaux.targetFromProbe(verified, data))), [pqCertInPqMode(3)]);
   });
 
   test("certificate and MIGRA framing agrees with the shared codec vectors", () => {

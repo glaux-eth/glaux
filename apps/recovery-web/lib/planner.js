@@ -313,19 +313,21 @@
    */
   function locate(pack, target) {
     const pq = pack.pqChanges.length > 0 || pack.migra !== undefined;
-    if (!target.anchored) {
-      if (!pack.birth) fail("missing-birth", "the account does not exist on this chain yet, so the birth segment is needed");
-      const modePq = pack.birth.form === "native-pq";
-      return { applied: 0, commitment: pack.commitment, reserve: pq ? pack.reserves[0] : undefined, modePq };
-    }
-    const { state } = target;
-    if (state.upgraded) fail("wrong-state", "the account has been upgraded; v0.6.0 calldata no longer applies");
     const raw = pack.accountCalldata;
-    if (state.modePq) {
-      // With a PQ history the classical updates are skipped. Without one there is nothing this data could still do.
+    const { state } = target;
+    if (target.anchored && state.upgraded) fail("wrong-state", "the account has been upgraded; v0.6.0 calldata no longer applies");
+    const modePq = target.anchored ? state.modePq : pack.birth?.form === "native-pq";
+    if (modePq) {
       if ((!pq && pack.blocks.length) || target.wantsSpend || raw?.blocks.length || raw?.spend) {
         fail("wrong-state", "the account is in post-quantum mode; classical updates and spends are closed");
       }
+      if (raw?.path === "glaux.migra") fail("wrong-state", "the account is already in post-quantum mode; MIGRA is closed");
+    }
+    if (!target.anchored) {
+      if (!pack.birth) fail("missing-birth", "the account does not exist on this chain yet, so the birth segment is needed");
+      return { applied: 0, commitment: pack.commitment, reserve: pq ? pack.reserves[0] : undefined, modePq };
+    }
+    if (modePq) {
       const applied = Math.min(state.updateNonce, pack.blocks.length);
       return { applied, commitment: undefined, reserve: pq ? findReserve(pack, state) : undefined, modePq: true };
     }
@@ -365,7 +367,13 @@
   }
 
   /** The planning target of a probed glaux account. pqRoot() goes along with state() to tell the PQ epoch. */
-  const targetFromProbe = ({ chainId, anchored, state, pqRoot }) => ({ chainId, anchored, state: { ...state, pqRoot } });
+  function targetFromProbe({ chainId, anchored, state, pqRoot, checks }, pack, { spend } = {}) {
+    // The core can apply signed recovery operations even if the registered module is unavailable on this chain.
+    const coreOnly = pack && !spend && (pack.pqChanges.length > 0 || pack.migra !== undefined);
+    const failed = checks.find((check) => !check.ok && !(coreOnly && check.moduleOnly));
+    if (failed) fail("wrong-state", `A check failed on the account: ${failed.label}.`);
+    return { chainId, anchored, state: { ...state, pqRoot } };
+  }
 
   /**
    * Plans the GlauxEntry transactions for one chain.
