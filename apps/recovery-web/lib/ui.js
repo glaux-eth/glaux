@@ -341,7 +341,7 @@
       if (probe.code.kind !== "glaux") G.fail("wrong-state", `The account address holds something else. ${describeCode(probe.code)}`);
       const failed = probe.checks.find((check) => !check.ok);
       if (failed) G.fail("wrong-state", `A check failed on the account: ${failed.label}.`);
-      return { chainId: probe.chainId, anchored: probe.anchored, state: probe.state };
+      return G.targetFromProbe(probe);
     }
 
     const describeCall = (call) =>
@@ -443,6 +443,8 @@
           ["Account", mono(G.checksumAddress(plan.account))],
           ["Birth segment", pack.birth ? (pack.birth.form === "native-pq" ? "post-quantum" : `${pack.birth.n} classical keys`) : "not included"],
           ["Signed updates", `${pack.blocks.length} in the data, ${plan.applied} already on this chain`],
+          ...(pack.pqChanges.length ? [["PQ reserve changes", `${pack.pqChanges.length} in the data`]] : []),
+          ...(pack.migra ? [["Migration", `signed MIGRA for PQ epoch ${pack.migra.epoch}`]] : []),
         ]),
         note("info", "Framing, key hashes and commitments were checked. Signatures were not: the account contract checks them."),
       ];
@@ -450,7 +452,7 @@
       if (typed && typed !== plan.account) nodes.push(note("warn", "This data is for a different account than the one in panel 1."));
       if (plan.warnings.length) nodes.push(list(plan.warnings));
       if (plan.steps.length === 0) {
-        nodes.push(note("good", "Nothing to send: the account on this chain already has every update in this data."));
+        nodes.push(note("good", "Nothing to send: this data holds nothing that the account on this chain can still take."));
         return nodes;
       }
       const steps = plan.steps.map((step, i) => renderStep(step, i, plan.steps.length, i === 0));

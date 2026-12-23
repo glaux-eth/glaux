@@ -225,19 +225,118 @@
     return { form: "classical", n, slotHashes, ...vector, salt, x, commitment, curveKeys, pqProofs };
   }
 
+  // ---------------------------------------------------------------- PQ certificates and MIGRA
+  // Grammar only. How they bind to a history is checked by the planner.
+
+  const PQ_OPENING_BYTES = 4 + 4 * 32;
+  // Room for MIGRA with four certificates that each replace every key.
+  const MAX_MIGRA_BYTES = 262144;
+
+  /** Two signature legs, each index, public key and signature. */
+  function readPqPair(r) {
+    return [0, 1].map(() => {
+      const index = r.uint(1, "PQ signer index");
+      if (index > 3) bad(`PQ signer index: ${index} is out of range`);
+      const publicKey = r.hex(32, "PQ public key");
+      r.take(SLH_SIGNATURE_BYTES, "PQ signature");
+      return { index, publicKey, keyId: keyId(publicKey) };
+    });
+  }
+
+  /**
+   * One certificate: opening, the four new key IDs, the pair, then one proof per key it adds. A descriptor and MIGRA
+   * use the PqOpening. glaux.pqCert with MODE_PQ clear uses the longer HashOpening.
+   */
+  function readCertificate(r, hashOpening = false) {
+    if (hashOpening) {
+      const n = r.uint(1, "opening key count");
+      if (n !== 3 && n !== 4) bad(`opening: a classical account has 3 or 4 keys, not ${n}`);
+      r.take(32 * n, "opening slot hashes");
+    }
+    const old = readPqVector(r);
+    if (hashOpening) r.take(32, "opening salt");
+    const newKeyIds = readKeyIds(r, "new PQ key ID");
+    const pair = readPqPair(r);
+    const added = [0, 1, 2, 3].filter((i) => newKeyIds[i] !== ZERO32 && !old.keyIds.includes(newKeyIds[i]));
+    return { old, newKeyIds, pair, proofs: readPqProofs(r, added) };
+  }
+
+  /** The MIGRA body after its selector. `tailAt` is where the part behind the certificates starts. */
+  function readMigra(r) {
+    const count = r.uint(1, "certificate count");
+    if (count > 4) bad(`migra: at most four certificates, not ${count}`);
+    const certificates = [];
+    for (let i = 0; i < count; i++) certificates.push(readCertificate(r));
+    const tailAt = r.p;
+    const opening = readPqVector(r);
+    const module = readModule(r);
+    const pair = readPqPair(r);
+    requireModule(module);
+    return { certificates, tailAt, opening, module, pair };
+  }
+
+  /** Decodes one certificate under its PqOpening, the form a recovery descriptor stores. */
+  function decodeCertificate(value) {
+    const bytes = G.hexToBytes(value, { label: "certificate", minBytes: 1 });
+    const r = new Reader(bytes);
+    const certificate = readCertificate(r);
+    r.finish("certificate");
+    return { ...certificate, hex: bytesToHex(bytes) };
+  }
+
+  /** Decodes complete glaux.migra calldata. `tail` is everything behind the certificates. */
+  function decodeMigraCalldata(value) {
+    const bytes = G.hexToBytes(value, { label: "migra", minBytes: 4, maxBytes: MAX_MIGRA_BYTES });
+    if (bytesToHex(bytes.subarray(0, 4)) !== G.SELECTORS["glaux.migra"]) {
+      fail("wrong-selector", "migra: not glaux.migra calldata");
+    }
+    const r = new Reader(bytes, 4);
+    const { tailAt, ...migra } = readMigra(r);
+    r.finish("migra");
+    return { ...migra, hex: bytesToHex(bytes), tail: r.slice(tailAt) };
+  }
+
+  /**
+   * glaux.pqCert calldata for one certificate: selector, a count of 1, the certificate. With MODE_PQ clear the
+   * account wants a HashOpening, so `config` (the classical configuration it holds when the call runs) puts the key
+   * count and slot hashes in front of the stored PqOpening and the salt behind it. Omit `config` under MODE_PQ.
+   * Nothing signs the opening.
+   */
+  function encodePqCertCalldata(certificate, config) {
+    const cut = 2 + 2 * PQ_OPENING_BYTES;
+    const opening = certificate.slice(0, cut);
+    const body = "0x" + certificate.slice(cut);
+    const opened = config ? concatHex(uintHex(config.n, 1), ...config.slotHashes, opening, config.salt) : opening;
+    return concatHex(G.SELECTORS["glaux.pqCert"], "0x01", opened, body);
+  }
+
+  /**
+   * The bytes of a signed update, opened against another PQ root. Voters sign neither the root nor X (INIT_RESERVE
+   * excepted), so a certificate delivered out of order does not invalidate the update (Specification §7.7).
+   */
+  function reopenBlock(block, root) {
+    const put = (hex, at, word) => hex.slice(0, 2 + 2 * at) + word.slice(2) + hex.slice(2 + 2 * at + 64);
+    return put(put(block.hex, block.xAt, commitX(root, block.oldSalt)), block.rootAt, root);
+  }
+
   /** Grammar only. The rules that need the opening are in describeBlock. */
   function readUpdateBlock(r) {
+    const start = r.p;
     const opening = readOpening(r);
+    const xAt = r.p - 32 - start;
     readPair(r, opening);
     const op = r.uint(1, "operation");
     if (!OP_NAMES[op]) bad(`operation: unknown code ${op}`);
     const index = r.uint(1, "operation index");
     if ((op === OP.INIT_RESERVE || op === OP.SET_MODULE) && index !== 0) bad(`${OP_NAMES[op]}: index must be 0`);
+    const rootAt = r.p - start;
     const block = {
       op,
       opName: OP_NAMES[op],
       index,
       opening,
+      xAt,
+      rootAt,
       pqRoot: r.hex(32, "PQ root"),
       oldSalt: r.hex(32, "old salt"),
       newSalt: r.hex(32, "new salt"),
@@ -483,6 +582,12 @@
     readBirthSegment,
     readUpdateBlock,
     readCalls,
+    readCertificate,
+    readMigra,
+    decodeCertificate,
+    decodeMigraCalldata,
+    encodePqCertCalldata,
+    reopenBlock,
     decodeBirth,
     describeBlock,
     decodeBlock,

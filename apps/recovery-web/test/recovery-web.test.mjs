@@ -568,14 +568,300 @@ describe("GlauxEntry calldata", () => {
     assert.throws(changed((d) => (d.account = IMPLEMENTATION)), code("commitment-mismatch"));
     assert.throws(changed((d) => (d.extra = 1)), code("unknown-field"));
     assert.throws(changed((d) => delete d.updates), code("missing-field"));
-    assert.throws(changed((d) => (d.pq_changes = [{}])), code("unsupported-history"));
-    assert.throws(changed((d) => (d.migra = "0x74e58e5c")), code("unsupported-history"));
+    assert.throws(changed((d) => (d.pq_changes = [{}])), code("missing-field"));
+    assert.throws(changed((d) => (d.migra = "0x74e58e5c")), code("bad-encoding"));
   });
 
   test("oversized calldata", () => {
     const half = "0x" + "00".repeat(glaux.MAX_CALLDATA_BYTES - 33);
     assert.throws(() => glaux.encodeEntryCalldata(BIRTH_C, "0x", half), code("too-long"));
     assert.throws(() => glaux.encodeEntryCalldata(BIRTH_C, "0x" + "00".repeat(65536), "0x"), code("too-long"));
+  });
+});
+
+describe("PQ reserve changes and MIGRA", () => {
+  // A synthetic account with a PQ reserve. Framing, key hashes and commitments are real. Signatures are filler: the
+  // app checks none, and the account would refuse these.
+  const u = (value, bytes) => glaux.uintHex(value, bytes).slice(2);
+  const join = (...words) => words.map((value) => value.slice(2)).join("");
+  const pqPublic = (byte) => "0x" + byte.repeat(32);
+  const reserveIds = (...bytes) => [0, 1, 2, 3].map((i) => (bytes[i] ? glaux.keyId(pqPublic(bytes[i])) : ZERO32));
+  const leg = (index, byte) => u(index, 1) + byte.repeat(32) + "00".repeat(7856);
+  const curveKey = (byte) => "03" + byte.repeat(20);
+  const slotsOf = (keys) => keys.map((byte) => glaux.slotHash(3, "0x" + byte.repeat(20)));
+  const FILLER = "00".repeat(64);
+
+  const ROOTS = { 1: reserveIds("11", "22"), 2: reserveIds("11", "33"), 3: reserveIds("44", "33") };
+  const root = (epoch) => glaux.pqRoot(epoch, ROOTS[epoch]);
+  const KEYS = [["a1", "a2", "a3"], ["a1", "a2", "a4"], ["a1", "a2", "a5"]];
+  const SALTS = [ZERO32, word(1), word(2)];
+  /** The commitment after `nonce` updates, under the reserve of `epoch`. */
+  const commitment = (nonce, epoch) => glaux.commitC(3, slotsOf(KEYS[nonce]), glaux.commitX(root(epoch), SALTS[nonce]));
+
+  const birthSegment =
+    "0x03" + join(...slotsOf(KEYS[0])) + u(1, 4) + join(...ROOTS[1], ZERO32) +
+    KEYS[0].map((byte) => curveKey(byte) + FILLER).join("") + leg(0, "11") + leg(1, "22");
+  const C0 = commitment(0, 1);
+
+  /** A REPLACE of the third key, taking the account from update `nonce - 1` to `nonce`, opened against `epoch`. */
+  const update = (nonce, epoch) => {
+    const keys = KEYS[nonce - 1];
+    const salt = SALTS[nonce - 1];
+    return (
+      "0x04" + curveKey(keys[0]) + curveKey(keys[1]) + join(slotsOf(keys)[2], glaux.commitX(root(epoch), salt)) +
+      FILLER + FILLER + "0102" + join(root(epoch), salt, SALTS[nonce]) + curveKey(KEYS[nonce][2]) + FILLER
+    );
+  };
+
+  // Certificates as a descriptor stores them: the PqOpening of the old reserve in front.
+  const opening = (epoch) => u(epoch, 4) + join(...ROOTS[epoch]);
+  const CERTS = {
+    2: "0x" + opening(1) + join(...ROOTS[2]) + leg(0, "11") + leg(1, "22") + leg(1, "33"),
+    3: "0x" + opening(2) + join(...ROOTS[3]) + leg(0, "11") + leg(1, "33") + leg(0, "44"),
+  };
+  const change = (epoch, after) => ({
+    after_update_nonce: after,
+    pq_epoch: epoch,
+    key_ids: ROOTS[epoch],
+    certificate: CERTS[epoch],
+  });
+
+  const MODULE = "0x" + "ab".repeat(20);
+  const migraTail = (epoch, legs) =>
+    opening(epoch) + "ab".repeat(20) + "cd".repeat(32) + "ef".repeat(32) + legs.map(([i, byte]) => leg(i, byte)).join("");
+  const MIGRA_2 = SELECTORS["glaux.migra"] + "00" + migraTail(2, [[0, "11"], [1, "33"]]);
+  const MIGRA_3 = SELECTORS["glaux.migra"] + "00" + migraTail(3, [[0, "44"], [1, "33"]]);
+  const MIGRA_3_BUNDLED = SELECTORS["glaux.migra"] + "01" + CERTS[3].slice(2) + migraTail(3, [[0, "44"], [1, "33"]]);
+
+  /** History: birth, change to epoch 2, update 1, change to epoch 3, update 2. */
+  const descriptor = (edit) => {
+    const value = {
+      schema: glaux.DESCRIPTOR_SCHEMA,
+      protocol_version: glaux.PROTOCOL_VERSION,
+      account: glaux.create2Address(C0),
+      deployment: { ...glaux.DEPLOYMENT },
+      birth: { commitment: C0, segment_bytes: birthSegment, anchor: null },
+      updates: [
+        { update_nonce: 1, op: "REPLACE", block_bytes: update(1, 2), published_on: [] },
+        { update_nonce: 2, op: "REPLACE", block_bytes: update(2, 3), published_on: [] },
+      ],
+      pq_changes: [change(2, 0), change(3, 1)],
+      snapshots: [],
+    };
+    edit?.(value);
+    return JSON.stringify(value);
+  };
+  const pack = (edit) => glaux.parsePackage(descriptor(edit));
+  const withMigra = (migra) => pack((d) => (d.migra = migra));
+
+  const config = (nonce, epoch) => SELECTORS["glaux.config"] + update(nonce, epoch).slice(2);
+  /** glaux.pqCert with MODE_PQ clear: count 1, then n and slot hashes, the stored opening, the salt, the rest. */
+  const pqCert = (epoch, nonce) =>
+    "0x34ac886c01" + "03" + join(...slotsOf(KEYS[nonce])) + CERTS[epoch].slice(2, 2 + 264) + join(SALTS[nonce]) +
+    CERTS[epoch].slice(2 + 264);
+  /** glaux.pqCert under MODE_PQ: the stored certificate as it is. */
+  const pqCertInPqMode = (epoch) => "0x34ac886c01" + CERTS[epoch].slice(2);
+
+  const inner = (plan) => plan.steps.map((step) => glaux.decodeEntryCalldata(step.data).accountCalldata);
+  const paths = (plan) => inner(plan).map((data) => glaux.selectorName(data.slice(0, 10)));
+  const chain = (nonce, epoch, more = {}) => {
+    const target = anchoredTarget({ commitment: commitment(nonce, epoch), updateNonce: nonce, ...more });
+    return { ...target, state: { ...target.state, pqRoot: root(epoch) } };
+  };
+  const plan = (data, target = freshTarget()) => glaux.planTransactions(data, target);
+
+  test("the history links through the certificates (Specification §7.7)", () => {
+    const data = pack();
+    assert.equal(data.account, glaux.create2Address(C0));
+    assert.deepEqual(data.blocks.map((block) => block.before), [commitment(0, 2), commitment(1, 3)]);
+    assert.equal(data.headCommitment, commitment(2, 3));
+    assert.deepEqual(data.reserves.map((reserve) => reserve.pqEpoch), [1, 2, 3]);
+  });
+
+  test("a fresh chain gets every change at its place, byte for byte", () => {
+    const { steps, account } = plan(pack());
+    const birthBytes = glaux.hexLength(birthSegment);
+    assert.deepEqual(
+      steps.map((step) => step.data),
+      [
+        "0x" + join(C0) + u(birthBytes, 2) + birthSegment.slice(2) + pqCert(2, 0).slice(2),
+        "0x" + join(C0) + "0000" + config(1, 2).slice(2),
+        "0x" + join(C0) + "0000" + pqCert(3, 1).slice(2),
+        "0x" + join(C0) + "0000" + config(2, 3).slice(2),
+      ],
+    );
+    assert.equal(account, glaux.create2Address(C0));
+    assert.deepEqual(steps.map((step) => step.label), [
+      "Deploy the account, then PQ reserve change (epoch 2)",
+      "apply update 1 (REPLACE)",
+      "PQ reserve change (epoch 3)",
+      "apply update 2 (REPLACE)",
+    ]);
+  });
+
+  test("changes and updates a chain already has are skipped", () => {
+    assert.deepEqual(inner(plan(pack(), chain(1, 2))), [pqCert(3, 1), config(2, 3)]);
+    assert.deepEqual(inner(plan(pack(), chain(1, 3))), [config(2, 3)]);
+    assert.deepEqual(plan(pack(), chain(2, 3)).steps, []);
+    // The epoch can stand in for the root.
+    const target = anchoredTarget({ commitment: commitment(1, 2), updateNonce: 1 });
+    const byEpoch = { ...target, state: { ...target.state, pqEpoch: 2 } };
+    assert.deepEqual(inner(plan(pack(), byEpoch)), [pqCert(3, 1), config(2, 3)]);
+  });
+
+  test("a signed update is reopened when its certificate reached the chain first", () => {
+    assert.deepEqual(inner(plan(pack(), chain(0, 3))), [config(1, 3), config(2, 3)]);
+  });
+
+  test("MIGRA follows the updates and the changes", () => {
+    const fresh = plan(withMigra(MIGRA_3));
+    assert.deepEqual(paths(fresh), ["glaux.pqCert", "glaux.config", "glaux.pqCert", "glaux.config", "glaux.migra"]);
+    assert.equal(inner(fresh)[4], MIGRA_3);
+    assert.ok(inner(fresh)[4].startsWith("0x74e58e5c00"));
+    assert.equal(fresh.steps[4].label, "Activate post-quantum mode (MIGRA)");
+    assert.match(fresh.warnings.join(" "), /permanent/);
+    assert.ok(fresh.warnings.join(" ").includes(glaux.checksumAddress(MODULE)));
+    assert.deepEqual(inner(plan(withMigra(MIGRA_3), chain(1, 3))), [config(2, 3), MIGRA_3]);
+    assert.deepEqual(inner(plan(withMigra(MIGRA_3), chain(2, 3))), [MIGRA_3]);
+  });
+
+  test("certificates bundled in MIGRA are sent on their own, not twice", () => {
+    const fresh = plan(withMigra(MIGRA_3_BUNDLED));
+    assert.equal(inner(fresh)[4], MIGRA_3);
+    assert.equal(paths(fresh).filter((path) => path === "glaux.pqCert").length, 2);
+  });
+
+  test("changes signed after the MIGRA reserve follow it, in the PQ mode form", () => {
+    const fresh = plan(withMigra(MIGRA_2));
+    assert.deepEqual(inner(fresh).slice(1), [config(1, 2), config(2, 2), MIGRA_2, pqCertInPqMode(3)]);
+    assert.throws(() => plan(withMigra(MIGRA_2), chain(1, 3)), code("stale-migra"));
+  });
+
+  test("a chain already in PQ mode takes only the missing changes", () => {
+    const done = plan(withMigra(MIGRA_3), chain(2, 3, { modePq: true }));
+    assert.deepEqual(done.steps, []);
+    assert.deepEqual(done.warnings, []);
+    const behind = plan(withMigra(MIGRA_3), chain(1, 2, { modePq: true }));
+    assert.deepEqual(inner(behind), [pqCertInPqMode(3)]);
+    assert.match(behind.warnings.join(" "), /1 classical update/);
+    assert.deepEqual(inner(plan(pack(), chain(1, 2, { modePq: true }))), [pqCertInPqMode(3)]);
+  });
+
+  test("a spend goes with the updates after the last change, never with a migration", () => {
+    const signed = glaux.parseSpend(SPEND);
+    const spend = { ...signed, opening: { ...signed.opening, commitment: commitment(2, 3) } };
+    const result = glaux.planTransactions(pack(), freshTarget(), { spend });
+    assert.deepEqual(paths(result), ["glaux.pqCert", "glaux.config", "glaux.pqCert", "glaux.updateAndSpend"]);
+    assert.deepEqual(result.steps.map((step) => step.updates), [[], [1], [], [2]]);
+    assert.throws(() => glaux.planTransactions(withMigra(MIGRA_3), freshTarget(), { spend }), code("wrong-state"));
+    assert.throws(() => glaux.planTransactions(pack(), chain(2, 3, { modePq: true }), { spend }), code("wrong-state"));
+  });
+
+  test("a certificate is needed only while the change is pending", () => {
+    const data = pack((d) => delete d.pq_changes[0].certificate);
+    assert.throws(() => plan(data), code("missing-certificate"));
+    assert.deepEqual(inner(plan(data, chain(1, 2))), [pqCert(3, 1), config(2, 3)]);
+    assert.throws(() => pack((d) => (d.pq_changes[0].certificate = "0x")), code("missing-certificate"));
+  });
+
+  test("changes out of order are refused", () => {
+    const broken = [
+      (d) => d.pq_changes.reverse(),
+      (d) => (d.pq_changes[1].after_update_nonce = 3),
+      (d) => (d.pq_changes[0].after_update_nonce = -1),
+      (d) => (d.pq_changes[0].after_update_nonce = "0"),
+      (d) => (d.pq_changes[0].pq_epoch = 3),
+      (d) => (d.pq_changes[1].pq_epoch = 2),
+      (d) => (d.pq_changes[0].pq_epoch = 0),
+      (d) => (d.pq_changes[0].key_ids = reserveIds("11")),
+    ];
+    for (const edit of broken) assert.throws(() => pack(edit), code("broken-history"), String(edit));
+  });
+
+  test("a block that ignores a certificate no longer links", () => {
+    // Signed for the root before the change, so its commitment is stale.
+    assert.throws(() => pack((d) => (d.updates[0].block_bytes = update(1, 1))), code("broken-history"));
+    assert.throws(() => pack((d) => (d.updates[1].block_bytes = update(2, 2))), code("broken-history"));
+    assert.throws(() => pack((d) => delete d.pq_changes), code("broken-history"));
+  });
+
+  test("certificates that do not fit their change are refused", () => {
+    const cert = (value) => () => pack((d) => (d.pq_changes[0].certificate = value));
+    assert.throws(cert(CERTS[3]), code("certificate-mismatch"));
+    assert.throws(cert(CERTS[2].slice(0, -2)), code("bad-encoding"));
+    assert.throws(cert(CERTS[2] + "00"), code("bad-encoding"));
+    assert.throws(() => pack((d) => (d.pq_changes[0].key_ids = reserveIds("11", "55"))), code("certificate-mismatch"));
+  });
+
+  test("a chain that disagrees with the reserve history stops the plan", () => {
+    const stale = chain(1, 2);
+    const stopped = (state) => () => plan(pack(), { ...stale, state: { ...stale.state, ...state } });
+    assert.throws(stopped({ pqRoot: root(3) }), code("state-mismatch"));
+    assert.throws(stopped({ pqRoot: word(9) }), code("state-mismatch"));
+    assert.throws(stopped({ pqRoot: undefined }), code("missing-pq-state"));
+    assert.throws(stopped({ pqEpoch: 3 }), code("state-mismatch"));
+  });
+
+  test("malformed or foreign MIGRA payloads are refused", () => {
+    const refused = (migra, expected) => assert.throws(() => withMigra(migra), code(expected), String(migra).slice(0, 20));
+    refused("0x74e58e5c", "bad-encoding");
+    refused(MIGRA_3.slice(0, -2), "bad-encoding");
+    refused(MIGRA_3 + "00", "bad-encoding");
+    refused("0xdeadbeef" + MIGRA_3.slice(10), "wrong-selector");
+    refused("0x74e58e5czz", "not-hex");
+    refused(MIGRA_3.toUpperCase().replace("0X", "0x"), "not-hex");
+    refused({ module: MODULE }, "not-hex");
+    refused(null, "not-hex");
+    refused(SELECTORS["glaux.migra"] + "00" + migraTail(3, [[0, "11"], [1, "33"]]), "migra-mismatch");
+    refused(SELECTORS["glaux.migra"] + "00" + migraTail(3, [[1, "33"], [0, "44"]]), "migra-mismatch");
+    assert.throws(() => pack((d) => Object.assign(d, { migra: MIGRA_3, pq_changes: [], updates: [] })), code("migra-mismatch"));
+  });
+
+  test("a post-quantum birth takes certificates in the PQ mode form", () => {
+    const born = `0x00${u(1, 4)}${join(...ROOTS[1])}${"00".repeat(32 + 84)}${leg(0, "11")}${leg(1, "22")}`;
+    const decoded = glaux.decodeBirth(born);
+    const data = (more) =>
+      descriptor((d) => {
+        d.account = decoded.account;
+        d.birth = { commitment: decoded.commitment, segment_bytes: born, anchor: null };
+        d.updates = [];
+        d.pq_changes = [change(2, 0)];
+        Object.assign(d, more);
+      });
+    assert.deepEqual(inner(plan(glaux.parsePackage(data()))), [pqCertInPqMode(2)]);
+    assert.throws(() => glaux.parsePackage(data({ migra: MIGRA_2 })), code("migra-mismatch"));
+  });
+
+  test("the probed pqRoot() reaches the planner", async () => {
+    const data = pack();
+    const views = accountViews(stateWord({ commitment: commitment(1, 2), updateNonce: 1 }), root(2));
+    const node = mockNode({ codes: { [data.account]: glaux.cloneRuntime(IMPLEMENTATION), [IMPLEMENTATION]: "0x6000" }, views });
+    const probe = await glaux.probeAccount(rpcFor(node), { address: data.account });
+    assert.deepEqual(inner(plan(data, glaux.targetFromProbe(probe))), [pqCert(3, 1), config(2, 3)]);
+  });
+
+  test("certificate and MIGRA framing agrees with the shared codec vectors", () => {
+    const outcomes = { ok: 0, error: 0 };
+    for (const part of [1, 2]) {
+      for (const { id, calldata, pre, expected } of repoJson(`test/vectors/codec/codec-operation-${part}.json`).vectors) {
+        if (!/^codec-operation\/(?:pqproof\/)?(?:pq-cert|migra)\//.test(id) || id.includes("/selector/")) continue;
+        const read = () => {
+          const reader = new glaux.Reader(glaux.hexToBytes(calldata, { maxBytes: Infinity }), 4);
+          if (calldata.startsWith(SELECTORS["glaux.migra"])) {
+            glaux.readMigra(reader);
+          } else {
+            const count = reader.uint(1, "certificate count");
+            if (count < 1 || count > 4) glaux.fail("bad-encoding", "certificate count");
+            for (let i = 0; i < count; i++) glaux.readCertificate(reader, !pre.modePq);
+          }
+          reader.finish("operation");
+        };
+        outcomes[expected.status]++;
+        if (expected.status === "ok") assert.doesNotThrow(read, id);
+        else assert.throws(read, code("bad-encoding"), id);
+      }
+    }
+    assert.ok(outcomes.ok > 5 && outcomes.error > 5);
   });
 });
 

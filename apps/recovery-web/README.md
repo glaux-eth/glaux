@@ -39,6 +39,22 @@ selector in front:
 If the account already exists on the target chain, `commitment` can replace `birth`. Account calldata that is already
 complete goes in `account_calldata` instead of `blocks`.
 
+### PQ reserve changes and MIGRA
+
+Panel 3 plans a recovery descriptor that holds `pq_changes`, `migra` or both. The transactions come in this order:
+
+- The signed updates and the PQ certificates, each certificate after the update it names. Each certificate is one
+  `glaux.pqCert` transaction.
+- `glaux.migra`, when the descriptor holds it and the account on the target chain is not yet in post-quantum mode.
+- Certificates signed for a later reserve than the one MIGRA is signed for.
+
+MIGRA is permanent. It closes classical updates and spends on that chain, so a descriptor that holds it cannot be
+combined with a spend. An account that is already in post-quantum mode only receives the certificates it lacks.
+
+A certificate that the target chain still needs must be in the descriptor. The page reads `pqRoot()` to find out which
+certificates the chain already has, so for an existing account choose to read the target chain. Where certificates
+reached a chain before an update, the page rewrites the unsigned opening of that update to match.
+
 To use a generated command, set `PAYER` to a cast keystore account and `RPC_URL` to an RPC of the target chain. The
 payer only pays gas.
 
@@ -46,14 +62,15 @@ payer only pays gas.
 
 - **It never asks for a private key or a seed phrase, and it cannot sign.** All signatures must already be in the
   data. New updates and spends are signed elsewhere, for example with the SDK.
-- **It does not verify signatures.** It checks framing, key hashes and commitments. The account contract checks the
-  signatures, and the dry run shows whether it would accept them.
+- **It does not verify signatures,** including those of PQ certificates and MIGRA. It checks framing, key hashes and
+  commitments. The account contract checks the signatures, and the dry run shows whether it would accept them.
 - **An RPC can lie or leave out logs.** Compare two independent RPCs for anything that matters. The RPC operator also
   sees the IP address and the account being looked up.
 - **A spend is signed for one chain and one nonce.** Calldata does not show which, so dry-run it first.
 - **Only direct transactions are unpacked.** Updates delivered through a bundler or a multicall contract are listed
-  but not extracted. Accounts with PQ certificates, a migration or an upgrade are only inspected. Use the SDK or
-  `scripts/recovery` for those.
+  but not extracted.
+- **The history scan does not rebuild PQ certificates or a migration.** For such an account, bring a descriptor made
+  with the SDK or `scripts/recovery`. Upgraded accounts are only inspected.
 - **Sending is limited to the four recorded testnets:** Ethereum, Arbitrum, Base and OP Sepolia. The v0.6.0
   deployment there is a candidate and may be replaced.
 
