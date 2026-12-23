@@ -26,7 +26,7 @@ Node.js 20 or later. The package is dual ESM + CommonJS with TypeScript declarat
 | `@glaux-eth/sdk/viem` | A viem-compatible smart account and a `fetch` bundler client. viem is not a dependency. |
 | `@glaux-eth/sdk/node` | `FileJournalStore` and `FileEip5792Store`, two durable stores for Node.js. |
 
-`@glaux-eth/sdk/viem` and `FileEip5792Store` ship in the first alpha after `0.12.0`. Until then, [build the SDK from a checkout](#development).
+`@glaux-eth/sdk/viem`, `FileEip5792Store`, and the `coaLint`, `stagioni`, and `capabilityFragments` helpers live on `main` after npm `0.12.0` and ship in the next release. Until then, [build the SDK from a checkout](#development).
 
 ## Quickstart
 
@@ -117,6 +117,9 @@ node --import tsx examples/multi-testnet-demo.ts
 | PQ account facts (`pqAccountFacts`) | Encodes `GlauxPqAccountFactsLens` queries, decodes replies from the lens, shim or adapter, and classifies core state with `classifyPqAccountFacts`. |
 | Preflight guards (`preflightGuards`) | `checkAddressPoisoning` flags lookalike destinations, `checkSafeDestination` refuses destinations that cannot spend what they receive, `verifyEip7702DelegatePin` pins the code hash of an EIP-7702 delegate, and `verifyPostSweepState` checks the state after a sweep. |
 | Sponsored sweep (`sponsoredSweep`) | `planSponsoredVaultSweep` plans a sponsored ERC-4337 sweep from a source account into a Glaux account without signing or contacting a provider, and `verifySponsoredSweepReceipt` checks its receipt. |
+| Custody and policy linter (`coaLint`, `main` after npm `0.12.0`) | `analyzePhysicalCustody`, `comparePhysicalCustody`, `lintPolicyRotation`, `parsePhysicalCustodyJson`, and `parseGovernancePolicyJson` audit physical failure domains, rotations, and weighted policy changes offline. |
+| Succession escrow (`stagioni`, `main` after npm `0.12.0`) | `stagioniCommitment` and `encodeStagioni*Calldata` helpers build commitments and calls for the opt-in `GlauxStagioniEscrow` ETH and ERC-20 inheritance escrow. |
+| Capability fragments (`capabilityFragments`, `main` after npm `0.12.0`) | `buildCapabilityFragmentProof`, `encodeCapabilityFragmentExecute`, fast/fallback signature encoders, `encodeRotateClassRoot`, and `rotationDigest` support the experimental opt-in `GlauxCapabilityFragmentAccount`. Fast signers must durably reserve each leaf before signing. |
 
 ## Personal vault
 

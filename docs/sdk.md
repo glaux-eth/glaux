@@ -4,7 +4,7 @@ This page is the technical reference for `@glaux-eth/sdk`, the TypeScript client
 
 ## Package
 
-The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.12.0`. It targets the frozen `v0.6.0` core and supports the opt-in `src/modules/` suite shipped through `v0.11.0`. The [specification](spec/README.md) defines the core wire formats.
+The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.12.0`. It targets the frozen `v0.6.0` core and supports the opt-in `src/modules/` suite shipped through `v0.11.0`, plus `coaLint`, `stagioni`, and `capabilityFragments` helpers added on `main` after npm `0.12.0` (not yet in the published `0.12.0` npm package). The [specification](spec/README.md) defines the core wire formats.
 
 The initial npm package `@glaux-eth/sdk` `0.1.0-alpha.0` shipped with repository release `v0.4.0`. Version `0.12.0` is published on npm under both `latest` and `alpha` dist-tags (initially published under `alpha` on 2026-12-21 and promoted to `latest` on 2026-12-22; install with `npm install @glaux-eth/sdk`, or pin `npm install @glaux-eth/sdk@0.12.0`). To build from this checkout, use the commands below.
 
@@ -456,7 +456,7 @@ Exit `0` prints the build, including `gasHash` and `maxOperationFeeWei`. Exit `1
 
 ## Custody and policy linter
 
-[`coaLint`](../sdk/src/coaLint.ts) runs offline and rejects malformed input with `CodecError`.
+[`coaLint`](../sdk/src/coaLint.ts) (on `main` after npm `0.12.0`) runs offline and rejects malformed input with `CodecError`.
 
 - `analyzePhysicalCustody` enumerates every subset of up to 16 failure domains. `safe` is false when one domain can block recovery or expose a quorum, or when a declared incident reaches quorum or sits one domain away from it.
 - `comparePhysicalCustody` checks a rotation. It reports exposed keys and shares that the new layout keeps under the same ID. Change an ID only when the secret itself was replaced.
@@ -480,6 +480,13 @@ The `0.12.0` package exports these helpers from `@glaux-eth/sdk`. The associated
 | `GlauxStarkDailyValidator` | [`starkDailyValidator`](../sdk/src/starkDailyValidator.ts) builds the signer configuration and wraps a per-operation proof with `buildStarkDailyUserOpSignature` for the adapter and `StarkBatchAggregator`. |
 | `TransparentFriBatchVerifier` | `starkBatch` computes the public-input hash. The [reference prover](../scripts/stark/fri_batch_prover.py) runs in Python. Its FRI proof alone cannot verify SLH-DSA signatures. |
 | `GlauxPqAccountFactsLens` | [`pqAccountFacts`](../sdk/src/pqAccountFacts.ts) encodes lens queries, decodes responses from the lens, shim or adapter and classifies core state with `classifyPqAccountFacts`. |
+
+On `main` after npm `0.12.0` (not yet in the published `0.12.0` npm package), the SDK also exports helpers for two additional opt-in contracts:
+
+| Contract | Client workflow |
+|---|---|
+| `GlauxStagioniEscrow` | [`stagioni`](../sdk/src/stagioni.ts) computes tranche commitments with `stagioniCommitment` and encodes configuration, funding, heartbeat renewal, claim opening, veto, finalization, and revocation/reclaim calls (`encodeStagioni*Calldata`). Helpers reject zero salts and terms the escrow could never open. |
+| `GlauxCapabilityFragmentAccount` *(experimental)* | [`capabilityFragments`](../sdk/src/capabilityFragments.ts) builds allowlist proofs (`buildCapabilityFragmentProof`), encodes transfers (`encodeCapabilityFragmentExecute`), frames `Calendar-SHRINCS` fast signatures (`encodeCapabilityFragmentFastSignature`) and `leanSPHINCS-160` fallback signatures (`encodeCapabilityFragmentFallbackSignature`), and encodes 2-of-3 guardian rotations (`rotationDigest`, `encodeRotateClassRoot`). The framing helper checks byte layout only: fast signers must durably reserve each leaf before signing, and the contract is for local test benches only. |
 
 [`sponsoredSweep`](../sdk/src/sponsoredSweep.ts) provides `planSponsoredVaultSweep` and `verifySponsoredSweepReceipt`. See [destination checks](#before-signing) and [post-sweep accounting](#receiving-and-verifying-results).
 
