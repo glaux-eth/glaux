@@ -71,6 +71,8 @@ After migration the account behaves as a native `n = 0` account in `MODE_PQ`. In
 
 ### `Glaux8151VouchModule`
 
+> **Compatibility note.** On 2026-12-21, [draft EIP-8151 dropped the transient-storage vouch slot](https://github.com/ethereum/EIPs/pull/12983) in favor of `VOUCH` (`0xa5`) in [draft EIP-8565](https://eips.ethereum.org/EIPS/eip-8565). `Glaux8151VouchModule` targets the pre-2026-12-21 local `TSTORE` simulation. Alignment with `VOUCH` awaits convergence on the relayed-vouch interface discussed in [ethereum/EIPs#13003](https://github.com/ethereum/EIPs/pull/13003#issuecomment-7994984140) and [ethereum/EIPs#12993](https://github.com/ethereum/EIPs/pull/12993).
+
 Under EIP-8151, contracts relying on `ecRecover` stop accepting ECDSA signatures from the migrated address. Some holders still need a legacy contract to accept one specific signature, for example as an owner of an existing multisig. The local harness simulates that exception inside a post-quantum authorized call. The module described here cannot grant an EIP-8565 vouch.
 
 ```solidity
