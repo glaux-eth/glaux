@@ -68,7 +68,8 @@ without deploying on-chain state. Third-party deployed universal verifiers remai
 The [`pq-stark-prover v0.5.1` blinded quorum benchmark](post-quantum.md#blinded-quorum-benchmark)
 models a standalone transaction. The capacity-16 fixture breaks even at
 `t* = 5` signers and costs up to `4,915,856` gas (`29.3%` of the EIP-7825 cap)
-with all calldata priced as nonzero and no refund. The [Issue #47 results](proofs/issue-47/live-v060-matrix.md) contain no
+with all calldata priced as nonzero and no refund. The latest [`pq-stark-prover v0.6.0`](https://github.com/glaux-eth/pq-stark-prover/releases/tag/v0.6.0)
+release keeps the controller and ERC-8569 adapter on the cubic `v0.5.1` program ID while adding a standalone `Fp4` recursive verifier. The [Issue #47 results](proofs/issue-47/live-v060-matrix.md) contain no
 quorum UserOperations. ERC-4337 admission for this profile remains unverified.
 
 ## Historical Sepolia measurements (`v0.4.0`, 2026-12-14)

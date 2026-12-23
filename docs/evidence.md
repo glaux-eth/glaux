@@ -75,8 +75,8 @@ This non-zero-knowledge preimage proof can expose the witness. It does not
 verify SLH-DSA signatures. Never use it alone for authorization.
 
 A separate transparent STARK prover and Solidity verifier now run end to end in
-[`glaux-eth/pq-stark-prover`](https://github.com/glaux-eth/pq-stark-prover).
-The [Mainnet demo](post-quantum.md#transparent-stark-prover-and-verifier) verified a batch of 128 signatures. The separate [blinded quorum benchmark](post-quantum.md#blinded-quorum-benchmark) in `pq-stark-prover v0.5.1` reports a gas break-even of `t* = 5` signers at the capacity-16 fixture size. With all calldata priced as nonzero and no refund, the modeled transaction costs `4,915,856` gas (`29.3%` of the EIP-7825 cap).
+[`glaux-eth/pq-stark-prover`](https://github.com/glaux-eth/pq-stark-prover) (`v0.6.0`).
+The [Mainnet demo](post-quantum.md#transparent-stark-prover-and-verifier) verified a batch of 128 signatures. The separate [blinded quorum benchmark](post-quantum.md#blinded-quorum-benchmark) recorded in `pq-stark-prover v0.5.1` reports a gas break-even of `t* = 5` signers at the capacity-16 fixture size. With all calldata priced as nonzero and no refund, the modeled transaction costs `4,915,856` gas (`29.3%` of the EIP-7825 cap). Release `v0.6.0` keeps `ZeroDkgQuorumController` and the ERC-8569 adapter on the cubic `v0.5.1` program ID and adds the standalone quartic Goldilocks (`Fp4`) verifier `QuorumFp4RecursiveVerifier` (`13,927,265` verification gas on the reduced C16 test-domain fixture; production-key gas unmeasured).
 
 ## Same-address EOA migration (draft EIP-7851 and EIP-8151)
 
