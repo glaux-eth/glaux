@@ -221,6 +221,33 @@ contract StagioniClaimsTest is StagioniFixture {
         open(1);
     }
 
+    // Every commitment matches its opening, so only the explicit bounds can reject it.
+    function testMatchingCommitmentCannotBypassOpeningBounds() public {
+        address self = address(escrow);
+        setupOne(1, ETH, 1 ether, FIRST, address(0));
+        setupOne(2, ETH, 1 ether, FIRST, self);
+        setupOne(3, ETH, 1 ether, 0, HEIR);
+        GlauxStagioniEscrow.Config[] memory configs = new GlauxStagioniEscrow.Config[](1);
+        configs[0] = config(4, ETH, 0, FIRST, HEIR);
+        escrow.configureTranches(configs);
+        escrow.fundTranche{value: 1 ether}(4, ETH, 1 ether);
+        vm.warp(START + FIRST);
+
+        vm.expectRevert(GlauxStagioniEscrow.InvalidOpening.selector);
+        escrow.openClaim(address(this), 1, 1 ether, FIRST, address(0), SALT);
+        vm.expectRevert(GlauxStagioniEscrow.InvalidOpening.selector);
+        escrow.openClaim(address(this), 2, 1 ether, FIRST, self, SALT);
+        vm.expectRevert(GlauxStagioniEscrow.InvalidOpening.selector);
+        escrow.openClaim(address(this), 3, 1 ether, 0, HEIR, SALT);
+        vm.expectRevert(GlauxStagioniEscrow.InvalidOpening.selector);
+        escrow.openClaim(address(this), 4, 0, FIRST, HEIR, SALT);
+
+        for (uint256 i = 1; i < 5; ++i) {
+            escrow.revokeOrReclaimTranche(i);
+        }
+        require(address(escrow).balance == 0 && address(this).balance == 100 ether);
+    }
+
     function testFuzzPremature(uint64 elapsed) public {
         setupOne(1, ETH, 1 ether, FIRST, HEIR);
         vm.warp(START + elapsed % FIRST);

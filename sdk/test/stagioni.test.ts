@@ -6,8 +6,10 @@ import { describe, it } from "node:test";
 import {
   type Hex,
   type StagioniCommitmentParams,
+  type StagioniOpening,
   CodecError,
   ZERO_ADDRESS,
+  ZERO_WORD,
   encodeStagioniConfigureTranchesCalldata,
   encodeStagioniFinalizeClaimCalldata,
   encodeStagioniFundTrancheCalldata,
@@ -48,7 +50,40 @@ describe("Stagioni commitment", () => {
 
   it("binds the chain ID and escrow", () => {
     assert.notEqual(stagioniCommitment({ ...opening, chainId: 1 }), commitment);
-    assert.notEqual(stagioniCommitment({ ...opening, escrow: opening.beneficiary }), commitment);
+    const otherEscrow = "0x5555555555555555555555555555555555555555";
+    assert.notEqual(stagioniCommitment({ ...opening, escrow: otherEscrow }), commitment);
+  });
+
+  it("refuses commitments that the escrow could never open", () => {
+    const changes: readonly Partial<StagioniCommitmentParams>[] = [
+      { chainId: 0 },
+      { escrow: ZERO_ADDRESS },
+      { account: ZERO_ADDRESS },
+      { amount: 0n },
+      { maturity: 0 },
+      { beneficiary: ZERO_ADDRESS },
+      { beneficiary: opening.escrow },
+    ];
+    for (const change of changes) {
+      assert.throws(() => stagioniCommitment({ ...opening, ...change }), CodecError);
+    }
+  });
+
+  it("refuses a zero salt but accepts a zero ID and the ETH asset", () => {
+    assert.throws(() => stagioniCommitment({ ...opening, salt: ZERO_WORD }), CodecError);
+    assert.throws(() => stagioniCommitment({ ...opening, salt: new Uint8Array(32) }), CodecError);
+    assert.notEqual(stagioniCommitment({ ...opening, id: 0n }), commitment);
+    assert.notEqual(stagioniCommitment({ ...opening, asset: ZERO_ADDRESS }), commitment);
+  });
+
+  it("accepts EIP-55 addresses and rejects a wrong checksum", () => {
+    const lower = stagioniCommitment({ ...opening, beneficiary: "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed" });
+    const mixed = stagioniCommitment({ ...opening, beneficiary: "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed" });
+    assert.equal(mixed, lower);
+    assert.throws(
+      () => stagioniCommitment({ ...opening, beneficiary: "0x5AAeb6053F3E94C9b9A09f33669435E7Ef1BeAed" }),
+      CodecError,
+    );
   });
 
   it("rejects malformed or out-of-range ABI fields", () => {
@@ -76,9 +111,30 @@ describe("Stagioni calldata", () => {
       ],
       configs,
     );
-    const empty = decode(encodeStagioniConfigureTranchesCalldata([]), "0x3948c057", 64);
-    assert.equal(empty.big(0), 32n);
-    assert.equal(empty.big(32), 0n);
+  });
+
+  it("refuses calls that the escrow always reverts", () => {
+    assert.throws(() => encodeStagioniConfigureTranchesCalldata([]), CodecError);
+    assert.throws(() => encodeStagioniConfigureTranchesCalldata([{ id: 1, commitment: ZERO_WORD }]), CodecError);
+    assert.throws(
+      () => encodeStagioniConfigureTranchesCalldata([{ id: 1, commitment }, { id: 1n, commitment }]),
+      CodecError,
+    );
+    assert.throws(() => encodeStagioniFundTrancheCalldata(1, ZERO_ADDRESS, 0), CodecError);
+    const changes: readonly Partial<StagioniOpening>[] = [
+      { account: ZERO_ADDRESS },
+      { amount: 0n },
+      { maturity: 0 },
+      { beneficiary: ZERO_ADDRESS },
+    ];
+    for (const change of changes) {
+      assert.throws(() => encodeStagioniOpenClaimCalldata({ ...opening, ...change }), CodecError);
+    }
+  });
+
+  it("still opens a commitment made with a zero salt", () => {
+    const body = decode(encodeStagioniOpenClaimCalldata({ ...opening, salt: ZERO_WORD }), "0xc6cb9e05", 192);
+    assert.equal(body.bytes32(160), ZERO_WORD);
   });
 
   it("round-trips fundTranche for ETH and ERC-20", () => {
