@@ -154,4 +154,21 @@ contract GlauxCoreReplacementV2PreseedTest is MigraPreseedKit {
         failed(core, wire, G.BadAuth.selector);
         failed(core, abi.encodePacked(U.SEL_V2_ENROLL_PQ_EXT), G.BadEncoding.selector);
     }
+
+    /// @notice `_extension()` must fail closed with BadState if the registry staticcall reverts or returns short data.
+    function testExtensionReadFailsClosedOnBadRegistryReply() public {
+        migrate(address(0), 0);
+        upgrade(core, 1);
+
+        bytes memory query = abi.encodeWithSignature("v2ExtensionOf(address,bytes32)", a, root);
+        vm.mockCallRevert(core, query, hex"");
+        vm.expectRevert(G.BadState.selector);
+        U.GlauxCoreReplacementV2(payable(a)).v2PqExtension();
+
+        vm.clearMockedCalls();
+        vm.mockCall(core, query, hex"00");
+        vm.expectRevert(G.BadState.selector);
+        U.GlauxCoreReplacementV2(payable(a)).v2PqExtension();
+        vm.clearMockedCalls();
+    }
 }
