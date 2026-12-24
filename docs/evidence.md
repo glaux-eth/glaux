@@ -63,7 +63,7 @@ The [SDK](../sdk/src/capabilityFragments.ts) frames signatures. The signer must 
 
 ## Experimental Poseidon2 verifier
 
-The [on-chain verifier](../src/modules/Poseidon2DeepFriBatchVerifier.sol) accounts for one of the 48 noncanonical [`codehash.lock`](../codehash.lock) entries. The
+The [on-chain verifier](../src/modules/Poseidon2DeepFriBatchVerifier.sol) accounts for one of the 49 noncanonical [`codehash.lock`](../codehash.lock) entries. The
 [vector tests](../test/modules/Poseidon2DeepFriBatchVerifier.t.sol) check two
 headers against one target. The [EntryPoint integration](../test/modules/Poseidon2DeepFriIntegration.t.sol)
 checks direct verifier rejection and uses a test-only bridge for two successful operations per batch.

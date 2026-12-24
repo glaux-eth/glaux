@@ -170,6 +170,14 @@
       "canonical": false
     },
     {
+      "name": "GlauxDefiSessionValidator",
+      "runtime_keccak": "0x6433f6aea7788f405e08586e748b218c3d24dfe243c4c775375e81d5f217a52c",
+      "initcode_keccak": "0x291f6eb402124eaca8a5ab30db2264fd2e19e869f00eac64b2ea226bd1a216f0",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
       "name": "GlauxDigest",
       "runtime_keccak": "0xf46cba79260200f872f3b80f5b2327e928b2782a3e69626bfb87dbaf9d5e2e6b",
       "initcode_keccak": "0x3eafe870b21d76453f17c762f203e16f4cabc437301a6e8d33a47431c805a272",
