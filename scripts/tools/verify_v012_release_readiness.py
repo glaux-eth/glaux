@@ -25,7 +25,7 @@ from typing import NamedTuple
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = "glaux-release-readiness/1"
 RELEASE = "v0.12.0"
-PROTECTED_DIRS = ("docs", "deploy", "sdk", "scripts", "src", ".github", "lib")
+PROTECTED_DIRS = ("docs", "deploy", "sdk", "scripts", "src", ".github", "lib", "apps", "test")
 CHAINS = {
     11155111: "ethereum-sepolia",
     421614: "arbitrum-sepolia",

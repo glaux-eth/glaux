@@ -71,12 +71,22 @@ installation path that works under that lock. [Adapter source](../src/modules/Gl
 ## Reusing a module address
 
 Installation history is tracked per account, module type, and module address
-and survives namespace changes. A generic module can be installed once for
-that account and type. Uninstallation does not reset that history, even in
-the same namespace. Advancing the adapter epoch or migrating to a new
-namespace makes old installation records inactive. The adapter rejects a
-second generic installation at the same address even if the old external
-module state is still present or has been cleaned up.
+and survives namespace changes. Before `MIGRA`, a generic module can be
+installed once for that account and type. Uninstallation does not reset that
+history, even in the same namespace. Advancing the adapter epoch or
+migrating to a new namespace makes old installation records inactive. The
+adapter rejects a second generic installation at the same address even if
+the old external module state is still present or has been cleaned up.
+
+After `MIGRA`, every installation requires a module that implements
+`IGlauxNamespaceAware`. The adapter rejects a generic module with
+`InvalidModule()` in both `bootstrapModules` and `installModule`, whatever
+its installation history says. Before `MIGRA`, whoever controls the
+classical keys can write or clear that history and can initialize a generic
+module for the account, so neither can be trusted afterwards. All ERC-7579
+modules in this repository implement the interface. An account that relies on
+a generic third-party module needs a namespace-aware version of it before it
+migrates.
 
 `IGlauxNamespaceAware.supportsGlauxNamespace()` is a capability declaration.
 The adapter supplies the pending tuple through the pinned implementation's

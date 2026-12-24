@@ -451,6 +451,31 @@ test("council-rotation requires explicit rename or allowGains declaration", () =
   assert.equal(renamed.lostTotal, 0);
 });
 
+test("allowGains accepts a renamed signer under its old or its new ID", () => {
+  const before: GovernancePolicy = { signers: ["A", "B", "L"], threshold: 3 };
+  const after: GovernancePolicy = { signers: ["A", "B", "L2"], weights: { A: 2, B: 1, L2: 2 }, threshold: 4 };
+  const renames = [{ from: "L", to: "L2" }];
+  assert.equal(lintPolicyRotation(before, after, { renames }).verdict, "unintended_gain");
+
+  const byNewId = lintPolicyRotation(before, after, { renames, allowGains: [["A", "L2"]] });
+  assert.equal(byNewId.verdict, "pass");
+  assert.equal(byNewId.unintendedTotal, 0);
+  assert.deepEqual(byNewId.minimalGained, [{ members: ["A", "L"], allowed: true }]);
+  assert.deepEqual(byNewId, lintPolicyRotation(before, after, { renames, allowGains: [["A", "L"]] }));
+
+  // The alias names one signer. It must not widen the allowance to another coalition.
+  assert.equal(
+    lintPolicyRotation(before, after, { renames, allowGains: [["B", "L2"]] }).verdict,
+    "unintended_gain",
+  );
+  assert.throws(
+    () => lintPolicyRotation(before, after, { renames, allowGains: [["A", "L2"], ["L", "L2"]] }),
+    (error) => error instanceof CodecError && /allowGains\[1\].*both IDs/.test(error.message),
+  );
+  // Without the rename, L and L2 are two different signers.
+  assert.doesNotThrow(() => lintPolicyRotation(before, after, { allowGains: [["L", "L2"]] }));
+});
+
 test("council-concentrated reproduces exact 288 gains, 63 losses, and power shifts", () => {
   const report = lintPolicyRotation(COUNCIL, CONCENTRATED);
   assert.equal(report.safe, false);

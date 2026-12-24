@@ -22,7 +22,7 @@ LOCK = "codehash.lock"
 PACKAGE = "sdk/package.json"
 CHANGELOG = "CHANGELOG.md"
 MANIFEST = "deploy/glaux-k1-testnet-candidate.json"
-PROTECTED = ("docs", "deploy", "sdk", "scripts", "src", ".github", "lib")
+PROTECTED = ("docs", "deploy", "sdk", "scripts", "src", ".github", "lib", "apps", "test")
 REQUIRED = (
     MANIFEST,
     CHANGELOG,

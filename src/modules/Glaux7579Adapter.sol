@@ -326,6 +326,8 @@ contract Glaux7579Adapter is IERC7579Account, IUserOpExecution, IGlauxValidatorC
         if (m.registry != address(0)) IModuleRegistry(m.registry).check(module, typeId);
         // History outlives the namespace. Only an explicitly namespace-aware module can be reused.
         bool nsAware = _probe(module, abi.encodeCall(IGlauxNamespaceAware.supportsGlauxNamespace, ()));
+        // Before MIGRA a classical module could write or clear HISTORY and initialize a generic module for this account.
+        if (GlauxActivation.migrated(f.core.state) && !nsAware) revert InvalidModule();
         bytes32 history = keccak256(abi.encode(HISTORY, typeId, module));
         if (GlauxState.loadWord(uint256(history)) != 0 && !nsAware) revert InvalidModule();
         assembly ("memory-safe") { sstore(history, 1) }

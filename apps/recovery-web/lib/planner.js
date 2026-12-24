@@ -123,22 +123,23 @@
     if (birth.form === "native-pq") fail("migra-mismatch", "migra: a post-quantum account cannot migrate");
     const migra = G.decodeMigraCalldata(value);
     const atEpoch = (epoch) => reserves.find((reserve) => reserve.pqEpoch === epoch);
-    let epoch = migra.opening.pqEpoch - migra.certificates.length;
+    const startEpoch = migra.opening.pqEpoch - migra.certificates.length;
+    let epoch = startEpoch;
     for (const certificate of migra.certificates) {
       const reserve = atEpoch(epoch);
       const following = atEpoch(++epoch);
       if (!reserve || !following) fail("migra-mismatch", "migra: a certificate is outside the history in this data");
       bindCertificate(certificate, reserve, following.keyIds, "migra", "migra-mismatch");
+      // The descriptor may hold a certificate only here. The reserve is the pq_changes entry it installs.
+      following.certificate ??= certificate;
     }
     const reserve = atEpoch(epoch);
     if (!reserve || reserve.pqRoot !== migra.opening.pqRoot) {
       fail("migra-mismatch", "migra: signed for a PQ reserve that the history in this data does not have");
     }
     requireSigners(migra.pair, reserve.keyIds, "migra", "migra-mismatch");
-    // Certificates are delivered on their own first, so the MIGRA that is sent carries none. Its pair signs the
-    // PQ root and the module, not the certificates in front.
-    const calldata = G.concatHex(G.SELECTORS["glaux.migra"], "0x00", migra.tail);
-    return { epoch, calldata, module: migra.module.module };
+    // MIGRA can run on any copy from startEpoch on. The planner leaves out the certificates the copy already has.
+    return { epoch, startEpoch, certificates: migra.certificates, tail: migra.tail, module: migra.module.module };
   }
 
   function makePackage({ source, commitment, birthHex, blockHexes = [], pqChanges = [], migraHex, accountCalldata }) {
@@ -369,7 +370,9 @@
   /** The planning target of a probed glaux account. pqRoot() goes along with state() to tell the PQ epoch. */
   function targetFromProbe({ chainId, anchored, state, pqRoot, checks }, pack, { spend } = {}) {
     // The core can apply signed recovery operations even if the registered module is unavailable on this chain.
-    const coreOnly = pack && !spend && (pack.pqChanges.length > 0 || pack.migra !== undefined);
+    const raw = pack?.accountCalldata;
+    const updatesOnly = raw ? raw.path === "glaux.config" : pack?.blocks.length > 0;
+    const coreOnly = pack && !spend && (updatesOnly || pack.pqChanges.length > 0 || pack.migra !== undefined);
     const failed = checks.find((check) => !check.ok && !(coreOnly && check.moduleOnly));
     if (failed) fail("wrong-state", `A check failed on the account: ${failed.label}.`);
     return { chainId, anchored, state: { ...state, pqRoot } };
@@ -401,17 +404,25 @@
         `migra is signed for PQ epoch ${migra.epoch}, but this chain is already at epoch ${reserve.pqEpoch}. It needs a new signature`,
       );
     }
+    // A pending MIGRA goes out as soon as this chain holds the reserve its first certificate replaces, like the
+    // emergency plan of the SDK (sdk/src/recovery/fanout.ts). Until then only the INIT_RESERVE updates, with the
+    // updates they build on, and the earlier certificates are sent. All other updates are left out: MIGRA closes
+    // them, and each one would leave the classical keys in charge for longer.
+    const lastUpdate = migra
+      ? pack.blocks.reduce((last, block) => (block.op === G.OP.INIT_RESERVE ? block.updateNonce : last), 0)
+      : pack.blocks.length;
+    const insideMigra = ({ pqEpoch }) => migra !== undefined && pqEpoch > migra.startEpoch && pqEpoch <= migra.epoch;
     // What this chain still lacks, in the order of the history: after_update_nonce places each reserve change.
     const queue = [];
     for (let u = 0; u <= pack.blocks.length; u++) {
-      if (u > applied && !at.modePq && !pack.accountCalldata) queue.push({ block: pack.blocks[u - 1] });
+      if (u > applied && u <= lastUpdate && !at.modePq && !pack.accountCalldata) queue.push({ block: pack.blocks[u - 1] });
       for (const change of pack.pqChanges) {
-        if (change.afterUpdateNonce === u && change.pqEpoch > at.reserve.pqEpoch) queue.push({ change });
+        const missing = change.afterUpdateNonce === u && change.pqEpoch > at.reserve.pqEpoch;
+        if (missing && !insideMigra(change)) queue.push({ change });
       }
     }
     const pending = queue.filter((item) => item.block).length;
-    // MIGRA is signed for one PQ root and closes classical updates. So every update and the changes up to that
-    // root go first, and only changes beyond it follow.
+    // MIGRA is signed for one PQ root, so changes beyond that root follow it.
     const beyond = (item) => migra !== undefined && item.change?.pqEpoch > migra.epoch;
     const first = queue.filter((item) => !beyond(item));
     const later = queue.filter(beyond);
@@ -428,6 +439,10 @@
         updates: [],
         ...details,
       });
+    };
+    const deploy = () => {
+      add("stop there", "0x");
+      steps[0].label = "Deploy and initialise the account";
     };
     /** The update as it is sent now, opened against the PQ root this chain holds by then. */
     const send = (block) => {
@@ -457,6 +472,29 @@
       const data = G.encodePqCertCalldata(certificate.hex, modePq ? undefined : pack.configs[nonce]);
       add(`PQ reserve change (epoch ${pqEpoch})`, data, { pqEpoch });
       reserve = change;
+    };
+    /**
+     * MIGRA with the certificates this chain lacks, in one transaction. They keep their PqOpening there, which does
+     * not name the classical configuration, so an update sent by someone else in between cannot make them revert.
+     * On a chain without the account the birth goes into the same transaction. Only a payload above the size limit
+     * is split.
+     */
+    const activate = () => {
+      const calldata = () => G.encodeMigraCalldata(migra.certificates.slice(reserve.pqEpoch - migra.startEpoch), migra.tail);
+      const fits = (birth) => 34 + G.hexLength(birth) + G.hexLength(calldata()) <= G.MAX_CALLDATA_BYTES;
+      const already = steps.length;
+      if (!target.anchored && !steps.length && !fits(pack.birth.hex)) deploy();
+      while (!fits("0x")) emit({ change: pack.pqChanges.find((change) => change.pqEpoch === reserve.pqEpoch + 1) });
+      if (steps.length > already) {
+        warnings.push("MIGRA does not fit in one transaction here. The classical keys stay in charge until it is mined.");
+      }
+      add("Activate post-quantum mode (MIGRA)", calldata());
+      reserve = pack.reserves.find((item) => item.pqEpoch === migra.epoch);
+      modePq = true;
+      warnings.push("MIGRA is permanent: it closes classical updates and spends of this account on this chain.");
+      if (migra.module !== G.ZERO_ADDRESS) {
+        warnings.push(`MIGRA also installs the module ${G.checksumAddress(migra.module)}.`);
+      }
     };
 
     if (pack.accountCalldata) {
@@ -493,23 +531,17 @@
         }
         noteSpend(spend, now, warnings);
       }
-      if (migra) {
-        add("Activate post-quantum mode (MIGRA)", migra.calldata);
-        modePq = true;
-        warnings.push("MIGRA is permanent: it closes classical updates and spends of this account on this chain.");
-        if (migra.module !== G.ZERO_ADDRESS) {
-          warnings.push(`MIGRA also installs the module ${G.checksumAddress(migra.module)}.`);
-        }
-      }
+      if (migra) activate();
       later.forEach(emit);
-      if (!steps.length && !target.anchored) {
-        add("stop there", "0x");
-        steps[0].label = "Deploy and initialise the account";
-      }
+      if (!steps.length && !target.anchored) deploy();
     }
-    const closed = at.modePq && target.anchored ? pack.blocks.length - applied : 0;
+    const closed = modePq ? pack.blocks.length - nonce : 0;
     if (closed) {
-      warnings.push(`This chain is in post-quantum mode, so ${closed} classical update(s) in this data cannot be applied.`);
+      warnings.push(
+        migra
+          ? `MIGRA goes first, so ${closed} classical update(s) in this data are left out. They have no effect after it.`
+          : `This chain is in post-quantum mode, so ${closed} classical update(s) in this data cannot be applied.`,
+      );
     }
     if (steps.length > 1) warnings.push("Send the transactions in order and wait for each one to be mined.");
     return { chainId: target.chainId, account: pack.account, steps, warnings, applied, pending };

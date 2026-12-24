@@ -337,7 +337,7 @@ target bundler as well.
 
 [`StarkBatchAggregatorV2`](../src/modules/StarkBatchAggregatorV2.sol) is a separate opt-in contract
 that follows the `glaux.stark.op.v2` protocol of
-[`glaux-eth/pq-stark-prover`](https://github.com/glaux-eth/pq-stark-prover) (`v0.5.1` wire protocol, preserved unchanged in `v0.7.0`).
+[`glaux-eth/pq-stark-prover`](https://github.com/glaux-eth/pq-stark-prover) (`v0.5.1` wire protocol, preserved unchanged in `v0.8.0`).
 `StarkBatchAggregator` keeps the `v1` protocol described above. The two protocols share the header
 fields, `HEADER_TAG`, `SIG_TAG`, the signed `opDigest`, the Merkle node and padding rules, and the
 per-operation signature encoding. They differ as follows.

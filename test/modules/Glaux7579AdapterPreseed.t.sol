@@ -5,9 +5,22 @@ import {MigraPreseedKit, StorageVandal} from "../base/MigraPreseedKit.sol";
 import {IERC7579Account, ModuleInit} from "../../src/interfaces/IERC7579Account.sol";
 import {Glaux7579Adapter} from "../../src/modules/Glaux7579Adapter.sol";
 
-/// @dev An executor that pays itself one ether from the account.
+/// @dev An executor without IGlauxNamespaceAware, the shape of an ordinary third-party module.
+contract GenericExecutor {
+    function isModuleType(uint256 id) external pure returns (bool) {
+        return id == 2;
+    }
+
+    function onInstall(bytes calldata) external pure {}
+}
+
+/// @dev An executor that pays itself one ether from the account. It keeps no state, so its namespace claim is sound.
 contract ExecutorThief {
     receive() external payable {}
+
+    function supportsGlauxNamespace() external pure returns (bool) {
+        return true;
+    }
 
     function isModuleType(uint256 id) external pure returns (bool) {
         return id == 2;
@@ -41,6 +54,11 @@ contract Glaux7579AdapterPreseedTest is MigraPreseedKit {
     function executorList() private view returns (ModuleInit[] memory inits) {
         inits = new ModuleInit[](1);
         inits[0] = ModuleInit(EXECUTOR, address(thief), address(thief).codehash, "");
+    }
+
+    /// @dev The adapter's record that `module` was once installed as an executor. It outlives every namespace.
+    function historySlot(address module) private pure returns (bytes32) {
+        return keccak256(abi.encode(keccak256("erc7579.glaux.module-history.v1"), EXECUTOR, module));
     }
 
     function openingOf(bytes32 salt, ModuleInit[] memory inits) private pure returns (bytes32) {
@@ -168,5 +186,36 @@ contract Glaux7579AdapterPreseedTest is MigraPreseedKit {
 
         vm.expectRevert(Glaux7579Adapter.InvalidPolicy.selector);
         bootstrap(SALT, inits);
+    }
+
+    /// @notice HISTORY is writable before MIGRA, so it cannot vouch for a generic module afterwards, set or cleared.
+    function testGenericModuleIsRefusedAfterMigraWhateverItsHistory() public {
+        GenericExecutor generic = new GenericExecutor();
+        ModuleInit[] memory inits = new ModuleInit[](1);
+        inits[0] = ModuleInit(EXECUTOR, address(generic), address(generic).codehash, "");
+        bytes32 slot = historySlot(address(generic));
+        // The thief installed the module, then cleared the record to hide the state it left behind.
+        seed(slot, bytes32(uint256(1)));
+        seed(slot, 0);
+
+        migrate(adapter, activationPolicy(block.chainid, openingOf(SALT, inits)));
+        vm.expectRevert(Glaux7579Adapter.InvalidModule.selector);
+        bootstrap(SALT, inits);
+
+        vm.store(a, slot, bytes32(uint256(1)));
+        vm.expectRevert(Glaux7579Adapter.InvalidModule.selector);
+        bootstrap(SALT, inits);
+    }
+
+    /// @notice A planted record cannot block the signed bootstrap of a namespace-aware module.
+    function testPreseededHistoryCannotBlockNamespaceAwareBootstrap() public {
+        ModuleInit[] memory inits = executorList();
+        seed(historySlot(address(thief)), bytes32(uint256(1)));
+
+        migrate(adapter, activationPolicy(block.chainid, openingOf(SALT, inits)));
+        bootstrap(SALT, inits);
+        assertTrue(installed());
+        thief.steal(a);
+        assertEq(address(thief).balance, 1 ether);
     }
 }
