@@ -1,6 +1,6 @@
 # Pre-canonical v1 architecture decisions
 
-These decisions define the client policies and supported v1 configuration for the `v0.12.0` release. The core is unaudited — testnets only.
+These decisions define the client policies and supported v1 configuration for the `v0.13.0` release. The core is unaudited — testnets only.
 
 ## 1. Post-quantum reserve at account creation
 

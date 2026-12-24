@@ -248,9 +248,9 @@ By design, the frozen core omits on-chain spending limits, biometrics, key roles
 
 Yes, per account only: the immutable core and entry contract have no administrator, and a holder can authorize a replacement core using two current post-quantum reserve keys ([Specification §8](spec/spec-part-03.md#8-code-upgrades)).
 
-### What remains open for `v0.12.0`?
+### What remains open for `v0.13.0`?
 
-The [testnet milestone](milestones.md#v0120-testnet-milestone) records the published [#46 recovery bundle](proofs/issue-46/README.md), [#47 read-only bundler and ERC-6492 probes](proofs/issue-47/live-v060-matrix.md), and `@glaux-eth/sdk` `0.12.0` on npm (`latest` and `alpha` dist-tags), and tracks remaining live cost measurements, funded bundler admission and inclusion, and physical-device qualification.
+The [v0.13.0 milestone](milestones.md#v0130-milestone) and [v0.12.0 testnet milestone](milestones.md#v0120-testnet-milestone) record the published [#46 recovery bundle](proofs/issue-46/README.md), [#47 read-only bundler and ERC-6492 probes](proofs/issue-47/live-v060-matrix.md), and the `0.12.0` npm release (`latest` and `alpha` dist-tags; publication of `0.13.0` to npm remains pending), and track remaining live cost measurements, funded bundler admission and inclusion, and physical-device qualification.
 
 ### What is the licence, and how can I contribute?
 

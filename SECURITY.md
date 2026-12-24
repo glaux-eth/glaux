@@ -6,6 +6,7 @@ This policy covers the glaux contracts, the reference tooling and `@glaux-eth/sd
 
 | Version | Contents | Supported for security reports |
 |---|---|---|
+| `v0.13.0` | Frozen `v0.6.0` core on four Sepolia testnets (`canonical: false`), opt-in `StarkBatchAggregatorV2`, `GlauxActivation`, `GlauxStagioniEscrow`, experimental `GlauxCapabilityFragmentAccount`, `apps/recovery-web`, `coa-lint`, and `@glaux-eth/sdk` `0.13.0` (npm currently serves `0.12.0` until `0.13.0` is published) | Yes |
 | `v0.12.0` | Frozen `v0.6.0` core on four Sepolia testnets (`canonical: false`), release and qualification tooling, and `@glaux-eth/sdk` `0.12.0` on npm ([Testnet milestone](docs/milestones.md#v0120-testnet-milestone)) | Yes |
 | `v0.11.0` | Frozen `v0.6.0` core plus opt-in `GlauxCoreReplacementV2`, `GlauxClassicalPolicyValidator`, L1 state-root oracles, relayable EIP-8151 vouches, and `@glaux-eth/sdk` `0.11.0` | Yes |
 | `v0.10.0` | Frozen `v0.6.0` core plus experimental `Poseidon2DeepFriBatchVerifier`, immutable `SCHEME_ID` aggregators, draft EIP-7851/EIP-8151 EOA migration contracts, and `@glaux-eth/sdk` `0.10.0` | Yes |
