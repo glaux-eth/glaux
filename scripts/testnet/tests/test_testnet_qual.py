@@ -3391,6 +3391,8 @@ def test_http_rpc_call_handles_deeply_nested_json_without_leaking(monkeypatch: p
         pytest.param(b'{"jsonrpc": "2.0", "id": 2, "result": "0x1"}', id="wrong-id"),
         pytest.param(b'{"jsonrpc": "2.0", "id": true, "result": "0x1"}', id="bool-id"),
         pytest.param(b'{"jsonrpc": "2.0", "id": 1, "result": "0x1", "error": null}', id="result-and-null-error"),
+        pytest.param(b'{"jsonrpc": "2.0", "id": "2", "result": "0x1"}', id="wrong-string-id"),
+        pytest.param(b'{"jsonrpc": "2.0", "id": 1.0, "result": "0x1"}', id="float-id"),
     ],
 )
 def test_http_rpc_call_rejects_bad_jsonrpc_envelope(monkeypatch: pytest.MonkeyPatch, body: bytes) -> None:
@@ -3398,6 +3400,31 @@ def test_http_rpc_call_rejects_bad_jsonrpc_envelope(monkeypatch: pytest.MonkeyPa
 
     with pytest.raises(qn.RpcError, match="^eth_chainId: malformed reply$"):
         qn.http_rpc_call("https://rpc.invalid", "eth_chainId", [])
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(b'{"jsonrpc": "2.0", "id": "1", "result": "0x1"}', id="string-id"),
+        pytest.param(b'{"id": 1, "result": "0x1"}', id="no-jsonrpc"),
+        pytest.param(b'{"id": "1", "result": "0x1"}', id="string-id-no-jsonrpc"),
+    ],
+)
+def test_http_rpc_call_accepts_a_tolerated_envelope(monkeypatch: pytest.MonkeyPatch, body: bytes) -> None:
+    _serve(monkeypatch, lambda request, timeout=None: io.BytesIO(body))
+
+    assert qn.http_rpc_call("https://rpc.invalid", "eth_chainId", []) == "0x1"
+
+
+@pytest.mark.parametrize("flag", ["--out", "--json-out"])
+def test_manifest_cli_rejects_url_in_local_path_flags(flag: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as caught:
+        mf.main(["--salt", SALT_HEX, flag, OVERRIDE_URL])
+    assert caught.value.code == 2
+    err = capsys.readouterr().err
+    assert "expected a local file path" in err
+    assert "secret" not in err
+    assert "rpc.invalid" not in err
 
 
 def test_qualification_cli_rejects_deeply_nested_manifest_before_rpc(

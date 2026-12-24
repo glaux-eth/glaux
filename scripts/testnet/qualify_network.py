@@ -221,6 +221,12 @@ class RpcError(Exception):
     """A JSON-RPC request failed in transport or returned an error object."""
 
 
+def is_request_id(value: Any) -> bool:
+    """Tell whether a reply `id` echoes the request `id` 1; an endpoint may return it as the string `"1"`."""
+    # The type check keeps `true` and `1.0`, which compare equal to 1, out.
+    return type(value) in (int, str) and value in (1, "1")
+
+
 @dataclass(frozen=True, slots=True)
 class Network:
     """An EVM network with an optional chain ID pin and an optional L2 fee oracle."""
@@ -299,7 +305,7 @@ def http_rpc_call(url: str, method: str, params: list[Any], timeout: float = 20.
     if (
         not isinstance(answer, dict)
         or ("jsonrpc" in answer and answer["jsonrpc"] != "2.0")
-        or ("id" in answer and (type(answer["id"]) is not int or answer["id"] != 1))
+        or ("id" in answer and not is_request_id(answer["id"]))
         or "result" not in answer
         or "error" in answer
     ):

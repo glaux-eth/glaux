@@ -274,6 +274,23 @@ class DeployDagTests(unittest.TestCase):
                 code, output, _ = self.cli("--validate-record", str(self.record_path), *bad)
                 self.assertEqual((code, output), (2, ""))
 
+    def test_url_in_a_local_path_flag_is_refused_without_echo(self) -> None:
+        misplaced = "https://user:synthetic-secret@other.invalid/v1"
+        for args in (
+            ["--rpc", RPC, "--manifest", misplaced],
+            ["--validate-record", misplaced],
+            ["--rpc", RPC, "--cast-script", misplaced],
+            ["--rpc", RPC, "--broadcast", "--ledger", "--record-out", misplaced],
+        ):
+            with self.subTest(flag=args[-2]):
+                with patch.object(deploy.subprocess, "run") as cast:
+                    code, output, error = self.cli(*args)
+                    cast.assert_not_called()
+                self.assertEqual((code, output, self.requests), (2, "", []))
+                self.assertIn("expected a local file path", error)
+                self.assertNotIn("synthetic-secret", error)
+                self.assertNotIn("other.invalid", error)
+
     def test_unsafe_output_paths_are_rejected_before_rpc_or_broadcast(self) -> None:
         target = Path(self.directory) / "target"
         target.write_text("keep", encoding="utf-8")

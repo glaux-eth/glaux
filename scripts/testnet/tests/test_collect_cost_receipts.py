@@ -884,12 +884,22 @@ def test_rpc_caller_refuses_methods_outside_the_allowlist(method: str) -> None:
         ["not", "an", "object"], {"jsonrpc": "2.0", "id": 1}, {"error": {"code": -1}}, {"error": "boom"},
         {"result": "0x1"}, dict(_result("0x1"), id=2), dict(_result("0x1"), id=True),
         dict(_result("0x1"), jsonrpc="1.0"), dict(_result("0x1"), error=None),
+        dict(_result("0x1"), jsonrpc=None), dict(_result("0x1"), id="2"), dict(_result("0x1"), id=1.0),
     ],
 )
 def test_rpc_caller_rejects_malformed_or_error_responses(response: Any) -> None:
     call = collector.rpc_caller(Mock(return_value=response), URLS[BASE])
     with pytest.raises(RpcError, match="eth_chainId"):
         call("eth_chainId", [])
+
+
+@pytest.mark.parametrize(
+    "response",
+    [dict(_result("0x1"), id="1"), {"id": 1, "result": "0x1"}, {"id": "1", "result": "0x1"}],
+)
+def test_rpc_caller_accepts_a_string_id_and_an_absent_jsonrpc(response: dict[str, Any]) -> None:
+    call = collector.rpc_caller(Mock(return_value=response), URLS[BASE])
+    assert call("eth_chainId", []) == "0x1"
 
 
 def test_rpc_caller_returns_the_bare_result() -> None:

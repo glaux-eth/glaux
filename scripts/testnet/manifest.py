@@ -51,6 +51,8 @@ from typing import Any
 from Crypto.Hash import keccak as streaming_keccak
 from eth_utils import keccak, to_checksum_address
 
+from scripts.testnet.qualify_network import _local_path
+
 SCHEMA = "create2-dag-manifest/1"
 NICK = "0x4e59b44847b379578588920cA78FbF26c0B4956C"
 #: Placeholder addresses of the pre-canonical test world: a deployed `F`, `V`, `C` or `R` is never one of them.
@@ -353,8 +355,8 @@ def main(argv: list[str] | None = None) -> int:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--salt", help="bytes32 salt (0x hex) used for every deployment step")
     source.add_argument("--salt-scheme", choices=("v1",), help="named scheme that derives one salt per role")
-    parser.add_argument("--out", type=Path, default=Path("out"), help="Forge output directory (default: out)")
-    parser.add_argument("--json-out", type=Path, help="write the manifest to this file instead of stdout")
+    parser.add_argument("--out", type=_local_path, default=Path("out"), help="Forge output directory (default: out)")
+    parser.add_argument("--json-out", type=_local_path, help="write the manifest to this file instead of stdout")
     args = parser.parse_args(argv)
     try:
         if args.json_out is not None:

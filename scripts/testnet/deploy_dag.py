@@ -23,6 +23,7 @@ from scripts.testnet.qualify_network import (
     RpcCall,
     RpcError,
     _check_code,
+    _local_path,
     extract_manifest_nodes,
     http_rpc_call,
     read_chain_id,
@@ -268,23 +269,31 @@ def _write_json(data: dict[str, Any], path: Path | None, *, script_stdout: bool 
     _write_text_atomic(text, path)
 
 
+def _script_target(value: str) -> str:
+    """Accept `-` or a local path, kept as a string so that `-` stays distinct from the file `./-`."""
+    _local_path(value)
+    return value
+
+
 def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> int:
     """Run the planner, executor or offline record validator."""
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--manifest", required=True, type=Path, help="CREATE2 DAG manifest")
+    parser.add_argument("--manifest", required=True, type=_local_path, help="CREATE2 DAG manifest")
     parser.add_argument("--rpc", metavar="URL", help="RPC endpoint for on-chain checks")
     parser.add_argument("--chain-id", metavar="INT", help="expected chain ID (default: auto-detect)")
     parser.add_argument("--allow-insecure-rpc", action="store_true", help="allow a plain http:// endpoint")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--dry-run", action="store_true", help="plan deployments without sending (default)")
     modes.add_argument("--broadcast", action="store_true", help="sign and send missing NICK transactions")
-    modes.add_argument("--validate-record", type=Path, metavar="FILE", help="validate a chain record offline")
+    modes.add_argument("--validate-record", type=_local_path, metavar="FILE", help="validate a chain record offline")
     signers = parser.add_mutually_exclusive_group()
     signers.add_argument("--account", metavar="NAME", help="Foundry keystore account name")
     signers.add_argument("--ledger", action="store_true", help="sign with a Ledger")
     signers.add_argument("--trezor", action="store_true", help="sign with a Trezor")
-    parser.add_argument("--cast-script", metavar="FILE", help="write dry-run commands to FILE or '-' for stdout")
-    parser.add_argument("--record-out", type=Path, metavar="FILE", help="write the broadcast record to FILE")
+    parser.add_argument(
+        "--cast-script", type=_script_target, metavar="FILE", help="write dry-run commands to FILE or '-' for stdout"
+    )
+    parser.add_argument("--record-out", type=_local_path, metavar="FILE", help="write the broadcast record to FILE")
     args, unknown = parser.parse_known_args(argv)
     if unknown:
         parser.error("unrecognized arguments")
