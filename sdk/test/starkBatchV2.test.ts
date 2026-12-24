@@ -486,3 +486,31 @@ test("execution-group preflight rejects mixed batches, duplicate positions and d
   assert.throws(() => v2.checkStarkV2ExecutionGroup(Array<PackedUserOperation>(129).fill(first!)), CodecError);
   assert.doesNotThrow(() => v2.checkStarkV2ExecutionGroup([first!, { ...second!, nonce: 2n ** 64n }]));
 });
+
+test("rejects zero chainId in header validation, checks ABI framing before header rules, and enforces V2 bounds cleanly", () => {
+  const zeroChainHeader = { ...header, chainId: 0 };
+  assert.throws(() => v2.validateStarkV2BatchHeader(zeroChainHeader), { name: "CommitmentError", message: /InvalidHeader\(2\)/ });
+  assert.throws(() => v2.encodeStarkV2SubmitBatchCalldata({ header: zeroChainHeader, proof: "0x" }), {
+    name: "CommitmentError", message: /InvalidHeader\(2\)/,
+  });
+  assert.throws(() => v2.encodeStarkV2VerifyProofCalldata({ header: zeroChainHeader, proof: "0x" }), {
+    name: "CommitmentError", message: /InvalidHeader\(2\)/,
+  });
+  assert.equal(v2.starkV2HeaderRejection(zeroChainHeader, { ...context, chainId: 0 }), 2);
+
+  const validSubmit = v2.encodeStarkV2SubmitBatchCalldata({ header, proof: "0x0102" });
+  assert.throws(() => v2.decodeStarkV2SubmitBatchCalldata(editWord(validSubmit, 4 + 32, 0)), {
+    name: "CommitmentError", message: /InvalidHeader\(2\)/,
+  });
+  // Framing errors (truncated proof tail / trailing bytes) must report CodecError even when the header is semantically invalid.
+  const badHeaderSubmit = editWord(validSubmit, 4, 1);
+  assert.throws(() => v2.decodeStarkV2SubmitBatchCalldata(cut(badHeaderSubmit, 356)), CodecError);
+  assert.throws(() => v2.decodeStarkV2SubmitBatchCalldata(`${badHeaderSubmit}00`), CodecError);
+
+  assert.throws(() => v2.buildStarkV2MerkleTree([]), { name: "CommitmentError", message: /1 to 128/ });
+  assert.throws(() => v2.verifyStarkV2MerkleProof({ opLeaf: "0x12", leafIndex: 0, path: [], opCount: 129, root: zero }), CodecError);
+  assert.throws(() => v2.verifyStarkV2MerkleProof({ opLeaf: "0x12", leafIndex: 0, path: [], opCount: 0, root: zero }), CodecError);
+  assert.throws(() => v2.verifyStarkV2MerkleProof({ opLeaf: keyId(1), leafIndex: 0, path: [], opCount: 129, root: zero }), {
+    name: "CommitmentError", message: /proof\.opCount must be 1 to 128/,
+  });
+});

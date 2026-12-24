@@ -187,20 +187,23 @@ export function starkV2TreeDepth(opCount: UintLike): number {
 /** Build the batch tree in operation order, padding its leaf level with zero words. */
 export function buildStarkV2MerkleTree(opLeaves: readonly BytesLike[]): StarkMerkleTree {
   const leaves = readPlainArray(opLeaves, "opLeaves", STARK_V2_MAX_BATCH_SIZE);
+  if (leaves.length === 0) {
+    throw new CommitmentError(`opLeaves.length must be 1 to ${STARK_V2_MAX_BATCH_SIZE}, got 0`);
+  }
   return buildStarkMerkleTree(leaves.map((leaf, index) => requireWord(leaf, `opLeaves[${index}]`)));
 }
 
 export function verifyStarkV2MerkleProof(proof: StarkMerkleProof): boolean {
   const record = readPlainObject(proof, ["opLeaf", "leafIndex", "path", "opCount", "root"], "proof", "a Merkle proof");
+  const opLeaf = requireWord(record["opLeaf"], "proof.opLeaf");
+  const leafIndex = requireSmallUint(record["leafIndex"], 32, "proof.leafIndex");
+  const path = readPath(record["path"], "proof.path");
   const opCount = requireSmallUint(record["opCount"], 32, "proof.opCount");
-  starkV2TreeDepth(opCount);
-  return verifyStarkMerkleProof({
-    opCount,
-    opLeaf: requireWord(record["opLeaf"], "proof.opLeaf"),
-    leafIndex: requireSmallUint(record["leafIndex"], 32, "proof.leafIndex"),
-    path: readPath(record["path"], "proof.path"),
-    root: requireWord(record["root"], "proof.root"),
-  });
+  const root = requireWord(record["root"], "proof.root");
+  if (opCount === 0 || opCount > STARK_V2_MAX_BATCH_SIZE) {
+    throw new CommitmentError(`proof.opCount must be 1 to ${STARK_V2_MAX_BATCH_SIZE}, got ${opCount}`);
+  }
+  return verifyStarkMerkleProof({ opCount, opLeaf, leafIndex, path, root });
 }
 
 // Batch header and registration.
@@ -245,7 +248,7 @@ function headerRejection(
   header: StarkBatchHeader, chainId: bigint, entryPoint: string, aggregator: string, now?: bigint,
 ): StarkHeaderField | undefined {
   if (header.version !== STARK_V2_HEADER_VERSION) return 1;
-  if (header.chainId !== chainId) return 2;
+  if (header.chainId === 0n || header.chainId !== chainId) return 2;
   if (header.entryPoint === ZERO_ADDRESS || header.entryPoint !== entryPoint) return 3;
   if (header.aggregator === ZERO_ADDRESS || header.aggregator !== aggregator) return 4;
   if (header.programId !== STARK_V2_PROGRAM_ID) return 5;
@@ -444,10 +447,10 @@ export function encodeStarkV2SubmitBatchCalldata(params: StarkV2SubmitBatchParam
 
 export function decodeStarkV2SubmitBatchCalldata(data: BytesLike): StarkSubmitBatchCall {
   const reader = new AbiReader(calldataBody(data, STARK_SUBMIT_BATCH_SELECTOR, "calldata"), "calldata");
-  const header = checkHeaderRules(readHeaderTuple(reader, 0));
+  const rawHeader = readHeaderTuple(reader, 0);
   const proof = reader.dynamicBytes(STARK_PUBLIC_VALUES_LENGTH, STARK_PUBLIC_VALUES_LENGTH + WORD_LENGTH, "proof");
   if (proof.end !== reader.length) throw new CodecError("calldata has trailing bytes");
-  return { header, proof: bytesToHex(proof.bytes) };
+  return { header: checkHeaderRules(rawHeader), proof: bytesToHex(proof.bytes) };
 }
 
 /** verifyProof(keccak256(abi.encode(header)), proof). */
