@@ -329,7 +329,7 @@
 
     // -------------------------------------------------------------- panel 3: calldata
 
-    async function readTarget(pack, signal) {
+    async function readTarget(pack, spend, signal) {
       if ($("target").value === "absent") {
         const chain = presetChain();
         if (!chain) G.fail("wrong-chain", "choose one of the four testnets in panel 1");
@@ -339,9 +339,7 @@
       const probe = await G.probeAccount(rpc, { address: pack.account, expectedChainId, signal });
       if (probe.code.kind === "empty") return { chainId: probe.chainId, anchored: false };
       if (probe.code.kind !== "glaux") G.fail("wrong-state", `The account address holds something else. ${describeCode(probe.code)}`);
-      const failed = probe.checks.find((check) => !check.ok);
-      if (failed) G.fail("wrong-state", `A check failed on the account: ${failed.label}.`);
-      return { chainId: probe.chainId, anchored: probe.anchored, state: probe.state };
+      return G.targetFromProbe(probe, pack, { spend });
     }
 
     const describeCall = (call) =>
@@ -443,6 +441,8 @@
           ["Account", mono(G.checksumAddress(plan.account))],
           ["Birth segment", pack.birth ? (pack.birth.form === "native-pq" ? "post-quantum" : `${pack.birth.n} classical keys`) : "not included"],
           ["Signed updates", `${pack.blocks.length} in the data, ${plan.applied} already on this chain`],
+          ...(pack.pqChanges.length ? [["PQ reserve changes", `${pack.pqChanges.length} in the data`]] : []),
+          ...(pack.migra ? [["Migration", `signed MIGRA for PQ epoch ${pack.migra.epoch}`]] : []),
         ]),
         note("info", "Framing, key hashes and commitments were checked. Signatures were not: the account contract checks them."),
       ];
@@ -450,7 +450,7 @@
       if (typed && typed !== plan.account) nodes.push(note("warn", "This data is for a different account than the one in panel 1."));
       if (plan.warnings.length) nodes.push(list(plan.warnings));
       if (plan.steps.length === 0) {
-        nodes.push(note("good", "Nothing to send: the account on this chain already has every update in this data."));
+        nodes.push(note("good", "Nothing to send: this data holds nothing that the account on this chain can still take."));
         return nodes;
       }
       const steps = plan.steps.map((step, i) => renderStep(step, i, plan.steps.length, i === 0));
@@ -466,7 +466,7 @@
         const pack = G.parsePackage($("package").value);
         const spendText = $("spend").value.trim();
         const spend = spendText ? G.parseSpend(spendText) : undefined;
-        const target = await readTarget(pack, signal);
+        const target = await readTarget(pack, spend, signal);
         const plan = G.planTransactions(pack, target, { spend, now: Math.floor(Date.now() / 1000) });
         return renderPlan(pack, plan);
       });

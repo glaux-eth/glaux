@@ -31,26 +31,117 @@
     return value;
   };
 
-  /** Decodes the blocks and checks that each one starts from the configuration the previous one left. */
-  function linkBlocks(commitment, blockHexes) {
+  /** Runs a decoder and says which part of the data it refused. */
+  function labelled(label, decode) {
+    try {
+      return decode();
+    } catch (error) {
+      if (error instanceof G.InputError) fail(error.code, `${label}: ${error.message}`);
+      throw error;
+    }
+  }
+
+  const usedIds = (ids) => ids.filter((id) => id !== G.ZERO32);
+
+  /** Both legs must be keys of the reserve, in increasing position. */
+  function requireSigners(pair, keyIds, label, code) {
+    if (pair[0].index >= pair[1].index || pair.some((leg) => keyIds[leg.index] !== leg.keyId)) {
+      fail(code, `${label}: the two signing keys are not two keys of the PQ reserve, in increasing position`);
+    }
+  }
+
+  /** Ties a certificate to the reserve it replaces and the key IDs it installs. Signatures are not checked. */
+  function bindCertificate(certificate, reserve, keyIds, label, code) {
+    const { old, newKeyIds, pair, proofs } = certificate;
+    if (old.pqEpoch !== reserve.pqEpoch || old.pqRoot !== reserve.pqRoot) {
+      fail(code, `${label}: the certificate opens another PQ reserve than the history holds there`);
+    }
+    if (newKeyIds.some((id, i) => id !== keyIds[i])) fail(code, `${label}: the certificate installs other key IDs`);
+    requireSigners(pair, reserve.keyIds, label, code);
+    if (proofs.some((proof) => proof.keyId !== keyIds[proof.index])) {
+      fail(code, `${label}: a possession proof does not match its key ID`);
+    }
+  }
+
+  /** One certificate: the next epoch, signed by two keys of a reserve that keeps at least two. */
+  function applyChange(reserve, change) {
+    const { label, pqEpoch, keyIds, certificate } = change;
+    if (pqEpoch !== reserve.pqEpoch + 1) fail("broken-history", `${label}: expected pq_epoch ${reserve.pqEpoch + 1}`);
+    if (usedIds(reserve.keyIds).length < 2) {
+      fail("broken-history", `${label}: a reserve with fewer than two keys cannot sign a certificate`);
+    }
+    if (usedIds(keyIds).length < 2 || new Set(usedIds(keyIds)).size !== usedIds(keyIds).length) {
+      fail("broken-history", `${label}: needs at least two different PQ keys`);
+    }
+    if (certificate) bindCertificate(certificate, reserve, keyIds, label, "certificate-mismatch");
+    return change;
+  }
+
+  /**
+   * Replays the history in order: the birth, every update block and every PQ reserve change. Each block must start
+   * from the configuration the previous step left. A certificate moves the PQ root without a new update nonce and,
+   * with MODE_PQ clear, commits the same slots and salt again under that root (Specification §7.7).
+   *
+   * `configs[u]` holds the slots and salt after update u. `reserves` holds every PQ reserve the history goes through.
+   */
+  function replay(commitment, birth, blockHexes, pqChanges) {
     let current = commitment;
-    return blockHexes.map((hex, i) => {
-      let block;
-      try {
-        block = G.decodeBlock(hex);
-      } catch (error) {
-        if (error instanceof G.InputError) fail(error.code, `update ${i + 1}: ${error.message}`);
-        throw error;
+    let config = { n: birth?.n, slotHashes: birth?.slotHashes, salt: birth?.salt };
+    let reserve = birth && { pqEpoch: birth.pqEpoch, keyIds: birth.keyIds, pqRoot: birth.pqRoot };
+    const configs = [config];
+    const reserves = birth ? [reserve] : [];
+    let next = 0;
+    const applyChanges = (updateNonce) => {
+      while (pqChanges[next]?.afterUpdateNonce === updateNonce) {
+        reserve = applyChange(reserve, pqChanges[next++]);
+        reserves.push(reserve);
+        if (config.n) current = G.commitC(config.n, config.slotHashes, G.commitX(reserve.pqRoot, config.salt));
       }
+    };
+    applyChanges(0);
+    const blocks = blockHexes.map((hex, i) => {
+      const block = labelled(`update ${i + 1}`, () => G.decodeBlock(hex));
       if (block.before !== current) {
         fail("broken-history", `update ${i + 1} (${block.opName}): does not follow from the previous configuration`);
       }
       current = block.after.commitment;
+      config = { n: block.after.n, slotHashes: block.after.slotHashes, salt: block.newSalt };
+      configs.push(config);
+      if (reserve && block.op === G.OP.INIT_RESERVE) {
+        const { pqEpoch, pqRoot } = block.after;
+        reserve = { pqEpoch, pqRoot, keyIds: block.reserve.newKeyIds };
+        reserves.push(reserve);
+      }
+      applyChanges(i + 1);
       return { ...block, updateNonce: i + 1 };
     });
+    return { blocks, pqChanges, configs, reserves, headCommitment: current };
   }
 
-  function makePackage({ source, commitment, birthHex, blockHexes = [], accountCalldata }) {
+  /** Checks signed MIGRA calldata against the reserves of the history (the rules of scripts/recovery). */
+  function readMigration(value, birth, reserves) {
+    if (birth.form === "native-pq") fail("migra-mismatch", "migra: a post-quantum account cannot migrate");
+    const migra = G.decodeMigraCalldata(value);
+    const atEpoch = (epoch) => reserves.find((reserve) => reserve.pqEpoch === epoch);
+    let epoch = migra.opening.pqEpoch - migra.certificates.length;
+    for (const certificate of migra.certificates) {
+      const reserve = atEpoch(epoch);
+      const following = atEpoch(++epoch);
+      if (!reserve || !following) fail("migra-mismatch", "migra: a certificate is outside the history in this data");
+      bindCertificate(certificate, reserve, following.keyIds, "migra", "migra-mismatch");
+    }
+    const reserve = atEpoch(epoch);
+    if (!reserve || reserve.pqRoot !== migra.opening.pqRoot) {
+      fail("migra-mismatch", "migra: signed for a PQ reserve that the history in this data does not have");
+    }
+    requireSigners(migra.pair, reserve.keyIds, "migra", "migra-mismatch");
+    // Certificates are delivered on their own first, so the MIGRA that is sent carries none. Its pair signs the
+    // PQ root and the module, not the certificates in front.
+    const calldata = G.concatHex(G.SELECTORS["glaux.migra"], "0x00", migra.tail);
+    return { epoch, calldata, module: migra.module.module };
+  }
+
+  function makePackage({ source, commitment, birthHex, blockHexes = [], pqChanges = [], migraHex, accountCalldata }) {
     const birth = birthHex === undefined ? undefined : G.decodeBirth(birthHex);
     if (!birth && commitment === undefined) fail("missing-field", 'without "birth", the account "commitment" is needed');
     const c = commitment === undefined ? birth.commitment : parseHex(commitment, { label: "commitment", bytes: 32 });
@@ -62,14 +153,52 @@
     if (raw && NOT_THROUGH_ENTRY.has(raw.path)) {
       fail("wrong-selector", `account calldata: ${raw.path} cannot be delivered this way`);
     }
+    const history = replay(c, birth, blockHexes, pqChanges);
     return {
       source,
       commitment: c,
       account: G.create2Address(c),
       birth,
-      blocks: linkBlocks(c, blockHexes),
+      ...history,
+      migra: migraHex === undefined ? undefined : readMigration(lowerHexOnly(migraHex, "migra"), birth, history.reserves),
       accountCalldata: raw,
     };
+  }
+
+  /** Descriptors write bytes as lowercase hex. Whether it is hex at all is for the decoder to say. */
+  function lowerHexOnly(value, label) {
+    if (typeof value !== "string" || /[A-F]/.test(value)) fail("not-hex", `${label}: expected lowercase 0x hex`);
+    return value;
+  }
+
+  /** The reserve changes of a descriptor, in history order. `updates` is the number of signed updates. */
+  function readPqChanges(value, updates) {
+    let previous = 0;
+    return readArray(value, "pq_changes").map((change, i) => {
+      const label = `pq_changes[${i}]`;
+      checkKeys(change, label, ["after_update_nonce", "pq_epoch", "key_ids"], ["certificate"]);
+      const { after_update_nonce: afterUpdateNonce, pq_epoch: pqEpoch } = change;
+      if (!Number.isInteger(afterUpdateNonce) || afterUpdateNonce < previous || afterUpdateNonce > updates) {
+        fail("broken-history", `${label}.after_update_nonce: expected a whole number from ${previous} to ${updates}`);
+      }
+      previous = afterUpdateNonce;
+      if (!Number.isInteger(pqEpoch) || pqEpoch < 1 || pqEpoch > 0xffffffff) {
+        fail("broken-history", `${label}.pq_epoch: expected a whole number from 1 to 4294967295`);
+      }
+      const words = readArray(change.key_ids, `${label}.key_ids`, 4);
+      if (words.length !== 4) fail("bad-length", `${label}.key_ids: expected four words`);
+      const keyIds = words.map((id, j) => {
+        const name = `${label}.key_ids[${j}]`;
+        return parseHex(lowerHexOnly(id, name), { label: name, bytes: 32 });
+      });
+      let certificate;
+      if (Object.hasOwn(change, "certificate")) {
+        const hex = lowerHexOnly(change.certificate, `${label}.certificate`);
+        if (hex === "0x") fail("missing-certificate", `${label}.certificate: empty`);
+        certificate = labelled(`${label}.certificate`, () => G.decodeCertificate(hex));
+      }
+      return { label, afterUpdateNonce, pqEpoch, keyIds, pqRoot: G.pqRoot(pqEpoch, keyIds), certificate };
+    });
   }
 
   function readDescriptor(source) {
@@ -88,12 +217,6 @@
         fail("wrong-deployment", `deployment.${key}: not the v${G.PROTOCOL_VERSION} testnet deployment`);
       }
     }
-    if (source.migra !== undefined || (source.pq_changes !== undefined && readArray(source.pq_changes, "pq_changes").length)) {
-      fail(
-        "unsupported-history",
-        "descriptor: contains PQ certificates or a migration. Use the SDK or scripts/recovery to plan this account",
-      );
-    }
     checkKeys(source.birth, "birth", ["commitment", "segment_bytes", "anchor"]);
     readArray(source.snapshots, "snapshots");
     const blockHexes = readArray(source.updates, "updates").map((update, i) => {
@@ -107,6 +230,8 @@
       commitment: source.birth.commitment,
       birthHex: source.birth.segment_bytes,
       blockHexes,
+      pqChanges: source.pq_changes === undefined ? [] : readPqChanges(source.pq_changes, blockHexes.length),
+      migraHex: source.migra,
     });
     result.blocks.forEach((block, i) => {
       if (source.updates[i].op !== block.opName) {
@@ -163,34 +288,70 @@
     }
   }
 
-  /** Where the account on the target chain stands in this history. An account without a birth is not anchored. */
-  function locate(pack, target) {
-    if (!target.anchored) {
-      if (!pack.birth) fail("missing-birth", "the account does not exist on this chain yet, so the birth segment is needed");
-      return { applied: 0, commitment: pack.commitment };
+  /** state() holds no PQ epoch, so the reserve of a copy is recognised by its pqRoot(). */
+  function findReserve(pack, { pqRoot, pqEpoch }) {
+    if (pqRoot === undefined && pqEpoch === undefined) {
+      fail("missing-pq-state", "this data changes the PQ reserve, so pqRoot() of the account on this chain is needed");
     }
-    const { state } = target;
-    if (state.upgraded) fail("wrong-state", "the account has been upgraded; v0.6.0 calldata no longer applies");
+    const found = pack.reserves.find(
+      (reserve) =>
+        (pqRoot === undefined || reserve.pqRoot === pqRoot) && (pqEpoch === undefined || reserve.pqEpoch === pqEpoch),
+    );
+    if (!found) fail("state-mismatch", "the account on this chain holds a PQ reserve that this data does not have");
+    return found;
+  }
+
+  /** The commitment of a copy that holds the keys of update `nonce` and the given PQ reserve. */
+  function commitmentAt(pack, nonce, reserve) {
+    const { n, slotHashes, salt } = pack.configs[nonce];
+    return n ? G.commitC(n, slotHashes, G.commitX(reserve.pqRoot, salt)) : pack.commitment;
+  }
+
+  /**
+   * Where the account on the target chain stands in this history. An account without a birth is not anchored.
+   * `reserve` is set only when the data holds reserve changes or a migration.
+   */
+  function locate(pack, target) {
+    const pq = pack.pqChanges.length > 0 || pack.migra !== undefined;
     const raw = pack.accountCalldata;
-    if (state.modePq) {
-      if (pack.blocks.length || target.wantsSpend || raw?.blocks.length || raw?.spend) {
+    const { state } = target;
+    if (target.anchored && state.upgraded) fail("wrong-state", "the account has been upgraded; v0.6.0 calldata no longer applies");
+    const modePq = target.anchored ? state.modePq : pack.birth?.form === "native-pq";
+    if (modePq) {
+      if ((!pq && pack.blocks.length) || target.wantsSpend || raw?.blocks.length || raw?.spend) {
         fail("wrong-state", "the account is in post-quantum mode; classical updates and spends are closed");
       }
-      return { applied: 0, commitment: undefined };
+      if (raw?.path === "glaux.migra") fail("wrong-state", "the account is already in post-quantum mode; MIGRA is closed");
+    }
+    if (!target.anchored) {
+      if (!pack.birth) fail("missing-birth", "the account does not exist on this chain yet, so the birth segment is needed");
+      return { applied: 0, commitment: pack.commitment, reserve: pq ? pack.reserves[0] : undefined, modePq };
+    }
+    if (modePq) {
+      const applied = Math.min(state.updateNonce, pack.blocks.length);
+      return { applied, commitment: undefined, reserve: pq ? findReserve(pack, state) : undefined, modePq: true };
     }
     if (raw) return { applied: 0, commitment: undefined };
-    if (state.updateNonce > pack.blocks.length) {
+    const nonce = state.updateNonce;
+    if (nonce > pack.blocks.length) {
       fail(
         "history-behind",
-        `the chain is at update ${state.updateNonce}, but this data ends at update ${pack.blocks.length}. Scan for newer updates first`,
+        `the chain is at update ${nonce}, but this data ends at update ${pack.blocks.length}. Scan for newer updates first`,
       );
     }
-    const commitment = state.updateNonce === 0 ? pack.commitment : pack.blocks[state.updateNonce - 1].after.commitment;
-    // PQ certificates change the commitment without a new update nonce, so a mismatch can be legitimate history.
+    const reserve = pq ? findReserve(pack, state) : undefined;
+    let commitment = nonce === 0 ? pack.commitment : pack.blocks[nonce - 1].after.commitment;
+    if (pq) commitment = commitmentAt(pack, nonce, reserve);
+    // Certificates that are not in the data also change the commitment, so a mismatch can be legitimate history.
     if (!G.commitmentMatches(commitment, state)) {
-      fail("state-mismatch", `the account on this chain has a different configuration at update ${state.updateNonce}`);
+      fail("state-mismatch", `the account on this chain has a different configuration at update ${nonce}`);
     }
-    return { applied: state.updateNonce, commitment };
+    // INIT_RESERVE moves the update nonce and the PQ epoch together.
+    const split = (block, i) => block.op === G.OP.INIT_RESERVE && nonce > i !== reserve.pqEpoch >= block.after.pqEpoch;
+    if (pq && pack.blocks.some(split)) {
+      fail("state-mismatch", "the update nonce and the PQ reserve of this chain disagree about INIT_RESERVE");
+    }
+    return { applied: nonce, commitment, reserve, modePq: false };
   }
 
   function checkRawCalldata(raw, commitment, state) {
@@ -205,10 +366,20 @@
     }
   }
 
+  /** The planning target of a probed glaux account. pqRoot() goes along with state() to tell the PQ epoch. */
+  function targetFromProbe({ chainId, anchored, state, pqRoot, checks }, pack, { spend } = {}) {
+    // The core can apply signed recovery operations even if the registered module is unavailable on this chain.
+    const coreOnly = pack && !spend && (pack.pqChanges.length > 0 || pack.migra !== undefined);
+    const failed = checks.find((check) => !check.ok && !(coreOnly && check.moduleOnly));
+    if (failed) fail("wrong-state", `A check failed on the account: ${failed.label}.`);
+    return { chainId, anchored, state: { ...state, pqRoot } };
+  }
+
   /**
    * Plans the GlauxEntry transactions for one chain.
    * @param pack   result of parsePackage
-   * @param target { chainId, anchored, state } with `state` from decodeState when the account is anchored
+   * @param target { chainId, anchored, state } with `state` from decodeState when the account is anchored. Data with
+   *               reserve changes or a migration also needs `state.pqRoot` (or `state.pqEpoch`), see targetFromProbe.
    * @param spend  optional result of parseSpend; it must be signed for this chain and for the final configuration
    */
   function planTransactions(pack, target, { spend, now } = {}) {
@@ -216,8 +387,34 @@
       fail("wrong-chain", `chain ${target.chainId} is not one of the recorded v${G.PROTOCOL_VERSION} testnets`);
     }
     if (spend && pack.accountCalldata) fail("ambiguous", "use either a signed spend or account calldata, not both");
-    const { applied, commitment } = locate(pack, { ...target, wantsSpend: spend !== undefined });
-    const pending = pack.accountCalldata ? [] : pack.blocks.slice(applied);
+    if (spend && pack.migra) {
+      fail("wrong-state", "this data migrates the account to post-quantum mode; a classical spend cannot go with it");
+    }
+    const at = locate(pack, { ...target, wantsSpend: spend !== undefined });
+    const { applied, commitment } = at;
+    let { reserve, modePq } = at;
+    let nonce = applied;
+    const migra = modePq ? undefined : pack.migra;
+    if (migra && reserve.pqEpoch > migra.epoch) {
+      fail(
+        "stale-migra",
+        `migra is signed for PQ epoch ${migra.epoch}, but this chain is already at epoch ${reserve.pqEpoch}. It needs a new signature`,
+      );
+    }
+    // What this chain still lacks, in the order of the history: after_update_nonce places each reserve change.
+    const queue = [];
+    for (let u = 0; u <= pack.blocks.length; u++) {
+      if (u > applied && !at.modePq && !pack.accountCalldata) queue.push({ block: pack.blocks[u - 1] });
+      for (const change of pack.pqChanges) {
+        if (change.afterUpdateNonce === u && change.pqEpoch > at.reserve.pqEpoch) queue.push({ change });
+      }
+    }
+    const pending = queue.filter((item) => item.block).length;
+    // MIGRA is signed for one PQ root and closes classical updates. So every update and the changes up to that
+    // root go first, and only changes beyond it follow.
+    const beyond = (item) => migra !== undefined && item.change?.pqEpoch > migra.epoch;
+    const first = queue.filter((item) => !beyond(item));
+    const later = queue.filter(beyond);
     const steps = [];
     const warnings = [];
     const add = (label, accountCalldata, details = {}) => {
@@ -232,10 +429,35 @@
         ...details,
       });
     };
-    const addConfig = (block) =>
-      add(`apply update ${block.updateNonce} (${block.opName})`, G.concatHex(G.SELECTORS["glaux.config"], block.hex), {
-        updates: [block.updateNonce],
-      });
+    /** The update as it is sent now, opened against the PQ root this chain holds by then. */
+    const send = (block) => {
+      let { hex } = block;
+      if (reserve && block.pqRoot !== reserve.pqRoot) {
+        if (block.op === G.OP.INIT_RESERVE) fail("state-mismatch", "INIT_RESERVE is signed for another PQ root");
+        hex = G.reopenBlock(block, reserve.pqRoot);
+      }
+      if (reserve && block.op === G.OP.INIT_RESERVE) {
+        reserve = pack.reserves.find((item) => item.pqEpoch === block.after.pqEpoch);
+      }
+      nonce = block.updateNonce;
+      return { ...block, hex };
+    };
+    const emit = ({ block, change }) => {
+      if (block) {
+        const { updateNonce, opName, hex } = send(block);
+        add(`apply update ${updateNonce} (${opName})`, G.concatHex(G.SELECTORS["glaux.config"], hex), {
+          updates: [updateNonce],
+        });
+        return;
+      }
+      const { label, pqEpoch, certificate } = change;
+      if (!certificate) {
+        fail("missing-certificate", `${label}: this chain still needs the change to PQ epoch ${pqEpoch}, but it has no certificate`);
+      }
+      const data = G.encodePqCertCalldata(certificate.hex, modePq ? undefined : pack.configs[nonce]);
+      add(`PQ reserve change (epoch ${pqEpoch})`, data, { pqEpoch });
+      reserve = change;
+    };
 
     if (pack.accountCalldata) {
       const raw = pack.accountCalldata;
@@ -243,37 +465,54 @@
       add(`run ${raw.path}`, raw.hex, { spend: raw.spend });
       if (raw.opaque) warnings.push(`${raw.path} is passed through as it is. This app did not decode it.`);
       noteSpend(raw.spend, now, warnings);
-    } else if (spend) {
-      const last = pack.blocks.length ? pack.blocks[pack.blocks.length - 1].after.commitment : pack.commitment;
-      if (spend.opening.commitment !== last) {
-        fail("state-mismatch", "the spend is signed for a different configuration than the last update leaves");
+    } else {
+      let split = first.length;
+      if (spend) {
+        if (spend.opening.commitment !== pack.headCommitment) {
+          fail("state-mismatch", "the spend is signed for a different configuration than the history ends in");
+        }
+        // Updates at the end of the queue join the spend. SET_MODULE is only valid on its own, and one
+        // updateAndSpend holds at most 255 updates.
+        const joins = (item) => item.block && item.block.op !== G.OP.SET_MODULE;
+        while (split > 0 && joins(first[split - 1]) && first.length - split < 255) split--;
       }
-      // SET_MODULE is only valid on its own, and one updateAndSpend holds at most 255 updates.
-      let split = pending.length;
-      while (split > 0 && pending[split - 1].op !== G.OP.SET_MODULE && pending.length - split < 255) split--;
-      pending.slice(0, split).forEach(addConfig);
-      const joined = pending.slice(split);
-      if (joined.length) {
-        const calldata = G.concatHex(
-          G.SELECTORS["glaux.updateAndSpend"],
-          G.uintHex(joined.length, 1),
-          ...joined.map((block) => block.hex),
-          "0x" + spend.hex.slice(10),
-        );
-        const updates = joined.map((block) => block.updateNonce);
-        add(`apply update ${updates.join(", ")} and run the spend`, calldata, { updates, spend });
-      } else {
-        add("run the spend", spend.hex, { spend });
+      first.slice(0, split).forEach(emit);
+      if (spend) {
+        const joined = first.slice(split).map((item) => send(item.block));
+        if (joined.length) {
+          const calldata = G.concatHex(
+            G.SELECTORS["glaux.updateAndSpend"],
+            G.uintHex(joined.length, 1),
+            ...joined.map((block) => block.hex),
+            "0x" + spend.hex.slice(10),
+          );
+          const updates = joined.map((block) => block.updateNonce);
+          add(`apply update ${updates.join(", ")} and run the spend`, calldata, { updates, spend });
+        } else {
+          add("run the spend", spend.hex, { spend });
+        }
+        noteSpend(spend, now, warnings);
       }
-      noteSpend(spend, now, warnings);
-    } else if (pending.length) {
-      pending.forEach(addConfig);
-    } else if (!target.anchored) {
-      add("stop there", "0x");
-      steps[0].label = "Deploy and initialise the account";
+      if (migra) {
+        add("Activate post-quantum mode (MIGRA)", migra.calldata);
+        modePq = true;
+        warnings.push("MIGRA is permanent: it closes classical updates and spends of this account on this chain.");
+        if (migra.module !== G.ZERO_ADDRESS) {
+          warnings.push(`MIGRA also installs the module ${G.checksumAddress(migra.module)}.`);
+        }
+      }
+      later.forEach(emit);
+      if (!steps.length && !target.anchored) {
+        add("stop there", "0x");
+        steps[0].label = "Deploy and initialise the account";
+      }
+    }
+    const closed = at.modePq && target.anchored ? pack.blocks.length - applied : 0;
+    if (closed) {
+      warnings.push(`This chain is in post-quantum mode, so ${closed} classical update(s) in this data cannot be applied.`);
     }
     if (steps.length > 1) warnings.push("Send the transactions in order and wait for each one to be mined.");
-    return { chainId: target.chainId, account: pack.account, steps, warnings, applied, pending: pending.length };
+    return { chainId: target.chainId, account: pack.account, steps, warnings, applied, pending };
   }
 
   function noteSpend(spend, now, warnings) {
@@ -330,6 +569,7 @@
     parsePackage,
     parseSpend,
     requireChain,
+    targetFromProbe,
     planTransactions,
     formatCastSend,
     castFitsLinux,
