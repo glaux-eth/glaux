@@ -12,7 +12,7 @@ The full technical reference is in [docs/sdk.md](https://github.com/glaux-eth/gl
 npm install @glaux-eth/sdk
 ```
 
-The MIT-licensed package in this release is `0.13.0` (npm currently serves `0.12.0` under the `latest` and `alpha` dist-tags until `0.13.0` is published). Pin an exact version in production builds. The standalone Solidity SLH-DSA verifier is a separate package:
+This MIT-licensed package is version `0.13.0`. Pin an exact version in production builds. The standalone Solidity SLH-DSA verifier is a separate package:
 
 ```bash
 npm install @glaux-eth/slh-dsa-verifier
@@ -26,7 +26,7 @@ Node.js 20 or later. The package is dual ESM + CommonJS with TypeScript declarat
 | `@glaux-eth/sdk/viem` | A viem-compatible smart account and a `fetch` bundler client. viem is not a dependency. |
 | `@glaux-eth/sdk/node` | `FileJournalStore` and `FileEip5792Store`, two durable stores for Node.js. |
 
-`@glaux-eth/sdk/viem`, `FileEip5792Store`, and the `coaLint`, `stagioni`, and `capabilityFragments` helpers ship in `@glaux-eth/sdk` `0.13.0`. Until `0.13.0` is published on npm, [build the SDK from a checkout](#development).
+`@glaux-eth/sdk/viem`, `FileEip5792Store`, EIP-8141 helpers, `coaLint`, `stagioni`, and `capabilityFragments` are included in `@glaux-eth/sdk` `0.13.0`. To build from source, see [Development](#development).
 
 ## Quickstart
 
@@ -102,6 +102,7 @@ node --import tsx examples/multi-testnet-demo.ts
 | ERC-4337 | EntryPoint v0.7 `PackedUserOperation` packing, `userOpHash`, account `initCode`, signing, and AA10 ("sender already constructed") recovery. `userOpHashV08` and `userOpHashForVersion` also compute the EntryPoint v0.8 and v0.9 `userOpHash` for off-chain tooling; the account itself validates against EntryPoint v0.7. |
 | ERC-1271 and ERC-6492 | Runtime message signatures (`signErc1271Message`, `verifyErc1271Onchain`) and counterfactual signatures for accounts not yet deployed (`buildGlauxErc6492Signature`, `verifyErc6492Offchain`). |
 | EIP-5792 | `GlauxEip5792Adapter` serves `wallet_getCapabilities`, `wallet_sendCalls` and `wallet_getCallsStatus` over a native lane and an ERC-4337 lane. It never signs: your callbacks do. |
+| EIP-8141 (`eip8141`) | `verifyEip8141FrameReceipt` and `parseFrameStatus` verify draft EIP-8141 Type 6 per-frame receipts fail-closed; `classifyEip8141Pr13003DefaultAccountCall`, `encodeEip8141Pr13003SetDelegateData`, `encodeEip8141Pr13003VerifyData`, `decodeEip8141Pr13003VerifyData`, `deriveEip8141Pr13003KeystoreRowSlot`, `decodeEip8141Pr13003KeystoreRow`, and `verifyEip8141Pr13003Handover` support Keystore-backed `DEFAULT_ACCOUNT` helpers. |
 | Migration from an EOA | `planEoaSweep` plans ERC-20, ERC-721, ERC-1155 and native transfers to a Glaux clone and flags an existing EIP-7702 delegation on the source EOA. |
 | Safety rails | Per-call gas budgets (`estimateSignedCallGas`, and `callGasThreshold(minCallGas, { newAccount })`, which takes `CALL_OVERHEAD_NEW_ACCOUNT` in place of `CALL_OVERHEAD` for a value transfer to an account with no balance and no code) and a write-before-sign anti-equivocation journal (`guardBeforeSign`). |
 | Recovery | Recovery Descriptors (`parseRecoveryDescriptor`, `serializeRecoveryDescriptor`, `validateRecoveryDescriptor`, `mergeRecoveryDescriptors`) whose reserve changes (`PqChangeRecord`) carry their signed `certificate`, checked on replay (`parseChangeCertificate`, `encodePqCertificate`, `decodePqCertificate`), strict account event decoders, history reconstruction from the chain at one pinned block (`reconstructChainState`, `reconstructWithDescriptor`), and authenticated account discovery (`discoverAccountsByTopic0`, `discoverAccountsBySlotHash`, `discoverAccount`). |
