@@ -94,6 +94,12 @@
   const chainById = (id) => CHAINS.find((chain) => chain.id === id);
   const chainName = (id) => chainById(id)?.name ?? `chain ${id}`;
 
+  /** The chain a person chose: a recorded testnet by its key, or any other EVM chain by the ID they typed. */
+  function resolveChainId(key, typed) {
+    const recorded = CHAINS.find((chain) => chain.key === key);
+    return recorded ? recorded.id : G.parseDecimal(typed, "chain ID", { min: 1 });
+  }
+
   // The first four bytes of account calldata. Each is keccak-256 of the ASCII name on the left.
   const SELECTORS = {
     "glaux.initialize": "0x3da5981f",
@@ -138,6 +144,10 @@
     { name: "Upgraded", signature: "Upgraded(uint32,address,bytes32)", words: 3 },
   ].map((event) => Object.freeze({ ...event, topic: G.keccakText(event.signature) }));
 
+  // The only event with an indexed field: the slot hash is the second topic and there is no data. It names a key that
+  // the account installed, and nothing else. The scanner does not need it; the multichain planner reads it.
+  const DISCOVER = Object.freeze({ name: "Discover", topic: G.keccakText("Discover(bytes32)") });
+
   const nameOf = (table, value) => Object.keys(table).find((name) => table[name] === value);
 
   Object.assign(G, {
@@ -155,10 +165,12 @@
     CHAINS: Object.freeze(CHAINS),
     chainById,
     chainName,
+    resolveChainId,
     SELECTORS: Object.freeze(SELECTORS),
     VIEWS: Object.freeze(VIEWS),
     ERRORS: Object.freeze(ERRORS),
     EVENTS: Object.freeze(EVENTS),
+    DISCOVER,
     selectorName: (selector) => nameOf(SELECTORS, selector),
     errorName: (selector) => nameOf(ERRORS, selector),
   });

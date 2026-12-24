@@ -59,7 +59,7 @@
     function errorText(error) {
       if (error instanceof G.InputError || error instanceof G.RpcError) return error.message;
       if (error?.code === 4001) return "The request was declined in the wallet.";
-      return `Unexpected error: ${String(error?.message ?? error).slice(0, 300)}`;
+      return "The request could not be completed.";
     }
 
     // -------------------------------------------------------------- tasks: one at a time per panel
@@ -119,10 +119,16 @@
 
     const chainSelect = $("chain");
     for (const chain of G.CHAINS) chainSelect.append(el("option", { value: chain.key }, `${chain.name} (${chain.id})`));
-    chainSelect.append(el("option", { value: "custom" }, "Another network, by RPC URL"));
+    chainSelect.append(el("option", { value: "custom" }, "Another EVM chain, by chain ID and RPC URL"));
 
     const presetChain = () => G.CHAINS.find((chain) => chain.key === chainSelect.value);
-    const connection = () => ({ rpc: G.createRpc($("rpc-url").value.trim()), expectedChainId: presetChain()?.id });
+    const chosenChainId = () => G.resolveChainId(chainSelect.value, $("chain-id").value.trim());
+    const connection = () => ({
+      expectedChainId: chosenChainId(),
+      verifyContracts: !presetChain(),
+      rpc: G.createRpc($("rpc-url").value.trim()),
+    });
+    const amount = (wei, chainId) => `${formatEther(wei)} ${G.chainById(chainId) ? "ETH" : "of the native coin"}`;
 
     // A result never outlives the inputs it was made from.
     function connectionChanged() {
@@ -139,26 +145,31 @@
       reset("scan", $("scan"), $("scan-output"));
     }
     const planChanged = () => reset("plan", $("plan"), $("plan-output"));
+    // Panel 5 has its own data, so a change of network does not clear it.
+    const catchUpChanged = () => reset("catch-up", $("catch-up"), $("catch-up-output"));
 
     function chainChanged() {
       const chain = presetChain();
+      $("custom-chain").hidden = chain !== undefined;
+      $("chain-id").required = chain === undefined;
       $("rpc-url").value = chain?.rpc ?? "";
       $("from-block").value = chain?.firstBlock ?? 0;
       connectionChanged();
     }
     chainSelect.addEventListener("change", chainChanged);
-    $("rpc-url").addEventListener("input", connectionChanged);
+    for (const id of ["chain-id", "rpc-url"]) $(id).addEventListener("input", connectionChanged);
     $("account").addEventListener("input", accountChanged);
     for (const id of ["from-block", "to-block", "chunk-size"]) $(id).addEventListener("input", stopScan);
 
     // -------------------------------------------------------------- panel 1: probe
 
-    function renderProbe(probe) {
+    function renderProbe(probe, rpcUrl) {
       const rows = [
         ["Chain", `${G.chainName(probe.chainId)} (${probe.chainId})`],
+        ["RPC", G.redactRpcUrl(rpcUrl)],
         ["Block", String(probe.block.number)],
         ["Account", mono(G.checksumAddress(probe.account))],
-        ["Balance", `${formatEther(probe.balance)} ETH`],
+        ["Balance", amount(probe.balance, probe.chainId)],
         ["Code", describeCode(probe.code)],
       ];
       const nodes = [pairs(rows)];
@@ -199,9 +210,9 @@
     $("connection").addEventListener("submit", (event) => {
       event.preventDefault();
       run("probe", $("probe"), $("probe-output"), async (signal) => {
-        const { rpc, expectedChainId } = connection();
+        const { rpc, ...options } = connection();
         const address = $("account").value.trim();
-        return renderProbe(await G.probeAccount(rpc, { address, expectedChainId, signal }));
+        return renderProbe(await G.probeAccount(rpc, { ...options, address, signal }), rpc.url);
       });
     });
 
@@ -249,7 +260,7 @@
         el(
           "p",
           {},
-          `${result.events.length} events from block ${result.from_block} to ${result.to_block} on ${G.chainName(result.chain_id)}.`,
+          `${result.events.length} events from block ${result.from_block} to ${result.to_block} on ${G.chainName(result.chain_id)}, read through ${result.rpc}`,
         ),
         result.complete
           ? note("good", `The birth and all signed updates reproduce the configuration at block ${result.to_block}. This page did not check signatures.`)
@@ -258,7 +269,11 @@
       if (result.notes.length) nodes.push(list(result.notes));
       const download = el("button", { type: "button", class: "quiet" }, "Download JSON bundle");
       download.addEventListener("click", () => saveJson(result, `glaux-${result.chain_id}-${result.account}.json`));
-      const actions = el("div", { class: "actions" }, download);
+      const collect = el("button", { type: "button", class: "quiet" }, "Add to panel 5");
+      collect.addEventListener("click", () => {
+        if (addDocuments([JSON.stringify(result)])) $("panel-catch-up").scrollIntoView();
+      });
+      const actions = el("div", { class: "actions" }, download, collect);
       if (result.complete) {
         const descriptor = el("button", { type: "button", class: "quiet" }, "Download SDK descriptor");
         descriptor.addEventListener("click", () => saveJson(result.descriptor, `glaux-descriptor-${result.account}.json`));
@@ -303,10 +318,10 @@
       $("scan-stop").hidden = false;
       run("scan", $("scan"), $("scan-output"), async (signal, show) => {
         try {
-          const { rpc, expectedChainId } = connection();
+          const { rpc, ...options } = connection();
           const history = await G.scanHistory(rpc, {
+            ...options,
             address: $("account").value.trim(),
-            expectedChainId,
             fromBlock: $("from-block").value.trim(),
             toBlock: $("to-block").value.trim(),
             chunkSize: $("chunk-size").value.trim(),
@@ -330,23 +345,19 @@
     // -------------------------------------------------------------- panel 3: calldata
 
     async function readTarget(pack, spend, signal) {
-      if ($("target").value === "absent") {
-        const chain = presetChain();
-        if (!chain) G.fail("wrong-chain", "choose one of the four testnets in panel 1");
-        return { chainId: chain.id, anchored: false };
-      }
-      const { rpc, expectedChainId } = connection();
-      const probe = await G.probeAccount(rpc, { address: pack.account, expectedChainId, signal });
+      if ($("target").value === "absent") return { chainId: chosenChainId(), anchored: false };
+      const { rpc, ...options } = connection();
+      const probe = await G.probeAccount(rpc, { ...options, address: pack.account, signal });
       if (probe.code.kind === "empty") return { chainId: probe.chainId, anchored: false };
       if (probe.code.kind !== "glaux") G.fail("wrong-state", `The account address holds something else. ${describeCode(probe.code)}`);
       return G.targetFromProbe(probe, pack, { spend });
     }
 
-    const describeCall = (call) =>
+    const describeCall = (call, chainId) =>
       el(
         "li",
         {},
-        `Send ${formatEther(call.value)} ETH to `,
+        `Send ${amount(call.value, chainId)} to `,
         mono(G.checksumAddress(call.to)),
         call.data === "0x" ? "" : ` with ${G.hexLength(call.data)} bytes of data, starting ${call.data.slice(0, 10)}`,
       );
@@ -360,14 +371,14 @@
         pairs([
           ["To", el("span", {}, "GlauxEntry ", mono(G.checksumAddress(step.to)))],
           ["Chain", `${G.chainName(step.chainId)} (${step.chainId})`],
-          ["Calldata", `${G.hexLength(step.data)} bytes, 0 ETH attached`],
+          ["Calldata", `${G.hexLength(step.data)} bytes, no value attached`],
           ...(step.spend ? [["Spend valid until", new Date(step.spend.validUntil * 1000).toISOString()]] : []),
         ]),
       ];
       if (step.spend) {
         nodes.push(
           step.spend.calls.length
-            ? el("ul", { class: "notes" }, ...step.spend.calls.map(describeCall))
+            ? el("ul", { class: "notes" }, ...step.spend.calls.map((call) => describeCall(call, step.chainId)))
             : el("p", { class: "muted" }, "The spend makes no calls."),
         );
       }
@@ -382,7 +393,9 @@
         dryRun.disabled = true;
         status.replaceChildren(el("p", { class: "muted" }, "Simulating…"));
         try {
-          const result = await G.simulate(connection().rpc, step);
+          const { rpc, expectedChainId, verifyContracts } = connection();
+          G.requireChain(step.chainId, expectedChainId, "the selected network");
+          const result = await G.simulate(rpc, step, { verifyContracts });
           status.replaceChildren(
             result.ok
               ? note("good", `The dry run succeeded. Estimated gas: ${result.gas}.`)
@@ -396,7 +409,7 @@
       });
       const actions = el("div", { class: "actions" }, dryRun);
       let send;
-      if (window.ethereum) {
+      if (window.ethereum && G.chainById(step.chainId)) {
         send = el("button", { type: "button", disabled: !sendable }, "Send with wallet");
         actions.append(send);
       }
@@ -434,6 +447,20 @@
       });
     }
 
+    function noSendButton(chainId) {
+      if (!G.chainById(chainId)) return "This page sends to the recorded testnets only. Use the cast command for this chain.";
+      if (!window.ethereum) return "No browser wallet was found, so there is no send button. The cast command does the same.";
+      return undefined;
+    }
+
+    /** The transactions of one chain, in order. Only the first can be sent until it is mined. */
+    function renderSteps(steps) {
+      const rendered = steps.map((step, i) => renderStep(step, i, steps.length, i === 0));
+      wireSending(rendered);
+      const hint = noSendButton(steps[0].chainId);
+      return [...rendered.map(({ node }) => node), ...(hint ? [el("p", { class: "muted" }, hint)] : [])];
+    }
+
     function renderPlan(pack, plan) {
       const nodes = [
         pairs([
@@ -453,10 +480,7 @@
         nodes.push(note("good", "Nothing to send: this data holds nothing that the account on this chain can still take."));
         return nodes;
       }
-      const steps = plan.steps.map((step, i) => renderStep(step, i, plan.steps.length, i === 0));
-      wireSending(steps);
-      nodes.push(...steps.map(({ node }) => node));
-      if (!window.ethereum) nodes.push(el("p", { class: "muted" }, "No browser wallet was found, so there is no send button. The cast command does the same."));
+      nodes.push(...renderSteps(plan.steps));
       return nodes;
     }
 
@@ -466,8 +490,9 @@
         const pack = G.parsePackage($("package").value);
         const spendText = $("spend").value.trim();
         const spend = spendText ? G.parseSpend(spendText) : undefined;
+        const expectedChainId = chosenChainId();
         const target = await readTarget(pack, spend, signal);
-        const plan = G.planTransactions(pack, target, { spend, now: Math.floor(Date.now() / 1000) });
+        const plan = G.planTransactions(pack, target, { spend, now: Math.floor(Date.now() / 1000), expectedChainId });
         return renderPlan(pack, plan);
       });
     });
@@ -529,6 +554,106 @@
         const { rpc, expectedChainId } = connection();
         return renderDeployment(await G.verifyDeployment(rpc, { expectedChainId, signal }));
       });
+    });
+
+    // -------------------------------------------------------------- panel 5: all chains
+
+    /** Adds JSON texts to the data in panel 5. Data that cannot be read leaves the field as it was. */
+    function addDocuments(texts) {
+      catchUpChanged();
+      try {
+        $("catch-up-data").value = G.joinDocuments([$("catch-up-data").value, ...texts]);
+        return true;
+      } catch (error) {
+        $("catch-up-output").replaceChildren(note("bad", errorText(error)));
+        $("panel-catch-up").scrollIntoView();
+        return false;
+      }
+    }
+
+    const CONFLICT_NAMES = { update: "Update", pq_reserve: "PQ epoch", migra: "MIGRA at PQ epoch" };
+    const describeConflict = ({ kind, number, variants }) =>
+      el(
+        "li",
+        {},
+        `${CONFLICT_NAMES[kind]} ${number}: `,
+        variants
+          .map(({ seen_in: seenIn, op, subject, pq_root: pqRoot, module, new_salt: salt, signed_payload_hash: hash }) => {
+            const what = [op, subject ?? pqRoot ?? module, salt && `salt ${salt}`, hash && `signed payload ${hash}`].filter(Boolean).join(" ");
+            return `${what} (in ${seenIn.join(", ")})`;
+          })
+          .join(" against "),
+      );
+
+    function describePosition(chain) {
+      if (chain.deployed === false) return "not deployed";
+      if (chain.deployed === null) return "unknown";
+      return [
+        `update ${chain.update_nonce}`,
+        chain.updates_behind > 0 && `${chain.updates_behind} behind`,
+        chain.pq_epoch !== null && `PQ epoch ${chain.pq_epoch}`,
+        chain.mode_pq && "post-quantum mode",
+      ]
+        .filter(Boolean)
+        .join(", ");
+    }
+
+    function renderCatchUp(report) {
+      const tones = { current: ["good", "UP TO DATE"], lagging: ["bad", "LAGGING"], blocked: ["bad", "BLOCKED"], unknown: ["bad", "NO DATA"] };
+      const nodes = [
+        pairs([
+          ["Account", report.account ? mono(G.checksumAddress(report.account)) : "none"],
+          ["Newest update seen", String(report.highest_update_nonce)],
+          ["Newest PQ epoch seen", String(report.highest_pq_epoch)],
+        ]),
+        note("info", "Framing, key hashes and commitments were checked. Signatures were not: the account contract checks them."),
+      ];
+      if (report.stopped) nodes.push(note("bad", report.stopped));
+      if (report.conflicts.length) nodes.push(el("ul", { class: "notes" }, ...report.conflicts.map(describeConflict)));
+      if (report.other_logs) nodes.push(el("p", { class: "muted" }, `${report.other_logs} other logs, such as spends, were skipped.`));
+      const row = (chain) =>
+        el(
+          "tr",
+          {},
+          el("th", { scope: "row" }, `${chain.name} (${chain.chain_id})`),
+          el("td", {}, describePosition(chain)),
+          el("td", {}, badge(...tones[chain.status])),
+          el("td", {}, chain.reason ?? `${chain.transactions.length} to send`),
+        );
+      const heads = ["Chain", "Position", "Result", "Transactions"].map((text) => el("th", { scope: "col" }, text));
+      const table = el("table", {}, el("thead", {}, el("tr", {}, ...heads)), el("tbody", {}, ...report.chains.map(row)));
+      const download = el("button", { type: "button", class: "quiet" }, "Download JSON report");
+      download.addEventListener("click", () => saveJson(report, `glaux-catch-up-${report.account}.json`));
+      nodes.push(el("div", { class: "scroll" }, table), el("div", { class: "actions" }, download));
+      if (report.chains.some((chain) => chain.transactions.length)) {
+        nodes.push(note("info", "The dry run uses the network and RPC of panel 1. Choose the chain there first."));
+      }
+      for (const chain of report.chains) {
+        if (!chain.transactions.length) continue;
+        nodes.push(el("h3", {}, `${chain.name} (${chain.chain_id})`));
+        if (chain.warnings.length) nodes.push(list(chain.warnings));
+        nodes.push(...renderSteps(chain.transactions.map((step) => ({ ...step, chainId: chain.chain_id }))));
+      }
+      return nodes;
+    }
+
+    $("catch-up-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      run("catch-up", $("catch-up"), $("catch-up-output"), async () =>
+        renderCatchUp(G.planCatchUp($("catch-up-data").value, { absent: $("absent-chains").value })),
+      );
+    });
+    for (const id of ["catch-up-data", "absent-chains"]) $(id).addEventListener("input", catchUpChanged);
+    $("catch-up-files").addEventListener("change", async () => {
+      const files = [...$("catch-up-files").files];
+      if (!files.length) return;
+      if (files.reduce((sum, file) => sum + file.size, 0) > G.MAX_JSON_CHARS) {
+        catchUpChanged();
+        $("catch-up-output").replaceChildren(note("bad", "The files are too large."));
+      } else {
+        addDocuments(await Promise.all(files.map((file) => file.text())));
+      }
+      $("catch-up-files").value = "";
     });
 
     chainChanged();

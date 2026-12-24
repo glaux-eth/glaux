@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **Custom chains in the recovery app.** The app checks `eth_chainId` before any other RPC read and checks all six pinned runtimes before reading account state on a custom chain. Displayed endpoints and exported bundles redact RPC URL credentials. RPC failures use locally generated messages. [Recovery web app](apps/recovery-web/README.md)
+- **Offline catch-up across chains.** A new panel compares exported event logs, bundles and recovery descriptors from several chains, reports gaps and conflicting changes, and builds the ordered `initialize`, update, PQ certificate and `MIGRA` transactions for each lagging chain.
+
 ## [0.13.0] - 2026-12-24
 
 **Pre-canonical testnet reference release.** The six-contract core stays frozen at `v0.6.0` (`d7dfcb46`, `canonical: false`) on four Sepolia testnets. All opt-in contracts under `src/modules/` remain unaudited, off by default, and for local test benches only. `@glaux-eth/sdk` `0.13.0` is prepared in this checkout while npm currently serves `0.12.0` until `0.13.0` is published. [Release status](README.md#status)

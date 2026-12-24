@@ -42,6 +42,7 @@
   }
 
   const usedIds = (ids) => ids.filter((id) => id !== G.ZERO32);
+  const entryFits = (birth, calldata) => 34 + G.hexLength(birth) + G.hexLength(calldata) <= G.MAX_CALLDATA_BYTES;
 
   /** Both legs must be keys of the reserve, in increasing position. */
   function requireSigners(pair, keyIds, label, code) {
@@ -154,6 +155,10 @@
     if (raw && NOT_THROUGH_ENTRY.has(raw.path)) {
       fail("wrong-selector", `account calldata: ${raw.path} cannot be delivered this way`);
     }
+    if (raw?.path === "glaux.migra") {
+      raw.migration = G.decodeMigraCalldata(raw.hex);
+      raw.opaque = false;
+    }
     const history = replay(c, birth, blockHexes, pqChanges);
     return {
       source,
@@ -202,6 +207,46 @@
     });
   }
 
+  function readAnchor(value) {
+    checkKeys(value, "anchor", ["chain_id", "block_number", "tx_hash"]);
+    G.parseDecimal(value.block_number, "anchor.block_number");
+    parseHex(value.tx_hash, { label: "anchor.tx_hash", bytes: 32 });
+    return G.parseDecimal(value.chain_id, "anchor.chain_id", { min: 1 });
+  }
+
+  function readSnapshot(value) {
+    const required = ["chain_id", "block_number", "block_hash", "update_nonce", "pq_epoch", "commitment", "pq_root", "mode_pq"];
+    checkKeys(value, "snapshot", required, ["upgrade", "migra"]);
+    if (typeof value.mode_pq !== "boolean") fail("bad-json", "snapshot.mode_pq: expected true or false");
+    const upgrade = value.upgrade;
+    if (upgrade !== undefined && upgrade !== null) {
+      checkKeys(upgrade, "snapshot.upgrade", ["epoch", "target", "code_hash", "scheme", "scheme_epoch", "scheme_code_hash", "publication_key"]);
+      G.parseDecimal(upgrade.epoch, "upgrade.epoch", { min: 1, max: 0xffffffff });
+      G.parseDecimal(upgrade.scheme_epoch, "upgrade.scheme_epoch", { max: 0xffffffff });
+      const target = parseAddress(upgrade.target, "upgrade.target");
+      const scheme = parseAddress(upgrade.scheme, "upgrade.scheme");
+      const codeHash = parseHex(upgrade.code_hash, { label: "upgrade.code_hash", bytes: 32 });
+      const schemeHash = parseHex(upgrade.scheme_code_hash, { label: "upgrade.scheme_code_hash", bytes: 32 });
+      parseHex(upgrade.publication_key, { label: "upgrade.publication_key", bytes: 32 });
+      if (target === G.ZERO_ADDRESS || codeHash === G.ZERO32 || codeHash === G.EMPTY_CODE_HASH ||
+          schemeHash === G.EMPTY_CODE_HASH || (scheme === G.ZERO_ADDRESS) !== (schemeHash === G.ZERO32)) {
+        fail("bad-json", "snapshot.upgrade: invalid address and code hash");
+      }
+    }
+    return {
+      chainId: G.parseDecimal(value.chain_id, "snapshot.chain_id", { min: 1 }),
+      blockNumber: G.parseDecimal(value.block_number, "snapshot.block_number"),
+      blockHash: parseHex(value.block_hash, { label: "snapshot.block_hash", bytes: 32 }),
+      updateNonce: G.parseDecimal(value.update_nonce, "snapshot.update_nonce", { max: 0xffff }),
+      pqEpoch: G.parseDecimal(value.pq_epoch, "snapshot.pq_epoch", { max: 0xffffffff }),
+      pqRoot: parseHex(value.pq_root, { label: "snapshot.pq_root", bytes: 32 }),
+      commitment: parseHex(value.commitment, { label: "snapshot.commitment", bytes: 32 }),
+      modePq: value.mode_pq,
+      upgraded: Boolean(upgrade),
+      migra: value.migra === undefined ? undefined : G.decodeMigraCalldata(lowerHexOnly(value.migra, "snapshot.migra")),
+    };
+  }
+
   function readDescriptor(source) {
     checkKeys(
       source,
@@ -209,6 +254,7 @@
       ["schema", "protocol_version", "account", "deployment", "birth", "updates", "snapshots"],
       ["pq_changes", "migra"],
     );
+    if (source.schema !== DESCRIPTOR_SCHEMA) fail("unknown-schema", "recovery data: unknown descriptor schema");
     if (source.protocol_version !== G.PROTOCOL_VERSION) {
       fail("wrong-version", `descriptor: made for another protocol version; this app handles ${G.PROTOCOL_VERSION} only`);
     }
@@ -219,11 +265,16 @@
       }
     }
     checkKeys(source.birth, "birth", ["commitment", "segment_bytes", "anchor"]);
-    readArray(source.snapshots, "snapshots");
+    const birthChain = source.birth.anchor === null ? undefined : readAnchor(source.birth.anchor);
+    const snapshots = readArray(source.snapshots, "snapshots").map(readSnapshot);
+    const publishedChains = [];
     const blockHexes = readArray(source.updates, "updates").map((update, i) => {
       const label = `updates[${i}]`;
       checkKeys(update, label, ["update_nonce", "op", "block_bytes", "published_on"]);
       if (update.update_nonce !== i + 1) fail("broken-history", `${label}: expected update_nonce ${i + 1}`);
+      const chains = readArray(update.published_on, `${label}.published_on`).map(readAnchor);
+      if (new Set(chains).size !== chains.length) fail("ambiguous", `${label}: duplicate publication chain`);
+      publishedChains.push(chains);
       return update.block_bytes;
     });
     const result = makePackage({
@@ -242,7 +293,7 @@
     if (parseAddress(source.account, "account") !== result.account) {
       fail("commitment-mismatch", "descriptor: the birth segment belongs to a different account address");
     }
-    return result;
+    return { ...result, birthChain, snapshots, publishedChains };
   }
 
   /**
@@ -256,10 +307,13 @@
     const source = G.parseJsonObject(text, "recovery data");
     if (source.schema === DESCRIPTOR_SCHEMA) return readDescriptor(source);
     if (source.schema === BUNDLE_SCHEMA) {
-      if (!G.isObject(source.descriptor)) {
+      if (source.protocol_version !== G.PROTOCOL_VERSION) fail("wrong-version", "bundle: made for another protocol version");
+      if (source.complete !== true || !G.isObject(source.descriptor)) {
         fail("incomplete-history", "bundle: the scan could not rebuild the full signed history, so there is no descriptor");
       }
-      return { ...readDescriptor(source.descriptor), source: "exported bundle" };
+      const pack = readDescriptor(source.descriptor);
+      if (pack.account !== parseAddress(source.account, "bundle account")) fail("other-account", "bundle: descriptor for another account");
+      return { ...pack, source: "exported bundle" };
     }
     if (source.schema !== undefined) fail("unknown-schema", "recovery data: unknown schema");
     checkKeys(source, "recovery data", [], ["birth", "commitment", "blocks", "account_calldata"]);
@@ -384,9 +438,13 @@
    * @param target { chainId, anchored, state } with `state` from decodeState when the account is anchored. Data with
    *               reserve changes or a migration also needs `state.pqRoot` (or `state.pqEpoch`), see targetFromProbe.
    * @param spend  optional result of parseSpend; it must be signed for this chain and for the final configuration
+   * @param expectedChainId the chain a person asked for. A chain outside the recorded testnets is planned only with it.
    */
-  function planTransactions(pack, target, { spend, now } = {}) {
-    if (!G.chainById(target.chainId)) {
+  function planTransactions(pack, target, { spend, now, expectedChainId } = {}) {
+    const recorded = G.chainById(target.chainId) !== undefined;
+    if (expectedChainId !== undefined) {
+      requireChain(G.parseDecimal(expectedChainId, "chain ID", { min: 1 }), target.chainId, "the account state");
+    } else if (!recorded) {
       fail("wrong-chain", `chain ${target.chainId} is not one of the recorded v${G.PROTOCOL_VERSION} testnets`);
     }
     if (spend && pack.accountCalldata) fail("ambiguous", "use either a signed spend or account calldata, not both");
@@ -414,11 +472,12 @@
     const insideMigra = ({ pqEpoch }) => migra !== undefined && pqEpoch > migra.startEpoch && pqEpoch <= migra.epoch;
     // What this chain still lacks, in the order of the history: after_update_nonce places each reserve change.
     const queue = [];
+    let nextChange = 0;
     for (let u = 0; u <= pack.blocks.length; u++) {
       if (u > applied && u <= lastUpdate && !at.modePq && !pack.accountCalldata) queue.push({ block: pack.blocks[u - 1] });
-      for (const change of pack.pqChanges) {
-        const missing = change.afterUpdateNonce === u && change.pqEpoch > at.reserve.pqEpoch;
-        if (missing && !insideMigra(change)) queue.push({ change });
+      while (pack.pqChanges[nextChange]?.afterUpdateNonce === u) {
+        const change = pack.pqChanges[nextChange++];
+        if (change.pqEpoch > at.reserve.pqEpoch && !insideMigra(change)) queue.push({ change });
       }
     }
     const pending = queue.filter((item) => item.block).length;
@@ -428,8 +487,9 @@
     const later = queue.filter(beyond);
     const steps = [];
     const warnings = [];
+    const needsBirth = () => !target.anchored && steps.length === 0;
     const add = (label, accountCalldata, details = {}) => {
-      const birth = !target.anchored && steps.length === 0 ? pack.birth.hex : "0x";
+      const birth = needsBirth() ? pack.birth.hex : "0x";
       steps.push({
         label: birth === "0x" ? label : `Deploy the account, then ${label}`,
         chainId: target.chainId,
@@ -470,6 +530,7 @@
         fail("missing-certificate", `${label}: this chain still needs the change to PQ epoch ${pqEpoch}, but it has no certificate`);
       }
       const data = G.encodePqCertCalldata(certificate.hex, modePq ? undefined : pack.configs[nonce]);
+      if (needsBirth() && !entryFits(pack.birth.hex, data)) deploy();
       add(`PQ reserve change (epoch ${pqEpoch})`, data, { pqEpoch });
       reserve = change;
     };
@@ -481,20 +542,20 @@
      */
     const activate = () => {
       const calldata = () => G.encodeMigraCalldata(migra.certificates.slice(reserve.pqEpoch - migra.startEpoch), migra.tail);
-      const fits = (birth) => 34 + G.hexLength(birth) + G.hexLength(calldata()) <= G.MAX_CALLDATA_BYTES;
       const already = steps.length;
-      if (!target.anchored && !steps.length && !fits(pack.birth.hex)) deploy();
-      while (!fits("0x")) emit({ change: pack.pqChanges.find((change) => change.pqEpoch === reserve.pqEpoch + 1) });
+      while (!entryFits("0x", calldata())) {
+        const change = pack.pqChanges.find((item) => item.pqEpoch === reserve.pqEpoch + 1 && insideMigra(item));
+        if (!change) fail("too-long", "the MIGRA payload cannot be reduced to the calldata limit");
+        emit({ change });
+      }
+      if (needsBirth() && !entryFits(pack.birth.hex, calldata())) deploy();
       if (steps.length > already) {
-        warnings.push("MIGRA does not fit in one transaction here. The classical keys stay in charge until it is mined.");
+        warnings.push("MIGRA does not fit in one transaction here. The classical keys stay in charge until MIGRA is mined.");
       }
       add("Activate post-quantum mode (MIGRA)", calldata());
       reserve = pack.reserves.find((item) => item.pqEpoch === migra.epoch);
       modePq = true;
-      warnings.push("MIGRA is permanent: it closes classical updates and spends of this account on this chain.");
-      if (migra.module !== G.ZERO_ADDRESS) {
-        warnings.push(`MIGRA also installs the module ${G.checksumAddress(migra.module)}.`);
-      }
+      noteMigration(migra.module, warnings);
     };
 
     if (pack.accountCalldata) {
@@ -502,6 +563,7 @@
       checkRawCalldata(raw, commitment, target.state);
       add(`run ${raw.path}`, raw.hex, { spend: raw.spend });
       if (raw.opaque) warnings.push(`${raw.path} is passed through as it is. This app did not decode it.`);
+      if (raw.migration) noteMigration(raw.migration.module.module, warnings);
       noteSpend(raw.spend, now, warnings);
     } else {
       let split = first.length;
@@ -544,6 +606,11 @@
       );
     }
     if (steps.length > 1) warnings.push("Send the transactions in order and wait for each one to be mined.");
+    if (steps.length && !recorded) {
+      warnings.unshift(
+        `Chain ${target.chainId} is not one of the recorded testnets. Before sending, check all six pinned v${G.PROTOCOL_VERSION} runtimes in panel 4.`,
+      );
+    }
     return { chainId: target.chainId, account: pack.account, steps, warnings, applied, pending };
   }
 
@@ -551,6 +618,11 @@
     if (!spend) return;
     warnings.push("A spend is signed for one chain and one nonce. Calldata does not show which, so simulate it first.");
     if (now !== undefined && spend.validUntil < now) warnings.push("The spend has expired and will revert.");
+  }
+
+  function noteMigration(module, warnings) {
+    warnings.push("MIGRA is permanent: it closes classical updates and spends of this account on this chain.");
+    if (module !== G.ZERO_ADDRESS) warnings.push(`MIGRA also installs the module ${G.checksumAddress(module)}.`);
   }
 
   // ---------------------------------------------------------------- output
@@ -587,20 +659,21 @@
     };
   }
 
-  /** Names a glaux revert. Unknown data is returned as it is. */
+  /** Names a pinned glaux revert without displaying arbitrary provider data. */
   function describeRevert(data) {
-    if (typeof data !== "string" || !/^0x[0-9a-fA-F]{8,}$/.test(data)) return undefined;
-    const name = G.errorName(data.slice(0, 10).toLowerCase());
-    return name && data.length === 10 ? name : data.slice(0, 202);
+    return typeof data === "string" && data.length === 10 ? G.errorName(data.toLowerCase()) : undefined;
   }
 
   Object.assign(G, {
     DESCRIPTOR_SCHEMA,
     BUNDLE_SCHEMA,
     DEPLOYMENT,
+    readArray,
     parsePackage,
+    readMigration,
     parseSpend,
     requireChain,
+    commitmentAt,
     targetFromProbe,
     planTransactions,
     formatCastSend,

@@ -134,16 +134,61 @@
     return url.href;
   }
 
-  /** JSON text with a size cap, returned as a plain object. */
-  function parseJsonObject(text, label = "JSON", maxChars = G.MAX_JSON_CHARS) {
+  // Providers put access keys in the path, in the query and sometimes in a label of the host name.
+  const REDACTED = "redacted";
+  const looksLikeKey = (label) => {
+    const { length } = label.replace(/-/g, "");
+    return length >= 24 || (length >= 16 && /\d/.test(label));
+  };
+
+  /** The part of an RPC URL that may be shown and exported. A URL that parseRpcUrl refuses is refused here too. */
+  function redactRpcUrl(value) {
+    const url = new URL(parseRpcUrl(value));
+    const host = url.hostname.split(".").map((label) => (looksLikeKey(label) ? REDACTED : label));
+    const port = url.port ? `:${url.port}` : "";
+    const rest = url.pathname !== "/" || url.search ? `/${REDACTED}` : "";
+    return `${url.protocol}//${host.join(".")}${port}${rest}`;
+  }
+
+  /** Checks the original keys because JSON.parse silently retains only the last occurrence. */
+  function requireUniqueJsonKeys(text, label) {
+    const stack = [];
+    let name;
+    for (const [token] of text.matchAll(/"[^"\\]*(?:\\.[^"\\]*)*"|[{}\[\]:]/gs)) {
+      if (token === "{") stack.push(new Set());
+      else if (token === "[") stack.push(null);
+      else if (token === "}" || token === "]") stack.pop();
+      else if (token === ":") {
+        const key = JSON.parse(name);
+        const keys = stack.at(-1);
+        if (key === "__proto__" || key === "constructor" || key === "prototype" || keys.has(key)) {
+          fail("bad-json", `${label}: duplicate or forbidden object key`);
+        }
+        keys.add(key);
+      } else {
+        name = token;
+      }
+      if (stack.length > 64) fail("bad-json", `${label}: nested too deeply`);
+    }
+  }
+
+  /** JSON text with a size cap. */
+  function parseJson(text, label = "JSON", maxChars = G.MAX_JSON_CHARS) {
     if (typeof text !== "string" || text.trim() === "") fail("bad-json", `${label}: nothing to read`);
     if (text.length > maxChars) fail("too-long", `${label}: longer than the ${maxChars}-character limit`);
     let value;
     try {
       value = JSON.parse(text);
     } catch {
-      return fail("bad-json", `${label}: not valid JSON`);
+      fail("bad-json", `${label}: not valid JSON`);
     }
+    requireUniqueJsonKeys(text, label);
+    return value;
+  }
+
+  /** JSON text with a size cap, returned as a plain object. */
+  function parseJsonObject(text, label = "JSON", maxChars = G.MAX_JSON_CHARS) {
+    const value = parseJson(text, label, maxChars);
     if (!isObject(value)) fail("bad-json", `${label}: expected a JSON object`);
     return value;
   }
@@ -180,6 +225,8 @@
     parseSafeQuantity,
     parseDecimal,
     parseRpcUrl,
+    redactRpcUrl,
+    parseJson,
     parseJsonObject,
     isObject,
     checkKeys,

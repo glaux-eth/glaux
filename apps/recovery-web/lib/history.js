@@ -73,10 +73,9 @@
 
   // ---------------------------------------------------------------- scanner
 
-  const RANGE_ERROR = /range|limit|too (?:many|large|big|wide)|more than|exceed|response size|query timeout/i;
   const canShrink = (error) =>
     error instanceof RpcError &&
-    ((error.kind === "rpc" && (error.code === -32005 || RANGE_ERROR.test(error.message))) ||
+    (error.rangeLimited ||
       (error.kind === "http" && error.status === 413) ||
       error.kind === "timeout");
 
@@ -85,16 +84,20 @@
    * range is too large, the range is halved and the scan continues with the smaller size. Nothing is skipped:
    * any other failure stops the scan.
    */
-  async function scanLogs(rpc, { address, fromBlock, toBlock, chunkSize = 10000, maxRequests = 5000, signal, onProgress }) {
+  async function scanLogs(rpc, {
+    address, fromBlock, toBlock, chunkSize = 10000, maxRequests = 5000, expectedChainId, verifyContracts, signal, onProgress,
+  }) {
     const account = G.parseAddress(address, "account address");
     const from = G.parseDecimal(fromBlock, "from block");
     const size0 = G.parseDecimal(chunkSize, "blocks per request", { min: 1, max: 1000000 });
     const options = { signal };
+    const chainId = await G.readChainId(rpc, expectedChainId, options);
     const latest = await G.readBlock(rpc, "latest", options);
     const to = toBlock === undefined || toBlock === "" ? latest.number : G.parseDecimal(toBlock, "to block");
     if (to > latest.number) fail("bad-range", `to block: the chain has only reached block ${latest.number}`);
     if (from > to) fail("bad-range", "from block: must not be after the last block");
     const head = to === latest.number ? latest : await G.readBlock(rpc, G.quantity(to), options);
+    if (verifyContracts || !G.chainById(chainId)) await G.requireDeploymentAt(rpc, chainId, head, options);
 
     const topics = [G.EVENTS.map((event) => event.topic)];
     const seen = new Map();
@@ -129,10 +132,9 @@
       onProgress?.({ from, to, done: end, events: seen.size, requests, size });
       start = end + 1;
     }
-    const recheck = await G.readBlock(rpc, G.quantity(to), options);
-    if (recheck.hash !== head.hash) badLog("the last block changed during the scan; scan again");
+    await G.confirmBlock(rpc, head, options);
     const events = [...seen.values()].sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex);
-    return { account, from, to, toHash: head.hash, events, requests };
+    return { account, chainId, from, to, toHash: head.hash, events, requests };
   }
 
   // ---------------------------------------------------------------- signed bytes behind the events
@@ -277,34 +279,51 @@
   }
 
   /** Scans, fetches the transactions, rebuilds the history and returns the exportable bundle. */
-  async function scanHistory(rpc, { expectedChainId, signal, onProgress, ...range }) {
+  async function scanHistory(rpc, { signal, ...range }) {
     const options = { signal };
-    const chainId = await G.readChainId(rpc, expectedChainId, options);
-    const scan = await scanLogs(rpc, { ...range, signal, onProgress });
+    const scan = await scanLogs(rpc, { ...range, signal });
+    const { chainId } = scan;
     const transactions = new Map();
     for (const event of scan.events) {
       if (transactions.has(event.txHash) || !["Configured", "KeyChanged"].includes(event.name)) continue;
       transactions.set(event.txHash, await readTransaction(rpc, event, options));
     }
     let state;
+    let observed;
     try {
       const tag = G.quantity(scan.to);
+      if (range.verifyContracts || !G.chainById(chainId)) {
+        const code = await rpc.call("eth_getCode", [scan.account, tag], options);
+        if (G.classifyCode(code).kind !== "glaux") fail("wrong-state", "the address is not a v0.6.0 clone at the last block");
+      }
       state = await G.readState(rpc, scan.account, tag, options);
+      if (state.anchored) {
+        observed = {
+          observed_update_nonce: state.updateNonce,
+          observed_state: { mode_pq: state.modePq, upgraded: state.upgraded },
+        };
+      }
       state.pqRoot = await G.readPqRoot(rpc, scan.account, tag, options);
+      if (observed) observed.observed_state.pq_root = state.pqRoot;
     } catch (error) {
       state = undefined;
       // An account without code answers with nothing, and a node without old state refuses. Both leave a note.
       if (error.kind === "aborted" || !(error instanceof RpcError || error instanceof G.InputError)) throw error;
+    }
+    if (range.verifyContracts || !G.chainById(chainId)) {
+      await G.confirmBlock(rpc, { number: scan.to, hash: scan.toHash }, options);
     }
     const history = rebuildHistory({ chainId, account: scan.account, events: scan.events, transactions, state });
     return {
       schema: G.BUNDLE_SCHEMA,
       protocol_version: G.PROTOCOL_VERSION,
       chain_id: chainId,
+      rpc: G.redactRpcUrl(rpc.url),
       account: scan.account,
       from_block: scan.from,
       to_block: scan.to,
       to_block_hash: scan.toHash,
+      ...observed,
       complete: history.complete,
       notes: history.notes,
       events: scan.events.map((event) => ({

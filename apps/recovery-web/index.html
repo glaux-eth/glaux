@@ -38,7 +38,7 @@
         <h1>glaux recovery and inspector</h1>
         <p class="lede">
           Inspect a glaux v0.6.0 account, find its public history, and build the transactions that bring it to another
-          testnet. This page talks only to the RPC you choose. It never asks for a private key or a seed phrase.
+          chain. This page talks only to the RPC you choose. It never asks for a private key or a seed phrase.
         </p>
       </div>
     </header>
@@ -48,6 +48,7 @@
       <a href="#panel-history">2. History</a>
       <a href="#panel-build">3. Calldata</a>
       <a href="#panel-deployment">4. Deployment</a>
+      <a href="#panel-catch-up">5. All chains</a>
     </nav>
 
     <main>
@@ -62,9 +63,13 @@
               <label class="field"><span>Network</span><select id="chain"></select></label>
               <label class="field"
                 ><span>RPC URL</span
-                ><input id="rpc-url" type="text" inputmode="url" autocomplete="off" spellcheck="false" required
+                ><input id="rpc-url" type="password" inputmode="url" autocomplete="off" spellcheck="false" required
               /></label>
             </div>
+            <label id="custom-chain" class="field" hidden
+              ><span>Chain ID (the RPC must report the same one)</span
+              ><input id="chain-id" type="text" inputmode="numeric" maxlength="16" autocomplete="off" placeholder="17000"
+            /></label>
             <label class="field"
               ><span>Account address</span
               ><input
@@ -78,7 +83,10 @@
                 spellcheck="false"
                 required
             /></label>
-            <p class="muted">The RPC operator can see your IP address and the account you look up.</p>
+            <p class="muted">
+              The RPC operator can see your IP address and the account you look up. Saved files redact the RPC URL's path,
+              query and fragment.
+            </p>
             <div class="actions"><button id="probe" type="submit">Read account</button></div>
           </fieldset>
         </form>
@@ -89,7 +97,8 @@
         <h2><span class="number">2</span> Public history</h2>
         <p>
           Scans the event logs of the account in panel 1, then collects the signed birth and update bytes from the
-          transactions behind them. The first block is preset to the v0.6.0 deployment on the chosen network.
+          transactions behind them. On the recorded testnets the first block is preset to the v0.6.0 deployment. On another
+          chain, enter the block that deployed it: a scan from block 0 can take very long.
         </p>
         <form id="scan-form">
           <fieldset data-app disabled>
@@ -162,6 +171,39 @@
           <div class="actions"><button id="verify" type="button">Check deployment</button></div>
         </fieldset>
         <div id="verify-output" class="output" aria-live="polite"></div>
+      </section>
+
+      <section id="panel-catch-up" class="panel">
+        <h2><span class="number">5</span> Catch up all chains</h2>
+        <p>
+          Compares exported data of one account from several chains, finds the chains that lag behind, and builds the
+          transactions each one still needs. This works offline. Gaps and conflicting changes stop the plan.
+        </p>
+        <form id="catch-up-form">
+          <fieldset data-app disabled>
+            <label class="field"
+              ><span>Descriptors, exported bundles, or event logs: one JSON object or a list</span
+              ><textarea
+                id="catch-up-data"
+                class="code"
+                rows="8"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder='[{"chain_id": 11155111, "logs": […]}, {"schema": "glaux.recovery-descriptor.v1", …}]'
+              ></textarea>
+            </label>
+            <label class="field"
+              ><span>Or add JSON files</span
+              ><input id="catch-up-files" type="file" accept=".json,application/json" multiple
+            /></label>
+            <label class="field"
+              ><span>IDs of chains where the account is not deployed yet, optional</span
+              ><input id="absent-chains" type="text" autocomplete="off" spellcheck="false" placeholder="84532, 11155420"
+            /></label>
+            <div class="actions"><button id="catch-up" type="submit">Compare and build</button></div>
+          </fieldset>
+        </form>
+        <div id="catch-up-output" class="output" aria-live="polite"></div>
       </section>
     </main>
 

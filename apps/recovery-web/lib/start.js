@@ -3,7 +3,7 @@
 // files as classic scripts instead. app.mjs lists them in the same order.
 (function () {
   "use strict";
-  const LIBRARY = ["keccak", "hex", "constants", "codec", "planner", "rpc", "history", "wallet", "ui"];
+  const LIBRARY = ["keccak", "hex", "constants", "codec", "planner", "rpc", "history", "multichain", "wallet", "ui"];
 
   function load(src, props) {
     const script = Object.assign(document.createElement("script"), props);
