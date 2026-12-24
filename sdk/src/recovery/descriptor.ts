@@ -35,8 +35,12 @@ import {
   ADDRESS_LENGTH,
   WORD_LENGTH,
   assertHex,
+  bytesToHex,
+  bytesToUint,
+  hexToBytes,
   isBytes,
   toUint,
+  uintToBytes,
 } from "../bytes.js";
 import {
   type PqCertificate,
@@ -93,7 +97,7 @@ import {
   wrap,
 } from "../digests.js";
 import { CodecError, CommitmentError, EquivocationError, GlauxError } from "../errors.js";
-import { verifyCurveSig, verifyPqSig } from "../signers/index.js";
+import { P256_HALF_N, P256_N, verifyCurveSig, verifyPqSig } from "../signers/index.js";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Schema.
@@ -1710,8 +1714,18 @@ function checkPqChangePositions(changes: readonly PqChangeRecord[], updatesCount
 // Equivocation.
 // ---------------------------------------------------------------------------------------------------------------
 
+/** Normalize valid high-`s` P-256 scalars to low-`s` for identity checks only, never mutating stored bytes. */
+function canonicalP256S(s: Hex32): Hex32 {
+  const value = bytesToUint(hexToBytes(s, "signature.s", WORD_LENGTH));
+  if (value > P256_HALF_N && value < P256_N) {
+    return bytesToHex(uintToBytes(P256_N - value, WORD_LENGTH));
+  }
+  return s;
+}
+
 function signatureCore(sig: CurveSig): readonly unknown[] {
-  return [sig.kind, sig.authenticatorData ?? null, sig.clientDataFields ?? null, sig.r, sig.s];
+  const s = sig.kind === KIND_P256_RAW || sig.kind === KIND_P256_WEBAUTHN ? canonicalP256S(sig.s) : sig.s;
+  return [sig.kind, sig.authenticatorData ?? null, sig.clientDataFields ?? null, sig.r, s];
 }
 
 /**

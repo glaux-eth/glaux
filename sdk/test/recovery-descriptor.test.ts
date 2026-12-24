@@ -34,7 +34,9 @@ import {
   OP_REMOVE,
   OP_REPLACE,
   OP_SET_MODULE,
+  P256_N,
   P256RawSigner,
+  SECP256K1_N,
   Secp256k1Eip712Signer,
   Secp256k1RawSigner,
   TESTNET_CANDIDATE_K1_MANIFEST,
@@ -46,6 +48,7 @@ import {
   birthStructHash,
   birthpqDigest,
   bytesToHex,
+  bytesToUint,
   commitC,
   commitX,
   computePqBirthCommitment,
@@ -54,6 +57,7 @@ import {
   configStructHash,
   create2Address,
   decodePqCertificate,
+  decodeUpdateBlock,
   deploymentInitHash,
   encodeBirthSegment,
   encodeMigraCalldata,
@@ -73,6 +77,7 @@ import {
   proofSigningHash,
   reserveConfigBallot,
   slhKeygen,
+  uintToBytes,
   voterSigningHash,
   wrap,
 } from "../src/index.js";
@@ -943,6 +948,174 @@ describe("Recovery Descriptor (v1) parse, serialize, validate, merge", () => {
       ],
     };
     assert.throws(() => mergeRecoveryDescriptors(classicalDescriptor, conflictingSnapshot), EquivocationError);
+  });
+
+  it("normalizes P-256 and WebAuthn low-s only for update identity comparison, leaving secp256k1 and SLH-DSA strict", async () => {
+    const { classicalDescriptor, pqReserveDescriptor, replaceRewrittenBlock } = await getHistory();
+    const conjugateWord = (word: Hex32, order: bigint): Hex32 => {
+      const value = bytesToUint(hexToBytes(word));
+      return bytesToHex(uintToBytes(order - value, 32));
+    };
+    const flipByte = (hex: Hex, index = 0): Hex => {
+      const bytes = new Uint8Array(hexToBytes(hex));
+      bytes[index] = (bytes[index] as number) ^ 0x01;
+      return bytesToHex(bytes);
+    };
+    const replaceUpdate = (
+      descriptor: RecoveryDescriptor,
+      updateNonce: number,
+      blockBytes: Hex,
+      publishedOn: UpdateRecord["published_on"] = [],
+    ): RecoveryDescriptor => ({
+      ...descriptor,
+      updates: descriptor.updates.map((record) =>
+        record.update_nonce === updateNonce
+          ? { ...record, block_bytes: blockBytes, published_on: publishedOn }
+          : record,
+      ),
+      snapshots: [],
+    });
+
+    // 1. P-256 raw (Update 2, OP_ADD, newSig is KIND_P256_RAW): s vs P256_N - s merges cleanly both ways
+    //    and preserves the base descriptor's exact original block_bytes (including serialization).
+    const orig2 = classicalDescriptor.updates[1] as UpdateRecord;
+    const block2 = decodeUpdateBlock(orig2.block_bytes);
+    assert.equal(block2.op, OP_ADD);
+    const p256HighS = conjugateWord(block2.newSig.s, P256_N);
+    assert.notEqual(p256HighS, block2.newSig.s);
+    const block2HighS = bytesToHex(
+      encodeUpdateBlock({ ...block2, newSig: { ...block2.newSig, s: p256HighS } }),
+    );
+    const desc2HighS = replaceUpdate(classicalDescriptor, 2, block2HighS);
+    const merged2LowBase = mergeRecoveryDescriptors(classicalDescriptor, desc2HighS, {
+      trustedManifest: TRUSTED_MANIFEST,
+    });
+    assert.equal(merged2LowBase.updates[1]?.block_bytes, orig2.block_bytes);
+    const merged2HighBase = mergeRecoveryDescriptors(desc2HighS, classicalDescriptor, {
+      trustedManifest: TRUSTED_MANIFEST,
+    });
+    assert.equal(merged2HighBase.updates[1]?.block_bytes, block2HighS);
+    assert.equal(parseRecoveryDescriptor(serializeRecoveryDescriptor(merged2HighBase)).updates[1]?.block_bytes, block2HighS);
+
+    // 2. WebAuthn P-256 (Update 1, OP_REPLACE, sig0 is KIND_P256_WEBAUTHN): s vs P256_N - s merges cleanly
+    //    both ways (and together with a transport-rewritten opening).
+    const orig1 = classicalDescriptor.updates[0] as UpdateRecord;
+    const block1 = decodeUpdateBlock(orig1.block_bytes);
+    assert.equal(block1.op, OP_REPLACE);
+    const webauthnHighS = conjugateWord(block1.sig0.s, P256_N);
+    assert.notEqual(webauthnHighS, block1.sig0.s);
+    const block1HighS = bytesToHex(
+      encodeUpdateBlock({ ...block1, sig0: { ...block1.sig0, s: webauthnHighS } }),
+    );
+    const desc1HighS = replaceUpdate(classicalDescriptor, 1, block1HighS);
+    const merged1LowBase = mergeRecoveryDescriptors(classicalDescriptor, desc1HighS, {
+      trustedManifest: TRUSTED_MANIFEST,
+    });
+    assert.equal(merged1LowBase.updates[0]?.block_bytes, orig1.block_bytes);
+    const merged1HighBase = mergeRecoveryDescriptors(desc1HighS, classicalDescriptor, {
+      trustedManifest: TRUSTED_MANIFEST,
+    });
+    assert.equal(merged1HighBase.updates[0]?.block_bytes, block1HighS);
+
+    const rewrittenBlock1 = decodeUpdateBlock(replaceRewrittenBlock);
+    assert.equal(rewrittenBlock1.op, OP_REPLACE);
+    const rewrittenHighS = bytesToHex(
+      encodeUpdateBlock({
+        ...rewrittenBlock1,
+        sig0: { ...rewrittenBlock1.sig0, s: conjugateWord(rewrittenBlock1.sig0.s, P256_N) },
+      }),
+    );
+    const otherAnchor = { chain_id: 421614n, block_number: 556n, tx_hash: bytesToHex(seed(0x56)) };
+    const rewrittenHighSDesc: RecoveryDescriptor = {
+      ...classicalDescriptor,
+      updates: [{ update_nonce: 1, op: "REPLACE", block_bytes: rewrittenHighS, published_on: [otherAnchor] }],
+      snapshots: [],
+    };
+    const mergedRewritten = mergeRecoveryDescriptors(rewrittenHighSDesc, classicalDescriptor, {
+      trustedManifest: TRUSTED_MANIFEST,
+    });
+    assert.equal(mergedRewritten.updates[0]?.block_bytes, orig1.block_bytes);
+    assert.equal(mergedRewritten.updates[0]?.published_on.length, 2);
+
+    // 3. Fail-closed: altered r, altered non-conjugate s, altered WebAuthn metadata, and out-of-range s
+    //    all throw EquivocationError.
+    const block2BadR = bytesToHex(
+      encodeUpdateBlock({ ...block2, newSig: { ...block2.newSig, r: flipByte(block2.newSig.r, 31) as Hex32 } }),
+    );
+    assert.throws(
+      () => mergeRecoveryDescriptors(classicalDescriptor, replaceUpdate(classicalDescriptor, 2, block2BadR), { verifySignatures: false }),
+      EquivocationError,
+    );
+    const block2BadS = bytesToHex(
+      encodeUpdateBlock({ ...block2, newSig: { ...block2.newSig, s: flipByte(p256HighS, 31) as Hex32 } }),
+    );
+    assert.throws(
+      () => mergeRecoveryDescriptors(classicalDescriptor, replaceUpdate(classicalDescriptor, 2, block2BadS), { verifySignatures: false }),
+      EquivocationError,
+    );
+    const block2ZeroS = bytesToHex(
+      encodeUpdateBlock({ ...block2, newSig: { ...block2.newSig, s: ZERO_WORD } }),
+    );
+    const block2OrderS = bytesToHex(
+      encodeUpdateBlock({ ...block2, newSig: { ...block2.newSig, s: bytesToHex(uintToBytes(P256_N, 32)) } }),
+    );
+    assert.throws(
+      () => mergeRecoveryDescriptors(replaceUpdate(classicalDescriptor, 2, block2ZeroS), replaceUpdate(classicalDescriptor, 2, block2OrderS), { verifySignatures: false }),
+      EquivocationError,
+    );
+    const block1BadR = bytesToHex(
+      encodeUpdateBlock({ ...block1, sig0: { ...block1.sig0, r: flipByte(block1.sig0.r, 31) as Hex32 } }),
+    );
+    assert.throws(
+      () => mergeRecoveryDescriptors(classicalDescriptor, replaceUpdate(classicalDescriptor, 1, block1BadR), { verifySignatures: false }),
+      EquivocationError,
+    );
+    assert.equal(block1.sig0.kind, 2);
+    const block1BadClientData = bytesToHex(
+      encodeUpdateBlock({
+        ...block1,
+        sig0: { ...block1.sig0, clientDataFields: flipByte(block1.sig0.clientDataFields, 0) },
+      }),
+    );
+    assert.throws(
+      () => mergeRecoveryDescriptors(classicalDescriptor, replaceUpdate(classicalDescriptor, 1, block1BadClientData), { verifySignatures: false }),
+      EquivocationError,
+    );
+
+    // 4. secp256k1 (Update 1, sig1 is KIND_SECP256K1_RAW) remains strict (no low-s folding).
+    const vs = bytesToUint(hexToBytes(block1.sig1.s));
+    const parityBit = vs & (1n << 255n);
+    const k1S = vs & ((1n << 255n) - 1n);
+    const k1HighVs = bytesToHex(uintToBytes(parityBit | (SECP256K1_N - k1S), 32));
+    const k1HighFlippedParityVs = bytesToHex(uintToBytes((parityBit ^ (1n << 255n)) | (SECP256K1_N - k1S), 32));
+    for (const altVs of [k1HighVs, k1HighFlippedParityVs]) {
+      const block1K1High = bytesToHex(
+        encodeUpdateBlock({ ...block1, sig1: { ...block1.sig1, s: altVs } }),
+      );
+      assert.throws(
+        () => mergeRecoveryDescriptors(classicalDescriptor, replaceUpdate(classicalDescriptor, 1, block1K1High), { verifySignatures: false }),
+        EquivocationError,
+      );
+    }
+
+    // 5. SLH-DSA (pqReserveDescriptor Update 4, INIT_RESERVE reserveProofs) remains strict.
+    const orig4 = pqReserveDescriptor.updates[3] as UpdateRecord;
+    const block4 = decodeUpdateBlock(orig4.block_bytes);
+    assert.equal(block4.op, OP_INIT_RESERVE);
+    const firstProof = block4.reserveProofs[0]!;
+    const block4BadPq = bytesToHex(
+      encodeUpdateBlock({
+        ...block4,
+        reserveProofs: [
+          { ...firstProof, sig: flipByte(firstProof.sig, 0) },
+          ...block4.reserveProofs.slice(1),
+        ],
+      }),
+    );
+    assert.throws(
+      () => mergeRecoveryDescriptors(pqReserveDescriptor, replaceUpdate(pqReserveDescriptor, 4, block4BadPq), { verifySignatures: false }),
+      EquivocationError,
+    );
   });
 
   it("verifies the signed certificate of a reserve change offline and binds it to the history", async () => {
