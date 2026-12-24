@@ -23,6 +23,7 @@ from scripts.testnet.qualify_network import (
     RpcCall,
     RpcError,
     _check_code,
+    _local_path,
     extract_manifest_nodes,
     http_rpc_call,
     read_chain_id,
@@ -236,11 +237,20 @@ cast() {{
     return script + "\n".join(f"{line} >/dev/null" for line in lines) + "\n"
 
 
-def _write_json(data: dict[str, Any], path: Path | None, *, script_stdout: bool = False) -> None:
-    text = json.dumps(data, indent=2, sort_keys=True) + "\n"
-    if path is None:
-        (sys.stderr if script_stdout else sys.stdout).write(text)
-        return
+def _check_output_path(path: Path, forbidden: tuple[Path, ...], label: str) -> None:
+    if path.is_symlink():
+        raise ValueError(f"{label} must not be a symlink: {path}")
+    if path.exists() and not path.is_file():
+        raise ValueError(f"{label} must be a regular file: {path}")
+    resolved = path.resolve()
+    for other in forbidden:
+        if resolved == other.resolve() or (path.exists() and other.exists() and path.samefile(other)):
+            raise ValueError(f"{label} must be distinct from {other}")
+
+
+def _write_text_atomic(text: str, path: Path) -> None:
+    if path.is_symlink():
+        raise ValueError(f"output path must not be a symlink: {path}")
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as output:
         temp = Path(output.name)
         try:
@@ -251,23 +261,39 @@ def _write_json(data: dict[str, Any], path: Path | None, *, script_stdout: bool 
             temp.unlink(missing_ok=True)
 
 
+def _write_json(data: dict[str, Any], path: Path | None, *, script_stdout: bool = False) -> None:
+    text = json.dumps(data, indent=2, sort_keys=True) + "\n"
+    if path is None:
+        (sys.stderr if script_stdout else sys.stdout).write(text)
+        return
+    _write_text_atomic(text, path)
+
+
+def _script_target(value: str) -> str:
+    """Accept `-` or a local path, kept as a string so that `-` stays distinct from the file `./-`."""
+    _local_path(value)
+    return value
+
+
 def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> int:
     """Run the planner, executor or offline record validator."""
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--manifest", required=True, type=Path, help="CREATE2 DAG manifest")
+    parser.add_argument("--manifest", required=True, type=_local_path, help="CREATE2 DAG manifest")
     parser.add_argument("--rpc", metavar="URL", help="RPC endpoint for on-chain checks")
     parser.add_argument("--chain-id", metavar="INT", help="expected chain ID (default: auto-detect)")
     parser.add_argument("--allow-insecure-rpc", action="store_true", help="allow a plain http:// endpoint")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--dry-run", action="store_true", help="plan deployments without sending (default)")
     modes.add_argument("--broadcast", action="store_true", help="sign and send missing NICK transactions")
-    modes.add_argument("--validate-record", type=Path, metavar="FILE", help="validate a chain record offline")
+    modes.add_argument("--validate-record", type=_local_path, metavar="FILE", help="validate a chain record offline")
     signers = parser.add_mutually_exclusive_group()
     signers.add_argument("--account", metavar="NAME", help="Foundry keystore account name")
     signers.add_argument("--ledger", action="store_true", help="sign with a Ledger")
     signers.add_argument("--trezor", action="store_true", help="sign with a Trezor")
-    parser.add_argument("--cast-script", metavar="FILE", help="write dry-run commands to FILE or '-' for stdout")
-    parser.add_argument("--record-out", type=Path, metavar="FILE", help="write the broadcast record to FILE")
+    parser.add_argument(
+        "--cast-script", type=_script_target, metavar="FILE", help="write dry-run commands to FILE or '-' for stdout"
+    )
+    parser.add_argument("--record-out", type=_local_path, metavar="FILE", help="write the broadcast record to FILE")
     args, unknown = parser.parse_known_args(argv)
     if unknown:
         parser.error("unrecognized arguments")
@@ -308,6 +334,10 @@ def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> in
             return 0
         validate_rpc_url(rpc, allow_insecure_http=args.allow_insecure_rpc)
         nodes = _deployment_nodes(manifest)
+        if args.record_out is not None:
+            _check_output_path(args.record_out, (args.manifest,), "--record-out")
+        if args.cast_script is not None and args.cast_script != "-":
+            _check_output_path(Path(args.cast_script), (args.manifest,), "--cast-script")
     except (OSError, ValueError, RecursionError) as exc:
         print(f"deploy_dag: {redact(str(exc), rpc)}", file=sys.stderr)
         return 2
@@ -339,7 +369,9 @@ def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> in
                 if args.cast_script == "-":
                     sys.stdout.write(script)
                 else:
-                    Path(args.cast_script).write_text(script, encoding="utf-8")
+                    script_path = Path(args.cast_script)
+                    _check_output_path(script_path, (args.manifest,), "--cast-script")
+                    _write_text_atomic(script, script_path)
     except (DeploymentError, OSError, RpcError, ValueError) as exc:
         print(f"deploy_dag: {redact(str(exc), rpc)}", file=sys.stderr)
         return 1
