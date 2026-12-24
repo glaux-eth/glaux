@@ -632,6 +632,9 @@ describe("PQ reserve changes and MIGRA", () => {
   const MIGRA_2 = SELECTORS["glaux.migra"] + "00" + migraTail(2, [[0, "11"], [1, "33"]]);
   const MIGRA_3 = SELECTORS["glaux.migra"] + "00" + migraTail(3, [[0, "44"], [1, "33"]]);
   const MIGRA_3_BUNDLED = SELECTORS["glaux.migra"] + "01" + CERTS[3].slice(2) + migraTail(3, [[0, "44"], [1, "33"]]);
+  /** Holds every certificate since the birth, so it can run on any copy. */
+  const MIGRA_3_FULL =
+    SELECTORS["glaux.migra"] + "02" + CERTS[2].slice(2) + CERTS[3].slice(2) + migraTail(3, [[0, "44"], [1, "33"]]);
 
   /** History: birth, change to epoch 2, update 1, change to epoch 3, update 2. */
   const descriptor = (edit) => {
@@ -713,27 +716,112 @@ describe("PQ reserve changes and MIGRA", () => {
     assert.deepEqual(inner(plan(pack(), chain(0, 3))), [config(1, 3), config(2, 3)]);
   });
 
-  test("MIGRA follows the updates and the changes", () => {
+  test("MIGRA goes out as soon as the chain holds its first reserve, without the remaining updates", () => {
     const fresh = plan(withMigra(MIGRA_3));
-    assert.deepEqual(paths(fresh), ["glaux.pqCert", "glaux.config", "glaux.pqCert", "glaux.config", "glaux.migra"]);
-    assert.equal(inner(fresh)[4], MIGRA_3);
-    assert.ok(inner(fresh)[4].startsWith("0x74e58e5c00"));
-    assert.equal(fresh.steps[4].label, "Activate post-quantum mode (MIGRA)");
+    // The certificates in front of this MIGRA are not part of it, so they still go first, one by one.
+    assert.deepEqual(inner(fresh), [pqCert(2, 0), pqCert(3, 0), MIGRA_3]);
+    assert.ok(inner(fresh)[2].startsWith("0x74e58e5c00"));
+    assert.equal(fresh.steps[2].label, "Activate post-quantum mode (MIGRA)");
+    assert.equal(fresh.pending, 0);
     assert.match(fresh.warnings.join(" "), /permanent/);
+    assert.match(fresh.warnings.join(" "), /2 classical update\(s\) in this data are left out/);
     assert.ok(fresh.warnings.join(" ").includes(glaux.checksumAddress(MODULE)));
-    assert.deepEqual(inner(plan(withMigra(MIGRA_3), chain(1, 3))), [config(2, 3), MIGRA_3]);
-    assert.deepEqual(inner(plan(withMigra(MIGRA_3), chain(2, 3))), [MIGRA_3]);
+    assert.deepEqual(inner(plan(withMigra(MIGRA_3), chain(1, 3))), [MIGRA_3]);
+    const current = plan(withMigra(MIGRA_3), chain(2, 3));
+    assert.deepEqual(inner(current), [MIGRA_3]);
+    assert.doesNotMatch(current.warnings.join(" "), /left out/);
   });
 
-  test("certificates bundled in MIGRA are sent on their own, not twice", () => {
-    const fresh = plan(withMigra(MIGRA_3_BUNDLED));
-    assert.equal(inner(fresh)[4], MIGRA_3);
-    assert.equal(paths(fresh).filter((path) => path === "glaux.pqCert").length, 2);
+  test("a chain without the account gets the birth and MIGRA in one transaction", () => {
+    const fresh = plan(withMigra(MIGRA_3_FULL));
+    const birthBytes = glaux.hexLength(birthSegment);
+    assert.deepEqual(
+      fresh.steps.map((step) => step.data),
+      ["0x" + join(C0) + u(birthBytes, 2) + birthSegment.slice(2) + MIGRA_3_FULL.slice(2)],
+    );
+    assert.equal(fresh.steps[0].label, "Deploy the account, then Activate post-quantum mode (MIGRA)");
+    assert.deepEqual(fresh.steps[0].updates, []);
+    assert.match(fresh.warnings.join(" "), /2 classical update\(s\) in this data are left out/);
+  });
+
+  test("an existing copy gets the certificates it lacks inside MIGRA", () => {
+    const data = withMigra(MIGRA_3_FULL);
+    assert.deepEqual(inner(plan(data, chain(0, 1))), [MIGRA_3_FULL]);
+    assert.deepEqual(inner(plan(data, chain(0, 2))), [MIGRA_3_BUNDLED]);
+    assert.deepEqual(inner(plan(data, chain(1, 2))), [MIGRA_3_BUNDLED]);
+    assert.deepEqual(inner(plan(data, chain(1, 3))), [MIGRA_3]);
+    // Only a certificate in front of the first one inside MIGRA is sent on its own.
+    assert.deepEqual(inner(plan(withMigra(MIGRA_3_BUNDLED))), [pqCert(2, 0), MIGRA_3_BUNDLED]);
+    assert.deepEqual(inner(plan(withMigra(MIGRA_3_BUNDLED), chain(1, 2))), [MIGRA_3_BUNDLED]);
+  });
+
+  test("certificates that the descriptor holds only inside MIGRA are enough", () => {
+    const data = pack((d) => {
+      d.migra = MIGRA_3_FULL;
+      for (const item of d.pq_changes) delete item.certificate;
+    });
+    assert.deepEqual(inner(plan(data)), [MIGRA_3_FULL]);
+    assert.deepEqual(inner(plan(data, chain(1, 2))), [MIGRA_3_BUNDLED]);
+    assert.deepEqual(inner(plan(data, chain(1, 2, { modePq: true }))), [pqCertInPqMode(3)]);
+    // One that is in neither place is still missing.
+    const partial = pack((d) => {
+      d.migra = MIGRA_3_BUNDLED;
+      for (const item of d.pq_changes) delete item.certificate;
+    });
+    assert.throws(() => plan(partial), code("missing-certificate"));
+    assert.deepEqual(inner(plan(partial, chain(0, 2))), [MIGRA_3_BUNDLED]);
+  });
+
+  test("INIT_RESERVE updates still go before MIGRA", () => {
+    // Born without a PQ reserve. Update 1 installs the reserve of epoch 1, update 2 replaces a key.
+    const noIds = [ZERO32, ZERO32, ZERO32, ZERO32];
+    const before = glaux.commitX(ZERO32, ZERO32);
+    const birth =
+      "0x03" + join(...slotsOf(KEYS[0])) + u(0, 4) + join(...noIds, ZERO32) +
+      KEYS[0].map((byte) => curveKey(byte) + FILLER).join("");
+    const block = (x, op, fields) =>
+      "0x04" + curveKey(KEYS[0][0]) + curveKey(KEYS[0][1]) + join(slotsOf(KEYS[0])[2], x) + FILLER + FILLER + op + fields;
+    const init = block(
+      before,
+      "0400",
+      join(ZERO32, ZERO32, word(1)) + u(0, 4) + join(...noIds, ...ROOTS[1]) + leg(0, "11") + leg(1, "22"),
+    );
+    const replace = block(
+      glaux.commitX(root(1), word(1)),
+      "0102",
+      join(root(1), word(1), word(2)) + curveKey(KEYS[1][2]) + FILLER,
+    );
+    const migra = SELECTORS["glaux.migra"] + "00" + migraTail(1, [[0, "11"], [1, "22"]]);
+    const { account, commitment: c } = glaux.decodeBirth(birth);
+    const data = pack((d) => {
+      Object.assign(d, { account, birth: { commitment: c, segment_bytes: birth, anchor: null }, pq_changes: [], migra });
+      d.updates = [
+        { update_nonce: 1, op: "INIT_RESERVE", block_bytes: init, published_on: [] },
+        { update_nonce: 2, op: "REPLACE", block_bytes: replace, published_on: [] },
+      ];
+    });
+    assert.deepEqual(inner(plan(data)), [SELECTORS["glaux.config"] + init.slice(2), migra]);
+    assert.match(plan(data).warnings.join(" "), /1 classical update\(s\) in this data are left out/);
+  });
+
+  test("a MIGRA payload above the size limit is split", (t) => {
+    const data = withMigra(MIGRA_3_FULL);
+    const limit = glaux.MAX_CALLDATA_BYTES;
+    t.after(() => (glaux.MAX_CALLDATA_BYTES = limit));
+    // Room for MIGRA with both certificates, but not next to the birth.
+    glaux.MAX_CALLDATA_BYTES = 34 + glaux.hexLength(MIGRA_3_FULL);
+    const separate = plan(data);
+    assert.deepEqual(inner(separate), ["0x", MIGRA_3_FULL]);
+    assert.equal(separate.steps[0].label, "Deploy and initialise the account");
+    assert.match(separate.warnings.join(" "), /does not fit in one transaction/);
+    assert.deepEqual(inner(plan(data, chain(0, 1))), [MIGRA_3_FULL]);
+    // Room for one certificate only.
+    glaux.MAX_CALLDATA_BYTES = 34 + glaux.hexLength(MIGRA_3_BUNDLED);
+    assert.deepEqual(inner(plan(data, chain(0, 1))), [pqCert(2, 0), MIGRA_3_BUNDLED]);
   });
 
   test("changes signed after the MIGRA reserve follow it, in the PQ mode form", () => {
-    const fresh = plan(withMigra(MIGRA_2));
-    assert.deepEqual(inner(fresh).slice(1), [config(1, 2), config(2, 2), MIGRA_2, pqCertInPqMode(3)]);
+    assert.deepEqual(inner(plan(withMigra(MIGRA_2))), [pqCert(2, 0), MIGRA_2, pqCertInPqMode(3)]);
     assert.throws(() => plan(withMigra(MIGRA_2), chain(1, 3)), code("stale-migra"));
   });
 
@@ -868,6 +956,30 @@ describe("PQ reserve changes and MIGRA", () => {
     assert.equal(verified.checks.at(-1).ok, false);
     assert.throws(() => glaux.targetFromProbe(verified), code("wrong-state"));
     assert.deepEqual(inner(plan(data, glaux.targetFromProbe(verified, data))), [pqCertInPqMode(3)]);
+  });
+
+  test("an unavailable module does not block classical updates, but still blocks a spend", async () => {
+    const data = glaux.parsePackage(JSON.stringify({ birth: BIRTH, blocks: [BLOCK_1, BLOCK_2] }));
+    const first = origin.replace_a.after.commitment;
+    const views = accountViews(stateWord({ commitment: first, updateNonce: 1 }));
+    views[glaux.VIEWS["module()"]] = "0x" + "00".repeat(12) + MODULE.slice(2) + join(word(1), word(2));
+    const node = mockNode({ codes: { [data.account]: glaux.cloneRuntime(IMPLEMENTATION), [IMPLEMENTATION]: "0x6000" }, views });
+    const probe = await glaux.probeAccount(rpcFor(node), { address: data.account });
+    // As above: only the check of the module itself is left failing.
+    const verified = { ...probe, checks: [{ ...probe.checks[0], ok: true }, ...probe.checks.slice(1)] };
+    assert.deepEqual(verified.checks.filter((check) => !check.ok).map((check) => check.moduleOnly), [true]);
+
+    const updates = plan(data, glaux.targetFromProbe(verified, data));
+    assert.deepEqual(inner(updates), [origin.replace_b.input]);
+    const raw = (account_calldata) => glaux.parsePackage(JSON.stringify({ commitment: BIRTH_C, account_calldata }));
+    const config = raw(origin.replace_b.input);
+    assert.deepEqual(inner(plan(config, glaux.targetFromProbe(verified, config))), [origin.replace_b.input]);
+
+    const spend = glaux.parseSpend(SPEND);
+    assert.throws(() => glaux.targetFromProbe(verified, data, { spend }), code("wrong-state"));
+    assert.throws(() => glaux.targetFromProbe(verified, raw(SPEND)), code("wrong-state"));
+    // A failed check of the account itself still stops the plan.
+    assert.throws(() => glaux.targetFromProbe(probe, data), code("wrong-state"));
   });
 
   test("certificate and MIGRA framing agrees with the shared codec vectors", () => {

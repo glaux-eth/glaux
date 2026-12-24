@@ -95,7 +95,7 @@ COMPETITOR_RE = re.compile(
 MARKDOWN_LINK_TEXT_RE = re.compile(r"\[([^\]]*)\]\(([^)]*)\)")
 REFERENCE_LINK_RE = re.compile(r"\[([^\]]+)\]\[([^\]]+)\]")
 CODE_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_./-])((?:src|scripts|test|docs|sdk|deploy|\.github)/"
+    r"(?<![A-Za-z0-9_./-])((?:src|scripts|test|docs|sdk|deploy|apps|\.github)/"
     r"[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)(?![A-Za-z0-9_./-])"
 )
 CI_NO_MATCH_RE = re.compile(
@@ -515,6 +515,7 @@ def _markdown_files(repo_root: Path) -> list[Path]:
     for candidate in (repo_root / "sdk/README.md", repo_root / "lib/VENDORED.md"):
         if candidate.is_file():
             files.append(candidate)
+    files.extend(sorted(p for p in (repo_root / "apps").rglob("*.md") if p.is_file()))
     files.extend(sorted(p for p in (repo_root / "test").rglob("README.md") if p.is_file()))
     return files
 

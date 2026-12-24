@@ -20,10 +20,12 @@ CHAINS = (11155111, 421614, 84532, 11155420)
 RECORDS = [f"deploy/chains/{chain}.json" for chain in CHAINS]
 LOCK = "codehash.lock"
 PACKAGE = "sdk/package.json"
+CHANGELOG = "CHANGELOG.md"
 MANIFEST = "deploy/glaux-k1-testnet-candidate.json"
-PROTECTED = ("docs", "deploy", "sdk", "scripts", "src", ".github", "lib")
+PROTECTED = ("docs", "deploy", "sdk", "scripts", "src", ".github", "lib", "apps", "test")
 REQUIRED = (
     MANIFEST,
+    CHANGELOG,
     "docs/device-probe/index.html",
     "docs/adr-pre-canonical-v1.md",
     "docs/add-a-chain.md",
@@ -35,6 +37,19 @@ CONTRACTS = {"P256Verifier", "GlauxSlhVerifier", "GlauxChecks", "GlauxCold", "Gl
 
 def read(path):
     return json.loads(path.read_bytes())
+
+
+def latest_changelog_version(path):
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("## [") and "]" in line:
+            heading = line[4 : line.index("]")]
+            if heading.lower() != "unreleased":
+                return heading
+    raise AssertionError("missing versioned heading in CHANGELOG.md")
+
+
+EXPECTED_VERSION = latest_changelog_version(ROOT / CHANGELOG)
+EXPECTED_RELEASE = f"v{EXPECTED_VERSION}"
 
 
 def write(path, data):
@@ -87,15 +102,16 @@ def test_checkout_passes_from_any_directory(tmp_path):
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert "PASS" in result.stdout and "v0.12.0" in result.stdout
+    assert "PASS" in result.stdout and EXPECTED_RELEASE in result.stdout
     report = read(output)
+    assert report["release"] == EXPECTED_RELEASE
     assert report["offline_ok"] is True and report["errors"] == []
     assert set(report["chain_ids"]) == set(CHAINS)
     assert report["addresses"] == read(ROOT / RECORDS[0])["addresses"]
     assert set(report["core_contracts"].values()) == CONTRACTS
     sdk = report["sdk"]
     package = read(ROOT / PACKAGE)
-    assert sdk["version"] == package["version"]
+    assert sdk["version"] == package["version"] == EXPECTED_VERSION
     assert sdk["has_build_script"] is True and sdk["has_test_script"] is True
     assert "scripts" not in sdk
     assert set(report["required_files"]) == set(REQUIRED)
@@ -305,8 +321,8 @@ def test_corrupt_manifest(repo, keys, value, error):
 @pytest.mark.parametrize("filename", [*RECORDS, LOCK, PACKAGE, *REQUIRED])
 def test_missing_required_input(repo, filename):
     (repo / filename).unlink()
-    json_input = filename in (*RECORDS, LOCK, PACKAGE, MANIFEST)
-    failure(repo, filename, "expected a regular file" if json_input else "expected a non-empty regular file")
+    regular_file_input = filename in (*RECORDS, LOCK, PACKAGE, MANIFEST, CHANGELOG)
+    failure(repo, filename, "expected a regular file" if regular_file_input else "expected a non-empty regular file")
 
 
 @pytest.mark.parametrize("filename", [RECORDS[1], LOCK, PACKAGE, MANIFEST])
@@ -460,8 +476,10 @@ def test_invalid_lock_metadata(repo, change, error):
         ({"publishConfig": None}, "expected public publishConfig.access"),
         ({"version": ""}, "invalid SDK version"),
         ({"version": 12}, "invalid SDK version"),
-        ({"version": "0.11.0"}, "SDK version must match release 0.12.0"),
-        ({"version": "0.12.0-alpha.1"}, "SDK version must match release 0.12.0"),
+        ({"version": "0.11.0"}, f"SDK version must match release {EXPECTED_VERSION}"),
+        ({"version": "0.12.0"}, f"SDK version must match release {EXPECTED_VERSION}"),
+        ({"version": f"{EXPECTED_VERSION}-alpha.1"}, f"SDK version must match release {EXPECTED_VERSION}"),
+        ({"version": "9.9.9"}, f"SDK version must match release {EXPECTED_VERSION}"),
         ({"scripts": []}, "expected scripts object"),
         ({"scripts": {"test": "test"}}, "missing scripts.build"),
         ({"scripts": {"build": "build", "test": "  "}}, "missing scripts.test"),
@@ -558,7 +576,7 @@ def test_output_and_evidence_refuse_protected_trees_even_with_aliases(repo, fold
         invalid_cli("--root", repo, "--json-out", target)
         assert not target.exists()
         evidence = parent / "report.json"
-        write(evidence, {"issue": 3, "release": "v0.12.0"})
+        write(evidence, {"issue": 3, "release": EXPECTED_RELEASE})
         invalid_cli("--root", repo, "--require-evidence", "--evidence", f"3={evidence}")
 
 
@@ -623,7 +641,7 @@ def test_evidence_cannot_be_gate_input(repo, filename):
 
 def test_evidence_attached_to_one_issue_without_claiming_live_success(repo):
     evidence = repo / "evidence.json"
-    write(evidence, {"issue": "46", "release": "v0.12.0", "ok": True, "mode": "rpc", "note": "operator-only"})
+    write(evidence, {"issue": "46", "release": EXPECTED_RELEASE, "ok": True, "mode": "rpc", "note": "operator-only"})
     output = repo / "report.json"
     result = run("--root", repo, "--evidence", f"#46={evidence}", "--json-out", output)
     assert result.returncode == 0
@@ -661,6 +679,7 @@ def test_malformed_evidence_fails_offline(repo, bad, error):
         ({"issue": 3.0}, "wrong evidence issue"),
         ({"release": None}, "wrong evidence release"),
         ({"release": "v0.11.0"}, "wrong evidence release"),
+        ({"release": "v0.12.0"}, "wrong evidence release"),
         ({"ok": False}, "evidence reports failure"),
         *[
             ({"status": status}, "evidence reports failure")
@@ -670,7 +689,7 @@ def test_malformed_evidence_fails_offline(repo, bad, error):
 )
 def test_evidence_envelope_rejected(repo, change, error):
     path = repo / "evidence.json"
-    envelope = {"issue": 3, "release": "v0.12.0"} | change
+    envelope = {"issue": 3, "release": EXPECTED_RELEASE} | change
     write(path, {key: value for key, value in envelope.items() if value is not None})
     _, report = failure(repo, "#3 evidence", error, "--require-evidence", "--evidence", f"3={path}")
     assert "sha256" not in report["operator_checks"]["#3"]
@@ -692,7 +711,7 @@ def test_require_evidence_checks_every_issue_without_claiming_success(repo):
         _, report = failure(repo, f"#{issue} evidence", "missing required report", *args)
         assert len(report["errors"]) == len(issues) - issues.index(issue)
         path = repo / f"report-{issue}.json"
-        write(path, {"issue": issue, "release": "v0.12.0"})
+        write(path, {"issue": issue, "release": EXPECTED_RELEASE})
         args.extend(("--evidence", f"{issue}={path}"))
     result = run("--root", repo, *args)
     assert result.returncode == 0
@@ -723,3 +742,70 @@ def test_bounded_deterministic_diagnostics(repo):
     assert len(report["errors"]) == 2 and len(result.stderr) < 1024
     assert "DO_NOT_ECHO" not in result.stderr + result.stdout + json.dumps(report)
     assert all(len(error) < 160 for error in report["errors"])
+
+
+def test_changelog_release_drives_default_target_and_accepts_v012(repo):
+    (repo / CHANGELOG).write_text("# Changelog\n\n## [Unreleased]\n\n## [0.12.0] - 2026-12-18\n", encoding="utf-8")
+    package = read(repo / PACKAGE)
+    package["version"] = "0.12.0"
+    write(repo / PACKAGE, package)
+    output = repo / "out.json"
+    result = run("--root", repo, "--json-out", output)
+    assert result.returncode == 0, result.stderr
+    assert "v0.12.0 offline checks PASS" in result.stdout
+    assert read(output)["release"] == "v0.12.0"
+    assert read(output)["sdk"]["version"] == "0.12.0"
+
+
+def test_explicit_release_flag_checks_alignment_and_rejects_invalid(repo):
+    output = repo / "out.json"
+    result = run("--root", repo, "--release", EXPECTED_RELEASE, "--json-out", output)
+    assert result.returncode == 0, result.stderr
+    assert read(output)["release"] == EXPECTED_RELEASE
+
+    result, report = failure(repo, CHANGELOG, "latest release must match requested release", "--release", "v0.12.0")
+    assert f"{PACKAGE}: SDK version must match release 0.12.0" in report["errors"]
+
+    for bad in ("", "0.13.0", "v0.11.0", "v0.12.0-alpha.1", "vbad", "v1.2"):
+        invalid_cli("--root", repo, "--release", bad)
+
+
+@pytest.mark.parametrize(
+    "content,error",
+    [
+        ("", "missing release heading"),
+        ("# Changelog\n\n## [Unreleased]\n", "missing release heading"),
+        ("## [0.11.0] - 2026-12-16\n", "latest release must be at least v0.12.0"),
+        ("## [0.12.0-alpha.1] - 2026-12-16\n", "latest release must be at least v0.12.0"),
+        ("## [DO_NOT_ECHO] - 2026-12-24\n", "invalid release heading"),
+    ],
+)
+def test_invalid_changelog_headings(repo, content, error):
+    (repo / CHANGELOG).write_text(content, encoding="utf-8")
+    result, report = failure(repo, CHANGELOG, error)
+    assert "DO_NOT_ECHO" not in result.stdout + result.stderr + json.dumps(report)
+
+
+def test_changelog_rejects_oversized_symlink_and_invalid_utf8(repo):
+    path = repo / CHANGELOG
+    path.write_bytes(b"\xff\xfe")
+    failure(repo, CHANGELOG, "invalid UTF-8")
+
+    path.write_bytes(b" " * (4 * 1024 * 1024 + 1))
+    failure(repo, CHANGELOG, "file exceeds 4 MiB")
+
+    other = repo / "other.md"
+    other.write_text("## [0.13.0] - 2026-12-24\n", encoding="utf-8")
+    path.unlink()
+    path.symlink_to(other)
+    failure(repo, CHANGELOG, "expected a regular file")
+
+
+def test_changelog_prerelease_after_baseline_requires_matching_sdk(repo):
+    (repo / CHANGELOG).write_text("## [0.13.0-rc.1] - 2026-12-24\n", encoding="utf-8")
+    failure(repo, PACKAGE, "SDK version must match release 0.13.0-rc.1")
+    package = read(repo / PACKAGE)
+    package["version"] = "0.13.0-rc.1"
+    write(repo / PACKAGE, package)
+    assert run("--root", repo).returncode == 0
+

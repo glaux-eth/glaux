@@ -6,23 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-24
+
+**Pre-canonical testnet reference release.** The six-contract core stays frozen at `v0.6.0` (`d7dfcb46`, `canonical: false`) on four Sepolia testnets. All opt-in contracts under `src/modules/` remain unaudited, off by default, and for local test benches only. `@glaux-eth/sdk` `0.13.0` is prepared in this checkout while npm currently serves `0.12.0` until `0.13.0` is published. [Release status](README.md#status)
+
 ### Added
 
-- **Experimental capability fragments.** The [opt-in account](src/modules/GlauxCapabilityFragmentAccount.sol) supports transfer-only spending classes, Calendar-SHRINCS signatures and a leanSPHINCS-160 fallback. The [SDK helpers](sdk/src/capabilityFragments.ts) encode transfers and guardian rotations. [`codehash.lock`](codehash.lock) now pins 48 entries (all `canonical: false`).
+- **Opt-in capability fragments (#160).** Added the experimental [`GlauxCapabilityFragmentAccount`](src/modules/GlauxCapabilityFragmentAccount.sol) transfer-only spending-class account pairing a `Calendar-SHRINCS` fast path with a stateless `leanSPHINCS-160` fallback, plus [SDK helpers](sdk/src/capabilityFragments.ts) for transfers and guardian rotations. [`codehash.lock`](codehash.lock) now pins 48 entries (all `canonical: false`).
+- **Stagioni inheritance escrow (#159).** Added the opt-in [`GlauxStagioniEscrow`](src/modules/GlauxStagioniEscrow.sol) contract for time-locked ETH and ERC-20 tranches, with SDK helpers for commitments and calldata that refuse zero salts and unopenable terms.
 - **Opt-in STARK batch aggregator v2 (#148).** Added [`src/modules/StarkBatchAggregatorV2.sol`](src/modules/StarkBatchAggregatorV2.sol) with `glaux.stark.op.v2` wire parity.
-- **Module activation after MIGRA.** Added [`GlauxActivation`](src/lib/GlauxActivation.sol) to bind module activation to the account and chain.
-- **Stagioni succession escrow.** Added [`GlauxStagioniEscrow`](src/modules/GlauxStagioniEscrow.sol) for opt-in ETH and ERC-20 tranches, with SDK helpers for commitments and calldata. The helpers refuse zero salts and terms that the escrow could never open.
-- **Static browser recovery app (#149).** Added the zero-server static recovery interface in [`apps/recovery-web/`](apps/recovery-web/README.md).
-- **SDK viem adapter and persistent EIP-5792 store (#150).** Added the `@glaux-eth/sdk/viem` subpath adapter and `FileEip5792Store` in `@glaux-eth/sdk/node`.
+- **Physical custody and policy linter (#158).** Added [`sdk/src/coaLint.ts`](sdk/src/coaLint.ts) to audit physical custody layouts and weighted policy rotations offline, and `auditCustodyGeometry` in the [survival simulator](docs/survival-simulator/simulator.js).
+- **Zero-server static browser recovery app (#149, #162).** Added [`apps/recovery-web/`](apps/recovery-web/README.md) for offline account inspection, event history scanning, and catch-up calldata planning, including post-quantum reserve certificates and `MIGRA` ordering from recovery descriptors.
+- **SDK adapters, storage, and EIP-8141 helpers (#150, #152).** Added the `@glaux-eth/sdk/viem` subpath adapter, `FileEip5792Store` in `@glaux-eth/sdk/node`, and EIP-8141 Keystore-backed `DEFAULT_ACCOUNT` helpers in `@glaux-eth/sdk` `0.13.0`.
+- **Pre-MIGRA activation guard (#156).** Added [`GlauxActivation`](src/lib/GlauxActivation.sol) and V2 singleton registration guards to block pre-`MIGRA` storage pre-seeding and bind module activation to account and chain.
 - **Published live testnet evidence (#137, #138, #139).** Published the [Issue #46](docs/proofs/issue-46/README.md) multi-testnet recovery bundle (software signers across Ethereum Sepolia and Arbitrum Sepolia) and the [Issue #47](docs/proofs/issue-47/live-v060-matrix.md) read-only four-Sepolia bundler and deployless ERC-6492 probe bundle.
-- **Testnet and Hegotá prep tooling (#140, #141, #145, #146).** Added `hegota-devnet-1` migration preparation and read-only live RPC probe tooling, the four-chain cost receipt collector, and `PUSH0`/`MCOPY`, SHA-256, `block_gas_limit`, and `--strict-p256` network qualification probes.
-- **Custody and policy linter.** Added [`sdk/src/coaLint.ts`](sdk/src/coaLint.ts) to check physical custody layouts and policy rotations offline, and `auditCustodyGeometry` in the [survival simulator](docs/survival-simulator/simulator.js).
+- **Testnet and Hegotá preparation tooling (#140, #141, #145, #146).** Added `hegota-devnet-1` migration preparation and read-only live RPC proof-capture tooling, the four-chain cost receipt collector for Issue #3, and `PUSH0`/`MCOPY`, SHA-256, `block_gas_limit`, and `--strict-p256` network qualification probes.
 
 ### Changed
 
-- **ERC-7562 OP-011 compliance and cross-chain P-256 CREATE2 parity (#151).** Aligned opt-in modules and SDK helpers for ERC-7562 OP-011 compliance and cross-chain P-256 CREATE2 parity.
+- **ERC-7562 OP-011 compliance and cross-chain P-256 CREATE2 parity (#151).** Aligned opt-in modules and SDK helpers for ERC-7562 `OP-011` compliance and cross-chain P-256 `CREATE2` parity.
 - **SDK npm publication and packaging (#143, #150).** Published `@glaux-eth/sdk` `0.12.0` on npm (`npm install @glaux-eth/sdk`, `latest` and `alpha` dist-tags; initially published under `alpha` on 2026-12-21 and promoted to `latest` on 2026-12-22), and normalized the `glaux-sdk` bin path in `sdk/package.json`.
-- **Documentation and assurance split (#135, #136, #142, #144, #147).** Added [`docs/assurance-status.md`](docs/assurance-status.md), re-measured isolated `v0.6.0` Chain B recovery gas in [`docs/comparison.md`](docs/comparison.md) and [`docs/e8-comparative-fixtures.md`](docs/e8-comparative-fixtures.md), and reconciled factual documentation references.
+- **Documentation, assurance split, and EIP-8565 alignment (#135, #136, #142, #144, #147, #153, #154, #155, #157, #161).** Added [`docs/assurance-status.md`](docs/assurance-status.md), restructured `README.md` around smartphone-first self-custody and live proofs, deduplicated guides, re-measured isolated `v0.6.0` Chain B recovery gas in [`docs/comparison.md`](docs/comparison.md) and [`docs/e8-comparative-fixtures.md`](docs/e8-comparative-fixtures.md), noted removal of the EIP-8151 `TSTORE` vouch slot pending EIP-8565 `VOUCH` alignment, added CI documentation guards, and synced companion `pq-stark-prover` references to `v0.8.0`.
 
 ## [0.12.0] - 2026-12-18
 
@@ -409,7 +413,8 @@ First pre-release of the glaux reference implementation. **Unaudited; runs in th
 - Specific device compatibility, runtime ERC-4337 bundler acceptance of P-256 validation, and end-to-end ERC-6492 checks are not yet verified.
 - Formal post-quantum proofs and quorum-independence proof obligations for correlated or third-party keys remain declared work in [docs/milestones.md](docs/milestones.md).
 
-[Unreleased]: https://github.com/glaux-eth/glaux/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/glaux-eth/glaux/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/glaux-eth/glaux/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/glaux-eth/glaux/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/glaux-eth/glaux/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/glaux-eth/glaux/compare/v0.9.0...v0.10.0

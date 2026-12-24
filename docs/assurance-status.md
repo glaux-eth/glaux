@@ -1,6 +1,6 @@
 # Glaux assurance status for the v0.13.0 milestone
 
-The [v0.13.0 checklist](milestones.md#v0130-milestone) tracks the next milestone. See the [README](../README.md#status) for the current release. [Issue #6](https://github.com/glaux-eth/glaux/issues/6) covers pre-audit assurance, including extended test campaigns and the independent audit. The [verification matrix](evidence.md#verification-matrix) lists the evidence still needed before mainnet use.
+The [v0.13.0 checklist](milestones.md#v0130-milestone) tracks the `v0.13.0` release and remaining pre-mainnet qualification work. See the [README](../README.md#status) for the current release. [Issue #6](https://github.com/glaux-eth/glaux/issues/6) covers pre-audit assurance, including extended test campaigns and the independent audit. The [verification matrix](evidence.md#verification-matrix) lists the evidence still needed before mainnet use.
 
 ## A. Local and CI checks
 
@@ -24,7 +24,7 @@ The [`v0.11.0` measurements](evidence.md#v0110-module-and-client-evidence) cover
 
 **Fuzz campaigns.** The [local runner](../scripts/tools/run_seeded_fuzz.py) derives its default seed from Git HEAD. The [workflow](../.github/workflows/fuzz-assurance.yml) combines the commit and run ID for nightly runs. Manual runs can specify a seed. The job summary records the commit, seed and per-profile counts when a report is available. [Long campaigns remain open](milestones.md#before-any-mainnet-use).
 
-**Deployment records.** The [readiness check](../scripts/tools/verify_v012_release_readiness.py) compares committed deployment records with the manifest offline only; because it does not inspect published proof bundles or npm registry state, its default output reports all five operator items as `operator-live-pending`. The published [#46 recovery bundle](#published-testnet-proofs) and [#47 probe bundle](#published-testnet-proofs) appear directly below, and `@glaux-eth/sdk` `0.12.0` is published on npm (`latest` and `alpha` dist-tags); see the [testnet milestone](milestones.md#v0120-testnet-milestone) for the full item-by-item breakdown. [Live verification](multichain.md#verify-the-records-and-runtime-code) needs an RPC endpoint.
+**Deployment records.** The [readiness check](../scripts/tools/verify_v012_release_readiness.py) compares committed deployment records with the manifest offline only; because it does not inspect published proof bundles or npm registry state, its default output reports all five operator items as `operator-live-pending`. The published [#46 recovery bundle](#published-testnet-proofs) and [#47 probe bundle](#published-testnet-proofs) appear directly below, and `@glaux-eth/sdk` `0.12.0` shipped on npm (`latest` and `alpha` dist-tags; publication of `0.13.0` to npm remains pending); see the [testnet milestone](milestones.md#v0120-testnet-milestone) for the full item-by-item breakdown. [Live verification](multichain.md#verify-the-records-and-runtime-code) needs an RPC endpoint.
 
 ### Published testnet proofs
 

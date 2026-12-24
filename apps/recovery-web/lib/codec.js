@@ -266,7 +266,11 @@
     const count = r.uint(1, "certificate count");
     if (count > 4) bad(`migra: at most four certificates, not ${count}`);
     const certificates = [];
-    for (let i = 0; i < count; i++) certificates.push(readCertificate(r));
+    for (let i = 0; i < count; i++) {
+      const start = r.p;
+      const certificate = readCertificate(r);
+      certificates.push({ ...certificate, hex: r.slice(start) });
+    }
     const tailAt = r.p;
     const opening = readPqVector(r);
     const module = readModule(r);
@@ -294,6 +298,16 @@
     const { tailAt, ...migra } = readMigra(r);
     r.finish("migra");
     return { ...migra, hex: bytesToHex(bytes), tail: r.slice(tailAt) };
+  }
+
+  /**
+   * glaux.migra calldata: selector, certificate count, the certificates under their PqOpening, the signed tail. The
+   * pair in the tail signs the PQ root and the module, not the certificates, so a copy that already holds some of
+   * them takes the rest.
+   */
+  function encodeMigraCalldata(certificates, tail) {
+    const count = uintHex(certificates.length, 1);
+    return concatHex(G.SELECTORS["glaux.migra"], count, ...certificates.map((certificate) => certificate.hex), tail);
   }
 
   /**
@@ -586,6 +600,7 @@
     readMigra,
     decodeCertificate,
     decodeMigraCalldata,
+    encodeMigraCalldata,
     encodePqCertCalldata,
     reopenBlock,
     decodeBirth,

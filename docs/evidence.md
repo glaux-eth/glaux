@@ -2,7 +2,7 @@
 
 This page tracks what is specified, what has been exercised in the local test bench, and which real-world demonstrations and measurements are still required before claiming production readiness.
 
-Release `v0.12.0` (2026-12-18) uses the frozen `v0.6.0` core (`d7dfcb46`). The core went live on [four Tier 1 testnets](multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false) on 2026-12-17 with `canonical: false`, and `@glaux-eth/sdk` `0.12.0` is published on npm (`npm install @glaux-eth/sdk`, `latest` and `alpha` dist-tags; initially published under `alpha` on 2026-12-21 and promoted to `latest` on 2026-12-22). Full release qualification remains open. [Operator acceptance and publication items](milestones.md#v0120-testnet-milestone)
+Release `v0.13.0` (2026-12-24) uses the frozen `v0.6.0` core (`d7dfcb46`). The core went live on [four Tier 1 testnets](multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false) on 2026-12-17 with `canonical: false`. `@glaux-eth/sdk` `0.13.0` is prepared in this checkout while npm currently serves `0.12.0` (`npm install @glaux-eth/sdk`, `latest` and `alpha` dist-tags; `0.12.0` shipped under `alpha` on 2026-12-21 and was promoted to `latest` on 2026-12-22; publication of `0.13.0` to npm remains pending). Full release qualification remains open. [Operator acceptance and publication items](milestones.md#v0120-testnet-milestone)
 
 The [Issue #47 probes](pq-aa-matrix.md) on 2026-12-21 found ERC-4337 birth estimates below 500,000 gas on Base, Arbitrum and OP Sepolia. On [Ethereum Sepolia](proofs/issue-47/live-v060-11155111.json), Pimlico estimated `714,172` gas for raw P-256 and Candide returned `AA13`. Deployless ERC-6492 verification passed on all four. Funded submission and inclusion remain untested.
 
@@ -12,7 +12,7 @@ See the [historical deployment record](#public-testnet-candidate-deployment-cano
 
 | Level | Meaning |
 |---|---|
-| **Specified** | Defined in the normative [Specification](spec/README.md) for the `v0.12.0` candidate with its frozen `v0.6.0` core. |
+| **Specified** | Defined in the normative [Specification](spec/README.md) for the `v0.13.0` candidate with its frozen `v0.6.0` core. |
 | **Exercised in local test bench** | Compiled and tested in Foundry/Python with constructor pins that bind the deterministic NICK CREATE2 addresses of a testnet-qualification candidate (`deploy/glaux-k1-testnet-candidate.json`; `codehash.lock` records `canonical: false`; this is not a canonical deployment), subject to documented CI exclusions. |
 | **Reproduced independently** | Demonstrated end to end from a clean environment by a separately implemented client or external comparison fixture with pinned commit and inputs. |
 | **Qualified on real devices/networks** | Measured and verified on real commercial signing hardware, public networks, and bundlers under the release qualification criteria ([Specification §4.4](spec/spec-part-01.md#44-network-and-release-qualification), [§9](spec/spec-part-03.md#9-device-compatibility)). |
@@ -75,8 +75,8 @@ This non-zero-knowledge preimage proof can expose the witness. It does not
 verify SLH-DSA signatures. Never use it alone for authorization.
 
 A separate transparent STARK prover and Solidity verifier now run end to end in
-[`glaux-eth/pq-stark-prover`](https://github.com/glaux-eth/pq-stark-prover) (`v0.6.0`).
-The [Mainnet demo](post-quantum.md#transparent-stark-prover-and-verifier) verified a batch of 128 signatures. The separate [blinded quorum benchmark](post-quantum.md#blinded-quorum-benchmark) recorded in `pq-stark-prover v0.5.1` reports a gas break-even of `t* = 5` signers at the capacity-16 fixture size. With all calldata priced as nonzero and no refund, the modeled transaction costs `4,915,856` gas (`29.3%` of the EIP-7825 cap). Release `v0.6.0` keeps `ZeroDkgQuorumController` and the ERC-8569 adapter on the cubic `v0.5.1` program ID and adds the standalone quartic Goldilocks (`Fp4`) verifier `QuorumFp4RecursiveVerifier` (`13,927,265` verification gas on the reduced C16 test-domain fixture; production-key gas unmeasured).
+[`glaux-eth/pq-stark-prover`](https://github.com/glaux-eth/pq-stark-prover) (`v0.8.0`).
+The [Mainnet demo](post-quantum.md#transparent-stark-prover-and-verifier) verified a batch of 128 signatures. The separate [blinded quorum benchmark](post-quantum.md#blinded-quorum-benchmark) recorded in `pq-stark-prover v0.5.1` reports a gas break-even of `t* = 5` signers at the capacity-16 fixture size. With all calldata priced as nonzero and no refund, the modeled transaction costs `4,915,856` gas (`29.3%` of the EIP-7825 cap). Release `v0.7.0` keeps `ZeroDkgQuorumController` on the cubic `v0.5.1` program ID and adds the production-key `Fp4Compact128` verifier (`14,138,612` direct verification gas, `16,165,848` EIP-7623 transaction gas, execute wire `<= 128,225 B`; Safe 1.5.0 `execTransaction` exceeds Osaka's cap at `16.84M`–`16.87M` gas) and the two-contract single-statement L2 verifier (`5,600,830`–`5,622,626` verification gas, `8,351,185`–`8,380,454` direct EIP-7623 transaction gas across C16–C128; wire exceeds Geth's 128 KiB pool limit). Release `v0.8.0` adds the Single-Statement L2 ERC-8569 adapter (`8.45M`–`8.48M` EIP-7623 tx gas) and Safe 1.5.0 signer (`9.38M`–`9.42M` EIP-7623 tx gas), streaming Merkle commitments in `quorum-zk`, and the Merge Tree L2 Solidity verifier (`12.01M` direct EIP-7623 tx gas; `734 gas/record` estimated at `C16384`).
 
 ## Same-address EOA migration (draft EIP-7851 and EIP-8151)
 

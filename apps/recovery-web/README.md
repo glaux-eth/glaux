@@ -41,19 +41,36 @@ complete goes in `account_calldata` instead of `blocks`.
 
 ### PQ reserve changes and MIGRA
 
-Panel 3 plans a recovery descriptor that holds `pq_changes`, `migra` or both. The transactions come in this order:
+Panel 3 plans a recovery descriptor that holds `pq_changes`, `migra` or both.
 
-- The signed updates and the PQ certificates, each certificate after the update it names. Each certificate is one
-  `glaux.pqCert` transaction.
-- `glaux.migra`, when the descriptor holds it and the account on the target chain is not yet in post-quantum mode.
-- Certificates signed for a later reserve than the one MIGRA is signed for.
+Without `migra`, the signed updates and the PQ certificates come in the order of the history, each certificate after
+the update it names. Each certificate is one `glaux.pqCert` transaction.
+
+With `migra`, on an account that is not yet in post-quantum mode, MIGRA is treated as an emergency and goes out as
+early as possible. It can carry up to four certificates in front of its signed part. It runs on any copy that already
+holds the PQ reserve that the first of them replaces, or the reserve MIGRA is signed for if it carries none. The
+transactions come in this order:
+
+1. Only what the chain needs to reach that reserve: the updates up to the last `INIT_RESERVE`, and the certificates
+   that come before the ones inside MIGRA. Most plans have nothing here.
+2. `glaux.migra`, with exactly the certificates that the chain still lacks. They are not sent on their own. Inside
+   MIGRA they do not depend on the classical configuration, so another update that lands first cannot block them.
+3. Certificates signed for a later reserve than the one MIGRA is signed for.
+
+All other classical updates are left out, because MIGRA closes them. If the account does not exist on the target chain
+and step 1 is empty, the birth and MIGRA share one transaction, so the account is never on that chain in classical
+mode. A payload above the 131,072-byte limit is the one exception: the page then splits it and shows a warning.
 
 MIGRA is permanent. It closes classical updates and spends on that chain, so a descriptor that holds it cannot be
 combined with a spend. An account that is already in post-quantum mode only receives the certificates it lacks.
 
-A certificate that the target chain still needs must be in the descriptor. The page reads `pqRoot()` to find out which
-certificates the chain already has, so for an existing account choose to read the target chain. Where certificates
-reached a chain before an update, the page rewrites the unsigned opening of that update to match.
+A certificate that the target chain still needs must be in the descriptor, either in `pq_changes` or inside `migra`. The
+page reads `pqRoot()` to find out which certificates the chain already has, so for an existing account choose to read
+the target chain. Where certificates reached a chain before an update, the page rewrites the unsigned opening of that
+update to match.
+
+If the code of an installed module is missing or different on the target chain, signed updates, certificates and MIGRA
+can still be planned. Spends are refused.
 
 To use a generated command, set `PAYER` to a cast keystore account and `RPC_URL` to an RPC of the target chain. The
 payer only pays gas.

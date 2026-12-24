@@ -19,8 +19,8 @@
     },
     {
       "name": "Glaux7579Adapter",
-      "runtime_keccak": "0x39d68a3a6d01d65a38b1d2334dbf1c33fa38afb7f3e9eaeca3766c8ba494a638",
-      "initcode_keccak": "0xb482bf993cf1af77c2018b17014349b9528c35125df3e2f8a0150d9249595a89",
+      "runtime_keccak": "0x74590ae3425094fe23d45052a2d27e61d83f025af522f286fc24c4cd165974d6",
+      "initcode_keccak": "0x1a11f11a306f72cc2c0ae6cbf66270d16ca358b594f1b898cccf58da4c591f3f",
       "solc": "0.8.28+commit.7893614a",
       "via_ir": false,
       "canonical": false

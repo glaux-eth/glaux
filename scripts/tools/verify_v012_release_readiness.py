@@ -1,8 +1,11 @@
-"""Check v0.12.0 repository inputs offline. Exit 0 means only the offline gates passed.
+"""Check repository release inputs offline (v0.12.0+ frozen core). Exit 0 means only the offline gates passed.
 
+By default the target release is read from the top versioned heading in
+CHANGELOG.md (must be >= v0.12.0) and must match sdk/package.json. Pass
+--release vX.Y.Z to assert a specific release tag (>= v0.12.0).
 Use --evidence 46=report.json (repeat for issues 3, 4, 46, 47 or 5) to inventory
 local reports by SHA-256. Each must identify its issue (e.g. 46 or "46") and
-release ("v0.12.0"). Use --require-evidence to require all five reports.
+the target release. Use --require-evidence to require all five reports.
 The input limit is 4 MiB per file. Live outcomes remain unverified.
 SDK scripts are checked for presence only.
 Exit 1 indicates failed checks, exit 2 invalid arguments or CLI paths.
@@ -22,7 +25,7 @@ from typing import NamedTuple
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = "glaux-release-readiness/1"
 RELEASE = "v0.12.0"
-PROTECTED_DIRS = ("docs", "deploy", "sdk", "scripts", "src", ".github", "lib")
+PROTECTED_DIRS = ("docs", "deploy", "sdk", "scripts", "src", ".github", "lib", "apps", "test")
 CHAINS = {
     11155111: "ethereum-sepolia",
     421614: "arbitrum-sepolia",
@@ -40,8 +43,11 @@ CORE = {
 }
 LOCK = "codehash.lock"
 PACKAGE = "sdk/package.json"
+CHANGELOG = "CHANGELOG.md"
 MANIFEST = "deploy/glaux-k1-testnet-candidate.json"
 MANIFEST_SCHEMA = "create2-dag-manifest/1"
+SEMVER_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[\w.-]+)?(?:\+[\w.-]+)?", re.ASCII)
+CHANGELOG_HEADING_RE = re.compile(r"^## \[([^\]]+)\](?:\s|$)")
 PINS = {"F": "P256_SOFT_HASH", "V": "SLH_VERIFIER_HASH", "C": "CHECKS_HASH", "R": "COLD_HASH"}
 # checks_hash.contracts omits GlauxEntry. Freeze its template hashes from e42a6e3
 # separately from the constructor-specific initcode and runtime in nick_dag.
@@ -98,6 +104,7 @@ RELEASE_PIN = {
 }
 REQUIRED = (
     MANIFEST,
+    CHANGELOG,
     "docs/device-probe/index.html",
     "docs/adr-pre-canonical-v1.md",
     "docs/add-a-chain.md",
@@ -141,25 +148,83 @@ def finite_number(text):
     return number
 
 
-def read_object(path):
-    """Bound reads and keep paths, parser exceptions and untrusted keys out of diagnostics."""
+def parse_semver(version):
+    if not (isinstance(version, str) and len(version) <= 128 and SEMVER_RE.fullmatch(version)):
+        return None
+    base = version.split("+", 1)[0]
+    core, sep, _ = base.partition("-")
+    parts = core.split(".")
+    return int(parts[0]), int(parts[1]), int(parts[2]), bool(sep)
+
+
+def at_least_baseline(version):
+    parsed = parse_semver(version)
+    if parsed is None:
+        return False
+    major, minor, patch, is_prerelease = parsed
+    floor = parse_semver(RELEASE.removeprefix("v"))
+    assert floor is not None
+    core = (major, minor, patch)
+    floor_core = floor[:3]
+    if core != floor_core:
+        return core > floor_core
+    return not is_prerelease
+
+
+def normalize_release(tag):
+    if not isinstance(tag, str) or not tag.startswith("v"):
+        raise ValueError
+    version = tag.removeprefix("v")
+    if not at_least_baseline(version):
+        raise ValueError
+    return tag
+
+
+def read_bytes(path, limit_error):
+    """Bound reads and keep paths and OS exceptions out of diagnostics."""
     try:
         require(path.is_file() and not path.is_symlink(), "expected a regular file")
         with path.open("rb") as stream:
             raw = stream.read(MAX_BYTES + 1)
-        require(len(raw) <= MAX_BYTES, "JSON exceeds 4 MiB")
+        require(len(raw) <= MAX_BYTES, limit_error)
+        return raw
+    except OSError as exc:
+        raise Finding("cannot read file") from exc
+
+
+def read_object(path):
+    """Bound reads and keep paths, parser exceptions and untrusted keys out of diagnostics."""
+    raw = read_bytes(path, "JSON exceeds 4 MiB")
+    try:
         data = json.loads(
             raw.decode("utf-8"),
             object_pairs_hook=unique_object,
             parse_constant=finite_number,
             parse_float=finite_number,
         )
-    except OSError as exc:
-        raise Finding("cannot read file") from exc
     except (ValueError, RecursionError, OverflowError) as exc:
         raise Finding("invalid JSON") from exc
     require(isinstance(data, dict), "expected a JSON object")
     return data, raw
+
+
+def read_changelog_release(path):
+    raw = read_bytes(path, "file exceeds 4 MiB")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise Finding("invalid UTF-8") from exc
+    for line in text.splitlines():
+        match = CHANGELOG_HEADING_RE.match(line)
+        if not match:
+            continue
+        heading = match.group(1)
+        if heading.casefold() == "unreleased":
+            continue
+        require(parse_semver(heading) is not None, "invalid release heading")
+        require(at_least_baseline(heading), f"latest release must be at least {RELEASE}")
+        return f"v{heading}"
+    raise Finding("missing release heading")
 
 
 def nonzero_hex(value, size):
@@ -364,17 +429,13 @@ def check_lock(lock, templates):
         require(name in names, f"missing {name}")
 
 
-def check_sdk(package):
+def check_sdk(package, expected_release=RELEASE):
     require(package.get("name") == "@glaux-eth/sdk", "unexpected SDK package name")
     version = package.get("version")
-    require(
-        isinstance(version, str)
-        and len(version) <= 128
-        and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[\w.-]+)?(?:\+[\w.-]+)?", version, re.ASCII),
-        "invalid SDK version",
-    )
-    expected_version = RELEASE.removeprefix("v")
-    require(version == expected_version, f"SDK version must match release {expected_version}")
+    require(parse_semver(version) is not None, "invalid SDK version")
+    if expected_release is not None:
+        expected_version = expected_release.removeprefix("v")
+        require(version == expected_version, f"SDK version must match release {expected_version}")
     publish = package.get("publishConfig")
     require(isinstance(publish, dict) and publish.get("access") == "public", "expected public publishConfig.access")
     require(publish.keys() <= {"access", "tag"}, "unexpected publishConfig key")
@@ -389,21 +450,35 @@ def check_sdk(package):
     return {"version": version, "has_build_script": True, "has_test_script": True, "forbidden_fields": 0}
 
 
-def check_evidence(issue, report):
+def check_evidence(issue, report, expected_release=RELEASE):
     require(report, "empty evidence report")
     require(report.get("schema") != SCHEMA, "readiness report is not evidence")
     number = issue.removeprefix("#")
     value = report.get("issue")
     require(value == number or (type(value) is int and value == int(number)), "wrong evidence issue")
-    require(report.get("release") == RELEASE, "wrong evidence release")
+    if expected_release is not None:
+        require(report.get("release") == expected_release, "wrong evidence release")
     require(report.get("ok") is not False, "evidence reports failure")
     status = report.get("status")
     if isinstance(status, str):
         require(status.strip().lower() not in ("fail", "failed", "error", "pending"), "evidence reports failure")
 
 
-def verify(root, evidence, require_evidence=False):
+def verify(root, evidence, require_evidence=False, target_release=None):
     errors = []
+    changelog_release = None
+    try:
+        changelog_release = read_changelog_release(root / CHANGELOG)
+    except Finding as exc:
+        errors.append(f"{CHANGELOG}: {exc}")
+
+    if target_release is not None:
+        expected_release = target_release
+        if changelog_release is not None and changelog_release != target_release:
+            errors.append(f"{CHANGELOG}: latest release must match requested release")
+    else:
+        expected_release = changelog_release
+
     candidate = None
     try:
         manifest, _ = read_object(root / MANIFEST)
@@ -442,12 +517,12 @@ def verify(root, evidence, require_evidence=False):
         errors.append(f"{LOCK}: {exc}")
     try:
         package, _ = read_object(root / PACKAGE)
-        sdk = check_sdk(package)
+        sdk = check_sdk(package, expected_release=expected_release)
     except Finding as exc:
         errors.append(f"{PACKAGE}: {exc}")
 
     for filename in REQUIRED:
-        if filename == MANIFEST:
+        if filename in (MANIFEST, CHANGELOG):
             continue  # Already read and validated above.
         path = root / filename
         try:
@@ -463,7 +538,7 @@ def verify(root, evidence, require_evidence=False):
         if issue in evidence:
             try:
                 report, raw = read_object(evidence[issue])
-                check_evidence(issue, report)
+                check_evidence(issue, report, expected_release=expected_release)
                 check.update(status="evidence-supplied-unverified", sha256=hashlib.sha256(raw).hexdigest())
             except Finding as exc:
                 errors.append(f"{issue} evidence: {exc}")
@@ -473,7 +548,7 @@ def verify(root, evidence, require_evidence=False):
 
     return {
         "schema": SCHEMA,
-        "release": RELEASE,
+        "release": expected_release if expected_release is not None else RELEASE,
         "offline_ok": not errors,
         "errors": errors,
         "chain_ids": list(records),
@@ -573,6 +648,7 @@ class Parser(argparse.ArgumentParser):
 def main(argv=None):
     parser = Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--root", "--repo-root", default=str(ROOT), help="repository root (default: script checkout)")
+    parser.add_argument("--release", metavar="TAG", help="expected release tag >= v0.12.0 (default: CHANGELOG.md)")
     parser.add_argument("--json-out", metavar="FILE", help="atomically create or update a readiness report")
     parser.add_argument("--evidence", action="append", default=[], metavar="ISSUE=FILE", help="local JSON report")
     parser.add_argument("--require-evidence", action="store_true", help="require reports for all five issues")
@@ -581,6 +657,7 @@ def main(argv=None):
         root = Path(args.root)
         if not args.root or not root.is_dir() or args.json_out == "":
             raise ValueError
+        target_release = normalize_release(args.release) if args.release is not None else None
         evidence = {}
         seen = set()
         for spec in args.evidence:
@@ -600,7 +677,7 @@ def main(argv=None):
         print("Invalid arguments, input path or unsafe output path. See --help.", file=sys.stderr)
         return 2
 
-    report = verify(root, evidence, args.require_evidence)
+    report = verify(root, evidence, args.require_evidence, target_release=target_release)
     if output:
         try:
             write_report(output, report)

@@ -348,6 +348,10 @@ jobs:
           GLAUX_PYTHON: ${{ github.workspace }}/.venv/bin/python
         run: npm test
 
+      - name: Run the recovery web app tests
+        working-directory: .
+        run: node --test apps/recovery-web/test/recovery-web.test.mjs
+
       - name: Run the multi-testnet examples offline
         run: |
           node --import tsx examples/multi-testnet-demo.ts

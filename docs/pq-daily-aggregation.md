@@ -276,9 +276,18 @@ POLICY_OP_TYPEHASH = 0x633c00d8a49ae1eb15fb8fb49c7d8505e9cbca77282a39357af6372df
 
 `callDataHash` covers the complete operation calldata. The policy uses
 the same `gasHash` and `paymasterHash` formulas as the daily module. A separate rolling 24-hour
-ring in each module epoch holds up to eight live nonzero fees, capped in total by
-`MAX_PERIOD_FEE_WEI`. A slot expires at `timestamp + 86,400`. A ninth
-live fee fails with `WindowFull` even if budget remains.
+ring in each module epoch holds up to eight nonzero fees, capped in total by
+`MAX_PERIOD_FEE_WEI`. A fee stays reserved until `validUntil + 86,400`, 24 hours
+after the latest possible inclusion of its operation. For queued execution,
+`validUntil` is already limited by the queue window. The ring never reads
+`block.timestamp`. When all eight slots are taken or the cap is too low, a new
+fee takes over the slots that expire first, as many as it needs. Validation
+then returns the last of those expiries as `validAfter`, so the EntryPoint
+cannot include the operation before the old fees have expired. If a needed
+slot expires only after the new operation's own `validUntil`, validation
+reverts with `FeeCapExceeded` when the cap is the limit and with `WindowFull`
+when only the slots are. A ninth fee is therefore delayed where its validity
+window allows it, and refused otherwise.
 Self-funded cancellations debit a second ring with eight entries and the
 same cap, stored 16 words after the first. A freeze takes effect during
 validation and bypasses both rings even when cancellations have filled the

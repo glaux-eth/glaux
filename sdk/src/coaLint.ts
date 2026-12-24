@@ -1714,9 +1714,15 @@ export function lintPolicyRotation(
     );
   }
 
-  const allowedMasks: number[] = allowGainsInput.map((ids) =>
-    maskOfSigners(signerIndex, ids, "allowGains"),
-  );
+  // Renamed signers are compared under their old ID. allowGains accepts either one.
+  const aliases = new Map(renames.map(({ from, to }) => [to, from] as const));
+  const allowedMasks: number[] = allowGainsInput.map((ids, i) => {
+    const canonical = ids.map((id) => aliases.get(id) ?? id);
+    if (new Set(canonical).size !== canonical.length) {
+      throw new CodecError(`options.allowGains[${i}] lists one renamed signer under both IDs`);
+    }
+    return maskOfSigners(signerIndex, canonical, "allowGains");
+  });
   const isAllowed = (mask: number): boolean => {
     for (const allowed of allowedMasks) {
       if ((mask & allowed) === allowed) return true;

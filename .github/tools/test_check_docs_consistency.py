@@ -1382,6 +1382,18 @@ class ReleaseCoherenceTests(unittest.TestCase):
                 self.assertEqual([(f.code, f.path) for f in gate.check_repo(self.root)], [("BROKEN_LINK", rel)])
                 self.write(rel, "Test inventory.\n")
 
+    def test_app_guides_and_app_code_paths_are_checked(self) -> None:
+        guide = "apps/demo/README.md"
+        self.write("apps/demo/lib/main.js", "")
+        self.write(guide, "# Demo\n\nSee `apps/demo/lib/main.js` and the [project](../../README.md).\n")
+        self.assertEqual(gate.check_repo(self.root), [])
+        self.write(guide, "# Demo\n\nSee `apps/demo/lib/gone.js` and the [notes](gone.md).\n")
+        self.append("docs/faq.md", "Open `apps/demo/lib/gone.js`.")
+        self.assertCountEqual(
+            [(f.code, f.path) for f in gate.check_repo(self.root)],
+            [("BROKEN_CODE_PATH", guide), ("BROKEN_LINK", guide), ("BROKEN_CODE_PATH", "docs/faq.md")],
+        )
+
     def test_solidity_spec_refs_check_comments_and_ignore_strings(self) -> None:
         self.write(
             "docs/spec/README.md",

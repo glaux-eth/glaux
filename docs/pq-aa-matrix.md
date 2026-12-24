@@ -68,14 +68,14 @@ without deploying on-chain state. Third-party deployed universal verifiers remai
 The [`pq-stark-prover v0.5.1` blinded quorum benchmark](post-quantum.md#blinded-quorum-benchmark)
 models a standalone transaction. The capacity-16 fixture breaks even at
 `t* = 5` signers and costs up to `4,915,856` gas (`29.3%` of the EIP-7825 cap)
-with all calldata priced as nonzero and no refund. The latest [`pq-stark-prover v0.6.0`](https://github.com/glaux-eth/pq-stark-prover/releases/tag/v0.6.0)
-release keeps the controller and ERC-8569 adapter on the cubic `v0.5.1` program ID while adding a standalone `Fp4` recursive verifier. The [Issue #47 results](proofs/issue-47/live-v060-matrix.md) contain no
+with all calldata priced as nonzero and no refund. The latest companion release is [`pq-stark-prover v0.8.0`](https://github.com/glaux-eth/pq-stark-prover/releases/tag/v0.8.0).
+Release `v0.7.0` keeps `ZeroDkgQuorumController` on the cubic `v0.5.1` program ID while adding the production-key `Fp4Compact128` verifier (execute wire `<= 128,225 B`, `16,165,848` direct EIP-7623 tx gas) and the two-contract single-statement L2 verifier (`8.35M`–`8.38M` direct EIP-7623 tx gas, wire above Geth's 128 KiB pool limit). Release `v0.8.0` adds the Single-Statement L2 ERC-8569 and Safe 1.5.0 adapters (`8.45M`–`8.48M` / `9.38M`–`9.42M` EIP-7623 tx gas), streaming Merkle commitments in `quorum-zk`, and the Merge Tree L2 Solidity verifier (`12.01M` direct EIP-7623 tx gas). The [Issue #47 results](proofs/issue-47/live-v060-matrix.md) contain no
 quorum UserOperations. ERC-4337 admission for this profile remains unverified.
 
 ## Historical Sepolia measurements (`v0.4.0`, 2026-12-14)
 
 All three networks used the same `v0.4.0` addresses. The runtime bytecode of
-`F` and `V` remains byte-identical through `v0.12.0`. The birth simulations
+`F` and `V` remains byte-identical through `v0.13.0`. The birth simulations
 cover the deployed `v0.4.0` account and entry contracts only.
 
 | Role | Contract | Deployed address |
@@ -267,7 +267,7 @@ source. Use separate inputs for each release, provider, or run.
 
 | Provenance | Required evidence |
 | --- | --- |
-| `v0.6.0-candidate` | Identifies the frozen `v0.6.0` core contract baseline carried forward through `v0.12.0`. Use `source: "local-measured"` with a reproducible reference and local measurements, or `source: "live-probe"` with checked-chain probe data once the candidate is deployed. |
+| `v0.6.0-candidate` | Identifies the frozen `v0.6.0` core contract baseline carried forward through `v0.13.0`. Use `source: "local-measured"` with a reproducible reference and local measurements, or `source: "live-probe"` with checked-chain probe data once the candidate is deployed. |
 | `historical-v0.4.0` | The same source rules, with evidence from `v0.4.0`. Historical observations leave candidate coverage pending. |
 | `local-simulation` | `source: "local-measured"` with a bench reference and local measurements. An optional `release` records the tested version. |
 | `pending-live-run` | `status: "pending-live-run"` with optional structural measurements or a dry-run payload list. |

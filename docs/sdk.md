@@ -4,9 +4,9 @@ This page is the technical reference for `@glaux-eth/sdk`, the TypeScript client
 
 ## Package
 
-The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.12.0`. It targets the frozen `v0.6.0` core and supports the opt-in `src/modules/` suite shipped through `v0.11.0`, plus `coaLint`, `stagioni`, and `capabilityFragments` helpers added on `main` after npm `0.12.0` (not yet in the published `0.12.0` npm package). The [specification](spec/README.md) defines the core wire formats.
+The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.13.0`. It targets the frozen `v0.6.0` core and supports the opt-in `src/modules/` suite shipped through `v0.13.0`, including `@glaux-eth/sdk/viem`, `FileEip5792Store`, EIP-8141 helpers, `coaLint`, `stagioni`, and `capabilityFragments`. The [specification](spec/README.md) defines the core wire formats.
 
-The initial npm package `@glaux-eth/sdk` `0.1.0-alpha.0` shipped with repository release `v0.4.0`. Version `0.12.0` is published on npm under both `latest` and `alpha` dist-tags (initially published under `alpha` on 2026-12-21 and promoted to `latest` on 2026-12-22; install with `npm install @glaux-eth/sdk`, or pin `npm install @glaux-eth/sdk@0.12.0`). To build from this checkout, use the commands below.
+The initial npm package `@glaux-eth/sdk` `0.1.0-alpha.0` shipped with repository release `v0.4.0`. Version `0.12.0` shipped on npm under both `latest` and `alpha` dist-tags (initially published under `alpha` on 2026-12-21 and promoted to `latest` on 2026-12-22; install with `npm install @glaux-eth/sdk`, or pin `npm install @glaux-eth/sdk@0.12.0`); publication of `0.13.0` to npm remains pending. To build `0.13.0` from this checkout, use the commands below.
 
 ```bash
 npm --prefix sdk ci --ignore-scripts
@@ -15,7 +15,7 @@ npm --prefix sdk run build
 
 | Property | Value |
 | --- | --- |
-| Name and version | `@glaux-eth/sdk` `0.12.0` (MIT) |
+| Name and version | `@glaux-eth/sdk` `0.13.0` (MIT) |
 | Runtime | Node.js 20 or later, or any modern bundler. ESM (`dist/esm`), CommonJS (`dist/cjs`), and declarations (`dist/types`). `sideEffects: false`. |
 | Runtime dependencies | `@noble/hashes` and `@noble/curves` only |
 | Compiler settings | `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `verbatimModuleSyntax`, target ES2022, `NodeNext` modules |
@@ -456,7 +456,7 @@ Exit `0` prints the build, including `gasHash` and `maxOperationFeeWei`. Exit `1
 
 ## Custody and policy linter
 
-[`coaLint`](../sdk/src/coaLint.ts) (on `main` after npm `0.12.0`) runs offline and rejects malformed input with `CodecError`.
+[`coaLint`](../sdk/src/coaLint.ts) runs offline and rejects malformed input with `CodecError`.
 
 - `analyzePhysicalCustody` enumerates every subset of up to 16 failure domains. `safe` is false when one domain can block recovery or expose a quorum, or when a declared incident reaches quorum or sits one domain away from it.
 - `comparePhysicalCustody` checks a rotation. It reports exposed keys and shares that the new layout keeps under the same ID. Change an ID only when the secret itself was replaced.
@@ -468,7 +468,7 @@ Weights are exact up to `2^64 - 1`. Pass a `bigint` above `Number.MAX_SAFE_INTEG
 
 Use `encodeErc6538RegisterKeysCall` for registration, `encodeErc5564AnnounceCall` for announcements and `buildClearStealthMetaAddressCall` to retire a scheme with an empty registration. [Stealth key checks](#receiving-and-verifying-results)
 
-The `0.12.0` package exports these helpers from `@glaux-eth/sdk`. The associated contracts are off by default and outside the frozen core manifest.
+The `0.13.0` package exports these helpers from `@glaux-eth/sdk`. The associated contracts are off by default and outside the frozen core manifest.
 
 | Contract | Client workflow |
 |---|---|
@@ -481,7 +481,7 @@ The `0.12.0` package exports these helpers from `@glaux-eth/sdk`. The associated
 | `TransparentFriBatchVerifier` | `starkBatch` computes the public-input hash. The [reference prover](../scripts/stark/fri_batch_prover.py) runs in Python. Its FRI proof alone cannot verify SLH-DSA signatures. |
 | `GlauxPqAccountFactsLens` | [`pqAccountFacts`](../sdk/src/pqAccountFacts.ts) encodes lens queries, decodes responses from the lens, shim or adapter and classifies core state with `classifyPqAccountFacts`. |
 
-On `main` after npm `0.12.0` (not yet in the published `0.12.0` npm package), the SDK also exports helpers for two additional opt-in contracts:
+Version `0.13.0` also exports helpers for two additional opt-in contracts (build from this checkout until `0.13.0` is published on npm):
 
 | Contract | Client workflow |
 |---|---|
