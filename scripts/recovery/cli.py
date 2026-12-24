@@ -11,11 +11,16 @@ import tempfile
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from scripts.tools.rpc_url import redact
+from scripts.tools.rpc_url import redact, validate_rpc_url
 
 from . import chain, codec, crypto, descriptor, journal, signers
 
 RpcFactory = Callable[[str], chain.RpcClient]
+
+_PENDING_MIGRA_WARNING = (
+    "the descriptor holds a signed glaux.migra that this plan does not include: the target copy is not in MODE_PQ and "
+    "the planned transactions leave it that way. Deliver the migration separately"
+)
 
 
 def _parse_hex(value: str, label: str, expected_len: int | None = None) -> bytes:
@@ -159,10 +164,11 @@ def _load_descriptor_file(path: Path) -> descriptor.RecoveryDescriptor:
     return descriptor.load_descriptor_json(text)
 
 
-def _signer_from_env(kind: int, env_var: str, *, rp_id: str = "glaux.local") -> signers.CurveSigner:
+def _signer_from_env(kind: int, env_var: str, *, option: str, rp_id: str = "glaux.local") -> signers.CurveSigner:
     secret = os.environ.get(env_var)
     if not secret:
-        raise signers.SignerError(f"environment variable {env_var!r} is unset or empty")
+        # `env_var` is never echoed: a private key pasted in place of a variable name would reach the terminal and logs.
+        raise signers.SignerError(f"the environment variable named by {option} is unset or empty")
     return signers.signer_from_secret_hex(kind, secret, rp_id=rp_id)
 
 
@@ -450,6 +456,11 @@ def _cmd_plan_exit(args: argparse.Namespace, rpc_factory: RpcFactory) -> int:
         chunk_size=args.chunk_size,
         pq_changes=pending_changes,
     )
+    # The descriptor was validated with its signatures, every `migra` payload it holds included.
+    holds_migra = desc.migra is not None or any(snap.migra is not None for snap in desc.snapshots)
+    pending_migra = holds_migra and (view.state is None or not view.state.mode_pq)
+    if pending_migra:
+        view = dataclasses.replace(view, warnings=(*view.warnings, _PENDING_MIGRA_WARNING))
     _emit_json(
         {
             "chain_id": view.chain_id,
@@ -458,6 +469,7 @@ def _cmd_plan_exit(args: argparse.Namespace, rpc_factory: RpcFactory) -> int:
             "needs_birth": view.needs_birth,
             "pending_update_nonces": [u.update_nonce for u in view.pending_updates],
             "pending_pq_epochs": [change.pq_epoch for change in pending_changes],
+            "pending_migra": pending_migra,
             "tx_count": len(txs),
             "transactions": [
                 {
@@ -538,13 +550,13 @@ def _cmd_sign_update(args: argparse.Namespace, rpc_factory: RpcFactory) -> int:
         sdk_path = Path(args.sdk_journal)
         _require_separate_output(out_path, sdk_path)
 
-    v0 = _signer_from_env(args.voter0_kind, args.voter0_env, rp_id=args.rp_id)
-    v1 = _signer_from_env(args.voter1_kind, args.voter1_env, rp_id=args.rp_id)
+    v0 = _signer_from_env(args.voter0_kind, args.voter0_env, option="--voter0-env", rp_id=args.rp_id)
+    v1 = _signer_from_env(args.voter1_kind, args.voter1_env, option="--voter1-env", rp_id=args.rp_id)
     new_signer: signers.CurveSigner | None = None
     if op_code in (crypto.OP_REPLACE, crypto.OP_ADD):
         if args.new_kind is None or not args.new_key_env:
             raise signers.SignerError("REPLACE and ADD require --new-kind and --new-key-env")
-        new_signer = _signer_from_env(args.new_kind, args.new_key_env, rp_id=args.rp_id)
+        new_signer = _signer_from_env(args.new_kind, args.new_key_env, option="--new-key-env", rp_id=args.rp_id)
 
     journal_status: list[str] = []
 
@@ -553,12 +565,13 @@ def _cmd_sign_update(args: argparse.Namespace, rpc_factory: RpcFactory) -> int:
             _check_live_update(rpc_factory(args.rpc), desc, release, intent, module_config)
         elif module_config is not None and module_config.module != crypto.ZERO_ADDRESS:
             _warn("SET_MODULE without --rpc: module code was not checked on-chain")
+        # Read-only, so it runs first: a refused or unreadable SDK journal must not take the recovery journal slot.
+        if sdk_path is not None:
+            journal.check_cross_journal_conflicts(sdk_path, intent)
         if args.journal is None:
             journal_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         # Durable before the first signature: a conflicting intent is refused here and nothing gets signed.
         journal_status.append(journal.record_intent(journal_path, intent))
-        if sdk_path is not None:
-            journal.check_cross_journal_conflicts(sdk_path, intent)
         # A newly created journal can reveal a filesystem alias that had no inode at preflight.
         _require_separate_output(out_path, journal_path)
 
@@ -647,6 +660,15 @@ _ACCEPT_REORG_HELP = (
     "Proceed when the block of the descriptor snapshot now has another hash on this chain (a reorganization past "
     "the snapshot): the difference becomes a warning instead of an error."
 )
+_ALLOW_INSECURE_RPC_HELP = (
+    "Accept a plain http:// --rpc URL, for a local node such as Anvil (loopback hosts need it too): the URL and every "
+    "request travel unencrypted."
+)
+
+
+def _add_rpc_arguments(parser: argparse.ArgumentParser, *, required: bool = True, help: str | None = None) -> None:
+    parser.add_argument("--rpc", required=required, help=help)
+    parser.add_argument("--allow-insecure-rpc", action="store_true", help=_ALLOW_INSECURE_RPC_HELP)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -659,7 +681,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--release-manifest", default=None, help=_RELEASE_MANIFEST_HELP)
 
     p_ins = sub.add_parser("inspect", help="Inspect account state via RPC (with or without a descriptor).")
-    p_ins.add_argument("--rpc", required=True)
+    _add_rpc_arguments(p_ins)
     p_ins.add_argument("--descriptor")
     p_ins.add_argument("--account")
     p_ins.add_argument("--deployment")
@@ -670,7 +692,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins.add_argument("--accept-reorg", action="store_true", help=_ACCEPT_REORG_HELP)
 
     p_exp = sub.add_parser("export-descriptor", help="Reconstruct account history from RPC and write a descriptor.")
-    p_exp.add_argument("--rpc", required=True)
+    _add_rpc_arguments(p_exp)
     p_exp.add_argument("--account", required=True)
     p_exp.add_argument("--deployment", required=True)
     p_exp.add_argument("--out", required=True)
@@ -692,7 +714,7 @@ def build_parser() -> argparse.ArgumentParser:
         "discover",
         help="Find authenticated accounts holding --slot-hash keys through Discover logs, or scan Configured topic0.",
     )
-    p_disc.add_argument("--rpc", required=True)
+    _add_rpc_arguments(p_disc)
     p_disc.add_argument("--deployment", required=True)
     p_disc.add_argument("--from-block", type=int, default=0)
     p_disc.add_argument("--to-block", type=int, default=None)
@@ -702,7 +724,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_disc.add_argument("--release-manifest", default=None, help=_RELEASE_MANIFEST_HELP)
 
     p_plan = sub.add_parser("plan-exit", help="Reconcile a descriptor against a target chain and plan catch-up txs.")
-    p_plan.add_argument("--rpc", required=True)
+    _add_rpc_arguments(p_plan)
     p_plan.add_argument("--descriptor", required=True)
     p_plan.add_argument("--chunk-size", type=int, default=14)
     p_plan.add_argument("--log-chunk-size", type=int, default=2000)
@@ -714,7 +736,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_sign.add_argument("--out", required=True)
     p_sign.add_argument("--journal", default=None, help=_SIGN_JOURNAL_HELP)
     p_sign.add_argument("--sdk-journal", help="Also check an existing SDK file journal read-only before signing.")
-    p_sign.add_argument("--rpc", help="Check the live update nonce and any new module runtime at one pinned block.")
+    _add_rpc_arguments(
+        p_sign, required=False, help="Check the live update nonce and any new module runtime at one pinned block."
+    )
     p_sign.add_argument("--release-manifest", default=None, help=_RELEASE_MANIFEST_HELP)
     p_sign.add_argument("--op", required=True, choices=("REPLACE", "ADD", "REMOVE", "SET_MODULE"))
     p_sign.add_argument("--module")
@@ -740,6 +764,16 @@ def main(argv: Sequence[str] | None = None, *, rpc_factory: RpcFactory | None = 
     parser = build_parser()
     args = parser.parse_args(argv)
     factory: RpcFactory = chain.Web3RpcClient.from_rpc_url if rpc_factory is None else rpc_factory
+    # A URL reaches the default HTTP client only after validation. An injected factory owns its own transport.
+    rpc_url = getattr(args, "rpc", None)
+    if rpc_factory is None and rpc_url is not None:
+        try:
+            validate_rpc_url(rpc_url, allow_insecure_http=args.allow_insecure_rpc)
+        except ValueError as exc:
+            # The message never echoes the URL. `redact` would mangle the schemes it names.
+            hint = " (--allow-insecure-rpc, for a local node)" if "plain http://" in str(exc) else ""
+            print(f"error: {exc}{hint}", file=sys.stderr)
+            return 2
     try:
         if args.command == "validate-descriptor":
             return _cmd_validate_descriptor(args)
