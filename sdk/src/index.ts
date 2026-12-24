@@ -848,6 +848,8 @@ export {
   starkHeaderRejection, starkInnerNode, starkLeafNode, starkTreeDepth, validateStarkBatchHeader,
   validateStarkPerOpSignature, verifyStarkMerkleProof, verifyStarkPerOp, verifyStarkPerOpSignature,
 } from "./starkBatch.js";
+export * as starkBatchV2 from "./starkBatchV2.js";
+export * from "./starkBatchV2.js";
 export {
   type BuildPqPolicyOperationParams, type CheckPqPolicyOperationParams, type EvaluatePqPolicyUserOpFeeParams,
   type PqLargeSpend, type PqLargeSpendStatus, type PqPolicyAccountOptions, type PqPolicyAction,

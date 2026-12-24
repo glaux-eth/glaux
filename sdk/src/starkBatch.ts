@@ -58,8 +58,12 @@ import {
   requireWord,
   selectorOf,
   uintWord,
-  wordArrayTail,
 } from "./strict.js";
+import {
+  SIGNATURE_FIELDS, STARK_MAX_SIGNERS, STARK_SIGNATURE_HEAD_LENGTH, checkKeyIds, checkStarkGroup, decodeRawSignature,
+  headerWords, keySetHashOf, parseHeader, prefixOption, readHeaderTuple, readKeyIds, readPath, readStarkOps,
+  selectorBytes, signatureBytes, tupleArray, userOpTuple,
+} from "./starkBatchAbi.js";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Constants.
@@ -85,11 +89,11 @@ export const STARK_SCHEME_SLH_DSA_SHA2_128S = 1;
 /** Experimental P2SPX-C-GL8-128s. Scheme 2 stays reserved for leanSPHINCS. */
 export const STARK_SCHEME_P2SPX_C_GL8_128S = 3;
 /** The most signer keys of one operation. */
-export const STARK_MAX_SIGNERS = 2;
+export { STARK_MAX_SIGNERS };
 /** Length of `publicValues = abi.encode(header)`. */
 export const STARK_PUBLIC_VALUES_LENGTH = 352;
 /** Length of the static head of a per-operation signature. */
-export const STARK_SIGNATURE_HEAD_LENGTH = 192;
+export { STARK_SIGNATURE_HEAD_LENGTH };
 
 /** The ABI tuple of `BatchHeader`. */
 export const STARK_BATCH_HEADER_ABI = "(uint32,uint64,address,address,uint64,bytes32,uint32,bytes32,uint48,bytes32,bytes32)";
@@ -153,7 +157,6 @@ export const STARK_BATCHES_SELECTOR: Hex = selectorOf("batches(bytes32)");
 
 const UINT32_BITS = 32;
 const UINT48_BITS = 48;
-const UINT64_BITS = 64;
 
 // ---------------------------------------------------------------------------------------------------------------
 // The signer keys and the operation commitment.
@@ -168,47 +171,12 @@ export function hashStarkKeyId(publicKey: BytesLike): Hex32 {
   return bytesToHex(keccak_256(bytes));
 }
 
-/** The longest array read before its length is judged: a bound on work, not a rule of the aggregator. */
-const READ_BOUND = 64;
-
-/** 1 or 2 key ids, the first one not zero, in strictly ascending order. */
-function readKeyIds(value: unknown, name: string): readonly Hex32[] {
-  const items = readPlainArray(value, name, READ_BOUND);
-  return checkKeyIds(
-    items.map((item, index) => requireWord(item, `${name}[${index}]`)),
-    name,
-  );
-}
-
-/**
- * The key set rule of `_verifyPerOp`: 1 or 2 key ids, `keyIds[0] != 0`, strictly ascending. With the order, a zero
- * first id is the only way for any id to be zero.
- */
-function checkKeyIds(keyIds: readonly Hex32[], name: string): readonly Hex32[] {
-  if (keyIds.length < 1 || keyIds.length > STARK_MAX_SIGNERS) {
-    throw new CommitmentError(`${name} must have 1 to ${STARK_MAX_SIGNERS} key ids, got ${keyIds.length} (InvalidKeySet)`);
-  }
-  if (keyIds[0] === ZERO_WORD) {
-    throw new CommitmentError(`${name}[0] must not be zero (InvalidKeySet)`);
-  }
-  for (let index = 1; index < keyIds.length; index++) {
-    if ((keyIds[index - 1] as Hex32) >= (keyIds[index] as Hex32)) {
-      throw new CommitmentError(`${name} must be strictly ascending and distinct (InvalidKeySet)`);
-    }
-  }
-  return keyIds;
-}
-
 /**
  * `keySetHash = keccak256(abi.encode(bytes32[] keyIds))` of 1 or 2 key ids in strictly ascending order. A zero first
  * key id is refused, as the aggregator refuses it (`InvalidKeySet`).
  */
 export function hashStarkKeySet(keyIds: readonly BytesLike[]): Hex32 {
   return keySetHashOf(readKeyIds(keyIds, "keyIds"));
-}
-
-function keySetHashOf(keyIds: readonly Hex32[]): Hex32 {
-  return bytesToHex(keccak_256(concatBytes(uintWord(0x20), wordArrayTail(keyIds))));
 }
 
 /** `opDigest = keccak256(abi.encode(SIG_TAG, userOpHash, keySetHash))`: the digest that every signer key signs. */
@@ -445,10 +413,6 @@ function foldPath(leafNode: Hex32, leafIndex: number, path: readonly Hex32[]): H
   return node;
 }
 
-function readPath(value: unknown, name: string): readonly Hex32[] {
-  return readPlainArray(value, name, READ_BOUND).map((item, index) => requireWord(item, `${name}[${index}]`));
-}
-
 /** The inputs of `verifyStarkMerkleProof`. */
 export interface StarkMerkleProof {
   /** The operation leaf (not its leaf node). */
@@ -489,7 +453,7 @@ export function verifyStarkMerkleProof(proof: StarkMerkleProof): boolean {
 
 /** The `BatchHeader` struct, as given by a caller. */
 export interface StarkBatchHeaderParams {
-  /** `STARK_HEADER_VERSION`. */
+  /** The header version of the target aggregator. */
   readonly version: UintLike;
   /** A `uint64`, at least 1. */
   readonly chainId: UintLike;
@@ -501,7 +465,7 @@ export interface StarkBatchHeaderParams {
   readonly batchSeq: UintLike;
   /** Any 32 bytes that the prover commits; the aggregator hashes it and never compares it. */
   readonly prevHeaderHash: BytesLike;
-  /** 1 to `STARK_MAX_BATCH_SIZE`. */
+  /** 1 to the target aggregator's maximum batch size. */
   readonly opCount: UintLike;
   /** The Merkle root, not zero. */
   readonly merkleBatchRoot: BytesLike;
@@ -526,38 +490,6 @@ export interface StarkBatchHeader {
   readonly validUntil: bigint;
   readonly programId: Hex32;
   readonly daCommitment: Hex32;
-}
-
-const HEADER_FIELDS: readonly string[] = [
-  "version",
-  "chainId",
-  "entryPoint",
-  "aggregator",
-  "batchSeq",
-  "prevHeaderHash",
-  "opCount",
-  "merkleBatchRoot",
-  "validUntil",
-  "programId",
-  "daCommitment",
-];
-
-/** Read a header for its widths and shape only. */
-function parseHeader(params: unknown, name: string): StarkBatchHeader {
-  const record = readPlainObject(params, HEADER_FIELDS, name, "a STARK batch header");
-  return {
-    version: requireSmallUint(record["version"], UINT32_BITS, `${name}.version`),
-    chainId: toUint(record["chainId"], UINT64_BITS, `${name}.chainId`),
-    entryPoint: requireAddress(record["entryPoint"], `${name}.entryPoint`),
-    aggregator: requireAddress(record["aggregator"], `${name}.aggregator`),
-    batchSeq: toUint(record["batchSeq"], UINT64_BITS, `${name}.batchSeq`),
-    prevHeaderHash: requireWord(record["prevHeaderHash"], `${name}.prevHeaderHash`),
-    opCount: requireSmallUint(record["opCount"], UINT32_BITS, `${name}.opCount`),
-    merkleBatchRoot: requireWord(record["merkleBatchRoot"], `${name}.merkleBatchRoot`),
-    validUntil: toUint(record["validUntil"], UINT48_BITS, `${name}.validUntil`),
-    programId: requireWord(record["programId"], `${name}.programId`),
-    daCommitment: requireWord(record["daCommitment"], `${name}.daCommitment`),
-  };
 }
 
 /** The rules of a header that hold whatever the chain state. */
@@ -590,45 +522,13 @@ export function validateStarkBatchHeader(header: StarkBatchHeaderParams): StarkB
   return checkHeaderRules(parseHeader(header, "header"), "header");
 }
 
-function headerWords(header: StarkBatchHeader): Uint8Array {
-  return concatBytes(
-    uintWord(header.version),
-    uintWord(header.chainId),
-    addressWord(header.entryPoint),
-    addressWord(header.aggregator),
-    uintWord(header.batchSeq),
-    bytes32Word(header.prevHeaderHash),
-    uintWord(header.opCount),
-    bytes32Word(header.merkleBatchRoot),
-    uintWord(header.validUntil),
-    bytes32Word(header.programId),
-    bytes32Word(header.daCommitment),
-  );
-}
-
 /** `publicValues = abi.encode(header)`: exactly 352 bytes, the only public input of the proof. */
 export function encodeStarkBatchHeader(header: StarkBatchHeaderParams): Hex {
   return bytesToHex(headerWords(validateStarkBatchHeader(header)));
 }
 
 function readHeaderWords(reader: AbiReader, base: number, name: string): StarkBatchHeader {
-  const at = (index: number): number => base + WORD_LENGTH * index;
-  return checkHeaderRules(
-    {
-      version: Number(reader.uint(at(0), UINT32_BITS, "version")),
-      chainId: reader.uint(at(1), UINT64_BITS, "chainId"),
-      entryPoint: reader.address(at(2), "entryPoint"),
-      aggregator: reader.address(at(3), "aggregator"),
-      batchSeq: reader.uint(at(4), UINT64_BITS, "batchSeq"),
-      prevHeaderHash: reader.bytes32(at(5)),
-      opCount: Number(reader.uint(at(6), UINT32_BITS, "opCount")),
-      merkleBatchRoot: reader.bytes32(at(7)),
-      validUntil: reader.uint(at(8), UINT48_BITS, "validUntil"),
-      programId: reader.bytes32(at(9)),
-      daCommitment: reader.bytes32(at(10)),
-    },
-    name,
-  );
+  return checkHeaderRules(readHeaderTuple(reader, base), name);
 }
 
 /** Decode exactly 352 bytes of `abi.encode(header)`, refusing dirty high bits and every rule of `validateStarkBatchHeader`. */
@@ -746,17 +646,17 @@ export function starkHeaderRejection(header: StarkBatchHeaderParams, context: St
 
 /** The per-operation signature carried in `userOp.signature`, as given by a caller. */
 export interface StarkPerOpSignatureParams {
-  /** The registered header, not zero. */
+  /** The registered header hash. */
   readonly headerHash: BytesLike;
   /** A `uint32`, below `2 ** path.length`. */
   readonly leafIndex: UintLike;
-  /** The scheme pinned by the aggregator (1 or 3). */
+  /** The scheme pinned by the aggregator. */
   readonly schemeId: UintLike;
   /** The registered `validUntil` of the batch: a `uint48`, not zero. */
   readonly validUntil: UintLike;
   /** 1 or 2 key ids, the first one not zero, strictly ascending. */
   readonly keyIds: readonly BytesLike[];
-  /** At most `STARK_MAX_TREE_DEPTH` siblings. */
+  /** At most the target aggregator's maximum tree depth. */
   readonly path: readonly BytesLike[];
 }
 
@@ -769,8 +669,6 @@ export interface StarkPerOpSignature {
   readonly keyIds: readonly Hex32[];
   readonly path: readonly Hex32[];
 }
-
-const SIGNATURE_FIELDS: readonly string[] = ["headerHash", "leafIndex", "schemeId", "validUntil", "keyIds", "path"];
 
 function checkSignatureRules(signature: StarkPerOpSignature, name: string): StarkPerOpSignature {
   if (signature.headerHash === ZERO_WORD) {
@@ -812,20 +710,6 @@ export function validateStarkPerOpSignature(signature: StarkPerOpSignatureParams
   );
 }
 
-function signatureBytes(signature: StarkPerOpSignature): Uint8Array {
-  const pathOffset = STARK_SIGNATURE_HEAD_LENGTH + WORD_LENGTH * (1 + signature.keyIds.length);
-  return concatBytes(
-    bytes32Word(signature.headerHash),
-    uintWord(signature.leafIndex),
-    uintWord(signature.schemeId),
-    uintWord(signature.validUntil),
-    uintWord(STARK_SIGNATURE_HEAD_LENGTH),
-    uintWord(pathOffset),
-    wordArrayTail(signature.keyIds),
-    wordArrayTail(signature.path),
-  );
-}
-
 /**
  * `abi.encode(bytes32 headerHash, uint32 leafIndex, uint8 schemeId, uint48 validUntil, bytes32[] keyIds,
  * bytes32[] path)`: `224 + 32 * keyIds.length + 32 + 32 * path.length` bytes, 832 for two keys at depth 16.
@@ -837,65 +721,10 @@ export function encodeStarkPerOpSignature(signature: StarkPerOpSignatureParams):
 /** The reason code of `MalformedSignature(uint8 reason)`. */
 export type StarkMalformedReason = 1 | 2 | 3 | 4 | 5 | 6 | 7;
 
-type RawSignature =
-  | { readonly ok: true; readonly signature: StarkPerOpSignature }
-  | { readonly ok: false; readonly error: "MalformedSignature"; readonly reason: StarkMalformedReason }
-  | { readonly ok: false; readonly error: "InvalidKeySet" | "InvalidPathLength" };
-
 /** The options of a reader of `userOp.signature`. */
 export interface StarkSignatureOptions {
   /** `SIG_PREFIX_LENGTH` of the aggregator: the bytes of account envelope skipped before the signature. 0 by default. */
   readonly sigPrefixLength?: UintLike;
-}
-
-function prefixOption(options: unknown): number {
-  if (options === undefined) return 0;
-  const record = readPlainObject(options, ["sigPrefixLength"], "options", "the signature options");
-  return record["sigPrefixLength"] === undefined ? 0 : requireSmallUint(record["sigPrefixLength"], 16, "options.sigPrefixLength");
-}
-
-/**
- * `_decode` of the aggregator: skip the envelope, then accept only the canonical ABI framing, with its reason codes.
- * Reason 1 covers a signature shorter than the envelope and the static head together.
- */
-function decodeRawSignature(full: Uint8Array, prefix: number): RawSignature {
-  const fail = (reason: StarkMalformedReason): RawSignature => ({ ok: false, error: "MalformedSignature", reason });
-  if (full.length < prefix + STARK_SIGNATURE_HEAD_LENGTH) return fail(1);
-  const bytes = full.subarray(prefix);
-  const reader = new AbiReader(bytes, "signature");
-  const length = BigInt(bytes.length);
-  const word = (offset: bigint): bigint => reader.big(Number(offset));
-  const head = BigInt(STARK_SIGNATURE_HEAD_LENGTH);
-  if (word(128n) !== head) return fail(2);
-  if (length < head + 32n) return fail(3);
-  const keyCount = word(192n);
-  if (keyCount > (length - 224n) / 32n) return fail(3);
-  const pathOffset = 224n + keyCount * 32n;
-  if (word(160n) !== pathOffset) return fail(4);
-  if (length < pathOffset + 32n) return fail(5);
-  const pathCount = word(pathOffset);
-  if (pathCount > (length - pathOffset - 32n) / 32n) return fail(5);
-  if (length !== pathOffset + 32n + pathCount * 32n) return fail(6);
-  const leafIndex = word(32n);
-  const schemeId = word(64n);
-  const validUntil = word(96n);
-  if (leafIndex >> 32n !== 0n || schemeId >> 8n !== 0n || validUntil >> 48n !== 0n) return fail(7);
-  // Solidity checks both counts after framing and before allocating either array.
-  if (keyCount === 0n || keyCount > BigInt(STARK_MAX_SIGNERS)) return { ok: false, error: "InvalidKeySet" };
-  if (pathCount > BigInt(STARK_MAX_TREE_DEPTH)) return { ok: false, error: "InvalidPathLength" };
-  const words = (start: bigint, count: bigint): Hex32[] =>
-    Array.from({ length: Number(count) }, (_, index) => reader.bytes32(Number(start) + WORD_LENGTH * index));
-  return {
-    ok: true,
-    signature: {
-      headerHash: reader.bytes32(0),
-      leafIndex: Number(leafIndex),
-      schemeId: Number(schemeId),
-      validUntil,
-      keyIds: words(224n, keyCount),
-      path: words(pathOffset + 32n, pathCount),
-    },
-  };
 }
 
 /**
@@ -907,7 +736,7 @@ function decodeRawSignature(full: Uint8Array, prefix: number): RawSignature {
  * is then held to every rule of `validateStarkPerOpSignature`.
  */
 export function decodeStarkPerOpSignature(signature: BytesLike, options?: StarkSignatureOptions): StarkPerOpSignature {
-  const raw = decodeRawSignature(requireBytes(signature, "signature"), prefixOption(options));
+  const raw = decodeRawSignature(requireBytes(signature, "signature"), prefixOption(options), STARK_MAX_TREE_DEPTH);
   if (!raw.ok) {
     if (raw.error === "MalformedSignature") {
       throw new CodecError(`signature is not canonically encoded (MalformedSignature(${raw.reason}))`);
@@ -1029,7 +858,7 @@ export function verifyStarkPerOp(params: VerifyStarkPerOpParams): StarkPerOpVeri
   const expected = record["expectedHeaderHash"] === undefined ? undefined : requireWord(record["expectedHeaderHash"], "params.expectedHeaderHash");
   const prefix = record["sigPrefixLength"] === undefined ? 0 : requireSmallUint(record["sigPrefixLength"], 16, "params.sigPrefixLength");
 
-  const raw = decodeRawSignature(requireBytes(userOp.signature, "params.userOp.signature"), prefix);
+  const raw = decodeRawSignature(requireBytes(userOp.signature, "params.userOp.signature"), prefix, STARK_MAX_TREE_DEPTH);
   if (!raw.ok) return raw;
   const s = raw.signature;
   const keyCount = s.keyIds.length;
@@ -1074,8 +903,6 @@ function readBatchRecord(value: unknown, name: string): StarkBatchRecord {
 // ERC-7766 execution groups.
 // ---------------------------------------------------------------------------------------------------------------
 
-const NONCE_SEQUENCE_MASK = (1n << 64n) - 1n;
-
 /**
  * Check one execution group of `handleAggregatedOps` before it is sent, and return its common header hash.
  *
@@ -1087,50 +914,12 @@ export function checkStarkExecutionGroup(userOps: readonly PackedUserOperation[]
   return checkGroup(readOps(userOps, "userOps"), prefixOption(options));
 }
 
-/** Check the same canonical operations that the calldata encoders will serialize. */
 function checkGroup(ops: readonly PackedUserOperation[], prefix: number): Hex32 {
-  let first: StarkPerOpSignature | undefined;
-  const positions = new Set<number>();
-  const lastSequence = new Map<string, bigint>();
-  for (const [index, op] of ops.entries()) {
-    const signature = decodeStarkPerOpSignature(op.signature, { sigPrefixLength: prefix });
-    first ??= signature;
-    if (signature.headerHash !== first.headerHash) {
-      throw new CommitmentError(`userOps[${index}] references another header than userOps[0] (HeaderHashMismatch)`);
-    }
-    if (signature.schemeId !== first.schemeId) {
-      throw new CommitmentError(`userOps[${index}] has a different scheme (UnsupportedScheme)`);
-    }
-    if (signature.validUntil !== first.validUntil) {
-      throw new CommitmentError(`userOps[${index}] has a different expiry (ValidUntilMismatch)`);
-    }
-    if (signature.path.length !== first.path.length) {
-      throw new CommitmentError(`userOps[${index}] has a different tree depth (InvalidPathLength)`);
-    }
-    const key = `${op.sender}:${(op.nonce >> 64n).toString(16)}`;
-    const sequence = op.nonce & NONCE_SEQUENCE_MASK;
-    const previous = lastSequence.get(key);
-    if (previous !== undefined) {
-      if (sequence === previous) {
-        throw new CommitmentError(`userOps[${index}] repeats the (sender, nonce) of an earlier operation`);
-      }
-      if (sequence !== previous + 1n) {
-        throw new CommitmentError(`userOps[${index}] is out of nonce order for its (sender, nonceKey): expected sequence ${previous + 1n}`);
-      }
-    }
-    lastSequence.set(key, sequence);
-    if (positions.has(signature.leafIndex)) {
-      throw new CommitmentError(`userOps[${index}] repeats leaf index ${signature.leafIndex}`);
-    }
-    positions.add(signature.leafIndex);
-  }
-  if (first === undefined) throw new CommitmentError("userOps must not be empty (EmptyUserOps)");
-  return first.headerHash;
+  return checkStarkGroup(ops, (signature) => decodeStarkPerOpSignature(signature, { sigPrefixLength: prefix }));
 }
 
 function readOps(value: unknown, name: string): readonly PackedUserOperation[] {
-  const items = readPlainArray(value, name, STARK_MAX_BATCH_SIZE);
-  return items.map((item, index) => readUserOperation(item, `${name}[${index}]`));
+  return readStarkOps(value, name, STARK_MAX_BATCH_SIZE);
 }
 
 /** `UserOpsPerAggregator.signature = abi.encode(bytes32 headerHash)`: exactly 32 bytes. */
@@ -1281,51 +1070,6 @@ export function decodeStarkBatchRecord(returnData: BytesLike): StarkBatchRecord 
     opCount: Number(reader.uint(WORD_LENGTH, UINT32_BITS, "opCount")),
     validUntil: reader.uint(2 * WORD_LENGTH, UINT48_BITS, "validUntil"),
   };
-}
-
-function selectorBytes(selector: Hex): Uint8Array {
-  return requireBytes(selector, "selector", 4);
-}
-
-/** The ABI tuple of a `PackedUserOperation`: nine head words, then the four `bytes` tails. */
-function userOpTuple(op: PackedUserOperation): Uint8Array {
-  const tails = [op.initCode, op.callData, op.paymasterAndData, op.signature].map((field) => bytesTail(requireBytes(field, "field")));
-  const [initCode, callData, paymasterAndData, signature] = tails as [Uint8Array, Uint8Array, Uint8Array, Uint8Array];
-  const headLength = 9 * WORD_LENGTH;
-  const initOffset = headLength;
-  const callOffset = initOffset + initCode.length;
-  const paymasterOffset = callOffset + callData.length;
-  const signatureOffset = paymasterOffset + paymasterAndData.length;
-  return concatBytes(
-    addressWord(op.sender),
-    uintWord(op.nonce),
-    uintWord(initOffset),
-    uintWord(callOffset),
-    bytes32Word(op.accountGasLimits),
-    uintWord(op.preVerificationGas),
-    bytes32Word(op.gasFees),
-    uintWord(paymasterOffset),
-    uintWord(signatureOffset),
-    initCode,
-    callData,
-    paymasterAndData,
-    signature,
-  );
-}
-
-/** An ABI array of dynamic tuples: its length, the offsets of its elements, then the elements. */
-function tupleArray(tuples: readonly Uint8Array[]): Uint8Array {
-  // A full batch has more offsets and tuples than can be passed as function arguments.
-  const headLength = WORD_LENGTH * (1 + tuples.length);
-  const out = new Uint8Array(tuples.reduce((size, tuple) => size + tuple.length, headLength));
-  out.set(uintWord(tuples.length));
-  let cursor = headLength;
-  for (const [index, tuple] of tuples.entries()) {
-    out.set(uintWord(cursor - WORD_LENGTH), WORD_LENGTH * (1 + index));
-    out.set(tuple, cursor);
-    cursor += tuple.length;
-  }
-  return out;
 }
 
 /**
