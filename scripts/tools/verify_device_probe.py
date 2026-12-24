@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import re
 import sys
 from pathlib import Path
@@ -36,17 +38,23 @@ DEVICE_CLASSES = {
 }
 WALLET_CLASSES = ("ledger-eip712", "trezor-eip712")
 FIRMWARE_CLASSES = ("yubikey-fido2", *WALLET_CLASSES)
-RP_ID_RESULTS = ("PASS", "FAIL", "NOT_RUN", "NOT_APPLICABLE")
+RP_ID_RESULTS = ("NOT_RUN", "PASS", "FAIL", "NOT_APPLICABLE")
 SECRET_FIELD_PARTS = (
     "privatekey", "privkey", "secret", "seed", "mnemonic", "passphrase", "password", "credentialid", "rawid", "xprv"
 )
 # The home-directory prefix is assembled from fragments so that the tree scan does not match this file.
 LOCAL_PATH_RE = re.compile("/Us" + r"ers/|/home/|\\Users\\|file:|~/", re.IGNORECASE)
-SECRET_VALUE_RE = re.compile(r"PRIVATE KEY|\bxprv[1-9A-HJ-NP-Za-km-z]{20}")
-# The probe page applies the same three rules before it exports a record.
+SECRET_VALUE_RE = re.compile(r"(?i:private key)|\bxprv[1-9A-HJ-NP-Za-km-z]{20}")
+# The probe page applies the same rules before it exports a record.
 DEVICE_TEXT_RE = re.compile(r"[A-Za-z0-9 .,+()_-]{0,120}")
 LONG_HEX_RE = re.compile(r"[0-9a-fA-F]{32}")
-SEED_PHRASE_RE = re.compile(r"(?:\b[a-z]{3,8}\b[ ,.]+){11}\b[a-z]{3,8}\b")
+SEED_PHRASE_RE = re.compile(r"(?:\b[a-z]{3,8}\b[ ,.]+){11}\b[a-z]{3,8}\b", re.IGNORECASE | re.ASCII)
+CREDENTIAL_RE = re.compile(
+    r"\b(?:(?:gh[pousr]_|github_pat_|glpat-|npm_|sk-)[A-Za-z0-9_-]{16,}"
+    r"|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"|[txyz]prv[1-9A-HJ-NP-Za-km-z]{20,})"
+)
+PUBLIC_ORIGIN_RE = re.compile(r"https://glaux-eth\.github\.io|https?://localhost(?::[0-9]{1,5})?")
 
 
 class VerificationError(ValueError):
@@ -85,7 +93,29 @@ def _count(value: object, label: str) -> None:
         raise ValueError(f"{label} confirmation_count must be null or an integer from 0 to 999")
 
 
-def _verify_webauthn(proof: object) -> None:
+def _check_shareable_assertion(fields: str, ad: bytes) -> None:
+    """Require the same public WebAuthn fields that the browser can export."""
+    message = "Qualification requires shareable WebAuthn proof fields and authenticator data"
+    if len(ad) != 37 or ad[32] & 0xC0:
+        raise ValueError(message)
+    try:
+        data = strict_json.loads("{" + fields + "}")
+    except ValueError:
+        raise ValueError(message) from None
+    data = _object(data, "Shareable WebAuthn client data", {"origin"}, ("crossOrigin", "topOrigin"))
+    for field in ("origin", "topOrigin"):
+        if field in data and (not isinstance(data[field], str) or not PUBLIC_ORIGIN_RE.fullmatch(data[field])):
+            raise ValueError(message)
+    if "crossOrigin" in data and type(data["crossOrigin"]) is not bool:
+        raise ValueError(message)
+    if json.dumps(data, separators=(",", ":"))[1:-1] != fields:
+        raise ValueError(message)
+    hostname = data["origin"].partition("://")[2].partition(":")[0]
+    if ad[:32] != hashlib.sha256(hostname.encode("ascii")).digest():
+        raise ValueError(message)
+
+
+def _verify_webauthn(proof: object, *, shareable: bool) -> None:
     data = _object(proof, "WebAuthn proof", {"public_key", "signature", "authenticatorData", "clientDataFields"})
     public_key = _hex(data["public_key"], "P-256 public key", 64)
     raw_signature = _hex(data["signature"], "P-256 signature", 64)
@@ -96,6 +126,8 @@ def _verify_webauthn(proof: object) -> None:
     fields_bytes = fields.encode("utf-8")
     if len(fields_bytes) > crypto.MAX_CF_LEN:
         raise ValueError("clientDataFields exceeds 1966 UTF-8 bytes")
+    if shareable:
+        _check_shareable_assertion(fields, ad)
     if ad[32] & signatures.WEBAUTHN_REQUIRED_FLAGS != signatures.WEBAUTHN_REQUIRED_FLAGS:
         raise VerificationError("WebAuthn assertion must set both UP and UV")
     curve_signature = codec.CurveSig(
@@ -139,7 +171,7 @@ def _describe(status: str, has_proof: bool) -> str:
     return status
 
 
-def verify_report(report: object) -> list[tuple[str, str]]:
+def verify_report(report: object, *, shareable_proofs: bool = False) -> list[tuple[str, str]]:
     """Validate the report schema and verify every proof supplied."""
     data = _object(report, "Report", {"schema", "device", "webauthn", "eip712"})
     if data["schema"] != SCHEMA:
@@ -169,7 +201,7 @@ def verify_report(report: object) -> list[tuple[str, str]]:
 
     webauthn_status = _status(webauthn, "WebAuthn")
     if "proof" in webauthn:
-        _verify_webauthn(webauthn["proof"])
+        _verify_webauthn(webauthn["proof"], shareable=shareable_proofs)
     results = [("WebAuthn", _describe(webauthn_status, "proof" in webauthn))]
     votes = _object(eip712["votes"], "EIP-712 votes", set(VOTE_HASHES))
     for name, struct_hash in VOTE_HASHES.items():
@@ -201,17 +233,21 @@ def _reject_leaks(value: object) -> None:
 def _device_text(value: object, label: str, required: bool) -> None:
     if not isinstance(value, str) or not DEVICE_TEXT_RE.fullmatch(value):
         raise ValueError(f"{label} allows at most 120 letters, digits, spaces and . , + ( ) _ -")
-    if LONG_HEX_RE.search(value) or SEED_PHRASE_RE.search(value):
+    if LONG_HEX_RE.search(value) or SEED_PHRASE_RE.search(value) or CREDENTIAL_RE.search(value):
         raise ValueError(f"{label} looks like key material")
     if required and not value.strip():
         raise ValueError(f"{label} is required")
 
 
-def _require_evidence(device_class: str, probe: dict, outcomes: dict[str, str], status: str) -> None:
+def _require_evidence(data: dict, outcomes: dict[str, str], status: str) -> None:
     """Fail unless the proofs support a status above `untested`."""
     if "FAIL" in outcomes.values():
         raise VerificationError(f"{status} requires a run without a failed probe")
     webauthn = outcomes["WebAuthn"] == "VERIFIED"
+    if data["rp_id_survival"] in ("PASS", "FAIL") and not webauthn:
+        raise VerificationError(f"{status} requires a verified WebAuthn baseline for RP ID survival")
+    device_class = data["device_class"]
+    probe = data["probe"]
     wallet = all(outcomes[name] == "VERIFIED" for name in VOTE_HASHES)
     if device_class in WALLET_CLASSES or (device_class == "other" and not webauthn):
         if not wallet:
@@ -242,7 +278,7 @@ def verify_qualification(record: object) -> list[tuple[str, str]]:
     if not isinstance(device_class, str) or device_class not in DEVICE_CLASSES:
         raise ValueError("device_class is invalid")
 
-    outcomes = verify_report(data["probe"])
+    outcomes = verify_report(data["probe"], shareable_proofs=True)
     probe = data["probe"]
     for field in ("os", "browser", "device_model"):
         _device_text(probe["device"][field], field, True)
@@ -286,7 +322,7 @@ def verify_qualification(record: object) -> list[tuple[str, str]]:
         raise ValueError("An RP ID survival result requires a passing WebAuthn baseline")
 
     if status != "untested":
-        _require_evidence(device_class, probe, dict(outcomes), status)
+        _require_evidence(data, dict(outcomes), status)
     return outcomes
 
 
@@ -298,7 +334,7 @@ def render_matrix_row(record: object, status: str = "untested") -> str:
     data = dict(record)
     probe = data["probe"]
     if status != "untested":
-        _require_evidence(data["device_class"], probe, outcomes, status)
+        _require_evidence(data, outcomes, status)
 
     device = [probe["device"][field].strip() for field in ("device_model", "os", "browser")]
     if data["firmware"].strip():
@@ -313,7 +349,9 @@ def render_matrix_row(record: object, status: str = "untested") -> str:
         f"RP ID survival (tester observation): {data['rp_id_survival']}",
         f"user prompts: {data['prompt_count']}",
     ]
-    name = f"{DEVICE_CLASSES[data['device_class']]}: {', '.join(device)}"
+    # Preserve literal underscores and suppress Markdown's automatic www links.
+    details = re.sub(r"\b(www)\.", r"\1&#46;", ", ".join(device).replace("_", "&#95;"), flags=re.IGNORECASE)
+    name = f"{DEVICE_CLASSES[data['device_class']]}: {details}"
     return f"| {name} | {'; '.join(exercised)} | `{status}` |"
 
 
@@ -345,7 +383,13 @@ def main(argv: list[str] | None = None) -> int:
     except VerificationError as error:
         print(f"Verification failed. {error}", file=sys.stderr)
         return 1
-    except (OSError, ValueError, RecursionError, OverflowError) as error:
+    except OSError:
+        print("Invalid report. Could not read the report file.", file=sys.stderr)
+        return 2
+    except strict_json.DuplicateKeyError:
+        print("Invalid report. JSON contains a duplicate field.", file=sys.stderr)
+        return 2
+    except (ValueError, RecursionError, OverflowError) as error:
         print(f"Invalid report. {error}", file=sys.stderr)
         return 2
 

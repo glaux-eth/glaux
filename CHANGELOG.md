@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- **Hardware qualification records (#26).** The [device probe](docs/device-probe/README.md) exports a `glaux-device-qualification/1` record, and [`scripts/tools/verify_device_probe.py`](scripts/tools/verify_device_probe.py) validates it and renders a [hardware matrix](docs/device-testing.md#hardware-qualification-matrix) row. Every matrix row remains `untested`.
+- **Hardware qualification records (#26).** The [device probe](docs/device-probe/README.md) exports a `glaux-device-qualification/1` record, and [`scripts/tools/verify_device_probe.py`](scripts/tools/verify_device_probe.py) validates it and renders a [hardware matrix](docs/device-testing.md#hardware-qualification-matrix) row. The renderer defaults to `untested` and requires an explicit reviewer status and passing proofs for verified rows.
 
 ## [0.13.0] - 2026-12-24
 

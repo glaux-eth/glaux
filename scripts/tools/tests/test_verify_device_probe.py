@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import json
 import re
 import sys
@@ -30,8 +32,10 @@ def word(number):
     return number.to_bytes(32, "big")
 
 
-def webauthn_proof(*, ad_length=37, flags=0x05, fields=FIELDS, prefix=PREFIX, suffix=b"}", high_s=False):
-    ad = (bytes(32) + bytes([flags]) + bytes(223))[:ad_length]
+def webauthn_proof(*, ad_length=37, flags=0x05, fields=FIELDS, prefix=PREFIX, suffix=b"}", high_s=False,
+                   rp_id="localhost"):
+    rp_hash = hashlib.sha256(rp_id.encode()).digest()
+    ad = (rp_hash + bytes([flags]) + bytes(223))[:ad_length]
     client_data = prefix + fields.encode() + suffix
     digest = hashes.Hash(hashes.SHA256())
     digest.update(client_data)
@@ -378,6 +382,13 @@ def test_qualification_ignores_submitted_status_when_rendering(passkey_record):
     assert probe.render_matrix_row(passkey_record).endswith("| `untested` |")
 
 
+def test_qualification_renders_device_text_literally(passkey_record):
+    passkey_record["probe"]["device"]["device_model"] = "Example _Model_ (www.example.test)"
+    row = probe.render_matrix_row(passkey_record)
+    assert row.count("|") == 4
+    assert "Example &#95;Model&#95; (www&#46;example.test)" in row
+
+
 @pytest.mark.parametrize("device_class", [name for name in probe.DEVICE_CLASSES if name not in probe.WALLET_CLASSES])
 def test_qualification_accepts_webauthn_classes(passkey_record, device_class):
     passkey_record["device_class"] = device_class
@@ -417,6 +428,36 @@ def test_qualification_rejects_tampered_proof(tmp_path, passkey_record, capsys):
     proof["signature"] = flip_first_byte(proof["signature"])
     assert run_record(tmp_path, passkey_record, "--render-matrix-row") == 1
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("proof_options", [
+    {"fields": FIELDS + ',"example":"private diagnostic note"'},
+    {"fields": FIELDS.replace("localhost:8000", "private.example")},
+    {"fields": FIELDS + ',"topOrigin":"https://private.example"'},
+    {"fields": FIELDS + ',"crossOrigin":false'},
+    {"fields": FIELDS + ',"crossOrigin":1e400'},
+    {"fields": FIELDS.replace(',"crossOrigin"', ', "crossOrigin"')},
+    {"ad_length": 38, "flags": 0x85},
+    {"flags": 0x45},
+    {"rp_id": "example.test"},
+])
+def test_qualification_requires_public_webauthn_proof_profile(passkey_record, proof_options):
+    report = passkey_record["probe"]
+    report["webauthn"]["proof"] = webauthn_proof(**proof_options)
+    assert probe.verify_report(report)[0] == ("WebAuthn", "VERIFIED")
+    with pytest.raises(ValueError, match="(?i)shareable"):
+        probe.verify_qualification(passkey_record)
+
+
+@pytest.mark.parametrize(("origin", "rp_id"), [
+    ("https://glaux-eth.github.io", "glaux-eth.github.io"),
+    ("https://localhost", "localhost"),
+])
+def test_qualification_accepts_public_webauthn_origins(passkey_record, origin, rp_id):
+    passkey_record["probe"]["webauthn"]["proof"] = webauthn_proof(
+        fields=f'"origin":"{origin}","crossOrigin":false', rp_id=rp_id
+    )
+    assert probe.verify_qualification(passkey_record)[0] == ("WebAuthn", "VERIFIED")
 
 
 @pytest.mark.parametrize("name", VECTORS)
@@ -508,6 +549,18 @@ def test_qualification_rp_id_result_needs_webauthn_baseline(passkey_record):
         probe.verify_qualification(passkey_record)
 
 
+@pytest.mark.parametrize("rp_id", ["PASS", "FAIL"])
+def test_qualification_reviewed_rp_id_needs_verified_webauthn(wallet_record, rp_id):
+    wallet_record["device_class"] = "other"
+    wallet_record["rp_id_survival"] = rp_id
+    wallet_record["probe"]["webauthn"].update(status="PASS", confirmation_count=1)
+    wallet_record["results"]["webauthn_p256"] = "PASS"
+    wallet_record["prompt_count"] += 1
+    assert probe.render_matrix_row(wallet_record).endswith("| `untested` |")
+    with pytest.raises(probe.VerificationError, match="verified WebAuthn baseline"):
+        probe.render_matrix_row(wallet_record, "community-verified")
+
+
 @pytest.mark.parametrize("field", ["os", "browser", "device_model"])
 def test_qualification_requires_device_metadata(passkey_record, field):
     passkey_record["probe"]["device"][field] = " "
@@ -526,11 +579,17 @@ def test_qualification_requires_firmware(wallet_record, device_class):
 @pytest.mark.parametrize("value", [
     pytest.param("a | b", id="table-break"),
     pytest.param("a\nb", id="newline"),
+    pytest.param("a\rb", id="carriage-return"),
+    pytest.param("a\x00b", id="control"),
+    pytest.param("a\x7fb", id="delete"),
     pytest.param("[link](x)", id="markdown-link"),
-    pytest.param("<b>", id="html"),
+    pytest.param("<script></script>", id="html"),
     pytest.param("someone@example.com", id="email"),
     pytest.param("ab" * 32, id="raw-private-key"),
     pytest.param("abandon " * 11 + "about", id="seed-phrase"),
+    pytest.param("Abandon " * 11 + "About", id="title-case-seed-phrase"),
+    pytest.param("ghp_" + "Z" * 36, id="access-token"),
+    pytest.param("AKIA" + "Z" * 16, id="cloud-access-key"),
     pytest.param("x" * 121, id="oversized"),
 ])
 @pytest.mark.parametrize("field", ["firmware", "device_model"])
@@ -586,6 +645,28 @@ def test_status_requires_matrix_row(tmp_path, passkey_record):
     assert error.value.code == 2
 
 
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity", "1e400", "true"])
+def test_qualification_rejects_non_integer_json_prompt_count(tmp_path, passkey_record, literal, capsys):
+    path = tmp_path / "record.json"
+    payload = json.dumps(passkey_record).replace('"prompt_count": 2', f'"prompt_count": {literal}')
+    path.write_text(payload, encoding="utf-8")
+    assert probe.main([str(path), "--render-matrix-row"]) == 2
+    assert capsys.readouterr().out == ""
+
+
+def test_cli_does_not_echo_duplicate_field_name(tmp_path, capsys):
+    path = tmp_path / "record.json"
+    path.write_text('{"private-example":1,"private-example":2}', encoding="utf-8")
+    assert probe.main([str(path)]) == 2
+    assert "private-example" not in capsys.readouterr().err
+
+
+def test_cli_does_not_echo_unreadable_report_path(tmp_path, capsys):
+    path = tmp_path / "unreadable-report.json"
+    assert probe.main([str(path)]) == 2
+    assert str(path) not in capsys.readouterr().err
+
+
 def test_probe_page_matches_qualification_schema():
     page = (ROOT / "docs/device-probe/index.html").read_text(encoding="utf-8")
 
@@ -595,6 +676,18 @@ def test_probe_page_matches_qualification_schema():
         return [value for value in re.findall(r'<option value="([^"]*)"', block[1]) if value]
 
     assert options("device-class") == list(probe.DEVICE_CLASSES)
-    assert sorted(options("rp-id-survival")) == sorted(probe.RP_ID_RESULTS)
+    assert options("rp-id-survival") == list(probe.RP_ID_RESULTS)
     assert f'schema: "{probe.QUALIFICATION_SCHEMA}", status: "untested"' in page
-    assert "default-src 'none'" in page and "connect-src 'none'" in page
+
+
+def test_probe_csp_authorizes_only_the_static_inline_blocks():
+    page = (ROOT / "docs/device-probe/index.html").read_text(encoding="utf-8").encode("utf-8")
+    policy = re.search(rb'<meta http-equiv="Content-Security-Policy" content="([^"]+)">', page)[1]
+    directives = dict(directive.strip().split(maxsplit=1) for directive in policy.split(b";"))
+    assert directives[b"default-src"] == directives[b"connect-src"] == b"'none'"
+    assert b"'unsafe-inline'" not in policy
+    for tag in (b"script", b"style"):
+        block, = re.findall(rb"<" + tag + rb">(.*?)</" + tag + rb">", page, re.DOTALL)
+        digest = base64.b64encode(hashlib.sha256(block).digest())
+        assert directives[tag + b"-src"] == b"'sha256-" + digest + b"'"
+    assert not re.search(rb"<[a-z][^>]*\s(?:on[a-z]+|style)\s*=", page, re.IGNORECASE)

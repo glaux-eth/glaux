@@ -7,7 +7,7 @@ The Glaux Device Compatibility Kit collects field evidence for the device qualif
 | Status | Evidence required |
 | --- | --- |
 | `untested` | No qualifying bundle has been accepted for the specific configuration. Failed runs, local observations, software fixtures and bundles missing a required proof leave the status here. |
-| `community-verified` | A community tester runs the probe on the physical device and posts the exported `glaux-device-probe/1` JSON with the setup and observations below. The project reviewer runs `scripts/tools/verify_device_probe.py` offline against the submitted bundle, checks exit `0` and the required `VERIFIED` lines, and links the report from the matrix. |
+| `community-verified` | A community tester runs the probe on the physical device and posts the exported qualification record or probe report with the setup and observations below. The project reviewer runs `scripts/tools/verify_device_probe.py` offline against the submitted bundle, checks exit `0` and the required `VERIFIED` lines, and links the report from the matrix. |
 | `founder-verified` | The project founder runs or repeats the probe on the physical device and publishes the resulting JSON, setup, observations and offline verifier output. The same exit `0` and `VERIFIED` requirements apply. Rerunning the verifier against a community bundle alone leaves it `community-verified`. |
 
 Every qualifying bundle must contain zero private key material. For a WebAuthn row require `WebAuthn: VERIFIED`. For a hardware wallet row require both `GlauxConfigVote: VERIFIED` and `GlauxSpendVote: VERIFIED` in the same bundle, from the same unfunded test account, with display and blind-signing observations for both votes. For the RP ID row require a verified WebAuthn baseline and the same-credential comparison described below. An exit code of `0` can cover a partial report, so check the individual lines for the row.
@@ -47,7 +47,7 @@ Choose a configuration below and report its product names and versions. All rows
 
    Where the wallet exposes a blind-signing setting, try with it off first. Record whether each vote was accepted, which fields appeared on the hardware display, whether you saw only a hash or a blind-signing warning, and whether enabling the setting was required. If you retry with it enabled, use only the same throwaway account and diagnostic votes, save the failed run before retrying, and restore the setting afterward. Record per-vote differences in the report notes. Fill in **Human-readable display**, **Blind signing required** and the total **Wallet confirmations** across both votes. Use **Unrecorded** when you could not determine a display or blind-signing result. Leave WebAuthn unused if it is outside your test.
 
-4. **Export the report.** Fill in **Operating system**, **Browser** and **Device model** with product names and versions; avoid `/`, `\`, `@`, URLs or long hex in these fields because the probe blanks values matching those patterns. Confirm the fields and check **Report preview** for private information, then select **Download JSON** or **Copy JSON**. Save the original export as `glaux-device-probe.json`. Wallet error text stays on the page. Copy only redacted error details into the issue notes. Keep the signed proof fields intact.
+4. **Export the report.** Fill in **Operating system**, **Browser** and **Device model** with product names and versions. The probe blanks fields with unsupported characters or values resembling key material. Confirm the fields and check **Report preview** for private information, then select **Download JSON** or **Copy JSON**. Save the original export as `glaux-device-probe.json`. Wallet error text stays on the page. Copy only redacted error details into the issue notes. Keep the signed proof fields intact.
 
 5. **Verify offline.** Use a Python environment with the pinned dependencies from `scripts/requirements.lock` already installed. See the [build instructions](../BUILDING.md). From the repository root, run the following, substituting the path to your export if needed. The report path is positional.
 
@@ -72,15 +72,15 @@ A qualification record (`glaux-device-qualification/1`) wraps the `glaux-device-
 
 | Field | Content |
 | --- | --- |
-| `status` | `untested` as exported. `community-verified` and `founder-verified` are accepted only with the proofs described above. |
+| `status` | `untested` as exported. A reviewer selects the matrix row status using the evidence described above. |
 | `device_class` | `iphone-secure-enclave`, `macos-secure-enclave`, `android-strongbox`, `yubikey-fido2`, `ledger-eip712`, `trezor-eip712` or `other`. The class is a tester declaration and does not establish hardware backing. |
 | `firmware` | Firmware or wallet version. Required for YubiKey, Ledger and Trezor. |
-| `rp_id_survival` | `PASS`, `FAIL` or `NOT_RUN` for the [RP ID comparison](#rp-id-and-domain-survival); `NOT_APPLICABLE` for hardware wallets. `PASS` and `FAIL` need a passing WebAuthn baseline. |
+| `rp_id_survival` | `PASS`, `FAIL` or `NOT_RUN` for the [RP ID comparison](#rp-id-and-domain-survival). Use `NOT_APPLICABLE` for hardware wallets and other devices with no RP ID. `PASS` and `FAIL` need a passing WebAuthn baseline. A verified row with either observation requires proof of that baseline. |
 | `prompt_count` | Sum of the two recorded counts, at least `1`. |
 | `results` | `webauthn_p256` and `eip712_chainless`, matching the embedded report. Passkey and security-key classes need a `webauthn_p256` result. Hardware wallet classes need an `eip712_chainless` result, which takes both votes. `other` needs either. |
-| `probe` | The embedded report, with the same opt-in rules for proofs. |
+| `probe` | The embedded report, with the same opt-in rules for wallet proofs. WebAuthn proofs must use the page’s public export format, with an allowed origin, only the standard client data fields the probe exports, and no authenticator extensions or attested credential data. |
 
-Device text is limited to letters, digits, spaces and `. , + ( ) _ -`. The verifier rejects private key, seed and credential fields, local file paths, and device text resembling key material. These checks cannot recognize every personal detail, so review the file before posting.
+Device text is limited to ASCII letters, digits, spaces and `. , + ( ) _ -`. The verifier rejects private key, seed and credential fields, local file paths, and common key or token patterns in device text. Review the export for personal details before posting.
 
 Verify a record, then render its matrix row:
 

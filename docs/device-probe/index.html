@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-6Ilj6cP+C0svrCZT6SeKZX/7U6R90wWiOkY9sXPdQUM='; style-src 'sha256-ovGUxnOgED4WSrzBbv0jUnFR9GL2dovs7S9xJoNytS0='; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
   <meta name="color-scheme" content="light dark">
   <link rel="icon" href="data:,">
   <title>Glaux Device Compatibility Kit</title>
@@ -535,9 +535,25 @@
       return value === "" ? null : value === "yes";
     }
 
+    // Keep these text checks aligned with the offline qualification validator.
+    const deviceText = /^[A-Za-z0-9 .,+()_-]{0,120}$/;
+    const longHex = /[0-9a-f]{32}/i;
+    const seedPhrase = /(?:\b[a-z]{3,8}\b[ ,.]+){11}\b[a-z]{3,8}\b/i;
+    const credentialPatterns = [
+      /\b(?:gh[pousr]_|github_pat_|glpat-|npm_|sk-)[A-Za-z0-9_-]{16,}/,
+      /\b(?:AKIA|ASIA)[A-Z0-9]{16}/,
+      /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/,
+      /\b[txyz]prv[1-9A-HJ-NP-Za-km-z]{20,}/
+    ];
+
+    function looksLikeKeyMaterial(value) {
+      return longHex.test(value) || seedPhrase.test(value) || /private key/i.test(value) ||
+        credentialPatterns.some((pattern) => pattern.test(value));
+    }
+
     function deviceField(id) {
-      const value = $(id).value.trim();
-      return /@|https?:\/\/|0x[0-9a-f]{40,}|[0-9a-f]{32,}|[\\/]/i.test(value) ? "" : value;
+      const value = $(id).value;
+      return deviceText.test(value) && !looksLikeKeyMaterial(value) ? value.trim() : "";
     }
 
     function totalPrompts() {
@@ -566,18 +582,17 @@
       delete $("qualify-result").dataset.status;
     }
 
-    // The offline validator applies the same rules to every record.
     const walletClasses = ["ledger-eip712", "trezor-eip712"];
     const firmwareClasses = ["yubikey-fido2", ...walletClasses];
 
     function checkQualificationText(id, label, required) {
-      const value = $(id).value.trim();
-      requireCheck(/^[A-Za-z0-9 .,+()_-]{0,120}$/.test(value),
+      const value = $(id).value;
+      requireCheck(deviceText.test(value),
         label + " allows only letters, digits, spaces and . , + ( ) _ -");
-      requireCheck(!/[0-9a-f]{32}/i.test(value) && !/(?:\b[a-z]{3,8}\b[ ,.]+){11}\b[a-z]{3,8}\b/.test(value),
-        label + " looks like key material.");
-      requireCheck(!required || value !== "", "Enter the " + label.toLowerCase() + ".");
-      return value;
+      requireCheck(!looksLikeKeyMaterial(value), label + " looks like key material.");
+      const trimmed = value.trim();
+      requireCheck(!required || trimmed !== "", "Enter the " + label.toLowerCase() + ".");
+      return trimmed;
     }
 
     function qualificationRecord() {
