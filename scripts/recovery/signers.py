@@ -572,17 +572,6 @@ class _Step:
     change: descriptor.PqChangeRecord | None = None
 
 
-def _update_opens(state: descriptor.DerivedAccountState, block: codec.UpdateBlock) -> bool:
-    """Tell whether the transport opening of `block` opens `state` exactly: commitment, slots, root and old salt."""
-    return (
-        block.opening.c == state.commitment
-        and block.opening.n == state.n
-        and block.opening.slot_hashes == state.slot_hashes
-        and block.pq_root == state.pq_root
-        and block.old_salt == state.salt
-    )
-
-
 def _spend_opens(state: descriptor.DerivedAccountState, spend: codec.SpendPayload) -> bool:
     return (
         spend.opening.c == state.commitment
@@ -752,7 +741,7 @@ def _require_operations_chain(
     met: list[descriptor.DerivedAccountState] = []
     previous = "the birth" if birth_seg is not None else "the live state"
     for idx, step in enumerate(steps):
-        if step.block is not None and not _update_opens(state, step.block):
+        if step.block is not None and not descriptor.update_opens(state, step.block):
             if idx == 0 and birth_seg is not None:
                 raise SignerError("first operation does not open the birth configuration")
             if idx == 0:
@@ -811,13 +800,23 @@ def pending_pq_changes(
 ) -> tuple[descriptor.PqChangeRecord, ...]:
     """Return the certificates of `desc` that the copy behind `view` has not run yet, in order.
 
-    The certificates a view reconciled with `desc` lists are a prefix of those of `desc`
-    (`chain.reconstruct_with_descriptor`); any other view raises `SignerError`.
+    The certificates a view reconciled with `desc` lists are a prefix of those of `desc`, each at the place this copy
+    ran it (`chain.reconstruct_with_descriptor`), so the two are compared without `after_update_nonce`; any other view
+    raises `SignerError`. A certificate the copy has not run is placed at or after its live update nonce: a copy that
+    ran an update before a certificate recorded ahead of it receives that certificate next.
     """
     applied = view.pq_changes
-    if desc.pq_changes[: len(applied)] != applied:
+
+    def unplaced(changes: Sequence[descriptor.PqChangeRecord]) -> tuple[descriptor.PqChangeRecord, ...]:
+        return tuple(replace(change, after_update_nonce=0) for change in changes)
+
+    if unplaced(desc.pq_changes[: len(applied)]) != unplaced(applied):
         raise SignerError("the certificates the view applied are not a prefix of those of the descriptor")
-    return desc.pq_changes[len(applied) :]
+    live_nonce = 0 if view.needs_birth or view.state is None else view.state.update_nonce
+    return tuple(
+        replace(change, after_update_nonce=max(change.after_update_nonce, live_nonce))
+        for change in desc.pq_changes[len(applied) :]
+    )
 
 
 def build_catchup_transactions(
@@ -836,7 +835,8 @@ def build_catchup_transactions(
     after the update it is recorded after, with the opening the copy reads at that point (`_pq_cert_calldata`).
     Every operation must open the state the one before it leaves (`_require_operations_chain`), so no planned
     transaction reverts with `BadConfig()`; a certificate without its signed bytes raises `SignerError`. A descriptor
-    records no `glaux.migra` tail, so no plan moves another copy to a module: its certificates alone are replayed.
+    can hold a signed `glaux.migra` (`migra`), but no plan built here includes it: its certificates alone are
+    replayed, and the copy is not moved to a module. `plan-exit` reports that as `pending_migra`.
 
     With a spend, the updates after the last certificate travel in one `updateAndSpend` (the excess beyond
     `chunk_size` first, through `glaux.config`); everything before goes out one transaction per operation.
@@ -1057,7 +1057,7 @@ def _reconciled_block_bytes(
             raise descriptor.DescriptorError(f"UpdateBlock at update_nonce={update_nonce} has trailing bytes")
         parsed.append((raw, block))
     for raw, block in parsed:
-        if _update_opens(state, block):
+        if descriptor.update_opens(state, block):
             return raw
     raw, block = parsed[0]
     if block.op == crypto.OP_INIT_RESERVE:
@@ -1065,24 +1065,8 @@ def _reconciled_block_bytes(
             f"update_nonce={update_nonce} INIT_RESERVE opens no state of the merged history: it signs the root it "
             "opens, so its opening cannot be rebuilt"
         )
-    opening = block.opening
     try:
-        new_opening = codec.CurveOpening(
-            n=state.n,
-            i0=opening.i0,
-            i1=opening.i1,
-            kind0=opening.kind0,
-            key0=opening.key0,
-            kind1=opening.kind1,
-            key1=opening.key1,
-            slot_hashes=state.slot_hashes,
-            x=crypto.x_hash(state.pq_root, state.salt),
-            c=state.commitment,
-        )
-        rebuilt = codec.rebuild_update_block_opening(
-            block, new_opening=new_opening, new_pq_root=state.pq_root, new_old_salt=state.salt
-        )
-        return codec.encode_update_block(rebuilt)
+        return codec.encode_update_block(descriptor.reopen_update_block(state, block))
     except (codec.CodecError, ValueError, TypeError) as exc:
         raise descriptor.DescriptorError(
             f"update_nonce={update_nonce} cannot be reconciled with the merged history: {exc}"
@@ -1132,7 +1116,9 @@ def merge_descriptors(
     """Merge two validated descriptors for the same account while rejecting equivocation.
 
     The updates, certificates and snapshots of the result do not depend on the order of the two sides; the birth
-    anchor and the protocol version of `base` win. Every update nonce collects the records of both sides
+    segment bytes, the birth anchor (when `base` has one) and the protocol version of `base` win. The two births are
+    compared by commitment, which binds what was signed: the bytes of a birth proof can differ between two valid
+    segments, since anyone can turn a P-256 `s` into `n - s`. Every update nonce collects the records of both sides
     (`variants_by_nonce`): they
     must share one signed identity and op label, and their `published_on` anchors are joined by chain. The
     certificates are joined by epoch (`_merge_pq_changes`). The history is then replayed in the merged order, and
@@ -1144,7 +1130,7 @@ def merge_descriptors(
     descriptor.validate_descriptor(incoming)
     if base.account != incoming.account or base.deployment != incoming.deployment:
         raise descriptor.DescriptorError("cannot merge descriptors for different accounts or deployments")
-    if base.birth.commitment != incoming.birth.commitment or base.birth.segment_bytes != incoming.birth.segment_bytes:
+    if base.birth.commitment != incoming.birth.commitment:
         raise descriptor.DescriptorError("cannot merge descriptors with conflicting birth records")
 
     base_anchor = base.birth.anchor

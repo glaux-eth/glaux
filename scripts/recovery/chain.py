@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import re
 import time
@@ -2201,6 +2202,43 @@ def _check_snapshot_anchor(
     return snap, tuple(warnings)
 
 
+def _replay_on_copy(
+    state: descriptor.DerivedAccountState,
+    records: Sequence[descriptor.UpdateRecord],
+    changes: Sequence[descriptor.PqChangeRecord],
+) -> tuple[descriptor.DerivedAccountState, tuple[descriptor.UpdateRecord, ...]]:
+    """Run `records` and `changes` on `state` in the order one copy sees them, reopening classical blocks.
+
+    Each certificate runs after the update whose nonce it names, or before the first record when it names the nonce
+    of `state`. A block that does not open the state it meets, because this copy ran a certificate on the other side
+    of it, gets its transport opening rebuilt. An `INIT_RESERVE` is never rebuilt: one that does not open the state
+    fails the replay. Signatures were verified on the descriptor and do not cover the rebuilt fields.
+    """
+    next_change = 0
+
+    def apply_changes(after: int) -> None:
+        nonlocal state, next_change
+        while next_change < len(changes) and changes[next_change].after_update_nonce == after:
+            state = descriptor.apply_pq_change(state, changes[next_change], verify_signatures=False)
+            next_change += 1
+
+    apply_changes(state.update_nonce)
+    out: list[descriptor.UpdateRecord] = []
+    for record in records:
+        block, _ = codec.parse_update_block(record.block_bytes, 0)
+        if block.op != crypto.OP_INIT_RESERVE and not descriptor.update_opens(state, block):
+            rebuilt = descriptor.reopen_update_block(state, block)
+            record = dataclasses.replace(record, block_bytes=codec.encode_update_block(rebuilt))
+        state = descriptor.apply_update(state, record, verify_signatures=False)
+        out.append(record)
+        apply_changes(record.update_nonce)
+    if next_change != len(changes):
+        raise descriptor.DescriptorError(
+            f"certificate pq_epoch={changes[next_change].pq_epoch} has no place in the history of this copy"
+        )
+    return state, tuple(out)
+
+
 def reconstruct_with_descriptor(
     rpc: RpcClient,
     desc: descriptor.RecoveryDescriptor,
@@ -2220,8 +2258,12 @@ def reconstruct_with_descriptor(
     Every signature of the descriptor is verified offline unless `verify_signatures` is False: the pending
     updates it returns were never checked by this network.
 
-    The view lists in `pq_changes` the certificates of the descriptor this copy applied. A certificate recorded
-    right after the live update nonce and not yet run on this copy is left out: the copy is read at its own root.
+    Certificates and classical updates commute (Specification §6.3), so this copy may have run them in another order
+    than the descriptor records. Which certificates it ran is read from its live root, which names one `pqEpoch` of
+    the history, never from their `after_update_nonce`. The view lists those in `pq_changes`, placed at most at the
+    live update nonce; the others are pending and belong at or after it (`signers.pending_pq_changes`). The classical
+    blocks of `updates` and `pending_updates` are reopened for the state each meets in that order, so they can differ
+    from those of the descriptor in their transport opening. An `INIT_RESERVE` is never rebuilt.
 
     For every snapshot of this network in the descriptor, the chain the RPC serves must still contain it
     (`_check_snapshot_anchor`): a head behind the snapshot, an account that no longer exists at or after it, a
@@ -2297,37 +2339,35 @@ def _reconstruct_with_descriptor_unchecked(
         raise StateMismatchError(
             f"chain updateNonce={live.update_nonce} is ahead of descriptor history ({len(desc.updates)})"
         )
-    applied = desc.updates[: live.update_nonce]
-    pending = desc.updates[live.update_nonce :]
-
-    def derive_prefix(changes: tuple[descriptor.PqChangeRecord, ...]) -> descriptor.DerivedAccountState:
-        prefix_desc = descriptor.RecoveryDescriptor(
-            schema=desc.schema,
-            protocol_version=desc.protocol_version,
-            account=desc.account,
-            deployment=desc.deployment,
-            birth=desc.birth,
-            updates=applied,
-            snapshots=(),
-            pq_changes=changes,
+    # The history of the descriptor validated above: its signatures are not verified twice. A root binds its epoch,
+    # so the live root names at most one `pqEpoch` of it, whatever the order this copy ran its operations in.
+    _, history = descriptor.replay_history(desc, verify_signatures=False)
+    epochs_by_root = {state.pq_root: epoch for states in history.values() for epoch, state in states.items()}
+    ran_epoch = epochs_by_root.get(live.pq_root)
+    # A live root the history does not reach: the certificates recorded up to the live update nonce are taken as run,
+    # and the `PqChanged` logs of the copy decide below.
+    ran = tuple(
+        change
+        for change in desc.pq_changes
+        if (change.after_update_nonce <= live.update_nonce if ran_epoch is None else change.pq_epoch <= ran_epoch)
+    )
+    # `ran` is a prefix of `desc.pq_changes`: epochs and recorded places both increase along the list.
+    applied_changes = tuple(
+        dataclasses.replace(c, after_update_nonce=min(c.after_update_nonce, live.update_nonce)) for c in ran
+    )
+    pending_changes = tuple(
+        dataclasses.replace(c, after_update_nonce=max(c.after_update_nonce, live.update_nonce))
+        for c in desc.pq_changes[len(ran) :]
+    )
+    try:
+        derived, applied = _replay_on_copy(
+            descriptor.birth_state(desc, verify_signatures=False), desc.updates[: live.update_nonce], applied_changes
         )
-        # The applied prefix is part of the descriptor validated above: its signatures are not verified twice.
-        return descriptor.validate_descriptor(prefix_desc, verify_signatures=False)
-
-    # A certificate recorded before the live update nonce is opened by an applied update: this copy applied it.
-    settled = tuple(c for c in desc.pq_changes if c.after_update_nonce < live.update_nonce)
-    # The ones recorded right after the live update nonce may still be pending on this copy.
-    trailing = tuple(c for c in desc.pq_changes if c.after_update_nonce == live.update_nonce)
-    applied_changes = settled + trailing
-    derived = derive_prefix(applied_changes)
-    if derived.pq_root != live.pq_root:
-        # The copy applied the leading ones that end at its live root. When no such prefix exists, all of them are
-        # kept and the `PqChanged` logs of the copy decide below.
-        for count in range(len(trailing) - 1, -1, -1):
-            shorter = derive_prefix(settled + trailing[:count])
-            if shorter.pq_root == live.pq_root:
-                applied_changes, derived = settled + trailing[:count], shorter
-                break
+    except descriptor.DescriptorError as exc:
+        raise StateMismatchError(
+            f"updateNonce={live.update_nonce} and pqRoot 0x{live.pq_root.hex()} of this copy disagree with the "
+            f"descriptor history: {exc}"
+        ) from exc
     live_pq_epoch = _verify_live_against_derived(
         rpc,
         desc.account,
@@ -2355,6 +2395,8 @@ def _reconstruct_with_descriptor_unchecked(
             raise StateMismatchError("module storage disagrees with the signed PQ-only birth")
     elif (epoch, config) != _stored_module(rpc, desc.account, target_to):
         raise StateMismatchError("module storage disagrees with signed configuration history")
+
+    _, pending = _replay_on_copy(derived, desc.updates[live.update_nonce :], pending_changes)
 
     return ChainAccountView(
         chain_id=chain_id,

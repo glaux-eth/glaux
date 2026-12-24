@@ -1132,6 +1132,41 @@ def _apply_update_record(
     )
 
 
+def update_opens(state: DerivedAccountState, block: codec.UpdateBlock) -> bool:
+    """Tell whether the transport opening of `block` opens `state` exactly: commitment, slots, root and old salt."""
+    return (
+        block.opening.c == state.commitment
+        and block.opening.n == state.n
+        and block.opening.slot_hashes == state.slot_hashes
+        and block.pq_root == state.pq_root
+        and block.old_salt == state.salt
+    )
+
+
+def reopen_update_block(state: DerivedAccountState, block: codec.UpdateBlock) -> codec.UpdateBlock:
+    """Rebuild the transport opening of a classical `block` for `state`; its signed fields are untouched.
+
+    The revealed voters stay, the slots, root, salt and commitment are those of `state`. An `INIT_RESERVE` signs the
+    root it opens and is never rebuilt: `codec.rebuild_update_block_opening` raises `CodecError` for it.
+    """
+    opening = block.opening
+    new_opening = codec.CurveOpening(
+        n=state.n,
+        i0=opening.i0,
+        i1=opening.i1,
+        kind0=opening.kind0,
+        key0=opening.key0,
+        kind1=opening.kind1,
+        key1=opening.key1,
+        slot_hashes=state.slot_hashes,
+        x=crypto.x_hash(state.pq_root, state.salt),
+        c=state.commitment,
+    )
+    return codec.rebuild_update_block_opening(
+        block, new_opening=new_opening, new_pq_root=state.pq_root, new_old_salt=state.salt
+    )
+
+
 def parse_change_certificate(change: PqChangeRecord) -> codec.PqCertificate:
     """Parse the signed certificate `change` carries: one `PqCertificate` under a `PqOpening`, to exact length.
 

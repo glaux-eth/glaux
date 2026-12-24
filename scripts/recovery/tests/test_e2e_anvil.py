@@ -429,7 +429,18 @@ def test_e2e_two_chain_anvil_e2_exit_e3_untouched_receive_only_and_e4_discovery(
 
         # Step 2a (E4 topic0 scan via CLI on live Chain A): the Configured spoofer is rejected as a non-clone, and
         # the account is authenticated at one fixed block before its Configured log is reported.
-        rc_scan = cli.main(["discover", "--rpc", chain_a.rpc_url, "--deployment", str(dep_path), "--from-block", "0"])
+        rc_scan = cli.main(
+            [
+                "discover",
+                "--rpc",
+                chain_a.rpc_url,
+                "--allow-insecure-rpc",
+                "--deployment",
+                str(dep_path),
+                "--from-block",
+                "0",
+            ]
+        )
         assert rc_scan == 0
         scan_out = json.loads(capsys.readouterr().out)
         assert scan_out["metrics"]["total_configured_logs"] == 2
@@ -446,6 +457,7 @@ def test_e2e_two_chain_anvil_e2_exit_e3_untouched_receive_only_and_e4_discovery(
                 "discover",
                 "--rpc",
                 chain_a.rpc_url,
+                "--allow-insecure-rpc",
                 "--deployment",
                 str(dep_path),
                 "--from-block",
@@ -481,6 +493,7 @@ def test_e2e_two_chain_anvil_e2_exit_e3_untouched_receive_only_and_e4_discovery(
                 "export-descriptor",
                 "--rpc",
                 chain_a.rpc_url,
+                "--allow-insecure-rpc",
                 "--account",
                 discovered_account,
                 "--deployment",
@@ -665,7 +678,9 @@ def test_e2e_two_chain_anvil_e2_exit_e3_untouched_receive_only_and_e4_discovery(
 
         # Step 4 (E3 untouched network receive-only recovery on Chain B WITHOUT keys A or B!):
         rpc_b = chain.Web3RpcClient(chain_b.web3)
-        rc_plan_b = cli.main(["plan-exit", "--rpc", chain_b.rpc_url, "--descriptor", str(desc2_path)])
+        rc_plan_b = cli.main(
+            ["plan-exit", "--rpc", chain_b.rpc_url, "--allow-insecure-rpc", "--descriptor", str(desc2_path)]
+        )
         assert rc_plan_b == 0
         plan_b = json.loads(capsys.readouterr().out)
         assert plan_b["deployed"] is False
