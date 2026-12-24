@@ -28,8 +28,10 @@ URL, which may embed an API key: every message taken from the bundler or the
 transport is scrubbed of any URL and of the endpoint's secret-bearing parts
 (`scripts.tools.rpc_url.redact`) before it is truncated.
 
-The exit status is 0 only when the bundler serves EntryPoint v0.7 and accepts
-every estimation; any rejected or failed estimation exits 1, a usage error 2.
+The exit status is 0 when the bundler serves EntryPoint v0.7 and accepts
+every estimation (or on `--dry-run`), 1 when the bundler rejects an operation
+or does not serve EntryPoint v0.7, 2 on a usage or invalid input error, and 3
+on a network, transport, or RPC error.
 
 Usage::
 
@@ -81,6 +83,15 @@ BUNDLER_OUTCOME_CATEGORIES = (
     ACCEPTED, PRECOMPILE_REJECTED, GAS_EXCEEDED, USEROP_SIZE_EXCEEDED, SIGNATURE_ERROR, AA_VALIDATION, RPC_OR_TRANSPORT,
 )
 
+EXIT_OK = 0
+EXIT_BUNDLER_REJECTED = 1
+EXIT_USAGE_ERROR = 2
+EXIT_RPC_ERROR = 3
+
+_UNSUPPORTED_ENTRYPOINT_ERROR = "EntryPoint v0.7 is not served by this bundler"
+_RPC_RECEIPT_ERRORS = frozenset({"malformed JSON-RPC response", "receipt lookup failed", "transaction lookup failed"})
+_RPC_RECEIPT_PREFIXES = ("transport failure:", "rpc error:")
+
 OPCODE_VALIDATION_CODE = -32502  # ERC-4337 JSON-RPC: rejected by the ERC-7562 opcode validation
 EXECUTION_REVERTED_CODE = -32521  # ERC-4337 JSON-RPC: reverted during the execution phase
 BIRTH_EXTRA_VERIFICATION_GAS = 500_000
@@ -95,8 +106,8 @@ P256_PRECOMPILE = 0x100
 _LOW_ADDRESS_BOUND = 0x10000  # precompiles live at low addresses; larger hex literals are accounts or data
 
 _AA_CODE = re.compile(r"\bAA\d{2}\b")
-#: EntryPoint codes that report a verification gas limit exceeded (AA26, AA40, AA41).
-_GAS_AA_CODES = frozenset({"AA26", "AA40", "AA41"})
+#: EntryPoint codes that report a verification gas limit exceeded or out of gas (AA26, AA36, AA40, AA41, AA95).
+_GAS_AA_CODES = frozenset({"AA26", "AA36", "AA40", "AA41", "AA95"})
 #: EntryPoint codes that report a signature failure returned by the account (AA24) or the paymaster (AA34).
 _SIGNATURE_AA_CODES = frozenset({"AA24", "AA34"})
 _RULE_VIOLATION = re.compile(r"erc[-\s]?7562", re.IGNORECASE)
@@ -107,9 +118,9 @@ _P256_SHORT_ADDRESS = re.compile(r"\b0x0*100\b", re.IGNORECASE)
 _P256_CALL_TARGET = re.compile(r'"(?:to|target|address|callee)"\s*:\s*"0x0*100"', re.IGNORECASE)
 _PRECOMPILE_CONTEXT = re.compile(r"precompile|opcode", re.IGNORECASE)
 _HEX_LITERAL = re.compile(r"\b0x[0-9a-f]+\b", re.IGNORECASE)
-# "OOG" counts, except in the EntryPoint hints "AA13 initCode failed or OOG" and "reverted (or OOG)": those say that
-# the step failed, not that it ran out of gas.
-_OUT_OF_GAS = re.compile(r"out\s+of\s+gas|(?<!\bor\s)\bOOG\b", re.IGNORECASE)
+# "OOG" and "out of gas" (including hyphen/underscore forms) count, except in the EntryPoint hints
+# "AA13 initCode failed or OOG" and "reverted (or OOG)" (or "or out of gas"): those say the step failed, not OOG.
+_OUT_OF_GAS = re.compile(r"(?<!\bor\s)\bout[\s_-]+of[\s_-]+gas\b|(?<!\bor\s)\bOOG\b", re.IGNORECASE)
 # The account's own verification gas: neither preVerificationGas nor paymasterVerificationGasLimit.
 _ACCOUNT_GAS = r"(?<!pre)(?<!pre[-_\s])(?<!paymaster)(?<!paymaster[-_\s])verification[\s_]*gas(?:[\s_]*limit)?"
 # The bundler's error text is remote input of up to MAX_RESPONSE_BYTES: every pattern below must match in linear time.
@@ -118,7 +129,7 @@ _ACCOUNT_GAS = r"(?<!pre)(?<!pre[-_\s])(?<!paymaster)(?<!paymaster[-_\s])verific
 _EXCEED = r"\bexceed(?:s|ed|ing)?\b"
 _VERIFICATION_GAS = re.compile(
     r"max(?:imum)?[\s_]*verification[\s_]*gas"
-    rf"|(?:over|above|{_EXCEED}|too\s+little|too\s+much)\s+(?:the\s+)?(?:max(?:imum)?[\s_]*)?{_ACCOUNT_GAS}"
+    rf"|(?:over|above|insufficient|{_EXCEED}|too\s+little|too\s+much)\s+(?:the\s+)?(?:max(?:imum)?[\s_]*)?{_ACCOUNT_GAS}"
     rf"|{_ACCOUNT_GAS}\s*(?:is\s+|was\s+)?(?:{_EXCEED}|too\s+(?:high|low|small|large|little|much))",
     re.IGNORECASE,
 )
@@ -345,13 +356,15 @@ def classify_bundler_error(error_obj: Any, *, rpc_url: str = "") -> Outcome:
     The precedence is fixed:
 
     1. an explicit UserOperation size rejection, then the 0x100 precompile;
-    2. a gas code of the EntryPoint (`AA26`, `AA40`, `AA41`);
+    2. a gas code of the EntryPoint (`AA26`, `AA36`, `AA40`, `AA41`, `AA95`);
     3. a signature code of the EntryPoint (`AA24`, `AA34`): the account or the paymaster returned normally with a
        signature failure, so the operation did not run out of gas, whatever else the bundler appends to the error;
-       an out-of-gas validation surfaces as `AA23` or `AA26` instead;
-    4. a message about the verification gas limit, "out of gas" or "OOG" (but not the EntryPoint hints "failed or
-       OOG" and "reverted (or OOG)"), unless the error code says that the execution phase reverted;
-    5. any other AAxx code;
+       an out-of-gas validation surfaces as `AA23`, `AA26`, or `AA95` instead;
+    4. a message about the verification gas limit, "out of gas" / "out-of-gas" / "out_of_gas", or "OOG" (but not the
+       EntryPoint hints "failed or OOG", "reverted (or OOG)", or "or out of gas"), unless the error code says that the
+       execution phase reverted;
+    5. any other AAxx code (including `AA23` with empty revert data `0x`, which can be a bare revert or OOG and is
+       never classified as `AA24` / signature failure);
     6. everything else.
 
     An opcode-validation rejection counts as a precompile rejection only if it names the precompile. The category is
@@ -740,7 +753,7 @@ def _read_receipt(
     identifier = result.transaction_hash if native else result.userop_hash
     response = _safe_call(call, method, [identifier], rpc_url)
     if failure := _rpc_outcome(response, rpc_url):
-        return replace(result, receipt_error=failure.message or "receipt lookup failed")
+        return replace(result, receipt_error=_format_rpc_receipt_error(failure.message, "receipt lookup failed"))
     value = response["result"]
     if value is None:
         return result
@@ -767,7 +780,7 @@ def _read_receipt(
             )
             verify_userop_inclusion(evidence, identifier, chain_id, ENTRYPOINT_V07)
         except ValueError as exc:
-            return replace(result, receipt_error=str(exc))
+            return replace(result, receipt_error=redact_and_truncate(str(exc), MESSAGE_LIMIT, rpc_url))
     fee = None
     if CHAIN_IDS[chain_id] == "base":
         fee = _parse_quantity(receipt.get("l1Fee"))
@@ -794,7 +807,7 @@ def _read_userop_evidence(
         raise ValueError("receipt does not match EntryPoint v0.7")
     response = _safe_call(call, TX_METHOD, [tx_hash.lower()], rpc_url)
     if failure := _rpc_outcome(response, rpc_url):
-        raise ValueError(failure.message or "transaction lookup failed")
+        raise ValueError(_format_rpc_receipt_error(failure.message, "transaction lookup failed"))
     tx = response["result"]
     block_hash = receipt["receipt"].get("blockHash")
     if (
@@ -935,7 +948,7 @@ def probe_bundler(
     if not supported:
         entrypoint_error = redact_and_truncate(error, MESSAGE_LIMIT, rpc_url)
         return ProbeReport(
-            False, entrypoints, entrypoint_error or "EntryPoint v0.7 is not served by this bundler",
+            False, entrypoints, entrypoint_error or _UNSUPPORTED_ENTRYPOINT_ERROR,
             chain_id=checked_chain_id, operation_kind=kind,
         )
     results = []
@@ -962,7 +975,7 @@ def probe_failures(report: ProbeReport) -> list[str]:
     A report without any estimation result fails as well: a probe that estimated nothing qualified nothing.
     """
     if not report.entrypoint_supported:
-        return [f"entrypoint: {report.entrypoint_error or 'EntryPoint v0.7 is not served by this bundler'}"]
+        return [f"entrypoint: {report.entrypoint_error or _UNSUPPORTED_ENTRYPOINT_ERROR}"]
     if not report.results:
         return ["no estimation was requested"]
     return [
@@ -990,18 +1003,83 @@ def dry_run_payloads(
     return payloads
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Run the probe; return 0 if the bundler serves EntryPoint v0.7 and accepts every estimation, else 1.
+def _is_rpc_error_outcome(outcome: Outcome | None) -> bool:
+    return outcome is not None and outcome.category != ACCEPTED and bundler_verdict(outcome) is None
 
-    A dry run returns 0; a usage error, an invalid `--ops-json` and a refused `--rpc-url` exit with status 2.
+
+def _is_rpc_receipt_error(message: str | None) -> bool:
+    return message is not None and (message.startswith(_RPC_RECEIPT_PREFIXES) or message in _RPC_RECEIPT_ERRORS)
+
+
+def _format_rpc_receipt_error(message: str, fallback: str) -> str:
+    if not message:
+        return fallback
+    return message if _is_rpc_receipt_error(message) else f"rpc error: {message}"
+
+
+def probe_exit_code(
+    report: ProbeReport,
+    *,
+    submit: bool = False,
+    receipt_lookup: bool = False,
+    native_estimate: bool = False,
+) -> int:
+    """Return the CLI exit code distinguishing acceptance (0), bundler rejection (1), and RPC/transport error (3)."""
+    if receipt_lookup:
+        result = report.results[0]
+        if result.onchain_inclusion_gas is not None:
+            return EXIT_OK
+        return EXIT_RPC_ERROR if _is_rpc_receipt_error(result.receipt_error) else EXIT_BUNDLER_REJECTED
+    if native_estimate:
+        result = report.results[0]
+        if result.simulation_verdict == ACCEPTED:
+            return EXIT_OK
+        return EXIT_RPC_ERROR if result.simulation_verdict is None else EXIT_BUNDLER_REJECTED
+    if not report.entrypoint_supported:
+        return EXIT_BUNDLER_REJECTED if report.entrypoint_error == _UNSUPPORTED_ENTRYPOINT_ERROR else EXIT_RPC_ERROR
+    if not report.results:
+        return EXIT_BUNDLER_REJECTED
+    has_rejection = False
+    for result in report.results:
+        if _is_rpc_error_outcome(result.outcome):
+            return EXIT_RPC_ERROR
+        if result.outcome.category != ACCEPTED:
+            has_rejection = True
+        if submit:
+            if _is_rpc_error_outcome(result.submission_outcome):
+                return EXIT_RPC_ERROR
+            if _is_rpc_receipt_error(result.receipt_error):
+                return EXIT_RPC_ERROR
+            if result.bundler_admission != ACCEPTED or result.receipt_error:
+                has_rejection = True
+    return EXIT_BUNDLER_REJECTED if has_rejection else EXIT_OK
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the probe and return its exit status:
+
+    - 0 (`EXIT_OK`): dry run, or EntryPoint v0.7 served and every call accepted;
+    - 1 (`EXIT_BUNDLER_REJECTED`): bundler rejected an operation or does not serve EntryPoint v0.7;
+    - 2 (`EXIT_USAGE_ERROR`): usage or invalid input error (bad flags, `--rpc-url`, `--ops-json`, chain mismatch);
+    - 3 (`EXIT_RPC_ERROR`): network, transport, or non-ERC-4337 RPC error.
     """
     parser = argparse.ArgumentParser(
         prog="probe_bundler",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
             "ERC-4337 v0.7 bundler acceptance probe. The built-in profiles send unsigned placeholder operations: "
             "they probe that EntryPoint v0.7 is reachable on the wire and how the bundler's errors are classified, "
             "not the account's signature validation. Pass --ops-json to estimate real signed UserOperations of a "
             "deployed or counterfactual account, which test the runtime 0x100 P-256 validation."
+        ),
+        epilog=(
+            "exit codes:\n"
+            f"  {EXIT_OK}  success (dry run, or EntryPoint v0.7 served and every call accepted)\n"
+            f"  {EXIT_BUNDLER_REJECTED}  bundler rejection"
+            " (unsupported EntryPoint v0.7, AAxx/OOG/gas/size/precompile)\n"
+            f"  {EXIT_USAGE_ERROR}  usage or invalid input"
+            " (--rpc-url, --ops-json, --native-call-json, chain mismatch)\n"
+            f"  {EXIT_RPC_ERROR}  network, transport, or RPC error (unreachable host, HTTP/JSON error, timeout)"
         ),
     )
     parser.add_argument("--rpc-url", help="bundler JSON-RPC endpoint; must be https:// unless --allow-insecure-rpc")
@@ -1103,7 +1181,12 @@ def main(argv: list[str] | None = None) -> int:
                 )
         for failure in failures:
             print(f"probe_bundler: FAILED {redact(failure, args.rpc_url)}", file=sys.stderr)
-        status = 1 if failures else 0
+        status = probe_exit_code(
+            report,
+            submit=args.submit,
+            receipt_lookup=bool(args.userop_hash or args.tx_hash),
+            native_estimate=args.native_call_json is not None,
+        )
     text = json.dumps(document, indent=2, sort_keys=True)
     print(text)
     if args.json_out:
