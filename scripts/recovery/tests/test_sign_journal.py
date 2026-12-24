@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.recovery import cli, codec, crypto, descriptor, journal, signers
+from scripts.recovery import chain, cli, codec, crypto, descriptor, journal, signers
 from scripts.recovery.tests.test_chain import FakeRpcClient, _deployment, _pack_state_word
 
 P256_SK_A = int.from_bytes(bytes.fromhex("11" * 32), "big")
@@ -725,8 +725,7 @@ def test_sdk_cross_check_before_sign(birth_descriptor, tmp_path, monkeypatch, ca
     assert not sdk.with_name("sdk.json.lock").exists()
     conflict = tmp_path / "conflict.json"
     assert _sign(desc, tmp_path / "bad", salt=SALT_2, journal_path=conflict, sdk_path=sdk) == 2
-    (reserved,) = _entries(conflict)
-    assert reserved["new_salt"] == "0x" + SALT_2.hex()
+    assert not conflict.exists()
     assert "refusing to sign" in capsys.readouterr().err
     assert _sign(desc, sdk, sdk_path=sdk) == 2
     assert not calls and not _default_journal(desc).exists()
@@ -752,7 +751,99 @@ def test_sdk_invalid_journal_never_allows_signing(birth_descriptor, tmp_path, mo
         sdk.write_text(json.dumps(data))
         assert _sign(desc, tmp_path / "bad", sdk_path=sdk) == 2
     assert not calls
-    assert len(_entries(_default_journal(desc))) == 1
+    assert not _default_journal(desc).exists()
+
+
+@pytest.mark.parametrize("refusal", ["conflict", "corrupt"])
+def test_refused_sdk_check_leaves_the_journal_slot_free(birth_descriptor, tmp_path, monkeypatch, capsys, refusal):
+    desc, _ = birth_descriptor
+    reference = tmp_path / "reference.json"
+    assert _sign(desc, tmp_path / "reference", journal_path=reference) == 0
+    (saved,) = _entries(reference)
+    entry = {"kind": "update", "account": saved["account"], "updateNonce": 1, "payloadHash": saved["update_identity"]}
+    sdk = tmp_path / "sdk.json"
+    good = json.dumps(_sdk_doc([entry]))
+    sdk.write_text(good if refusal == "conflict" else json.dumps(dict(_sdk_doc([entry]), checksum="0" * 64)))
+    capsys.readouterr()
+    calls = _count_signatures(monkeypatch)
+
+    # The SDK already signed the SALT_1 update at this nonce (or its journal cannot be read): SALT_2 is refused.
+    assert _sign(desc, tmp_path / "refused", salt=SALT_2, sdk_path=sdk) == 2
+    assert not calls and not _default_journal(desc).exists()
+
+    # Retrying with the valid update must still be possible with the same recovery journal.
+    sdk.write_text(good)
+    capsys.readouterr()
+    assert _sign(desc, tmp_path / "ok", sdk_path=sdk) == 0
+    assert json.loads(capsys.readouterr().out)["journal_entry"] == journal.STATUS_RECORDED
+    (recorded,) = _entries(_default_journal(desc))
+    assert recorded["new_salt"] == "0x" + SALT_1.hex()
+
+
+@pytest.mark.parametrize("option", ["--voter0-env", "--voter1-env", "--new-key-env"])
+def test_private_key_pasted_as_a_variable_name_is_never_printed(
+    birth_descriptor, tmp_path, monkeypatch, capsys, option
+):
+    desc, _ = birth_descriptor
+    pasted = "5a" * 32
+    if option != "--new-key-env":
+        monkeypatch.setitem(globals(), "ENV_V0" if option == "--voter0-env" else "ENV_V1", pasted)
+    calls = _count_signatures(monkeypatch)
+    assert _sign(desc, tmp_path / "bad", new_env=pasted if option == "--new-key-env" else ENV_F) == 2
+    captured = capsys.readouterr()
+    assert option in captured.err
+    assert pasted not in captured.out + captured.err
+    assert not calls and not _default_journal(desc).exists()
+
+
+_RPC_COMMANDS = {
+    "inspect": [],
+    "plan-exit": ["--descriptor", "unread.json"],
+    "discover": ["--deployment", "unread.json"],
+    "export-descriptor": ["--account", "0x" + "12" * 20, "--deployment", "unread.json", "--out", "unwritten.json"],
+    "sign-update": [
+        "--descriptor", "unread.json", "--out", "unwritten.json", "--op", "REMOVE", "--index", "0",
+        "--new-salt", "0x" + SALT_1.hex(),
+        "--voter0-index", "0", "--voter0-kind", "3", "--voter0-env", ENV_V0,
+        "--voter1-index", "1", "--voter1-kind", "4", "--voter1-env", ENV_V1,
+    ],
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("command", sorted(_RPC_COMMANDS))
+@pytest.mark.parametrize(
+    "url", ["http://127.0.0.1:1", "http://localhost:8545", "http://user:s3cretpass@node.example/v2"]
+)
+def test_plain_http_rpc_needs_an_explicit_flag(monkeypatch, capsys, command, url):
+    def forbidden(_url):
+        raise AssertionError("an unvalidated URL reached the default RPC client")
+
+    monkeypatch.setattr(chain.Web3RpcClient, "from_rpc_url", forbidden)
+    assert cli.main([command, "--rpc", url, *_RPC_COMMANDS[command]]) == 2
+    err = capsys.readouterr().err
+    assert "https://" in err and "--allow-insecure-rpc" in err
+    assert url not in err and "s3cretpass" not in err
+
+
+@pytest.mark.parametrize(
+    ("url", "flags"),
+    [
+        ("http://127.0.0.1:8545", ["--allow-insecure-rpc"]),
+        ("http://localhost:8545", ["--allow-insecure-rpc"]),
+        ("https://node.example", []),
+    ],
+)
+def test_accepted_rpc_url_reaches_the_default_client(birth_descriptor, monkeypatch, url, flags):
+    desc, _ = birth_descriptor
+    seen = []
+
+    def connect(rpc_url):
+        seen.append(rpc_url)
+        return FakeRpcClient(head_block=5)
+
+    monkeypatch.setattr(chain.Web3RpcClient, "from_rpc_url", connect)
+    assert cli.main(["inspect", "--rpc", url, "--descriptor", str(desc), *flags]) == 0
+    assert seen == [url]
 
 
 def _live_rpc(account, nonce):

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import math
 from pathlib import Path
@@ -13,6 +14,7 @@ import pytest
 import requests
 from eth_utils import keccak, to_checksum_address
 
+from scripts.oracle.glaux_oracle import slh as oracle_slh
 from scripts.recovery import chain, cli, codec, crypto, descriptor, signers
 from scripts.recovery.tests.test_chain import (
     CERT_TX,
@@ -32,6 +34,7 @@ from scripts.recovery.tests.test_chain import (
     _signed_certified_history,
     _three_step_descriptor,
 )
+from scripts.recovery.tests.test_descriptor import _slh_keypairs
 
 # A contract the reader does not parse, relaying calls to the account.
 RELAY = bytes.fromhex("9e" * 20)
@@ -849,3 +852,198 @@ def test_merge_is_commutative_across_transport_openings_around_a_certificate() -
         assert merged.updates == (expected_update,)
         assert descriptor.validate_descriptor(merged) == state1
     assert merged.account == account
+
+
+# The two places a descriptor can record the certificate: before the REPLACE, or after it.
+RECORDED_ORDERS = ("certificate-first", "update-first")
+
+
+def _recorded_descriptor(order: str) -> descriptor.RecoveryDescriptor:
+    """Return the certified account as recorded when the certificate, or the REPLACE, was delivered first."""
+    _, _, change, block, (state0, _, _) = _signed_certified_history()
+    desc = _certified_descriptor()
+    if order == "certificate-first":
+        return desc
+    # The REPLACE ran under the birth root: the same signed block with another transport opening.
+    opening = dataclasses.replace(block.opening, x=crypto.x_hash(state0.pq_root, state0.salt), c=state0.commitment)
+    moved = codec.rebuild_update_block_opening(
+        block, new_opening=opening, new_pq_root=state0.pq_root, new_old_salt=state0.salt
+    )
+    record = dataclasses.replace(desc.updates[0], block_bytes=codec.encode_update_block(moved))
+    return dataclasses.replace(
+        desc, updates=(record,), pq_changes=(dataclasses.replace(change, after_update_nonce=1),)
+    )
+
+
+def _copy_state(ran: str) -> descriptor.DerivedAccountState:
+    """Return the state of a copy that ran nothing, only the REPLACE, only the certificate, or both."""
+    _, _, _, _, (state0, certified, state1) = _signed_certified_history()
+    update_only = dataclasses.replace(
+        state1,
+        pq_epoch=state0.pq_epoch,
+        key_ids=state0.key_ids,
+        pq_root=state0.pq_root,
+        commitment=crypto.config_commitment(
+            state1.n, state1.slot_hashes, crypto.x_hash(state0.pq_root, state1.salt)
+        ),
+    )
+    return {"nothing": state0, "update": update_only, "certificate": certified, "both": state1}[ran]
+
+
+@pytest.mark.parametrize("order", RECORDED_ORDERS)
+@pytest.mark.parametrize("ran", ["nothing", "update", "certificate", "both"])
+def test_plan_follows_what_the_copy_ran_in_either_delivery_order(order: str, ran: str) -> None:
+    dep = _deployment()
+    desc = _recorded_descriptor(order)
+    state = _copy_state(ran)
+    ran_certificate = ran in ("certificate", "both")
+    view = chain.reconstruct_with_descriptor(_certified_copy_rpc(state, chain_id=10), desc)
+
+    # The live root decides which certificates ran, whatever place the descriptor records them at.
+    assert view.pq_epoch == (2 if ran_certificate else 1)
+    assert [change.pq_epoch for change in view.pq_changes] == ([2] if ran_certificate else [])
+    assert all(change.after_update_nonce <= state.update_nonce for change in view.pq_changes)
+    pending = signers.pending_pq_changes(view, desc)
+    assert [change.pq_epoch for change in pending] == ([] if ran_certificate else [2])
+    assert all(change.after_update_nonce >= state.update_nonce for change in pending)
+
+    blocks = tuple(codec.parse_update_block(record.block_bytes, 0)[0] for record in view.pending_updates)
+    txs = signers.build_catchup_transactions(view, deployment=dep, updates=blocks, pq_changes=pending)
+    expected = {
+        "nothing": ["pqCert[pq_epoch=2]", "config[0]"] if order == "certificate-first"
+        else ["config[0]", "pqCert[pq_epoch=2]"],
+        "update": ["pqCert[pq_epoch=2]"],
+        "certificate": ["config[0]"],
+        "both": [],
+    }[ran]
+    assert [tx.description for tx in txs] == expected
+
+    for tx in txs:
+        if tx.description == "config[0]":
+            # The block opens the root the copy holds when it arrives: R2 after the certificate, else R1.
+            certificate_first = ran_certificate or order == "certificate-first"
+            recorded = _recorded_descriptor("certificate-first" if certificate_first else "update-first")
+            sent_block = codec.parse_config_calldata(tx.calldata)
+            assert codec.encode_update_block(sent_block) == recorded.updates[0].block_bytes
+        else:
+            (sent,) = codec.parse_pq_cert_calldata(tx.calldata, mode_pq=False).certificates
+            after_update = ran == "update" or order == "update-first"
+            assert sent.opening.pq_root == _copy_state("nothing").pq_root
+            assert sent.opening.c == _copy_state("update" if after_update else "nothing").commitment
+
+
+@pytest.mark.parametrize(("order", "ran"), [("certificate-first", "update"), ("update-first", "certificate")])
+def test_plan_exit_and_inspect_recover_a_copy_that_ran_the_other_order(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], order: str, ran: str
+) -> None:
+    desc_path = tmp_path / "desc.json"
+    desc_path.write_text(descriptor.dump_descriptor_json(_recorded_descriptor(order)), encoding="utf-8")
+
+    def factory(_url: str) -> FakeRpcClient:
+        return _certified_copy_rpc(_copy_state(ran), chain_id=10)
+
+    assert cli.main(["inspect", "--rpc", "mock", "--descriptor", str(desc_path)], rpc_factory=factory) == 0
+    capsys.readouterr()
+    assert cli.main(["plan-exit", "--rpc", "mock", "--descriptor", str(desc_path)], rpc_factory=factory) == 0
+    plan = json.loads(capsys.readouterr().out)
+    pending = ([], [2]) if ran == "update" else ([1], [])
+    assert (plan["pending_update_nonces"], plan["pending_pq_epochs"]) == pending
+    assert (plan["tx_count"], plan["pending_migra"]) == (1, False)
+
+
+@functools.cache
+def _signed_migra() -> bytes:
+    """Sign once a `glaux.migra` of the certified account under the reserve its certificate installed."""
+    account, _, _, _, (_, certified, _) = _signed_certified_history()
+    first, second = _slh_keypairs()
+    module = bytes([0x77]) * crypto.ADDRESS_LEN
+    module_code_hash = bytes([0x88]) * crypto.WORD_LEN
+    policy = bytes([0x99]) * crypto.WORD_LEN
+    digest = crypto.migra_digest(account, certified.pq_root, module, module_code_hash, policy)
+    # The certificate swapped the two reserve keys: index 0 now holds the second pair.
+    legs = tuple(
+        codec.PqSig(index=idx, pk=pk, sig=oracle_slh.sign(sk, digest)) for idx, (sk, pk) in enumerate((second, first))
+    )
+    return codec.encode_migra_calldata(
+        codec.MigraPayload(
+            certificates=(),
+            opening=codec.PqOpening(pq_epoch=2, key_ids=certified.key_ids, pq_root=certified.pq_root),
+            module=module,
+            module_code_hash=module_code_hash,
+            pair=codec.PqPair(a=legs[0], b=legs[1]),
+            init_policy_hash=policy,
+        )
+    )
+
+
+@pytest.mark.parametrize("holder", ["descriptor", "snapshot"])
+@pytest.mark.parametrize("mode_pq", [False, True])
+def test_plan_exit_reports_a_migra_it_does_not_deliver(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], holder: str, mode_pq: bool
+) -> None:
+    account, _, _, _, (_, _, state1) = _signed_certified_history()
+    desc = _certified_descriptor()
+    if holder == "descriptor":
+        desc = dataclasses.replace(desc, migra=_signed_migra())
+    else:
+        snapshot = descriptor.NetworkSnapshot(
+            chain_id=1,
+            block_number=45,
+            block_hash=bytes.fromhex("99" * 32),
+            update_nonce=1,
+            pq_epoch=2,
+            commitment=state1.commitment,
+            pq_root=state1.pq_root,
+            mode_pq=False,
+            migra=_signed_migra(),
+        )
+        desc = dataclasses.replace(desc, snapshots=(snapshot,))
+    desc_path = tmp_path / "desc.json"
+    desc_path.write_text(descriptor.dump_descriptor_json(desc), encoding="utf-8")
+    rpc = _certified_copy_rpc(state1, chain_id=10)
+    if mode_pq:
+        word = _pack_state_word(
+            bytes.fromhex("77" * 32), update_nonce=1, mode_pq=True, rotated=True, anchored=True
+        )
+        rpc.calls[(account, crypto.ABI_STATE)] = word.to_bytes(32, "big")
+
+    assert cli.main(["plan-exit", "--rpc", "mock", "--descriptor", str(desc_path)], rpc_factory=lambda _: rpc) == 0
+    captured = capsys.readouterr()
+    plan = json.loads(captured.out)
+    assert plan["pending_migra"] is not mode_pq
+    assert any("glaux.migra" in warning for warning in plan["warnings"]) is not mode_pq
+    assert ("glaux.migra" in captured.err) is not mode_pq
+
+
+def _with_flipped_birth_s(desc: descriptor.RecoveryDescriptor) -> descriptor.RecoveryDescriptor:
+    """Return `desc` with the P-256 `s` of its first birth proof turned into `n - s`, which verifies as well."""
+    segment, _ = codec.parse_birth_segment(desc.birth.segment_bytes, 0)
+    first, *rest = segment.curve_proofs
+    assert first.kind == crypto.KIND_P256_RAW
+    s = int.from_bytes(first.sig.word1, "big")
+    sig = dataclasses.replace(first.sig, word1=(signers.P256_N - s).to_bytes(32, "big"))
+    segment = dataclasses.replace(segment, curve_proofs=(dataclasses.replace(first, sig=sig), *rest))
+    birth = dataclasses.replace(desc.birth, segment_bytes=codec.encode_birth_segment(segment))
+    return dataclasses.replace(desc, birth=birth)
+
+
+def test_merge_accepts_birth_segments_that_differ_only_in_a_p256_s() -> None:
+    desc = _certified_descriptor()
+    flipped = _with_flipped_birth_s(desc)
+    assert flipped.birth.segment_bytes != desc.birth.segment_bytes
+    descriptor.validate_descriptor(flipped)
+    for base, incoming in ((desc, flipped), (flipped, desc)):
+        merged = signers.merge_descriptors(base, incoming)
+        assert merged.birth.segment_bytes == base.birth.segment_bytes
+        assert merged.updates == desc.updates
+
+
+def test_merge_refuses_conflicting_birth_commitments(monkeypatch: pytest.MonkeyPatch) -> None:
+    desc = _certified_descriptor()
+    forged = dataclasses.replace(desc, birth=dataclasses.replace(desc.birth, commitment=bytes.fromhex("13" * 32)))
+    with pytest.raises(descriptor.DescriptorError):
+        signers.merge_descriptors(desc, forged)
+    # Validation ties the commitment to the account, so the check of the merge itself is only reached without it.
+    monkeypatch.setattr(signers.descriptor, "validate_descriptor", lambda *_args, **_kwargs: None)
+    with pytest.raises(descriptor.DescriptorError, match="conflicting birth records"):
+        signers.merge_descriptors(desc, forged)
