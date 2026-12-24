@@ -186,6 +186,14 @@ abstract contract DefiSessionFixture is CoreTestBase {
         setWord(account, G.STATE_SLOT, state);
     }
 
+    function _rejectRoot(address target, bytes memory data, bytes4 reason) internal {
+        uint256 state = GlauxAccount(payable(account)).state();
+        setWord(account, G.STATE_SLOT, state | G.LOCK);
+        vm.prank(account);
+        failed(target, data, reason);
+        setWord(account, G.STATE_SLOT, state);
+    }
+
     function _single(address target, uint256 value, bytes memory data) internal pure returns (bytes memory) {
         return abi.encodeCall(IERC7579Account.execute, (bytes32(0), abi.encodePacked(target, value, data)));
     }
@@ -295,6 +303,14 @@ contract GlauxDefiSessionPolicyTest is DefiSessionFixture {
         Defi.SessionConfig memory config = _config(bytes32(uint256(2)));
         config.permissions[0].target = G.ENTRYPOINT;
         _rejectConfig(config, abi.encodeWithSelector(Defi.ForbiddenTarget.selector, G.ENTRYPOINT));
+    }
+
+    function test_validatorAndAdapterCannotBeAllowlisted() public {
+        Defi.SessionConfig memory config = _config(bytes32(uint256(2)));
+        config.permissions[0].target = address(defi);
+        _rejectConfig(config, abi.encodeWithSelector(Defi.ForbiddenTarget.selector, address(defi)));
+        config.permissions[0].target = adapter;
+        _rejectConfig(config, abi.encodeWithSelector(Defi.ForbiddenTarget.selector, adapter));
     }
 
     function test_delegatedTargetRejectedAfterPermissionWasGranted() public {
@@ -556,6 +572,23 @@ contract GlauxDefiSessionLifecycleTest is DefiSessionFixture {
         _handle(_signed(_route(0), 0));
     }
 
+    function test_forceReinstallingBothModulesInvalidatesAllPreviousSessions() public {
+        PackedUserOperation memory op = _signed(_route(0), 0);
+        _root(account, account, abi.encodeCall(Glaux7579Adapter.forceUninstallModule, (4, address(defi), "")));
+        _root(account, account, abi.encodeCall(Glaux7579Adapter.forceUninstallModule, (1, address(defi), "")));
+        _reject(op, "AA24 signature error");
+        _root(account, account, abi.encodeCall(IERC7579Account.installModule, (1, address(defi), hex"01")));
+        _root(account, account, abi.encodeCall(IERC7579Account.installModule, (4, address(defi), _hookInit())));
+
+        // The new installation starts without sessions, even for an operation signed over its live context.
+        _reject(op, "AA24 signature error");
+        _reject(_signed(_route(0), 0), "AA24 signature error");
+        _create(account, _config(ID));
+        _reject(op, "AA24 signature error");
+        _handle(_signed(_route(0), 0));
+        assertEq(router.calls(), 1);
+    }
+
     function test_unlockedSelfAndUnboundHookCallsRejected() public {
         vm.expectRevert(Defi.Unauthorized.selector);
         vm.prank(account);
@@ -566,6 +599,121 @@ contract GlauxDefiSessionLifecycleTest is DefiSessionFixture {
         defi.preCheck(G.ENTRYPOINT, 0, "");
         _root(account, account, _single(address(router), 0, abi.encodeCall(DefiFixtureRouter.disallowed, ())));
         assertEq(router.calls(), 1);
+    }
+}
+
+contract GlauxDefiSessionInputTest is DefiSessionFixture {
+    function test_validatorRejectsMalformedUserOperations() public {
+        PackedUserOperation memory op = _op(account, _route(0), 0);
+        (bytes32 r, bytes32 vs) = vm.signCompact(SIGNER, defi.userOpDigest(account, ID, HASH));
+        op.signature = abi.encodePacked(ID, r, vs);
+
+        vm.prank(account);
+        assertEq(uint160(defi.validateUserOp(op, HASH)), 0, "valid operation");
+
+        op.sender = address(0);
+        vm.prank(account);
+        assertEq(defi.validateUserOp(op, HASH), 1, "sender mismatch");
+
+        op.sender = account;
+        op.nonce = 1 << 64;
+        vm.prank(account);
+        assertEq(defi.validateUserOp(op, HASH), 1, "nonzero nonce key");
+
+        op.nonce = 0;
+        op.signature = bytes.concat(op.signature, hex"00");
+        vm.prank(account);
+        assertEq(defi.validateUserOp(op, HASH), 1, "trailing signature byte");
+    }
+}
+
+contract GlauxDefiSessionGuardsTest is DefiSessionFixture {
+    function test_metadataAndModuleTypeTags() public {
+        assertTrue(defi.supportsGlauxNamespace());
+        assertFalse(defi.isModuleType(2));
+        assertFalse(defi.supportsInterface(0xffffffff));
+        assertEq(defi.isValidSignatureWithSender(account, HASH, ""), bytes4(0xffffffff));
+        failed(address(defi), abi.encodeCall(Defi.onInstall, ("")), Defi.InvalidModuleTypeTag.selector);
+        failed(address(defi), abi.encodeCall(Defi.onInstall, (hex"02")), Defi.InvalidModuleTypeTag.selector);
+        failed(address(defi), abi.encodeCall(Defi.onUninstall, (hex"02")), Defi.InvalidModuleTypeTag.selector);
+        failed(address(defi), abi.encodeCall(Defi.onUninstall, (hex"0100")), Defi.InvalidModuleTypeTag.selector);
+    }
+
+    function test_installRequiresAdapterContextPinAndBaseCore() public {
+        bytes memory install = abi.encodeCall(Defi.onInstall, (hex"01"));
+        _rejectRoot(address(defi), install, Defi.InvalidInstallation.selector);
+
+        uint256 state = GlauxAccount(payable(account)).state();
+        setWord(account, G.STATE_SLOT, state | G.LOCK | G.UPGRADED);
+        vm.prank(account);
+        failed(address(defi), install, Defi.Unauthorized.selector);
+        setWord(account, G.STATE_SLOT, state);
+
+        vm.store(account, bytes32(G.MODULE_HASH_SLOT), bytes32(0));
+        vm.prank(account);
+        failed(address(defi), install, Defi.InvalidInstallation.selector);
+    }
+
+    function test_malformedInitDataAndGuardianRejected() public {
+        _root(account, account, abi.encodeCall(IERC7579Account.uninstallModule, (4, address(defi), hex"04")));
+        _root(account, account, abi.encodeCall(IERC7579Account.uninstallModule, (1, address(defi), hex"01")));
+        _rejectInstall(1, hex"0100");
+        _rejectInstall(4, hex"04");
+        _rejectInstall(4, bytes.concat(hex"04", abi.encode(address(0))));
+        _rejectInstall(4, bytes.concat(hex"04", abi.encode(account)));
+    }
+
+    function _rejectInstall(uint256 typeId, bytes memory data) private {
+        bytes memory install = abi.encodeCall(IERC7579Account.installModule, (typeId, address(defi), data));
+        _rejectRoot(account, install, Defi.InvalidConfig.selector);
+    }
+
+    function test_freezeBlocksRefreezeCreationAndHookAdmission() public {
+        bytes memory freeze = abi.encodeCall(Defi.emergencyFreeze, (account));
+        vm.prank(GUARDIAN);
+        invoke(address(defi), freeze);
+        vm.prank(GUARDIAN);
+        failed(address(defi), freeze, Defi.Frozen.selector);
+
+        bytes memory create = abi.encodeCall(Defi.createSession, (_config(bytes32(uint256(2)))));
+        _rejectRoot(address(defi), create, Defi.Frozen.selector);
+        vm.prank(account);
+        failed(address(defi), abi.encodeCall(Defi.preCheck, (G.ENTRYPOINT, 0, "")), Defi.Frozen.selector);
+    }
+
+    function test_unknownRevocationAndDuplicatePermissionRejected() public {
+        bytes memory revoke = abi.encodeCall(Defi.revokeSession, (bytes32(uint256(2))));
+        _rejectRoot(address(defi), revoke, Defi.InactiveSession.selector);
+        Defi.SessionConfig memory config = _config(bytes32(uint256(2)));
+        config.permissions[1] = config.permissions[0];
+        _rejectConfig(config, abi.encodePacked(Defi.InvalidConfig.selector));
+    }
+
+    function test_hookRejectsForeignSendersValueAndContext() public {
+        // An installed executor or a fallback caller reaches the hook with its own address as the sender.
+        vm.prank(account);
+        failed(address(defi), abi.encodeCall(Defi.preCheck, (address(0xBAD), 0, "")), Defi.Unauthorized.selector);
+        vm.prank(account);
+        failed(address(defi), abi.encodeCall(Defi.preCheck, (G.ENTRYPOINT, 1, "")), Defi.Unauthorized.selector);
+        vm.prank(account);
+        failed(address(defi), abi.encodeCall(Defi.postCheck, (hex"01")), Defi.StateChanged.selector);
+    }
+
+    function test_hookRejectsUnsupportedModeWithBoundSession() public {
+        bytes memory data = _route(0);
+        data[5] = 0x01;
+        failed(address(this), abi.encodeCall(this.chargeThenCheck, (data)), Defi.UnsupportedCall.selector);
+    }
+
+    /// @dev One external call keeps both steps in the same transaction when the profile isolates top-level calls.
+    function chargeThenCheck(bytes calldata data) external {
+        PackedUserOperation memory op;
+        vm.prank(account);
+        uint256 key = defi.executionGasCost(ID, op);
+        vm.prank(account);
+        defi.chargeExecution(ID, 0, key);
+        vm.prank(account);
+        defi.preCheck(G.ENTRYPOINT, 0, data);
     }
 }
 
@@ -637,6 +785,26 @@ contract GlauxDefiSessionExecutionTest is DefiSessionFixture {
     function delegateStep() external {
         require(msg.sender == G.ENTRYPOINT);
         vm.etch(address(router), abi.encodePacked(hex"ef0100", address(_deployRouter())));
+    }
+
+    function test_targetInstalledAsModuleBetweenValidationAndExecution() public {
+        address target = vm.deployCode("GlauxDefiSessionValidator.sol:GlauxDefiSessionValidator");
+        Defi.SessionConfig memory config = _config(bytes32(uint256(2)));
+        config.permissions[0] = Defi.Permission(target, Defi.revokeSession.selector);
+        _create(account, config);
+        PackedUserOperation memory op =
+            _op(account, _single(target, 0, abi.encodeCall(Defi.revokeSession, (config.id))), 0);
+        _sign(op, config.id, HASH, SIGNER);
+        bytes memory step = abi.encodeCall(this.installTargetStep, (target));
+        assertEq(
+            DefiExecutionDriver(G.ENTRYPOINT).validateThenExecute(op, HASH, step),
+            abi.encodeWithSelector(Defi.ForbiddenTarget.selector, target)
+        );
+    }
+
+    function installTargetStep(address target) external {
+        require(msg.sender == G.ENTRYPOINT);
+        _root(account, account, abi.encodeCall(IERC7579Account.installModule, (1, target, hex"01")));
     }
 
     function test_forceRemovingHookBetweenValidationAndExecution() public {

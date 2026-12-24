@@ -120,6 +120,18 @@ node --import tsx examples/multi-testnet-demo.ts
 | Custody and policy linter (`coaLint`) | `analyzePhysicalCustody`, `comparePhysicalCustody`, `lintPolicyRotation`, `parsePhysicalCustodyJson`, and `parseGovernancePolicyJson` audit physical failure domains, rotations, and weighted policy changes offline. |
 | Succession escrow (`stagioni`) | `stagioniCommitment` and `encodeStagioni*Calldata` helpers build commitments and calls for the opt-in `GlauxStagioniEscrow` ETH and ERC-20 inheritance escrow. |
 | Capability fragments (`capabilityFragments`) | `buildCapabilityFragmentProof`, `encodeCapabilityFragmentExecute`, fast/fallback signature encoders, `encodeRotateClassRoot`, and `rotationDigest` support the experimental opt-in `GlauxCapabilityFragmentAccount`. Fast signers must durably reserve each leaf before signing. |
+| DeFi sessions (`defiSession`) | `buildDefiSessionModuleInits` prepares the validator and hook for bootstrap. The `encodeDefi*Calldata` helpers prepare installation, session administration and read calls. `validateDefiSessionConfig` checks session configuration offline. |
+
+For session signing, read `validatorContext(validator)` through the account and
+use `defiInstallationSlot` and `decodeDefiInstallationWord` to read the
+validator's installation record at the same block. Compare the stored validator
+generation with the value from `validatorContext`, and check that both module
+types are live and the installation is unfrozen. Compute `defiSessionDigest`
+locally for a UserOperation with nonce key zero. Sign the raw digest and pass
+the compact `r` and `vs` to `encodeDefiSessionSignature`.
+A permission authorizes every argument of the target selector. The wei caps
+cover ETH value and self-funded fees. Token amounts follow the target contract's
+own rules.
 
 ## Personal vault
 

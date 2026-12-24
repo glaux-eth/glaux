@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **Opt-in DeFi session keys.** Added the unaudited [`GlauxDefiSessionValidator`](src/modules/GlauxDefiSessionValidator.sol), an ERC-7579 validator and hook for `Glaux7579Adapter`. Each `secp256k1` session has a `(target, selector)` allowlist, a validity window, a per-call ETH cap, a lifetime ETH cap that includes maximum self-funded UserOperation fees, and a lifetime call cap. A configured guardian address can freeze all sessions with a regular transaction. Call arguments, recipients and ERC-20 amounts are not restricted. [`codehash.lock`](codehash.lock) now pins 49 entries (all `canonical: false`).
+
 ## [0.13.0] - 2026-12-24
 
 **Pre-canonical testnet reference release.** The six-contract core stays frozen at `v0.6.0` (`d7dfcb46`, `canonical: false`) on four Sepolia testnets. All opt-in contracts under `src/modules/` remain unaudited, off by default, and for local test benches only. `@glaux-eth/sdk` `0.13.0` is prepared in this checkout while npm currently serves `0.12.0` until `0.13.0` is published. [Release status](README.md#status)
