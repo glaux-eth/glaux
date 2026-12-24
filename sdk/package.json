@@ -10,7 +10,8 @@
     "directory": "sdk"
   },
   "bugs": {
-    "url": "https://github.com/glaux-eth/glaux/issues"
+    "url": "https://github.com/glaux-eth/glaux/issues",
+    "email": "glaux-eth@protonmail.com"
   },
   "type": "module",
   "sideEffects": false,
@@ -59,8 +60,7 @@
     "node": ">=20"
   },
   "publishConfig": {
-    "access": "public",
-    "tag": "alpha"
+    "access": "public"
   },
   "bin": {
     "glaux-sdk": "dist/esm/cli/main.js"
