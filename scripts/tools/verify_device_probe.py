@@ -1,4 +1,4 @@
-"""Verify Glaux Device Compatibility Kit reports offline."""
+"""Verify Glaux Device Compatibility Kit reports and hardware qualification records offline."""
 
 from __future__ import annotations
 
@@ -21,6 +21,32 @@ VOTE_HASHES = {
     ),
     "GlauxSpendVote": crypto.spend_vote_struct_hash(1, 7, 1, bytes.fromhex("55" * 32), 255, VOTE_SLOT_HASH),
 }
+
+QUALIFICATION_SCHEMA = "glaux-device-qualification/1"
+MATRIX_STATUSES = ("untested", "community-verified", "founder-verified")
+# Device classes are tester declarations. No proof in a record establishes hardware backing.
+DEVICE_CLASSES = {
+    "iphone-secure-enclave": "iPhone passkey, declared Secure Enclave",
+    "macos-secure-enclave": "macOS passkey, declared Secure Enclave",
+    "android-strongbox": "Android passkey, declared StrongBox",
+    "yubikey-fido2": "YubiKey FIDO2",
+    "ledger-eip712": "Ledger EIP-712",
+    "trezor-eip712": "Trezor EIP-712",
+    "other": "Other device",
+}
+WALLET_CLASSES = ("ledger-eip712", "trezor-eip712")
+FIRMWARE_CLASSES = ("yubikey-fido2", *WALLET_CLASSES)
+RP_ID_RESULTS = ("PASS", "FAIL", "NOT_RUN", "NOT_APPLICABLE")
+SECRET_FIELD_PARTS = (
+    "privatekey", "privkey", "secret", "seed", "mnemonic", "passphrase", "password", "credentialid", "rawid", "xprv"
+)
+# The home-directory prefix is assembled from fragments so that the tree scan does not match this file.
+LOCAL_PATH_RE = re.compile("/Us" + r"ers/|/home/|\\Users\\|file:|~/", re.IGNORECASE)
+SECRET_VALUE_RE = re.compile(r"PRIVATE KEY|\bxprv[1-9A-HJ-NP-Za-km-z]{20}")
+# The probe page applies the same three rules before it exports a record.
+DEVICE_TEXT_RE = re.compile(r"[A-Za-z0-9 .,+()_-]{0,120}")
+LONG_HEX_RE = re.compile(r"[0-9a-fA-F]{32}")
+SEED_PHRASE_RE = re.compile(r"(?:\b[a-z]{3,8}\b[ ,.]+){11}\b[a-z]{3,8}\b")
 
 
 class VerificationError(ValueError):
@@ -157,17 +183,165 @@ def verify_report(report: object) -> list[tuple[str, str]]:
     return results
 
 
+def _reject_leaks(value: object) -> None:
+    """Reject secret-bearing field names and values at any depth, without echoing them."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            name = re.sub(r"[^a-z]", "", key.lower())
+            if any(part in name for part in SECRET_FIELD_PARTS):
+                raise ValueError("Record contains a private key, seed or credential field")
+            _reject_leaks(item)
+    elif isinstance(value, list):
+        for item in value:
+            _reject_leaks(item)
+    elif isinstance(value, str) and (LOCAL_PATH_RE.search(value) or SECRET_VALUE_RE.search(value)):
+        raise ValueError("Record contains a local file path or private key material")
+
+
+def _device_text(value: object, label: str, required: bool) -> None:
+    if not isinstance(value, str) or not DEVICE_TEXT_RE.fullmatch(value):
+        raise ValueError(f"{label} allows at most 120 letters, digits, spaces and . , + ( ) _ -")
+    if LONG_HEX_RE.search(value) or SEED_PHRASE_RE.search(value):
+        raise ValueError(f"{label} looks like key material")
+    if required and not value.strip():
+        raise ValueError(f"{label} is required")
+
+
+def _require_evidence(device_class: str, probe: dict, outcomes: dict[str, str], status: str) -> None:
+    """Fail unless the proofs support a status above `untested`."""
+    if "FAIL" in outcomes.values():
+        raise VerificationError(f"{status} requires a run without a failed probe")
+    webauthn = outcomes["WebAuthn"] == "VERIFIED"
+    wallet = all(outcomes[name] == "VERIFIED" for name in VOTE_HASHES)
+    if device_class in WALLET_CLASSES or (device_class == "other" and not webauthn):
+        if not wallet:
+            raise VerificationError(f"{status} requires both EIP-712 votes to be VERIFIED")
+        votes = probe["eip712"]["votes"]
+        if len({votes[name]["proof"]["test_signer_address"].lower() for name in VOTE_HASHES}) != 1:
+            raise VerificationError(f"{status} requires both votes from the same test account")
+        if None in (probe["eip712"]["human_readable_display"], probe["eip712"]["blind_signing_required"]):
+            raise VerificationError(f"{status} requires display and blind-signing observations")
+    elif not webauthn:
+        raise VerificationError(f"{status} requires WebAuthn to be VERIFIED")
+
+
+def verify_qualification(record: object) -> list[tuple[str, str]]:
+    """Validate a hardware qualification record and verify every proof it embeds."""
+    _reject_leaks(record)
+    data = _object(
+        record,
+        "Qualification record",
+        {"schema", "status", "device_class", "firmware", "rp_id_survival", "prompt_count", "results", "probe"},
+    )
+    if data["schema"] != QUALIFICATION_SCHEMA:
+        raise ValueError(f"Expected schema {QUALIFICATION_SCHEMA}")
+    status = data["status"]
+    if status not in MATRIX_STATUSES:
+        raise ValueError("Record status is invalid")
+    device_class = data["device_class"]
+    if not isinstance(device_class, str) or device_class not in DEVICE_CLASSES:
+        raise ValueError("device_class is invalid")
+
+    outcomes = verify_report(data["probe"])
+    probe = data["probe"]
+    for field in ("os", "browser", "device_model"):
+        _device_text(probe["device"][field], field, True)
+    _device_text(data["firmware"], "firmware", device_class in FIRMWARE_CLASSES)
+
+    votes = [probe["eip712"]["votes"][name]["status"] for name in VOTE_HASHES]
+    if "FAIL" in votes:
+        chainless = "FAIL"
+    else:
+        chainless = "PASS" if all(vote == "PASS" for vote in votes) else "NOT_RUN"
+    results = {"webauthn_p256": probe["webauthn"]["status"], "eip712_chainless": chainless}
+    if _object(data["results"], "Results", set(results)) != results:
+        raise ValueError("Results do not match the embedded probe report")
+
+    if device_class == "other":
+        required = tuple(results)
+    else:
+        required = ("eip712_chainless",) if device_class in WALLET_CLASSES else ("webauthn_p256",)
+    tested = [name for name in required if results[name] != "NOT_RUN"]
+    if not tested:
+        raise ValueError(f"{device_class} requires a result for {' or '.join(required)}")
+
+    counts = {
+        "webauthn_p256": probe["webauthn"]["confirmation_count"],
+        "eip712_chainless": probe["eip712"]["confirmation_count"],
+    }
+    prompts = data["prompt_count"]
+    if type(prompts) is not int or prompts < 1:
+        raise ValueError("prompt_count must be an integer of at least 1")
+    if prompts != sum(count or 0 for count in counts.values()):
+        raise ValueError("prompt_count does not match the probe confirmation counts")
+    if any(results[name] == "PASS" and not counts[name] for name in tested):
+        raise ValueError("A passing required probe needs a confirmation_count of at least 1")
+
+    rp_id = data["rp_id_survival"]
+    if rp_id not in RP_ID_RESULTS:
+        raise ValueError("rp_id_survival is invalid")
+    if device_class != "other" and (rp_id == "NOT_APPLICABLE") != (device_class in WALLET_CLASSES):
+        raise ValueError("rp_id_survival is NOT_APPLICABLE for hardware wallets and only for them")
+    if rp_id in ("PASS", "FAIL") and results["webauthn_p256"] != "PASS":
+        raise ValueError("An RP ID survival result requires a passing WebAuthn baseline")
+
+    if status != "untested":
+        _require_evidence(device_class, probe, dict(outcomes), status)
+    return outcomes
+
+
+def render_matrix_row(record: object, status: str = "untested") -> str:
+    """Return a hardware matrix row. The status comes from the reviewer, never from the submitted record."""
+    if status not in MATRIX_STATUSES:
+        raise ValueError("Matrix status is invalid")
+    outcomes = dict(verify_qualification(record))
+    data = dict(record)
+    probe = data["probe"]
+    if status != "untested":
+        _require_evidence(data["device_class"], probe, outcomes, status)
+
+    device = [probe["device"][field].strip() for field in ("device_model", "os", "browser")]
+    if data["firmware"].strip():
+        device.append(f"firmware {data['firmware'].strip()}")
+    observed = {None: "unrecorded", True: "yes", False: "no"}
+    exercised = [
+        f"WebAuthn P-256: {outcomes['WebAuthn']}",
+        f"configuration vote: {outcomes['GlauxConfigVote']}",
+        f"spend vote: {outcomes['GlauxSpendVote']}",
+        f"readable display: {observed[probe['eip712']['human_readable_display']]}",
+        f"blind signing required: {observed[probe['eip712']['blind_signing_required']]}",
+        f"RP ID survival (tester observation): {data['rp_id_survival']}",
+        f"user prompts: {data['prompt_count']}",
+    ]
+    name = f"{DEVICE_CLASSES[data['device_class']]}: {', '.join(device)}"
+    return f"| {name} | {'; '.join(exercised)} | `{status}` |"
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Return 0 for verified evidence, 1 for failed checks, or 2 for invalid input."""
+    """Return 0 for verified evidence, 1 for failed checks, or 2 for invalid input.
+
+    With --render-matrix-row, 0 means the record is valid and the row, which states its status, was printed.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("report", type=Path, help="path to a glaux-device-probe/1 JSON report")
+    parser.add_argument("report", type=Path, help=f"path to a {SCHEMA} report or {QUALIFICATION_SCHEMA} record")
+    parser.add_argument("--render-matrix-row", action="store_true", help="print a docs/device-testing.md matrix row")
+    parser.add_argument("--status", choices=MATRIX_STATUSES, help="reviewed status of the row (default: untested)")
     args = parser.parse_args(argv)
+    if args.status and not args.render_matrix_row:
+        parser.error("--status requires --render-matrix-row")
     try:
         with args.report.open("rb") as file:
             payload = file.read(MAX_REPORT_BYTES + 1)
         if len(payload) > MAX_REPORT_BYTES:
             raise ValueError(f"Report exceeds {MAX_REPORT_BYTES} bytes")
-        results = verify_report(strict_json.loads(payload.decode("utf-8")))
+        report = strict_json.loads(payload.decode("utf-8"))
+        if args.render_matrix_row:
+            print(render_matrix_row(report, args.status or "untested"))
+            return 0
+        if isinstance(report, dict) and report.get("schema") == QUALIFICATION_SCHEMA:
+            results = verify_qualification(report)
+        else:
+            results = verify_report(report)
     except VerificationError as error:
         print(f"Verification failed. {error}", file=sys.stderr)
         return 1

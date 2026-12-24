@@ -66,6 +66,31 @@ For a same-credential comparison, use a separate test WebAuthn client that can r
 
 Keep credential handles private and identify them in notes with local labels. Browser and authenticator rules govern whether the credential can be invoked. Glaux checks the signature over `authenticatorData` and the reconstructed `clientDataJSON` and requires UP and UV. The contract does not inspect `rpIdHash` or `signCount`. A verified bundle therefore establishes the baseline assertion, while the comparison records whether the same credential could be invoked in each context. Use a WebAuthn credential and RP ID dedicated to glaux, and test exit signers without depending on the original app or a single relying-party domain. [Client guidance](client-guidance.md#custody-profiles) · [Credential and RP ID portability](evidence.md#verification-matrix)
 
+## Qualification records
+
+A qualification record (`glaux-device-qualification/1`) wraps the `glaux-device-probe/1` report with the device profile, so that one file supplies both the proofs and the matrix row. To export one, choose a **Device class**, fill in the device details, the prompt counts and the **RP ID survival check** result, then select **Export Qualification Record (JSON)**.
+
+| Field | Content |
+| --- | --- |
+| `status` | `untested` as exported. `community-verified` and `founder-verified` are accepted only with the proofs described above. |
+| `device_class` | `iphone-secure-enclave`, `macos-secure-enclave`, `android-strongbox`, `yubikey-fido2`, `ledger-eip712`, `trezor-eip712` or `other`. The class is a tester declaration and does not establish hardware backing. |
+| `firmware` | Firmware or wallet version. Required for YubiKey, Ledger and Trezor. |
+| `rp_id_survival` | `PASS`, `FAIL` or `NOT_RUN` for the [RP ID comparison](#rp-id-and-domain-survival); `NOT_APPLICABLE` for hardware wallets. `PASS` and `FAIL` need a passing WebAuthn baseline. |
+| `prompt_count` | Sum of the two recorded counts, at least `1`. |
+| `results` | `webauthn_p256` and `eip712_chainless`, matching the embedded report. Passkey and security-key classes need a `webauthn_p256` result. Hardware wallet classes need an `eip712_chainless` result, which takes both votes. `other` needs either. |
+| `probe` | The embedded report, with the same opt-in rules for proofs. |
+
+Device text is limited to letters, digits, spaces and `. , + ( ) _ -`. The verifier rejects private key, seed and credential fields, local file paths, and device text resembling key material. These checks cannot recognize every personal detail, so review the file before posting.
+
+Verify a record, then render its matrix row:
+
+```sh
+python3 -m scripts.tools.verify_device_probe glaux-device-qualification.json
+python3 -m scripts.tools.verify_device_probe glaux-device-qualification.json --render-matrix-row
+```
+
+The row states `untested` unless the reviewer adds `--status community-verified` or `--status founder-verified`. The submitted `status` field never sets the row status. A verified status requires no failed probe, plus a verified WebAuthn proof for a passkey or security key, or both verified votes from one test account with display and blind-signing observations for a hardware wallet. For `other`, either kind of evidence applies. With `--render-matrix-row`, exit `0` means the record is valid and the row was printed, including an `untested` row for a failed run. Exit `1` means a proof or the requested status failed verification, and exit `2` means invalid input. Add the report link when pasting a verified row.
+
 ## Submit a community test report
 
 Post the completed template in [Issue #26](https://github.com/glaux-eth/glaux/issues/26). Attach the exported JSON or paste it in a fenced `json` block. Failed and partial runs are welcome. Never paste seed phrases or private keys. Review the export, notes and errors for private origins, credential handles, serial numbers and personal account details. For wallet proofs, share only the opted-in throwaway test signer address and signatures.

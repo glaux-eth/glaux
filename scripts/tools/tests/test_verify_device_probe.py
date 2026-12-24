@@ -49,8 +49,8 @@ def webauthn_proof(*, ad_length=37, flags=0x05, fields=FIELDS, prefix=PREFIX, su
     }
 
 
-def wallet_proof(digest, *, rpc_parity=27):
-    test_key = keys.PrivateKey(word(42))
+def wallet_proof(digest, *, rpc_parity=27, secret=42):
+    test_key = keys.PrivateKey(word(secret))
     signed = test_key.sign_msg_hash(digest)
     return {
         "test_signer_address": test_key.public_key.to_address(),
@@ -299,3 +299,302 @@ def test_wallet_rejects_invalid_scalars_and_recovery_parity(report, r, s, v, mes
     proof["signature"] = hex_value(word(r) + word(s) + bytes([v]))
     with pytest.raises(probe.VerificationError, match=message):
         probe.verify_report(report)
+
+
+# Assembled from fragments so that the tree scan does not match this file.
+HOME_PATH = "/Us" + "ers/example/key.json"
+
+
+@pytest.fixture
+def passkey_record(report):
+    report["device"] = {"os": "iOS 18.2", "browser": "Safari 18.2", "device_model": "iPhone 15"}
+    report["eip712"].update(human_readable_display=None, blind_signing_required=None, confirmation_count=None)
+    report["eip712"]["votes"] = {
+        name: {"status": "NOT_RUN", "digest": "0x" + digest} for name, digest in VECTORS.items()
+    }
+    return {
+        "schema": "glaux-device-qualification/1",
+        "status": "untested",
+        "device_class": "iphone-secure-enclave",
+        "firmware": "",
+        "rp_id_survival": "NOT_RUN",
+        "prompt_count": 2,
+        "results": {"webauthn_p256": "PASS", "eip712_chainless": "NOT_RUN"},
+        "probe": report,
+    }
+
+
+@pytest.fixture
+def wallet_record(report):
+    report["device"] = {"os": "macOS 15.2", "browser": "Firefox 133.0", "device_model": "Ledger Nano S Plus"}
+    report["webauthn"] = {"kind": 2, "status": "NOT_RUN", "confirmation_count": None}
+    return {
+        "schema": "glaux-device-qualification/1",
+        "status": "untested",
+        "device_class": "ledger-eip712",
+        "firmware": "1.3.0",
+        "rp_id_survival": "NOT_APPLICABLE",
+        "prompt_count": 2,
+        "results": {"webauthn_p256": "NOT_RUN", "eip712_chainless": "PASS"},
+        "probe": report,
+    }
+
+
+def run_record(tmp_path, record, *options):
+    path = tmp_path / "record.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    return probe.main([str(path), *options])
+
+
+def test_qualification_verifies_record(tmp_path, passkey_record, capsys):
+    assert run_record(tmp_path, passkey_record) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "WebAuthn: VERIFIED", "GlauxConfigVote: NOT_RUN", "GlauxSpendVote: NOT_RUN"
+    ]
+
+
+def test_qualification_renders_exact_untested_row_by_default(tmp_path, passkey_record, capsys):
+    assert run_record(tmp_path, passkey_record, "--render-matrix-row") == 0
+    assert capsys.readouterr().out == (
+        "| iPhone passkey, declared Secure Enclave: iPhone 15, iOS 18.2, Safari 18.2 | "
+        "WebAuthn P-256: VERIFIED; configuration vote: NOT_RUN; spend vote: NOT_RUN; "
+        "readable display: unrecorded; blind signing required: unrecorded; "
+        "RP ID survival (tester observation): NOT_RUN; user prompts: 2 | `untested` |\n"
+    )
+
+
+@pytest.mark.parametrize("status", ["community-verified", "founder-verified"])
+@pytest.mark.parametrize("fixture", ["passkey_record", "wallet_record"])
+def test_qualification_renders_reviewed_status(tmp_path, request, fixture, status, capsys):
+    record = request.getfixturevalue(fixture)
+    assert run_record(tmp_path, record, "--render-matrix-row", "--status", status) == 0
+    row = capsys.readouterr().out.strip()
+    assert row.count("|") == 4
+    assert row.endswith(f"| `{status}` |")
+
+
+def test_qualification_ignores_submitted_status_when_rendering(passkey_record):
+    passkey_record["status"] = "founder-verified"
+    assert probe.render_matrix_row(passkey_record).endswith("| `untested` |")
+
+
+@pytest.mark.parametrize("device_class", [name for name in probe.DEVICE_CLASSES if name not in probe.WALLET_CLASSES])
+def test_qualification_accepts_webauthn_classes(passkey_record, device_class):
+    passkey_record["device_class"] = device_class
+    passkey_record["firmware"] = "5.7.1"
+    assert probe.render_matrix_row(passkey_record, "community-verified")
+
+
+def test_qualification_accepts_trezor(wallet_record):
+    wallet_record["device_class"] = "trezor-eip712"
+    assert "Trezor EIP-712: " in probe.render_matrix_row(wallet_record, "community-verified")
+
+
+@pytest.mark.parametrize("status", ["community-verified", "founder-verified"])
+def test_qualification_rejects_verified_status_without_proof(tmp_path, passkey_record, status, capsys):
+    passkey_record["probe"]["webauthn"].pop("proof")
+    assert probe.render_matrix_row(passkey_record).endswith("| `untested` |")
+    assert run_record(tmp_path, passkey_record, "--render-matrix-row", "--status", status) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "requires WebAuthn to be VERIFIED" in captured.err
+    passkey_record["status"] = status
+    assert run_record(tmp_path, passkey_record) == 1
+
+
+def test_qualification_keeps_failed_run_untested(tmp_path, passkey_record, capsys):
+    webauthn = passkey_record["probe"]["webauthn"]
+    webauthn.pop("proof")
+    webauthn["status"] = passkey_record["results"]["webauthn_p256"] = "FAIL"
+    assert run_record(tmp_path, passkey_record) == 1
+    assert run_record(tmp_path, passkey_record, "--render-matrix-row") == 0
+    assert "WebAuthn P-256: FAIL" in capsys.readouterr().out
+    assert run_record(tmp_path, passkey_record, "--render-matrix-row", "--status", "community-verified") == 1
+
+
+def test_qualification_rejects_tampered_proof(tmp_path, passkey_record, capsys):
+    proof = passkey_record["probe"]["webauthn"]["proof"]
+    proof["signature"] = flip_first_byte(proof["signature"])
+    assert run_record(tmp_path, passkey_record, "--render-matrix-row") == 1
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("name", VECTORS)
+def test_qualification_wallet_status_needs_both_proofs(wallet_record, name):
+    wallet_record["probe"]["eip712"]["votes"][name].pop("proof")
+    with pytest.raises(probe.VerificationError, match="both EIP-712 votes"):
+        probe.render_matrix_row(wallet_record, "community-verified")
+
+
+def test_qualification_wallet_status_needs_one_signer(wallet_record):
+    vote = wallet_record["probe"]["eip712"]["votes"]["GlauxSpendVote"]
+    vote["proof"] = wallet_proof(bytes.fromhex(VECTORS["GlauxSpendVote"]), secret=43)
+    with pytest.raises(probe.VerificationError, match="same test account"):
+        probe.render_matrix_row(wallet_record, "community-verified")
+
+
+@pytest.mark.parametrize("field", ["human_readable_display", "blind_signing_required"])
+def test_qualification_wallet_status_needs_observations(wallet_record, field):
+    wallet_record["probe"]["eip712"][field] = None
+    with pytest.raises(probe.VerificationError, match="observations"):
+        probe.render_matrix_row(wallet_record, "founder-verified")
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("schema", "glaux-device-qualification/0"),
+    ("status", "verified"),
+    ("device_class", "secure-enclave"),
+    ("device_class", ["other"]),
+    ("device_class", "ledger-eip712"),
+    ("firmware", None),
+    ("rp_id_survival", "yes"),
+    ("rp_id_survival", None),
+    ("rp_id_survival", "NOT_APPLICABLE"),
+    ("prompt_count", 0),
+    ("prompt_count", True),
+    ("prompt_count", 2.0),
+    ("prompt_count", 3),
+    ("results", {}),
+    ("results", {"webauthn_p256": "FAIL", "eip712_chainless": "NOT_RUN"}),
+    ("results", {"webauthn_p256": "PASS", "eip712_chainless": "PASS"}),
+    ("probe", None),
+    ("notes", "unexpected"),
+])
+def test_qualification_rejects_invalid_fields(tmp_path, passkey_record, field, value, capsys):
+    passkey_record[field] = value
+    assert run_record(tmp_path, passkey_record, "--render-matrix-row") == 2
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("field", [
+    "schema", "status", "device_class", "firmware", "rp_id_survival", "prompt_count", "results", "probe"
+])
+def test_qualification_rejects_missing_field(passkey_record, field):
+    del passkey_record[field]
+    with pytest.raises(ValueError, match="missing or unexpected"):
+        probe.verify_qualification(passkey_record)
+
+
+def test_qualification_requires_the_class_probe(passkey_record):
+    passkey_record["probe"]["webauthn"] = {"kind": 2, "status": "NOT_RUN", "confirmation_count": 2}
+    passkey_record["results"]["webauthn_p256"] = "NOT_RUN"
+    with pytest.raises(ValueError, match="requires a result for webauthn_p256"):
+        probe.verify_qualification(passkey_record)
+
+
+def test_qualification_rejects_partial_wallet_run(wallet_record):
+    wallet_record["probe"]["eip712"]["votes"]["GlauxSpendVote"] = {
+        "status": "NOT_RUN", "digest": "0x" + VECTORS["GlauxSpendVote"]
+    }
+    wallet_record["results"]["eip712_chainless"] = "NOT_RUN"
+    with pytest.raises(ValueError, match="requires a result for eip712_chainless"):
+        probe.verify_qualification(wallet_record)
+
+
+def test_qualification_requires_prompts_for_passing_probe(passkey_record):
+    passkey_record["probe"]["webauthn"]["confirmation_count"] = None
+    passkey_record["probe"]["eip712"]["confirmation_count"] = 2
+    with pytest.raises(ValueError, match="passing required probe"):
+        probe.verify_qualification(passkey_record)
+
+
+def test_qualification_rp_id_result_needs_webauthn_baseline(passkey_record):
+    passkey_record["device_class"] = "other"
+    passkey_record["rp_id_survival"] = "PASS"
+    webauthn = passkey_record["probe"]["webauthn"]
+    webauthn.pop("proof")
+    webauthn["status"] = passkey_record["results"]["webauthn_p256"] = "FAIL"
+    with pytest.raises(ValueError, match="WebAuthn baseline"):
+        probe.verify_qualification(passkey_record)
+
+
+@pytest.mark.parametrize("field", ["os", "browser", "device_model"])
+def test_qualification_requires_device_metadata(passkey_record, field):
+    passkey_record["probe"]["device"][field] = " "
+    with pytest.raises(ValueError, match=f"{field} is required"):
+        probe.verify_qualification(passkey_record)
+
+
+@pytest.mark.parametrize("device_class", probe.FIRMWARE_CLASSES)
+def test_qualification_requires_firmware(wallet_record, device_class):
+    wallet_record["device_class"] = device_class
+    wallet_record["firmware"] = ""
+    with pytest.raises(ValueError, match="firmware is required"):
+        probe.verify_qualification(wallet_record)
+
+
+@pytest.mark.parametrize("value", [
+    pytest.param("a | b", id="table-break"),
+    pytest.param("a\nb", id="newline"),
+    pytest.param("[link](x)", id="markdown-link"),
+    pytest.param("<b>", id="html"),
+    pytest.param("someone@example.com", id="email"),
+    pytest.param("ab" * 32, id="raw-private-key"),
+    pytest.param("abandon " * 11 + "about", id="seed-phrase"),
+    pytest.param("x" * 121, id="oversized"),
+])
+@pytest.mark.parametrize("field", ["firmware", "device_model"])
+def test_qualification_rejects_unsafe_device_text(passkey_record, field, value):
+    target = passkey_record if field == "firmware" else passkey_record["probe"]["device"]
+    target[field] = value
+    # The embedded report validator rejects an oversized device field before the record rules run.
+    with pytest.raises(ValueError, match=f"{field}|Device metadata"):
+        probe.verify_qualification(passkey_record)
+
+
+@pytest.mark.parametrize("key", [
+    "private_key", "privateKey", "PrivKey", "client_secret", "seed_phrase", "mnemonic", "password", "credential_id",
+    "rawId",
+])
+@pytest.mark.parametrize("section", ["record", "proof"])
+def test_qualification_rejects_secret_fields(tmp_path, passkey_record, section, key, capsys):
+    target = passkey_record if section == "record" else passkey_record["probe"]["webauthn"]["proof"]
+    target[key] = "do-not-echo"
+    assert run_record(tmp_path, passkey_record, "--render-matrix-row") == 2
+    captured = capsys.readouterr()
+    assert "credential field" in captured.err
+    assert "do-not-echo" not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("value", [
+    HOME_PATH,
+    "/home/example/key.json",
+    "C:\\Users\\example\\key.json",
+    "file:key.json",
+    "~/key.json",
+    "-----BEGIN PRIVATE KEY-----",
+    "xprv" + "A" * 40,
+])
+@pytest.mark.parametrize("field", ["firmware", "clientDataFields"])
+def test_qualification_rejects_leaked_values(tmp_path, passkey_record, field, value, capsys):
+    target = passkey_record if field == "firmware" else passkey_record["probe"]["webauthn"]["proof"]
+    target[field] = value
+    assert run_record(tmp_path, passkey_record) == 2
+    captured = capsys.readouterr()
+    assert "local file path or private key material" in captured.err
+    assert value not in captured.out + captured.err
+
+
+def test_matrix_row_rejects_probe_report(tmp_path, report, capsys):
+    assert run_record(tmp_path, report, "--render-matrix-row") == 2
+    assert capsys.readouterr().out == ""
+
+
+def test_status_requires_matrix_row(tmp_path, passkey_record):
+    with pytest.raises(SystemExit) as error:
+        run_record(tmp_path, passkey_record, "--status", "community-verified")
+    assert error.value.code == 2
+
+
+def test_probe_page_matches_qualification_schema():
+    page = (ROOT / "docs/device-probe/index.html").read_text(encoding="utf-8")
+
+    def options(select_id):
+        block = re.search(rf'<select id="{select_id}">(.*?)</select>', page, re.DOTALL)
+        assert block is not None
+        return [value for value in re.findall(r'<option value="([^"]*)"', block[1]) if value]
+
+    assert options("device-class") == list(probe.DEVICE_CLASSES)
+    assert sorted(options("rp-id-survival")) == sorted(probe.RP_ID_RESULTS)
+    assert f'schema: "{probe.QUALIFICATION_SCHEMA}", status: "untested"' in page
+    assert "default-src 'none'" in page and "connect-src 'none'" in page

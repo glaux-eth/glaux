@@ -22,6 +22,8 @@ Paste the JSON in a fenced code block or attach the downloaded file to [Issue #2
 
 The default report excludes wallet signatures and signer addresses. To enable offline wallet verification, turn on **Include the throwaway test signer address and signatures in my report** before signing. These signatures reveal the test account. The WebAuthn report includes a fresh test public key and assertion proof when the signed fields and origin are safe to share. Private origins and authenticator extensions can limit export to the local result.
 
+For the hardware matrix, choose a **Device class**, record the **RP ID survival check** result and select **Export Qualification Record (JSON)**. The [qualification record rules](../device-testing.md#qualification-records) describe its fields and how a reviewer renders a matrix row.
+
 ## Verify offline
 
 From the repository root, use a Python environment with the pinned dependencies from `scripts/requirements.lock` installed:

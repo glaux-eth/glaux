@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **Hardware qualification records (#26).** The [device probe](docs/device-probe/README.md) exports a `glaux-device-qualification/1` record, and [`scripts/tools/verify_device_probe.py`](scripts/tools/verify_device_probe.py) validates it and renders a [hardware matrix](docs/device-testing.md#hardware-qualification-matrix) row. Every matrix row remains `untested`.
+
 ## [0.13.0] - 2026-12-24
 
 **Pre-canonical testnet reference release.** The six-contract core stays frozen at `v0.6.0` (`d7dfcb46`, `canonical: false`) on four Sepolia testnets. All opt-in contracts under `src/modules/` remain unaudited, off by default, and for local test benches only. `@glaux-eth/sdk` `0.13.0` is prepared in this checkout while npm currently serves `0.12.0` until `0.13.0` is published. [Release status](README.md#status)

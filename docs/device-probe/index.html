@@ -85,12 +85,36 @@
     <div class="grid">
       <section class="card" aria-labelledby="device-title">
         <h2 id="device-title">Device details</h2>
-        <p class="hint">Optional. Use product names and versions. Leave out names, serial numbers, and account details.</p>
+        <p class="hint">Optional for the JSON report and needed for a qualification record. Use product names and versions. Leave out names, serial numbers, and account details.</p>
         <div class="grid fields">
           <label>Operating system <input id="os" maxlength="120" placeholder="iOS 18" autocomplete="off"></label>
           <label>Browser <input id="browser" maxlength="120" placeholder="Safari 18" autocomplete="off"></label>
           <label>Device model <input id="device-model" maxlength="120" placeholder="iPhone 15" autocomplete="off"></label>
+          <label>Device class
+            <select id="device-class">
+              <option value="">Choose a class</option>
+              <option value="iphone-secure-enclave">iPhone Secure Enclave</option>
+              <option value="macos-secure-enclave">macOS Secure Enclave</option>
+              <option value="android-strongbox">Android StrongBox</option>
+              <option value="yubikey-fido2">YubiKey FIDO2</option>
+              <option value="ledger-eip712">Ledger EIP-712</option>
+              <option value="trezor-eip712">Trezor EIP-712</option>
+              <option value="other">Other</option>
+            </select>
+          </label>
+          <label>Firmware or wallet version <input id="firmware" maxlength="120" placeholder="5.7.1" autocomplete="off"></label>
+          <label>RP ID survival check
+            <select id="rp-id-survival">
+              <option value="">Choose a result</option>
+              <option value="NOT_RUN">Not run</option>
+              <option value="PASS">Passed</option>
+              <option value="FAIL">Failed</option>
+              <option value="NOT_APPLICABLE">Not applicable (hardware wallet)</option>
+            </select>
+          </label>
         </div>
+        <p class="hint">This page cannot run the <a href="https://github.com/glaux-eth/glaux/blob/main/docs/device-testing.md#rp-id-and-domain-survival">RP ID survival comparison</a>. Record <strong>Passed</strong> or <strong>Failed</strong> only for a comparison run with a separate client.</p>
+        <p>User prompts recorded in both panels: <output id="prompt-count">0</output></p>
       </section>
 
       <section class="card" aria-labelledby="webauthn-title">
@@ -158,6 +182,12 @@
           <button id="download" type="button" class="secondary">Download JSON</button>
         </div>
         <p id="export-result" class="result" role="status"></p>
+        <h3>Hardware qualification record</h3>
+        <p class="hint">The record wraps the report above with the device profile. It is always exported as <code>untested</code>; a reviewer assigns any other status after offline verification. It carries the same proofs as the report preview, including the test signer address if you opted in.</p>
+        <div class="actions">
+          <button id="qualify" type="button">Export Qualification Record (JSON)</button>
+        </div>
+        <p id="qualify-result" class="result" role="status"></p>
       </section>
     </div>
   </main>
@@ -348,6 +378,7 @@
       for (const vote of Object.values(votes)) $(vote.button).disabled = active || !$("throwaway").checked;
       $("copy").disabled = active;
       $("download").disabled = active;
+      $("qualify").disabled = active;
     }
 
     async function run(task) {
@@ -509,8 +540,12 @@
       return /@|https?:\/\/|0x[0-9a-f]{40,}|[0-9a-f]{32,}|[\\/]/i.test(value) ? "" : value;
     }
 
-    function renderReport() {
-      const report = {
+    function totalPrompts() {
+      return (count("webauthn-count") ?? 0) + (count("wallet-count") ?? 0);
+    }
+
+    function buildReport() {
+      return {
         schema: "glaux-device-probe/1",
         device: {os: deviceField("os"), browser: deviceField("browser"), device_model: deviceField("device-model")},
         webauthn: {kind: 2, confirmation_count: count("webauthn-count"), ...webauthn},
@@ -521,8 +556,76 @@
             [name, {digest: vote.digest, ...vote.outcome}]))
         }
       };
-      $("report").value = JSON.stringify(report, null, 2) + "\n";
+    }
+
+    function renderReport() {
+      $("report").value = JSON.stringify(buildReport(), null, 2) + "\n";
+      $("prompt-count").textContent = String(totalPrompts());
       $("export-result").textContent = "";
+      $("qualify-result").textContent = "";
+      delete $("qualify-result").dataset.status;
+    }
+
+    // The offline validator applies the same rules to every record.
+    const walletClasses = ["ledger-eip712", "trezor-eip712"];
+    const firmwareClasses = ["yubikey-fido2", ...walletClasses];
+
+    function checkQualificationText(id, label, required) {
+      const value = $(id).value.trim();
+      requireCheck(/^[A-Za-z0-9 .,+()_-]{0,120}$/.test(value),
+        label + " allows only letters, digits, spaces and . , + ( ) _ -");
+      requireCheck(!/[0-9a-f]{32}/i.test(value) && !/(?:\b[a-z]{3,8}\b[ ,.]+){11}\b[a-z]{3,8}\b/.test(value),
+        label + " looks like key material.");
+      requireCheck(!required || value !== "", "Enter the " + label.toLowerCase() + ".");
+      return value;
+    }
+
+    function qualificationRecord() {
+      const deviceClass = $("device-class").value;
+      requireCheck(deviceClass !== "", "Choose a device class.");
+      checkQualificationText("os", "Operating system", true);
+      checkQualificationText("browser", "Browser", true);
+      checkQualificationText("device-model", "Device model", true);
+      const firmware = checkQualificationText("firmware", "Firmware or wallet version",
+        firmwareClasses.includes(deviceClass));
+
+      const probe = buildReport();
+      const votes = Object.values(probe.eip712.votes).map((vote) => vote.status);
+      const results = {
+        webauthn_p256: probe.webauthn.status,
+        eip712_chainless: votes.includes("FAIL") ? "FAIL" : votes.every((s) => s === "PASS") ? "PASS" : "NOT_RUN"
+      };
+      const wallet = walletClasses.includes(deviceClass);
+      const required = deviceClass === "other" ? Object.keys(results)
+        : [wallet ? "eip712_chainless" : "webauthn_p256"];
+      const tested = required.filter((name) => results[name] !== "NOT_RUN");
+      requireCheck(tested.length > 0, wallet ? "Sign both EIP-712 votes first."
+        : deviceClass === "other" ? "Run a probe first." : "Run the WebAuthn probe first.");
+      const counts = {webauthn_p256: probe.webauthn.confirmation_count,
+        eip712_chainless: probe.eip712.confirmation_count};
+      requireCheck(totalPrompts() >= 1 && tested.every((name) => results[name] !== "PASS" || counts[name] >= 1),
+        "Enter the prompt or confirmation count for each probe you ran.");
+
+      const rpId = $("rp-id-survival").value;
+      requireCheck(rpId !== "", "Record the RP ID survival check result.");
+      requireCheck(deviceClass === "other" || (rpId === "NOT_APPLICABLE") === wallet,
+        "RP ID survival is not applicable to hardware wallets and only to them.");
+      requireCheck((rpId !== "PASS" && rpId !== "FAIL") || results.webauthn_p256 === "PASS",
+        "An RP ID survival result needs a passing WebAuthn baseline.");
+
+      return {schema: "glaux-device-qualification/1", status: "untested", device_class: deviceClass, firmware,
+        rp_id_survival: rpId, prompt_count: totalPrompts(), results, probe};
+    }
+
+    function downloadJson(text, name) {
+      const url = URL.createObjectURL(new Blob([text], {type: "application/json"}));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = name;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
 
     $("create").addEventListener("click", () => run(createPasskey));
@@ -531,9 +634,19 @@
     for (const [name, vote] of Object.entries(votes)) {
       $(vote.button).addEventListener("click", () => run(() => signVote(name, vote)));
     }
-    for (const id of ["os", "browser", "device-model", "webauthn-count", "wallet-count", "display", "blind"]) {
+    for (const id of ["os", "browser", "device-model", "webauthn-count", "wallet-count", "display", "blind",
+      "firmware", "rp-id-survival"]) {
       $(id).addEventListener("input", renderReport);
     }
+    $("device-class").addEventListener("change", () => {
+      const deviceClass = $("device-class").value;
+      if (walletClasses.includes(deviceClass)) {
+        $("rp-id-survival").value = "NOT_APPLICABLE";
+      } else if (deviceClass !== "other" && $("rp-id-survival").value === "NOT_APPLICABLE") {
+        $("rp-id-survival").value = "";
+      }
+      renderReport();
+    });
     $("throwaway").addEventListener("change", () => {
       if (!$("throwaway").checked) {
         $("include-wallet-proof").checked = false;
@@ -559,15 +672,16 @@
       }
     });
     $("download").addEventListener("click", () => {
-      const url = URL.createObjectURL(new Blob([$("report").value], {type: "application/json"}));
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = "glaux-device-probe.json";
-      document.body.append(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      downloadJson($("report").value, "glaux-device-probe.json");
       $("export-result").textContent = "JSON download started.";
+    });
+    $("qualify").addEventListener("click", () => {
+      try {
+        downloadJson(JSON.stringify(qualificationRecord(), null, 2) + "\n", "glaux-device-qualification.json");
+        updateResult("qualify-result", "PASS", "Qualification record download started.");
+      } catch (error) {
+        updateResult("qualify-result", "FAIL", "Record not exported.", error);
+      }
     });
     $("include-wallet-proof").disabled = !$("throwaway").checked;
     updateButtons();
