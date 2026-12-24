@@ -26,6 +26,8 @@ import {
   EMPTY_CODE_HASH,
   EquivocationError,
   InMemorySlhCounterStore,
+  KIND_P256_RAW,
+  KIND_P256_WEBAUTHN,
   KIND_SECP256K1_EIP712,
   LocalSlhSigner,
   NICK,
@@ -34,6 +36,7 @@ import {
   OP_REMOVE,
   OP_REPLACE,
   OP_SET_MODULE,
+  P256_HALF_N,
   P256_N,
   P256RawSigner,
   SECP256K1_N,
@@ -56,6 +59,7 @@ import {
   configDigest,
   configStructHash,
   create2Address,
+  decodeBirthSegment,
   decodePqCertificate,
   decodeUpdateBlock,
   deploymentInitHash,
@@ -948,6 +952,74 @@ describe("Recovery Descriptor (v1) parse, serialize, validate, merge", () => {
       ],
     };
     assert.throws(() => mergeRecoveryDescriptors(classicalDescriptor, conflictingSnapshot), EquivocationError);
+  });
+
+  it("merges conjugate P-256 birth proofs from different chains and retains the base birth", async () => {
+    const { classicalDescriptor: base } = await getHistory();
+    const segment = decodeBirthSegment(base.birth.segment_bytes);
+    const curveProofs = segment.curveProofs.map(({ key, sig }) => ({
+      key,
+      sig: sig.kind === KIND_P256_RAW || sig.kind === KIND_P256_WEBAUTHN
+        ? { ...sig, s: bytesToHex(uintToBytes(P256_N - bytesToUint(hexToBytes(sig.s)), 32)) }
+        : sig,
+    }));
+    const incoming: RecoveryDescriptor = {
+      ...base,
+      birth: {
+        ...base.birth,
+        segment_bytes: bytesToHex(encodeBirthSegment({ ...segment, curveProofs })),
+        anchor: { chain_id: 421614n, block_number: 555n, tx_hash: bytesToHex(seed(0x55)) },
+      },
+    };
+    assert.notEqual(incoming.birth.segment_bytes, base.birth.segment_bytes);
+    const options = { trustedManifest: TRUSTED_MANIFEST };
+    assert.deepEqual(mergeRecoveryDescriptors(base, incoming, options).birth, base.birth);
+    assert.deepEqual(mergeRecoveryDescriptors(incoming, base, options).birth, incoming.birth);
+
+    const otherOpening = { ...segment.opening, salt: bytesToHex(seed(0x55)) };
+    const otherCommitment = hashOpeningCommitment(otherOpening);
+    assert.notEqual(otherCommitment, base.birth.commitment);
+    const otherSegment = bytesToHex(encodeBirthSegment({ ...segment, opening: otherOpening, curveProofs }));
+    // Keep the declared commitment to exercise the segment comparison independently.
+    const otherOpeningBirth = { ...incoming.birth, segment_bytes: otherSegment };
+    const otherDeclaredBirth = { ...incoming.birth, commitment: otherCommitment };
+    // A changed proof key leaves the opening's commitment intact.
+    const [first, second, third] = curveProofs;
+    assert.ok(first && second && third);
+    const otherKeySegment = bytesToHex(encodeBirthSegment({
+      ...segment,
+      curveProofs: [{ ...first, key: { ...first.key, key: second.key.key } }, second, third],
+    }));
+    const otherProofKeyBirth = { ...incoming.birth, segment_bytes: otherKeySegment };
+    for (const birth of [otherOpeningBirth, otherDeclaredBirth, otherProofKeyBirth]) {
+      assert.throws(
+        () => mergeRecoveryDescriptors(base, { ...incoming, birth }, { verifySignatures: false }),
+        refusedWith(CommitmentError, /different birth records/),
+      );
+    }
+  });
+
+  it("merges P-256 update signatures across the half-order boundary", async () => {
+    const { classicalDescriptor } = await getHistory();
+    const record = classicalDescriptor.updates[1]!;
+    const block = decodeUpdateBlock(record.block_bytes);
+    assert.equal(block.op, OP_ADD);
+    assert.equal(block.newSig.kind, KIND_P256_RAW);
+    const withS = (s: bigint): RecoveryDescriptor => {
+      const block_bytes = bytesToHex(encodeUpdateBlock({
+        ...block,
+        newSig: { ...block.newSig, s: bytesToHex(uintToBytes(s, 32)) },
+      }));
+      return {
+        ...classicalDescriptor,
+        updates: classicalDescriptor.updates.map((update) => update === record ? { ...record, block_bytes } : update),
+      };
+    };
+    const base = withS(P256_HALF_N);
+    const incoming = withS(P256_HALF_N + 1n);
+    const options = { verifySignatures: false }; // The boundary scalars exercise identity comparison only.
+    assert.equal(mergeRecoveryDescriptors(base, incoming, options).updates[1]?.block_bytes, base.updates[1]?.block_bytes);
+    assert.throws(() => mergeRecoveryDescriptors(base, withS(P256_HALF_N + 2n), options), EquivocationError);
   });
 
   it("normalizes P-256 and WebAuthn low-s only for update identity comparison, leaving secp256k1 and SLH-DSA strict", async () => {
