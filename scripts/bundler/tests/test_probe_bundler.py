@@ -4,6 +4,7 @@ import contextlib
 import http.client
 import io
 import json
+import sys
 import tempfile
 import unittest
 import urllib.error
@@ -198,6 +199,9 @@ class ClassifyBundlerErrorTest(OfflineTestCase):
         ({"code": -32500, "message": "validation ran out-of-gas"}, pb.GAS_EXCEEDED, None),
         ({"code": -32521, "message": "execution OOG"}, pb.RPC_OR_TRANSPORT, None),
         ({"code": -32500, "message": "AA23 reverted (or OOG)"}, pb.AA_VALIDATION, "AA23"),
+        ({"code": -32500, "message": "AA23 reverted (or  OOG)"}, pb.AA_VALIDATION, "AA23"),
+        ({"code": -32500, "message": "AA23 reverted (or\tout-of-gas)"}, pb.AA_VALIDATION, "AA23"),
+        ({"code": -32500, "message": "AA23 reverted (or OOG): actually out of gas"}, pb.GAS_EXCEEDED, "AA23"),
         ({"code": -32500, "message": "AA23 reverted (or out of gas)"}, pb.AA_VALIDATION, "AA23"),
         ({"code": -32500, "message": "AA13 initCode failed or OOG"}, pb.AA_VALIDATION, "AA13"),
         ({"code": -32500, "message": "AA13 initCode failed or out of gas"}, pb.AA_VALIDATION, "AA13"),
@@ -210,10 +214,15 @@ class ClassifyBundlerErrorTest(OfflineTestCase):
         ({"code": -32500, "message": "verification gas limit exceeded"}, pb.GAS_EXCEEDED, None),
         ({"code": -32500, "message": "out of gas"}, pb.GAS_EXCEEDED, None),
         ({"code": -32521, "message": "execution reverted: out of gas"}, pb.RPC_OR_TRANSPORT, None),
+        (
+            {"code": -32521, "message": "execution reverted: insufficient verificationGasLimit"},
+            pb.RPC_OR_TRANSPORT, None,
+        ),
         ({"code": -32500, "message": "AA23 reverted", "data": {"reason": "0x"}}, pb.AA_VALIDATION, "AA23"),
         ({"code": -32500, "message": "AA23 reverted", "data": {"revertData": "0x"}}, pb.AA_VALIDATION, "AA23"),
         ({"code": -32500, "message": "AA23 reverted", "data": "0x"}, pb.AA_VALIDATION, "AA23"),
         ({"code": -32500, "message": "AA23 reverted", "data": ""}, pb.AA_VALIDATION, "AA23"),
+        ({"code": -32500, "message": "AA23 reverted", "data": {"reason": "AA24"}}, pb.AA_VALIDATION, "AA23"),
         ({"code": -32500, "message": "AA20 account not deployed"}, pb.AA_VALIDATION, "AA20"),
         ({"code": -32500, "message": "AA21 didn't pay prefund 0x1000"}, pb.AA_VALIDATION, "AA21"),
         ({"code": -32500, "message": "AA21 didn't pay prefund 0x100"}, pb.AA_VALIDATION, "AA21"),
@@ -451,6 +460,10 @@ class HttpTransportTest(OfflineTestCase):
         self.assert_transport_error("not JSON", return_value=http_response(b"<html>ok</html>"))
         self.assert_transport_error("not JSON", return_value=http_response(b""))
         self.assert_transport_error("not JSON", return_value=http_response(b"\xff\xfe{}"))
+        if limit := sys.get_int_max_str_digits():
+            self.assert_transport_error(
+                "not JSON", return_value=http_response(b'{"result": ' + b"9" * (limit + 1) + b"}"),
+            )
         for body in (b"[1, 2]", b'"ok"', b"7", b"null"):
             with self.subTest(body=body):
                 self.assert_transport_error("not a JSON-RPC object", return_value=http_response(body))
@@ -902,6 +915,13 @@ class CliTest(OfflineTestCase):
                 },
                 pb.EXIT_RPC_ERROR,
             ),
+            "mixed_rpc_after_rejection": (
+                {
+                    ("p256_precompile_0x100", "birth"): AA24_ERROR,
+                    ("secp256k1_raw", "post_birth"): {"code": -32603, "message": "internal error"},
+                },
+                pb.EXIT_RPC_ERROR,
+            ),
         }
         for label, (errors, expected_status) in failing.items():
             fake = mock.patch.object(pb, "http_transport", return_value=FakeBundler(errors=errors))
@@ -933,6 +953,39 @@ class CliTest(OfflineTestCase):
             for fragment in SECRET_FRAGMENTS:
                 self.assertNotIn(fragment, output + stderr.replace("probe_bundler", ""))
 
+    def test_entrypoint_rpc_failure_is_independent_of_message_text(self):
+        for reply in (
+            {"error": {"code": -32603, "message": "EntryPoint v0.7 is not served by this bundler"}},
+            {"result": [None]},
+            {"result": [pb.ENTRYPOINT_V07], "error": {"code": -32603, "message": "internal error"}},
+        ):
+            fake = mock.Mock(return_value=reply)
+            with self.subTest(reply=reply), mock.patch.object(pb, "http_transport", return_value=fake):
+                status, output = self.run_cli("--rpc-url", RPC_URL)
+                self.assertEqual(status, pb.EXIT_RPC_ERROR)
+                self.assertFalse(json.loads(output)["entrypoint_supported"])
+                self.assertNotIn("_entrypoint_rpc_failed", json.loads(output))
+                fake.assert_called_once_with(pb.ENTRYPOINTS_METHOD, [])
+
+    def test_chain_check_distinguishes_rpc_failure_from_mismatch(self):
+        for reply in (
+            pb.TransportError(f"unreachable {SECRET_URL}"),
+            {"error": {"code": -32603, "message": f"upstream {SECRET_URL} down"}},
+            {"result": "not a chain ID"},
+        ):
+            fake = mock.Mock(side_effect=[reply])
+            with self.subTest(reply=type(reply)), mock.patch.object(pb, "http_transport", return_value=fake):
+                status, output, stderr = self.run_cli_with_stderr("--rpc-url", SECRET_URL, "--chain-id", "1")
+                self.assertEqual((status, output), (pb.EXIT_RPC_ERROR, ""))
+                for fragment in SECRET_FRAGMENTS:
+                    self.assertNotIn(fragment, stderr.removeprefix("probe_bundler:"))
+                fake.assert_called_once_with(pb.CHAIN_ID_METHOD, [])
+        fake = mock.Mock(return_value={"result": "0x2105"})
+        with mock.patch.object(pb, "http_transport", return_value=fake), self.assertRaises(SystemExit) as raised:
+            self.run_cli("--rpc-url", RPC_URL, "--chain-id", "1")
+        self.assertEqual(raised.exception.code, pb.EXIT_USAGE_ERROR)
+        fake.assert_called_once_with(pb.CHAIN_ID_METHOD, [])
+
     def test_exit_status_is_3_when_an_estimation_call_fails_in_transport(self):
         def flaky(method, params):
             if method == pb.ESTIMATE_METHOD:
@@ -963,6 +1016,11 @@ class CliTest(OfflineTestCase):
                     [{"result": "0x1"}, {"error": {"code": -32603, "message": "internal error"}}],
                     pb.EXIT_RPC_ERROR,
                 ),
+                (
+                    "native_transport_with_revert_wording",
+                    [{"result": "0x1"}, pb.TransportError("upstream reported execution reverted")],
+                    pb.EXIT_RPC_ERROR,
+                ),
             )
             for label, replies, expected_status in cases:
                 fake_call = mock.Mock(side_effect=replies)
@@ -972,8 +1030,16 @@ class CliTest(OfflineTestCase):
                     )
                 self.assertEqual(status, expected_status)
         tx_hash = "0x" + "34" * 32
+        reverted_receipt = {"transactionHash": tx_hash, "blockNumber": "0x1", "gasUsed": "0x5", "status": "0x0"}
         receipt_cases = (
             ("pending", [{"result": "0x1"}, {"result": None}], pb.EXIT_BUNDLER_REJECTED),
+            ("included_revert", [{"result": "0x1"}, {"result": reverted_receipt}], pb.EXIT_OK),
+            ("malformed", [{"result": "0x1"}, {"result": {}}], pb.EXIT_RPC_ERROR),
+            (
+                "mismatched",
+                [{"result": "0x1"}, {"result": reverted_receipt | {"transactionHash": "0x" + "12" * 32}}],
+                pb.EXIT_RPC_ERROR,
+            ),
             ("transport", [{"result": "0x1"}, pb.TransportError("timeout")], pb.EXIT_RPC_ERROR),
             (
                 "rpc_internal",
@@ -990,6 +1056,12 @@ class CliTest(OfflineTestCase):
     def test_exit_status_for_submit_mode(self):
         path = write_operations(self, [operation_entry("signed", "post_birth", SIGNED_OPERATION)])
         base = [{"result": "0x1"}, {"result": [pb.ENTRYPOINT_V07]}, {"result": OK_ESTIMATE}]
+        op_hash = pb._userop_hash(pb._pack_userop(SIGNED_OPERATION), 1, pb.ENTRYPOINT_V07)
+        admitted = [*base, {"result": op_hash}]
+        receipt = {
+            "userOpHash": op_hash, "actualGasUsed": "0x1", "success": True,
+            "receipt": {"transactionHash": "0x" + "42" * 32, "blockNumber": "0x1", "status": "0x1"},
+        }
         cases = (
             (
                 "submit_aa23",
@@ -1002,6 +1074,13 @@ class CliTest(OfflineTestCase):
                 [*base, {"error": {"code": -32603, "message": "internal error"}}],
                 pb.EXIT_RPC_ERROR,
             ),
+            ("submit_pending", [*admitted, {"result": None}], pb.EXIT_OK),
+            ("submit_bad_receipt", [*admitted, {"result": {}}], pb.EXIT_RPC_ERROR),
+            (
+                "submit_transaction_lookup_failure",
+                [*admitted, {"result": receipt}, {"error": {"code": -32603, "message": "internal error"}}],
+                pb.EXIT_RPC_ERROR,
+            ),
         )
         for label, replies, expected_status in cases:
             fake_call = mock.Mock(side_effect=replies)
@@ -1010,6 +1089,41 @@ class CliTest(OfflineTestCase):
                     "--rpc-url", RPC_URL, "--chain-id", "1", "--ops-json", str(path), "--submit",
                 )
             self.assertEqual(status, expected_status)
+
+    def test_cli_parse_errors_never_echo_supplied_arguments(self):
+        cases = ([SECRET_URL], ["--chain-id", SECRET_URL], ["--rpc-url", SECRET_URL, "--dry-run", "--tx-hash", ""])
+        for argv in cases:
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with self.subTest(argv=argv), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as raised:
+                    pb.main(argv)
+                self.assertEqual((raised.exception.code, stdout.getvalue()), (pb.EXIT_USAGE_ERROR, ""))
+                self.assertNotIn(SECRET_URL, stderr.getvalue())
+
+    def test_cli_redacts_short_and_json_escaped_credentials_in_all_report_outputs(self):
+        url = "https://bundler.invalid/rpc?auth=qZ9&other=%22a%5Cb"
+        detail = {"reason": 'prefixqZ9suffix and "a\\b'}
+        reply = {"code": -32603, "message": "internal error", "data": detail}
+        fake = FakeBundler(errors={("p256_precompile_0x100", "birth"): reply})
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(pb, "http_transport", return_value=fake):
+            target = Path(directory) / "report.json"
+            status, stdout, stderr = self.run_cli_with_stderr("--rpc-url", url, "--json-out", str(target))
+            self.assertEqual(status, pb.EXIT_RPC_ERROR)
+            written = target.read_text(encoding="utf-8")
+        self.assertEqual(written, stdout)
+        outcome = json.loads(written)["results"][0]["outcome"]
+        self.assertEqual(outcome["message"], 'internal error {"reason": "prefix<redacted>suffix and <redacted>"}')
+        self.assertNotIn("qZ9", written + stderr)
+
+    def test_dry_run_redacts_endpoint_echoes_from_custom_input(self):
+        path = write_operations(self, [
+            operation_entry(SECRET_URL, "post_birth", SIGNED_OPERATION | {"extra": "prefixsecret123suffix"})
+        ])
+        status, output = self.run_cli("--dry-run", "--rpc-url", SECRET_URL, "--ops-json", str(path))
+        self.assertEqual(status, pb.EXIT_OK)
+        payload = json.loads(output)[0]
+        self.assertEqual(payload["profile"], "<redacted>")
+        self.assertEqual(payload["params"][0]["extra"], "prefix<redacted>suffix")
 
     def test_cli_help_documents_all_exit_codes(self):
         stdout = io.StringIO()
