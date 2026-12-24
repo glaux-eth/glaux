@@ -357,12 +357,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json-out", type=Path, help="write the manifest to this file instead of stdout")
     args = parser.parse_args(argv)
     try:
+        if args.json_out is not None:
+            if args.json_out.is_symlink():
+                raise ValueError(f"--json-out must not be a symlink: {args.json_out}")
+            if args.json_out.exists() and not args.json_out.is_file():
+                raise ValueError(f"--json-out must be a regular file: {args.json_out}")
         if args.salt is None:  # the group is required, so the only scheme, `v1`, was chosen
             salts = v1_salts()
         else:
-            salts = dict.fromkeys(CONTRACT, bytes.fromhex(args.salt.removeprefix("0x")))
+            raw_salt = args.salt.removeprefix("0x")
+            if any(char.isspace() for char in raw_salt):
+                raise ValueError("salt must not contain whitespace")
+            salts = dict.fromkeys(CONTRACT, bytes.fromhex(raw_salt))
         manifest = compute_dag_manifest(load_forge_artifacts(args.out), salts)
-    except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, RecursionError) as exc:
         print(f"manifest: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
     text = json.dumps(manifest, indent=2, sort_keys=True) + "\n"

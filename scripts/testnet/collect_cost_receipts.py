@@ -85,7 +85,7 @@ MIN_GAS_USED = 21_000
 UINT64_LIMIT = 2**64
 DEFAULT_TIMEOUT_SECONDS = 20.0
 MESSAGE_LIMIT = 500
-_TRANSPORT_ERRORS = (TransportError, http.client.HTTPException, OSError, ValueError, OverflowError)
+_TRANSPORT_ERRORS = (TransportError, http.client.HTTPException, OSError, ValueError, OverflowError, RecursionError)
 
 MANIFEST_FIELDS = frozenset({"chains"})
 CHAIN_FIELDS = frozenset({"chain_id", "txs"})

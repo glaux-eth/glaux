@@ -897,3 +897,14 @@ def test_rpc_caller_returns_the_bare_result() -> None:
     call = collector.rpc_caller(transport, URLS[BASE])
     assert call("eth_chainId", []) == "0x14a34"
     transport.assert_called_once_with("eth_chainId", [])
+
+
+def test_rpc_caller_scrubs_recursion_error_from_transport() -> None:
+    transport = Mock(side_effect=RecursionError(f"deep reply from {LEAK_URL}"))
+    call = collector.rpc_caller(transport, LEAK_URL)
+    with pytest.raises(RpcError, match="eth_chainId: transport failure"):
+        call("eth_chainId", [])
+    try:
+        call("eth_chainId", [])
+    except RpcError as exc:
+        _assert_no_secret(str(exc))

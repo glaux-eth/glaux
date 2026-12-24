@@ -3370,3 +3370,128 @@ def test_strict_p256_fails_without_the_native_precompile(flags: list[str], capsy
     assert _detail(entry, "p256_precompile")["p256_mode"] == "software_fallback"
     assert entry["warnings"] == []
     assert captured.err == "custom: NOT QUALIFIED (p256_precompile)\n"
+
+
+def test_http_rpc_call_handles_deeply_nested_json_without_leaking(monkeypatch: pytest.MonkeyPatch) -> None:
+    nested = b"[" * 20_000 + b"]" * 20_000
+    assert len(nested) < qn.MAX_REPLY_BYTES
+    _serve(monkeypatch, lambda request, timeout=None: io.BytesIO(nested))
+
+    with pytest.raises(qn.RpcError) as caught:
+        qn.http_rpc_call(OVERRIDE_URL, "eth_chainId", [])
+    assert str(caught.value) == "eth_chainId: transport failure (RecursionError)"
+    assert "secret" not in str(caught.value)
+    assert "rpc.invalid" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(b'{"jsonrpc": "1.0", "id": 1, "result": "0x1"}', id="wrong-jsonrpc-version"),
+        pytest.param(b'{"jsonrpc": "2.0", "id": 2, "result": "0x1"}', id="wrong-id"),
+        pytest.param(b'{"jsonrpc": "2.0", "id": true, "result": "0x1"}', id="bool-id"),
+        pytest.param(b'{"jsonrpc": "2.0", "id": 1, "result": "0x1", "error": null}', id="result-and-null-error"),
+    ],
+)
+def test_http_rpc_call_rejects_bad_jsonrpc_envelope(monkeypatch: pytest.MonkeyPatch, body: bytes) -> None:
+    _serve(monkeypatch, lambda request, timeout=None: io.BytesIO(body))
+
+    with pytest.raises(qn.RpcError, match="^eth_chainId: malformed reply$"):
+        qn.http_rpc_call("https://rpc.invalid", "eth_chainId", [])
+
+
+def test_qualification_cli_rejects_deeply_nested_manifest_before_rpc(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("[" * 20_000 + "]" * 20_000, encoding="utf-8")
+    calls: list[str] = []
+
+    def transport(url: str, method: str, params: list[Any]) -> Any:
+        calls.append(method)
+        raise AssertionError("unexpected RPC")
+
+    args = ["--custom-rpc", OVERRIDE_URL, "--manifest", str(manifest)]
+    assert qn.main(args, transport) == 2
+    assert calls == []
+    err = capsys.readouterr().err
+    assert "RecursionError" in err
+    assert "secret" not in err
+    assert "rpc.invalid" not in err
+
+
+@pytest.mark.parametrize("kind", ["symlink", "dangling", "directory", "missing-parent", "same-as-manifest"])
+def test_qualification_cli_rejects_unsafe_json_out_before_rpc(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], kind: str
+) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("{}", encoding="utf-8")
+    target = tmp_path / "target.json"
+    target.write_text("keep", encoding="utf-8")
+    if kind == "symlink":
+        out = tmp_path / "out.json"
+        out.symlink_to(target)
+    elif kind == "dangling":
+        out = tmp_path / "out.json"
+        out.symlink_to(tmp_path / "absent.json")
+    elif kind == "directory":
+        out = tmp_path
+    elif kind == "missing-parent":
+        out = tmp_path / "missing" / "out.json"
+    else:
+        out = manifest
+
+    calls: list[str] = []
+
+    def transport(url: str, method: str, params: list[Any]) -> Any:
+        calls.append(method)
+        raise AssertionError("unexpected RPC")
+
+    args = ["--custom-rpc", OVERRIDE_URL, "--manifest", str(manifest), "--json-out", str(out)]
+    assert qn.main(args, transport) == 2
+    assert calls == []
+    assert target.read_text(encoding="utf-8") == "keep"
+    err = capsys.readouterr().err
+    assert "--json-out" in err
+    assert "secret" not in err
+
+
+@pytest.mark.parametrize("flag", ["--manifest", "--json-out"])
+def test_qualification_cli_rejects_url_in_local_path_flags(flag: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as caught:
+        qn.main(["--networks", "ethereum-sepolia", flag, OVERRIDE_URL])
+    assert caught.value.code == 2
+    err = capsys.readouterr().err
+    assert "secret" not in err
+    assert "rpc.invalid" not in err
+
+
+def test_qualification_cli_rejects_rpc_override_without_equals(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as caught:
+        qn.main(["--networks", "ethereum-sepolia", "--rpc", "ethereum-sepolia"])
+    assert caught.value.code == 2
+    assert "--rpc takes NET=URL" in capsys.readouterr().err
+
+
+def test_manifest_cli_rejects_whitespace_salt_symlink_and_deep_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = _write(tmp_path / "out", _documents())
+    spaced_salt = "0x" + " 11" * 32
+    assert mf.main(["--salt", spaced_salt, "--out", str(out)]) == 2
+    assert "whitespace" in capsys.readouterr().err
+
+    target = tmp_path / "target.json"
+    target.write_text("keep", encoding="utf-8")
+    link = tmp_path / "manifest.json"
+    link.symlink_to(target)
+    assert mf.main(["--salt", SALT_HEX, "--out", str(out), "--json-out", str(link)]) == 2
+    assert "symlink" in capsys.readouterr().err
+    assert target.read_text(encoding="utf-8") == "keep"
+
+    deep = tmp_path / "deep"
+    artifact = deep / "P256Verifier.sol" / "P256Verifier.json"
+    artifact.parent.mkdir(parents=True)
+    artifact.write_text("[" * 20_000 + "]" * 20_000, encoding="utf-8")
+    assert mf.main(["--salt", SALT_HEX, "--out", str(deep)]) == 2
+    assert "RecursionError" in capsys.readouterr().err

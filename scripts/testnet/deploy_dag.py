@@ -236,11 +236,20 @@ cast() {{
     return script + "\n".join(f"{line} >/dev/null" for line in lines) + "\n"
 
 
-def _write_json(data: dict[str, Any], path: Path | None, *, script_stdout: bool = False) -> None:
-    text = json.dumps(data, indent=2, sort_keys=True) + "\n"
-    if path is None:
-        (sys.stderr if script_stdout else sys.stdout).write(text)
-        return
+def _check_output_path(path: Path, forbidden: tuple[Path, ...], label: str) -> None:
+    if path.is_symlink():
+        raise ValueError(f"{label} must not be a symlink: {path}")
+    if path.exists() and not path.is_file():
+        raise ValueError(f"{label} must be a regular file: {path}")
+    resolved = path.resolve()
+    for other in forbidden:
+        if resolved == other.resolve() or (path.exists() and other.exists() and path.samefile(other)):
+            raise ValueError(f"{label} must be distinct from {other}")
+
+
+def _write_text_atomic(text: str, path: Path) -> None:
+    if path.is_symlink():
+        raise ValueError(f"output path must not be a symlink: {path}")
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as output:
         temp = Path(output.name)
         try:
@@ -249,6 +258,14 @@ def _write_json(data: dict[str, Any], path: Path | None, *, script_stdout: bool 
             temp.replace(path)
         finally:
             temp.unlink(missing_ok=True)
+
+
+def _write_json(data: dict[str, Any], path: Path | None, *, script_stdout: bool = False) -> None:
+    text = json.dumps(data, indent=2, sort_keys=True) + "\n"
+    if path is None:
+        (sys.stderr if script_stdout else sys.stdout).write(text)
+        return
+    _write_text_atomic(text, path)
 
 
 def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> int:
@@ -308,6 +325,10 @@ def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> in
             return 0
         validate_rpc_url(rpc, allow_insecure_http=args.allow_insecure_rpc)
         nodes = _deployment_nodes(manifest)
+        if args.record_out is not None:
+            _check_output_path(args.record_out, (args.manifest,), "--record-out")
+        if args.cast_script is not None and args.cast_script != "-":
+            _check_output_path(Path(args.cast_script), (args.manifest,), "--cast-script")
     except (OSError, ValueError, RecursionError) as exc:
         print(f"deploy_dag: {redact(str(exc), rpc)}", file=sys.stderr)
         return 2
@@ -339,7 +360,9 @@ def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> in
                 if args.cast_script == "-":
                     sys.stdout.write(script)
                 else:
-                    Path(args.cast_script).write_text(script, encoding="utf-8")
+                    script_path = Path(args.cast_script)
+                    _check_output_path(script_path, (args.manifest,), "--cast-script")
+                    _write_text_atomic(script, script_path)
     except (DeploymentError, OSError, RpcError, ValueError) as exc:
         print(f"deploy_dag: {redact(str(exc), rpc)}", file=sys.stderr)
         return 1

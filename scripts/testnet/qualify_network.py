@@ -293,10 +293,16 @@ def http_rpc_call(url: str, method: str, params: list[Any], timeout: float = 20.
             answer = json.loads(raw)
     except _RedirectRejected as exc:
         raise RpcError(f"{method}: redirect rejected") from exc
-    except (OSError, ValueError, http.client.HTTPException) as exc:
+    except (OSError, ValueError, RecursionError, http.client.HTTPException) as exc:
         # The URL stays out of the message: it may embed a credential.
         raise RpcError(f"{method}: transport failure ({type(exc).__name__})") from exc
-    if not isinstance(answer, dict) or "result" not in answer or answer.get("error") is not None:
+    if (
+        not isinstance(answer, dict)
+        or ("jsonrpc" in answer and answer["jsonrpc"] != "2.0")
+        or ("id" in answer and (type(answer["id"]) is not int or answer["id"] != 1))
+        or "result" not in answer
+        or "error" in answer
+    ):
         error = answer.get("error") if isinstance(answer, dict) else None
         raw_message = error.get("message") if isinstance(error, dict) else None
         # A provider may echo the request URL in its error message: scrub it for the same reason.
@@ -874,6 +880,27 @@ def build_report(
     return {"schema": SCHEMA, "qualified": qualified, "networks": networks}
 
 
+def _local_path(value: str) -> Path:
+    # Path collapses `//`, which would hide a misplaced URL from `redact`.
+    if "://" in value:
+        raise argparse.ArgumentTypeError("expected a local file path")
+    return Path(value)
+
+
+def _check_json_out(path: Path, manifest_path: Path | None) -> None:
+    if path.is_symlink():
+        raise ValueError(f"--json-out must not be a symlink: {path}")
+    if path.exists() and not path.is_file():
+        raise ValueError(f"--json-out must be a regular file: {path}")
+    if not path.parent.is_dir():
+        raise ValueError(f"--json-out directory does not exist: {path.parent}")
+    if manifest_path is not None and (
+        path.resolve() == manifest_path.resolve()
+        or (path.exists() and manifest_path.exists() and path.samefile(manifest_path))
+    ):
+        raise ValueError("--json-out and --manifest must be distinct files")
+
+
 def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> int:
     """Run the command line and return the exit code."""
     parser = argparse.ArgumentParser(
@@ -891,7 +918,7 @@ def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> in
         action="store_true",
         help="require the native P-256 precompile at 0x100, also with --core-only or --allow-software-p256",
     )
-    parser.add_argument("--json-out", type=Path, help="write the JSON report to this file instead of stdout")
+    parser.add_argument("--json-out", type=_local_path, help="write the JSON report to this file instead of stdout")
     parser.add_argument(
         "--rpc", action="append", default=[], metavar="NET=URL", help="override one network's RPC (https://)"
     )
@@ -901,7 +928,11 @@ def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> in
         help="accept a plain http:// override (a local node, say): the URL and every request travel unencrypted",
     )
     parser.add_argument(
-        "--manifest", type=Path, default=None, metavar="FILE", help="also verify the DAG of this deployment manifest"
+        "--manifest",
+        type=_local_path,
+        default=None,
+        metavar="FILE",
+        help="also verify the DAG of this deployment manifest",
     )
     args, unknown = parser.parse_known_args(argv)
     if unknown:
@@ -935,8 +966,8 @@ def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> in
         custom_network = Network(name, chain_id, args.custom_rpc, FEE_ORACLES[oracle])
     overrides: dict[str, str] = {}
     for item in args.rpc:
-        name, _, url = item.partition("=")
-        if name not in names:
+        name, separator, url = item.partition("=")
+        if not separator or name not in names:
             parser.error("--rpc takes NET=URL with a requested network and an https:// URL")
         try:
             validate_rpc_url(url, allow_insecure_http=args.allow_insecure_rpc)
@@ -944,16 +975,22 @@ def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> in
             # The message never echoes the URL.
             parser.error(f"--rpc {name}: {exc}")
         overrides[name] = url
+    endpoints = [*overrides.values()]
+    if custom_network is not None:
+        endpoints.append(custom_network.rpc)
+    if args.json_out is not None:
+        try:
+            _check_json_out(args.json_out, args.manifest)
+        except (OSError, ValueError) as exc:
+            print(redact(f"qualify_network: {exc}", *endpoints), file=sys.stderr)
+            return 2
     manifest: dict[str, Any] | None = None
     if args.manifest is not None:
         # Read and validated here, before any request leaves; `ValueError` covers malformed JSON and UTF-8 as well.
         try:
             manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
             extract_manifest_nodes(manifest)
-        except (OSError, ValueError) as exc:
-            endpoints = [*overrides.values()]
-            if custom_network is not None:
-                endpoints.append(custom_network.rpc)
+        except (OSError, ValueError, RecursionError) as exc:
             message = f"qualify_network: invalid manifest: {type(exc).__name__}: {exc}"
             print(redact(message, *endpoints), file=sys.stderr)
             return 2
@@ -971,7 +1008,12 @@ def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> in
     )
     text = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.json_out is not None:
-        args.json_out.write_text(text, encoding="utf-8")
+        try:
+            _check_json_out(args.json_out, args.manifest)
+            args.json_out.write_text(text, encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            print(redact(f"qualify_network: cannot write --json-out: {exc}", *endpoints), file=sys.stderr)
+            return 2
     else:
         sys.stdout.write(text)
     for name, entry in report["networks"].items():
