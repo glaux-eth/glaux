@@ -190,7 +190,7 @@ class RpcClient:
         self._url, self._transport = url, transport
         # The shared diagnostic scrubber matches short tokens only at word boundaries. A node may
         # concatenate one with other text or return a numeric query value as a JSON number.
-        parts, _ = rpc_url._endpoint_parts(url)
+        parts, _ = rpc_url._endpoint_parts(url, strict=False)
         endpoint = urllib.parse.urlsplit(url)
         # Some providers put the credential in a subdomain or in a named path parameter.
         host = endpoint.hostname or ""

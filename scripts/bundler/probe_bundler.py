@@ -28,8 +28,9 @@ URL, which may embed an API key: every message taken from the bundler or the
 transport is scrubbed of any URL and of the endpoint's secret-bearing parts
 (`scripts.tools.rpc_url.redact`) before it is truncated.
 
-The exit status is 0 only when the bundler serves EntryPoint v0.7 and accepts
-every estimation; any rejected or failed estimation exits 1, a usage error 2.
+The exit status is 0 on success, 1 on rejection, unsupported EntryPoint v0.7
+or a pending receipt lookup, 2 on usage or invalid input, and 3 on network,
+transport, or RPC failure.
 
 Usage::
 
@@ -81,6 +82,13 @@ BUNDLER_OUTCOME_CATEGORIES = (
     ACCEPTED, PRECOMPILE_REJECTED, GAS_EXCEEDED, USEROP_SIZE_EXCEEDED, SIGNATURE_ERROR, AA_VALIDATION, RPC_OR_TRANSPORT,
 )
 
+EXIT_OK = 0
+EXIT_BUNDLER_REJECTED = 1
+EXIT_USAGE_ERROR = 2
+EXIT_RPC_ERROR = 3
+
+_UNSUPPORTED_ENTRYPOINT_ERROR = "EntryPoint v0.7 is not served by this bundler"
+
 OPCODE_VALIDATION_CODE = -32502  # ERC-4337 JSON-RPC: rejected by the ERC-7562 opcode validation
 EXECUTION_REVERTED_CODE = -32521  # ERC-4337 JSON-RPC: reverted during the execution phase
 BIRTH_EXTRA_VERIFICATION_GAS = 500_000
@@ -95,8 +103,8 @@ P256_PRECOMPILE = 0x100
 _LOW_ADDRESS_BOUND = 0x10000  # precompiles live at low addresses; larger hex literals are accounts or data
 
 _AA_CODE = re.compile(r"\bAA\d{2}\b")
-#: EntryPoint codes that report a verification gas limit exceeded (AA26, AA40, AA41).
-_GAS_AA_CODES = frozenset({"AA26", "AA40", "AA41"})
+#: EntryPoint codes that report a verification gas limit exceeded or out of gas (AA26, AA36, AA40, AA41, AA95).
+_GAS_AA_CODES = frozenset({"AA26", "AA36", "AA40", "AA41", "AA95"})
 #: EntryPoint codes that report a signature failure returned by the account (AA24) or the paymaster (AA34).
 _SIGNATURE_AA_CODES = frozenset({"AA24", "AA34"})
 _RULE_VIOLATION = re.compile(r"erc[-\s]?7562", re.IGNORECASE)
@@ -107,9 +115,9 @@ _P256_SHORT_ADDRESS = re.compile(r"\b0x0*100\b", re.IGNORECASE)
 _P256_CALL_TARGET = re.compile(r'"(?:to|target|address|callee)"\s*:\s*"0x0*100"', re.IGNORECASE)
 _PRECOMPILE_CONTEXT = re.compile(r"precompile|opcode", re.IGNORECASE)
 _HEX_LITERAL = re.compile(r"\b0x[0-9a-f]+\b", re.IGNORECASE)
-# "OOG" counts, except in the EntryPoint hints "AA13 initCode failed or OOG" and "reverted (or OOG)": those say that
-# the step failed, not that it ran out of gas.
-_OUT_OF_GAS = re.compile(r"out\s+of\s+gas|(?<!\bor\s)\bOOG\b", re.IGNORECASE)
+# "OOG" and "out of gas" (including hyphen/underscore forms) count, except in the EntryPoint hints
+# "AA13 initCode failed or OOG" and "reverted (or OOG)" (or "or out of gas"): those say the step failed, not OOG.
+_OUT_OF_GAS = re.compile(r"(\bor\s+)?\b(?:out[\s_-]+of[\s_-]+gas|OOG)\b", re.IGNORECASE)
 # The account's own verification gas: neither preVerificationGas nor paymasterVerificationGasLimit.
 _ACCOUNT_GAS = r"(?<!pre)(?<!pre[-_\s])(?<!paymaster)(?<!paymaster[-_\s])verification[\s_]*gas(?:[\s_]*limit)?"
 # The bundler's error text is remote input of up to MAX_RESPONSE_BYTES: every pattern below must match in linear time.
@@ -118,7 +126,7 @@ _ACCOUNT_GAS = r"(?<!pre)(?<!pre[-_\s])(?<!paymaster)(?<!paymaster[-_\s])verific
 _EXCEED = r"\bexceed(?:s|ed|ing)?\b"
 _VERIFICATION_GAS = re.compile(
     r"max(?:imum)?[\s_]*verification[\s_]*gas"
-    rf"|(?:over|above|{_EXCEED}|too\s+little|too\s+much)\s+(?:the\s+)?(?:max(?:imum)?[\s_]*)?{_ACCOUNT_GAS}"
+    rf"|(?:over|above|insufficient|{_EXCEED}|too\s+little|too\s+much)\s+(?:the\s+)?(?:max(?:imum)?[\s_]*)?{_ACCOUNT_GAS}"
     rf"|{_ACCOUNT_GAS}\s*(?:is\s+|was\s+)?(?:{_EXCEED}|too\s+(?:high|low|small|large|little|much))",
     re.IGNORECASE,
 )
@@ -132,6 +140,7 @@ _USEROP_SIZE = re.compile(
 )
 _LIM_060 = re.compile(r"\bLIM[ _-]?060\b|\bMAX[ _-]VERIFICATION[ _-]GAS\b", re.IGNORECASE)
 _HEX_BYTES = re.compile(r"0x(?:[A-Fa-f0-9]{2})*")
+_ADDRESS = re.compile(r"0x[A-Fa-f0-9]{40}", re.IGNORECASE)
 _HASH = re.compile(r"0x[A-Fa-f0-9]{64}")
 _PACKED_USEROP_TYPES = ("address", "uint256", "bytes", "bytes", "bytes32", "uint256", "bytes32", "bytes", "bytes")
 _PACKED_USEROP_ABI = "(" + ",".join(_PACKED_USEROP_TYPES) + ")"
@@ -220,10 +229,12 @@ class ProbeReport:
     entrypoint: str = ENTRYPOINT_V07
     chain_id: int | None = None
     operation_kind: str = "placeholder"
+    _entrypoint_rpc_failed: bool = field(default=False, repr=False, compare=False)
 
 
 def report_document(report: ProbeReport) -> dict[str, Any]:
     document = asdict(report)
+    del document["_entrypoint_rpc_failed"]
     if report.chain_id is not None:
         for result, row in zip(report.results, document["results"]):
             row["bundler_admission"] = result.bundler_admission
@@ -280,11 +291,11 @@ def load_custom_operations(path: Path | str) -> list[tuple[str, str, dict[str, A
         raise ValueError("the path of the operations file is empty")
     try:
         text = Path(path).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         raise ValueError(f"the operations file cannot be read ({type(exc).__name__})") from exc
     try:
         document = json.loads(text)
-    except (json.JSONDecodeError, RecursionError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise ValueError("the operations file is not JSON") from exc
     if isinstance(document, dict):
         if set(document) != {"operations"}:
@@ -345,34 +356,42 @@ def classify_bundler_error(error_obj: Any, *, rpc_url: str = "") -> Outcome:
     The precedence is fixed:
 
     1. an explicit UserOperation size rejection, then the 0x100 precompile;
-    2. a gas code of the EntryPoint (`AA26`, `AA40`, `AA41`);
-    3. a signature code of the EntryPoint (`AA24`, `AA34`): the account or the paymaster returned normally with a
-       signature failure, so the operation did not run out of gas, whatever else the bundler appends to the error;
-       an out-of-gas validation surfaces as `AA23` or `AA26` instead;
-    4. a message about the verification gas limit, "out of gas" or "OOG" (but not the EntryPoint hints "failed or
-       OOG" and "reverted (or OOG)"), unless the error code says that the execution phase reverted;
-    5. any other AAxx code;
+    2. a gas code of the EntryPoint (`AA26`, `AA36`, `AA40`, `AA41`, `AA95`);
+    3. a signature code of the EntryPoint (`AA24`, `AA34`): the account or paymaster returned validation data
+       that failed the EntryPoint's signature or aggregator check;
+    4. a message about the verification gas limit, "out of gas" / "out-of-gas" / "out_of_gas", or "OOG" (but not the
+       EntryPoint hints "failed or OOG", "reverted (or OOG)", or "or out of gas"), unless the error code says that the
+       execution phase reverted;
+    5. any other AAxx code (including `AA23` with empty revert data `0x`, which can be a bare revert or OOG and is
+       never classified as `AA24` / signature failure);
     6. everything else.
 
     An opcode-validation rejection counts as a precompile rejection only if it names the precompile. The category is
-    derived from the raw text; the message is then scrubbed of any URL and of the echoes of `rpc_url`, and only then
-    truncated.
+    derived from the redacted text before truncation. An AA code in the top-level message takes precedence over
+    codes in the nested error data.
     """
     if error_obj is None:
         return Outcome(ACCEPTED)
     code, parts = None, [error_obj]
     if isinstance(error_obj, dict):
         code, parts = error_obj.get("code"), [error_obj.get("message"), error_obj.get("data")]
-    code = code if isinstance(code, int) and not isinstance(code, bool) else None
-    text = " ".join(
-        part if isinstance(part, str) else json.dumps(part, sort_keys=True, default=str)
-        for part in parts
-        if part is not None
-    )
-    aa_codes = _AA_CODE.findall(text)
+    code = code if type(code) is int and -(2**31) <= code < 2**31 else None
+    try:
+        rendered = [
+            part if isinstance(part, str) else json.dumps(part, sort_keys=True, default=str)
+            for part in parts if part is not None
+        ]
+    except (ValueError, RecursionError):
+        return Outcome(RPC_OR_TRANSPORT, message="malformed JSON-RPC error")
+    raw_text = " ".join(filter(None, rendered))
+    text = redact(raw_text, rpc_url)
+    primary = redact(rendered[0], rpc_url) if rendered else ""
+    aa_codes = _AA_CODE.findall(primary) or _AA_CODE.findall(text)
     aa_code = aa_codes[0] if aa_codes else None
     rule_violation = code == OPCODE_VALIDATION_CODE or _RULE_VIOLATION.search(text) is not None
-    out_of_gas = code != EXECUTION_REVERTED_CODE and _OUT_OF_GAS.search(text) is not None
+    gas_text = code != EXECUTION_REVERTED_CODE and (
+        _VERIFICATION_GAS.search(text) or any(match[1] is None for match in _OUT_OF_GAS.finditer(text))
+    )
     if _USEROP_SIZE.search(text):
         category = USEROP_SIZE_EXCEEDED
     elif _rejects_p256_precompile(text, rule_violation):
@@ -383,13 +402,13 @@ def classify_bundler_error(error_obj: Any, *, rpc_url: str = "") -> Outcome:
     elif sig_code := next((item for item in aa_codes if item in _SIGNATURE_AA_CODES), None):
         category = SIGNATURE_ERROR
         aa_code = sig_code
-    elif _VERIFICATION_GAS.search(text) or out_of_gas:
+    elif gas_text:
         category = GAS_EXCEEDED
     elif aa_code:
         category = AA_VALIDATION
     else:
         category = RPC_OR_TRANSPORT
-    message = redact_and_truncate(text, MESSAGE_LIMIT, rpc_url)
+    message = redact_and_truncate(raw_text, MESSAGE_LIMIT, rpc_url, strict=True)
     rule = "MAX_USEROP_SIZE" if category == USEROP_SIZE_EXCEEDED else None
     if rule is None and _LIM_060.search(text):
         rule = "LIM-060"
@@ -397,13 +416,13 @@ def classify_bundler_error(error_obj: Any, *, rpc_url: str = "") -> Outcome:
 
 
 def _parse_quantity(value: Any) -> int | None:
-    """Return a non-negative integer from a JSON number or a hex/decimal string."""
+    """Return a uint256 from a JSON number or a hex/decimal string."""
     if isinstance(value, str):
         try:
             value = int(value, 16) if value.lower().startswith("0x") else int(value)
         except ValueError:
             return None
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    if type(value) is not int or value < 0 or value.bit_length() > 256:
         return None
     return value
 
@@ -588,11 +607,9 @@ def verify_userop_inclusion(
 
 def classify_estimate_response(response: Any, *, rpc_url: str = "") -> Outcome:
     """Classify one `eth_estimateUserOperationGas` response object."""
-    if not isinstance(response, dict):
-        return Outcome(RPC_OR_TRANSPORT, message="malformed JSON-RPC response")
-    if response.get("error") is not None:
-        return classify_bundler_error(response["error"], rpc_url=rpc_url)
-    result = response.get("result")
+    if failure := _rpc_outcome(response, rpc_url):
+        return failure
+    result = response["result"]
     gas = _parse_quantity(result.get("verificationGasLimit")) if isinstance(result, dict) else None
     if gas is None:
         return Outcome(RPC_OR_TRANSPORT, message="result has no numeric verificationGasLimit")
@@ -612,7 +629,7 @@ def _parse_body(raw: bytes) -> Any:
         raise TransportError(f"the response body exceeds {MAX_RESPONSE_BYTES} bytes")
     try:
         return json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise TransportError("the response body is not JSON") from exc
 
 
@@ -646,7 +663,7 @@ def http_transport(
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             reason = getattr(exc, "reason", None)
             detail = type(exc).__name__ if reason is None else str(reason) or type(reason).__name__
-            raise TransportError(redact_and_truncate(detail, MESSAGE_LIMIT, rpc_url)) from exc
+            raise TransportError(redact_and_truncate(detail, MESSAGE_LIMIT, rpc_url, strict=True)) from None
         if status is not None:
             if 300 <= status < 400:
                 raise TransportError(f"HTTP {status}: redirect rejected")
@@ -669,36 +686,34 @@ def _safe_call(transport: Transport, method: str, params: list[Any], rpc_url: st
     """Return the response of one call, or the Outcome of a failed transport."""
     try:
         return transport(method, params)
-    except (TransportError, http.client.HTTPException, OSError, ValueError) as exc:
-        message = redact_and_truncate(f"transport failure: {exc}", MESSAGE_LIMIT, rpc_url)
-        return Outcome(RPC_OR_TRANSPORT, message=message)
+    except (TransportError, http.client.HTTPException, OSError, ValueError, RecursionError) as exc:
+        detail = redact_and_truncate(str(exc), MESSAGE_LIMIT - len("transport failure: "), rpc_url, strict=True)
+        return Outcome(RPC_OR_TRANSPORT, message=f"transport failure: {detail}")
 
 
-def _supported_entrypoints(transport: Transport, rpc_url: str = "") -> tuple[list[str], str]:
-    """Return the EntryPoints the bundler lists, and an error text if it listed none."""
+def _supported_entrypoints(transport: Transport, rpc_url: str = "") -> list[str] | Outcome:
+    """Return the EntryPoint addresses or the failure of the discovery call."""
     response = _safe_call(transport, ENTRYPOINTS_METHOD, [], rpc_url)
-    if isinstance(response, Outcome):
-        return [], response.message
-    if not isinstance(response, dict):
-        return [], "malformed JSON-RPC response"
-    if response.get("error") is not None:
-        outcome = classify_bundler_error(response["error"], rpc_url=rpc_url)
-        code = "" if outcome.error_code is None else f" {outcome.error_code}"
-        return [], outcome.message or f"JSON-RPC error{code}"
-    result = response.get("result")
-    if not isinstance(result, list):
-        return [], f"{ENTRYPOINTS_METHOD} did not return a list"
-    return [entry for entry in result if isinstance(entry, str)], ""
+    if failure := _rpc_outcome(response, rpc_url):
+        return failure
+    result = response["result"]
+    if not isinstance(result, list) or not all(
+        isinstance(entry, str) and _ADDRESS.fullmatch(entry) for entry in result
+    ):
+        return Outcome(RPC_OR_TRANSPORT, message=f"{ENTRYPOINTS_METHOD} did not return a list of addresses")
+    return result
 
 
 def _rpc_outcome(response: Any, rpc_url: str) -> Outcome | None:
     if isinstance(response, Outcome):
         return response
-    if not isinstance(response, dict) or ("result" not in response and response.get("error") is None):
-        return Outcome(RPC_OR_TRANSPORT, message="malformed JSON-RPC response")
-    if response.get("error") is not None:
-        return classify_bundler_error(response["error"], rpc_url=rpc_url)
-    return None
+    if isinstance(response, dict):
+        error = response.get("error")
+        if "result" not in response and isinstance(error, dict):
+            return classify_bundler_error(error, rpc_url=rpc_url)
+        if "result" in response and error is None:
+            return None
+    return Outcome(RPC_OR_TRANSPORT, message="malformed JSON-RPC response")
 
 
 def bundler_verdict(outcome: Outcome) -> str | None:
@@ -723,8 +738,13 @@ def _checked_chain(call: Transport, rpc_url: str, expected: int | None) -> int |
     if expected is None:
         return None
     response = _safe_call(call, CHAIN_ID_METHOD, [], rpc_url)
-    if _rpc_outcome(response, rpc_url) or _parse_quantity(response.get("result")) != expected:
-        raise ValueError("RPC did not confirm the requested chain ID")
+    if failure := _rpc_outcome(response, rpc_url):
+        raise TransportError(failure.message or "chain ID lookup failed")
+    actual = _parse_quantity(response["result"])
+    if actual is None:
+        raise TransportError(f"{CHAIN_ID_METHOD} returned no numeric chain ID")
+    if actual != expected:
+        raise ValueError("RPC chain ID does not match the requested chain ID")
     return expected
 
 
@@ -767,7 +787,7 @@ def _read_receipt(
             )
             verify_userop_inclusion(evidence, identifier, chain_id, ENTRYPOINT_V07)
         except ValueError as exc:
-            return replace(result, receipt_error=str(exc))
+            return replace(result, receipt_error=redact_and_truncate(str(exc), MESSAGE_LIMIT, rpc_url, strict=True))
     fee = None
     if CHAIN_IDS[chain_id] == "base":
         fee = _parse_quantity(receipt.get("l1Fee"))
@@ -851,8 +871,11 @@ def _estimate_native(transaction: dict[str, Any], call: Transport, rpc_url: str)
             failure = Outcome(RPC_OR_TRANSPORT, message="result has no numeric gas estimate")
     outcome = failure if failure is not None else Outcome(ACCEPTED)
     verdict = bundler_verdict(outcome)
+    error = response.get("error") if isinstance(response, dict) and "result" not in response else None
+    message = error.get("message") if isinstance(error, dict) else None
     if failure and (
-        failure.error_code in (3, EXECUTION_REVERTED_CODE) or "execution reverted" in failure.message.lower()
+        failure.error_code in (3, EXECUTION_REVERTED_CODE)
+        or (isinstance(message, str) and "execution reverted" in redact(message, rpc_url).lower())
     ):
         verdict = "rejected"
     return ProfileResult(
@@ -924,18 +947,23 @@ def probe_bundler(
         if expected_hash != userop_hash.lower():
             raise ValueError("lookup hash does not match the measured operation")
         result = ProfileResult(
-            redact(name, rpc_url), redact(phase, rpc_url), Outcome(ACCEPTED),
+            redact(name, rpc_url, strict=True), redact(phase, rpc_url, strict=True), Outcome(ACCEPTED),
             userop_hash=expected_hash, **_packed_metrics(packed),
         )
         result = _read_receipt(result, call, rpc_url, checked_chain_id, packed)
         return ProbeReport(False, [], results=[result], chain_id=checked_chain_id, operation_kind=kind)
-    entrypoints, error = _supported_entrypoints(call, rpc_url)
-    supported = ENTRYPOINT_V07.lower() in {entry.lower() for entry in entrypoints}
-    entrypoints = [redact(entry, rpc_url) for entry in entrypoints]
-    if not supported:
-        entrypoint_error = redact_and_truncate(error, MESSAGE_LIMIT, rpc_url)
+    entrypoints = _supported_entrypoints(call, rpc_url)
+    if isinstance(entrypoints, Outcome):
+        code = "" if entrypoints.error_code is None else f" {entrypoints.error_code}"
         return ProbeReport(
-            False, entrypoints, entrypoint_error or "EntryPoint v0.7 is not served by this bundler",
+            False, [], entrypoints.message or f"JSON-RPC error{code}",
+            chain_id=checked_chain_id, operation_kind=kind, _entrypoint_rpc_failed=True,
+        )
+    supported = ENTRYPOINT_V07.lower() in {entry.lower() for entry in entrypoints}
+    entrypoints = [redact(entry, rpc_url, strict=True) for entry in entrypoints]
+    if not supported:
+        return ProbeReport(
+            False, entrypoints, _UNSUPPORTED_ENTRYPOINT_ERROR,
             chain_id=checked_chain_id, operation_kind=kind,
         )
     results = []
@@ -944,7 +972,7 @@ def probe_bundler(
         outcome = response if isinstance(response, Outcome) else classify_estimate_response(response, rpc_url=rpc_url)
         verdict = bundler_verdict(outcome)
         result = ProfileResult(
-            redact(name, rpc_url), redact(phase, rpc_url), outcome,
+            redact(name, rpc_url, strict=True), redact(phase, rpc_url, strict=True), outcome,
             simulation_verdict=verdict,
             simulation_method=ESTIMATE_METHOD,
             rejection_reason=_rejection_reason(outcome) if verdict == "rejected" else None,
@@ -962,7 +990,7 @@ def probe_failures(report: ProbeReport) -> list[str]:
     A report without any estimation result fails as well: a probe that estimated nothing qualified nothing.
     """
     if not report.entrypoint_supported:
-        return [f"entrypoint: {report.entrypoint_error or 'EntryPoint v0.7 is not served by this bundler'}"]
+        return [f"entrypoint: {report.entrypoint_error or _UNSUPPORTED_ENTRYPOINT_ERROR}"]
     if not report.results:
         return ["no estimation was requested"]
     return [
@@ -990,18 +1018,76 @@ def dry_run_payloads(
     return payloads
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Run the probe; return 0 if the bundler serves EntryPoint v0.7 and accepts every estimation, else 1.
+def _redact_payload(value: Any, rpc_url: str) -> Any:
+    if isinstance(value, dict):
+        return {redact(key, rpc_url, strict=True): _redact_payload(item, rpc_url) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_payload(item, rpc_url) for item in value]
+    return redact(value, rpc_url, strict=True) if isinstance(value, str) else value
 
-    A dry run returns 0; a usage error, an invalid `--ops-json` and a refused `--rpc-url` exit with status 2.
-    """
+
+def _is_rpc_error_outcome(outcome: Outcome | None) -> bool:
+    return outcome is not None and outcome.category != ACCEPTED and bundler_verdict(outcome) is None
+
+
+def probe_exit_code(
+    report: ProbeReport,
+    *,
+    submit: bool = False,
+    receipt_lookup: bool = False,
+    native_estimate: bool = False,
+) -> int:
+    """Return the CLI exit code distinguishing acceptance (0), bundler rejection (1), and RPC/transport error (3)."""
+    if receipt_lookup:
+        result = report.results[0]
+        if result.receipt_error:
+            return EXIT_RPC_ERROR
+        if result.onchain_inclusion_gas is not None:
+            return EXIT_OK
+        return EXIT_BUNDLER_REJECTED
+    if native_estimate:
+        result = report.results[0]
+        if result.simulation_verdict == ACCEPTED:
+            return EXIT_OK
+        return EXIT_RPC_ERROR if result.simulation_verdict is None else EXIT_BUNDLER_REJECTED
+    if not report.entrypoint_supported:
+        return EXIT_RPC_ERROR if report._entrypoint_rpc_failed else EXIT_BUNDLER_REJECTED
+    if not report.results:
+        return EXIT_BUNDLER_REJECTED
+    has_rejection = False
+    for result in report.results:
+        if _is_rpc_error_outcome(result.outcome):
+            return EXIT_RPC_ERROR
+        if result.outcome.category != ACCEPTED:
+            has_rejection = True
+        if submit:
+            if _is_rpc_error_outcome(result.submission_outcome) or result.receipt_error:
+                return EXIT_RPC_ERROR
+            if result.bundler_admission != ACCEPTED:
+                has_rejection = True
+    return EXIT_BUNDLER_REJECTED if has_rejection else EXIT_OK
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the probe using the exit statuses listed in `--help`."""
     parser = argparse.ArgumentParser(
         prog="probe_bundler",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        exit_on_error=False,
         description=(
             "ERC-4337 v0.7 bundler acceptance probe. The built-in profiles send unsigned placeholder operations: "
             "they probe that EntryPoint v0.7 is reachable on the wire and how the bundler's errors are classified, "
             "not the account's signature validation. Pass --ops-json to estimate real signed UserOperations of a "
             "deployed or counterfactual account, which test the runtime 0x100 P-256 validation."
+        ),
+        epilog=(
+            "exit codes:\n"
+            f"  {EXIT_OK}  success (dry run, accepted probe, or receipt found)\n"
+            f"  {EXIT_BUNDLER_REJECTED}  bundler rejection"
+            ", native simulation revert, unsupported EntryPoint v0.7, or pending receipt lookup\n"
+            f"  {EXIT_USAGE_ERROR}  usage or invalid input"
+            " (--rpc-url, --ops-json, --native-call-json, chain mismatch)\n"
+            f"  {EXIT_RPC_ERROR}  network, transport, or RPC error (including invalid receipt evidence)"
         ),
     )
     parser.add_argument("--rpc-url", help="bundler JSON-RPC endpoint; must be https:// unless --allow-insecure-rpc")
@@ -1031,8 +1117,14 @@ def main(argv: list[str] | None = None) -> int:
             'list of {"profile", "phase", "operation"} objects, or {"operations": [...]}'
         ),
     )
-    args = parser.parse_args(argv)
-    if args.dry_run and any((args.submit, args.userop_hash, args.tx_hash, args.native_call_json)):
+    try:
+        args, unknown = parser.parse_known_args(argv)
+    except argparse.ArgumentError:
+        parser.error("invalid arguments (see --help)")
+    if unknown:
+        parser.error("invalid arguments (see --help)")
+    receipt_lookup = args.userop_hash is not None or args.tx_hash is not None
+    if args.dry_run and (args.submit or receipt_lookup or args.native_call_json is not None):
         parser.error("--dry-run cannot be combined with submission, native estimation, or receipt lookup")
     if args.report_metrics and not args.dry_run:
         parser.error("--report-metrics is only needed with --dry-run")
@@ -1043,11 +1135,16 @@ def main(argv: list[str] | None = None) -> int:
             custom_operations = load_custom_operations(args.ops_json)
         except ValueError as exc:
             parser.error(f"--ops-json: {exc}")
-    status = 0
+    status = EXIT_OK
     if args.dry_run:
         document: Any = dry_run_payloads(
             PROFILES, custom_operations=custom_operations, report_metrics=args.report_metrics
         )
+        if args.rpc_url and custom_operations is not None:
+            for payload in document:
+                for key in ("profile", "phase"):
+                    payload[key] = redact(payload[key], args.rpc_url, strict=True)
+                payload["params"][0] = _redact_payload(payload["params"][0], args.rpc_url)
     elif not args.rpc_url:
         parser.error("--rpc-url is required unless --dry-run is given")
     else:
@@ -1081,10 +1178,13 @@ def main(argv: list[str] | None = None) -> int:
                 allow_insecure_rpc=args.allow_insecure_rpc,
                 **live_options,
             )
+        except TransportError as exc:
+            print(f"probe_bundler: FAILED {redact(str(exc), args.rpc_url, strict=True)}", file=sys.stderr)
+            return EXIT_RPC_ERROR
         except ValueError as exc:
-            parser.error(redact(str(exc), args.rpc_url))
+            parser.error(redact(str(exc), args.rpc_url, strict=True))
         document = report_document(report)
-        if args.userop_hash or args.tx_hash:
+        if receipt_lookup:
             result = report.results[0]
             failures = [] if result.onchain_inclusion_gas is not None else [result.receipt_error or "receipt pending"]
         elif args.native_call_json is not None:
@@ -1102,14 +1202,19 @@ def main(argv: list[str] | None = None) -> int:
                     for result in report.results if result.receipt_error
                 )
         for failure in failures:
-            print(f"probe_bundler: FAILED {redact(failure, args.rpc_url)}", file=sys.stderr)
-        status = 1 if failures else 0
+            print(f"probe_bundler: FAILED {redact(failure, args.rpc_url, strict=True)}", file=sys.stderr)
+        status = probe_exit_code(
+            report,
+            submit=args.submit,
+            receipt_lookup=receipt_lookup,
+            native_estimate=args.native_call_json is not None,
+        )
     text = json.dumps(document, indent=2, sort_keys=True)
     print(text)
     if args.json_out:
         try:
             Path(args.json_out).write_text(text + "\n", encoding="utf-8")
-        except OSError:
+        except (OSError, ValueError):
             parser.error("could not write --json-out")
     return status
 

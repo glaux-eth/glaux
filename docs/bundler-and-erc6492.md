@@ -39,7 +39,15 @@ python -m scripts.bundler.probe_bundler --rpc-url https://bundler.example --ops-
 - `--rpc-url` must start with `https://` (plain `http://` requires `--allow-insecure-rpc`), and is required unless `--dry-run` is given.
 - `--ops-json` supplies custom signed `PackedUserOperation` entries (`[{"profile": ..., "phase": ..., "operation": {...}}]`, or wrapped under `"operations"`) so a live bundler actually executes `validateUserOp` (including P-256 `0x100` checks) instead of stopping at placeholder `AA13`/`AA20` errors.
 - `--json-out` writes the same JSON document that is printed to standard output.
-- The exit status is `0` only when the bundler serves EntryPoint v0.7 and accepts every estimation; any rejected or failed estimation exits `1`, and a usage error exits `2`. A dry run exits `0`.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Successful dry run, accepted estimates, accepted native simulation, or a verified receipt lookup. With `--submit`, all estimates and submissions must be accepted. A pending receipt after an accepted submission is allowed. |
+| `1` | The bundler does not list EntryPoint v0.7, an estimate or submission is rejected, a native simulation reverts, or an explicit `--userop-hash` or `--tx-hash` lookup returns a pending receipt. |
+| `2` | Invalid arguments or input, including a refused RPC URL, a confirmed chain ID mismatch, or an unwritable `--json-out`. |
+| `3` | Network, transport or RPC failure, including a failed chain ID lookup, malformed RPC response, or invalid receipt evidence. An RPC failure takes precedence over a rejection in the same run. |
+
+A successful receipt lookup confirms inclusion. Read `onchain_success` to determine whether the included call executed successfully.
 
 ### What the probe sends and what it reports
 
@@ -49,10 +57,10 @@ python -m scripts.bundler.probe_bundler --rpc-url https://bundler.example --ops-
 - **One category per answer**, assigned with a fixed precedence:
   1. `userop_size_exceeded`: an explicit UserOperation size rejection (`MAX_USEROP_SIZE`, `LIM-010`, or a message that the user operation is too large). This category always sets `rejection_rule` to `MAX_USEROP_SIZE`.
   2. `precompile_0x100_rejected`: the error names RIP-7212, EIP-7951, `P256VERIFY`, or the full 20-byte P-256 precompile address. A short `0x100` needs call-target, precompile, opcode, or ERC-7562 context. An ERC-7562 violation (code `-32502` or text naming ERC-7562) can also identify P-256/secp256r1 or mention a precompile without naming another low address.
-  3. `verification_gas_exceeded` (EntryPoint gas codes): `AA26`, `AA40`, or `AA41`.
-  4. `signature_error`: `AA24` or `AA34` (account or paymaster returned normally with a signature error rather than running out of gas, regardless of gas wording appended by the bundler).
-  5. `verification_gas_exceeded` (text match): a message about the account verification gas limit, or `out of gas` / `OOG` (excluding the EntryPoint hints `failed or OOG` and `reverted (or OOG)`, and ignoring `out of gas` / `OOG` when error code `-32521` reports an execution-phase revert).
-  6. `aa_validation_error`: any other `AAxx` code.
+  3. `verification_gas_exceeded` (EntryPoint gas codes) covers `AA26`, `AA36`, `AA40`, `AA41`, and `AA95`. EntryPoint v0.7 uses `AA36` when paymaster validation exceeds its gas limit and `AA95` when the bundle itself has insufficient gas.
+  4. `signature_error` covers `AA24` and `AA34`. The account or paymaster returned validation data that failed the EntryPoint signature or aggregator check.
+  5. `verification_gas_exceeded` also covers explicit verification gas limit or out-of-gas wording, including `out-of-gas`, `out_of_gas` and `OOG`. The probe ignores ambiguous alternatives such as `reverted (or OOG)` and gas wording in an execution-phase revert (`-32521`).
+  6. `aa_validation_error` covers other `AAxx` codes. An `AA23` with empty revert data stays in this category because both a bare revert and gas exhaustion can produce empty data.
   7. `rpc_or_transport_error`: everything else, including an unreachable endpoint or a malformed response.
 
   A successful estimate is `accepted` and records the returned `verificationGasLimit`. Outside the size category, `rejection_rule` is `LIM-060` when the error text names `LIM-060` or `MAX_VERIFICATION_GAS`, and `null` otherwise. A rejected result reports its `rejection_reason` from `rejection_rule` first, then the precompile category, then the `AAxx` code or category.
