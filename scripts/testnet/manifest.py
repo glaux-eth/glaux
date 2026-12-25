@@ -51,6 +51,8 @@ from typing import Any
 from Crypto.Hash import keccak as streaming_keccak
 from eth_utils import keccak, to_checksum_address
 
+from scripts.testnet.qualify_network import _local_path
+
 SCHEMA = "create2-dag-manifest/1"
 NICK = "0x4e59b44847b379578588920cA78FbF26c0B4956C"
 #: Placeholder addresses of the pre-canonical test world: a deployed `F`, `V`, `C` or `R` is never one of them.
@@ -353,16 +355,24 @@ def main(argv: list[str] | None = None) -> int:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--salt", help="bytes32 salt (0x hex) used for every deployment step")
     source.add_argument("--salt-scheme", choices=("v1",), help="named scheme that derives one salt per role")
-    parser.add_argument("--out", type=Path, default=Path("out"), help="Forge output directory (default: out)")
-    parser.add_argument("--json-out", type=Path, help="write the manifest to this file instead of stdout")
+    parser.add_argument("--out", type=_local_path, default=Path("out"), help="Forge output directory (default: out)")
+    parser.add_argument("--json-out", type=_local_path, help="write the manifest to this file instead of stdout")
     args = parser.parse_args(argv)
     try:
+        if args.json_out is not None:
+            if args.json_out.is_symlink():
+                raise ValueError(f"--json-out must not be a symlink: {args.json_out}")
+            if args.json_out.exists() and not args.json_out.is_file():
+                raise ValueError(f"--json-out must be a regular file: {args.json_out}")
         if args.salt is None:  # the group is required, so the only scheme, `v1`, was chosen
             salts = v1_salts()
         else:
-            salts = dict.fromkeys(CONTRACT, bytes.fromhex(args.salt.removeprefix("0x")))
+            raw_salt = args.salt.removeprefix("0x")
+            if any(char.isspace() for char in raw_salt):
+                raise ValueError("salt must not contain whitespace")
+            salts = dict.fromkeys(CONTRACT, bytes.fromhex(raw_salt))
         manifest = compute_dag_manifest(load_forge_artifacts(args.out), salts)
-    except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, RecursionError) as exc:
         print(f"manifest: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
     text = json.dumps(manifest, indent=2, sort_keys=True) + "\n"

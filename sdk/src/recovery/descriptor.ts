@@ -35,8 +35,12 @@ import {
   ADDRESS_LENGTH,
   WORD_LENGTH,
   assertHex,
+  bytesToHex,
+  bytesToUint,
+  hexToBytes,
   isBytes,
   toUint,
+  uintToBytes,
 } from "../bytes.js";
 import {
   type PqCertificate,
@@ -47,6 +51,7 @@ import {
   decodeMigraCalldata,
   decodePqCertificate,
   decodeUpdateBlock,
+  encodeBirthSegment,
 } from "../codec/operations.js";
 import {
   type CurveKey,
@@ -93,7 +98,7 @@ import {
   wrap,
 } from "../digests.js";
 import { CodecError, CommitmentError, EquivocationError, GlauxError } from "../errors.js";
-import { verifyCurveSig, verifyPqSig } from "../signers/index.js";
+import { P256_HALF_N, P256_N, verifyCurveSig, verifyPqSig } from "../signers/index.js";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Schema.
@@ -1710,8 +1715,30 @@ function checkPqChangePositions(changes: readonly PqChangeRecord[], updatesCount
 // Equivocation.
 // ---------------------------------------------------------------------------------------------------------------
 
+/** Return the scalar used for identity checks, with valid high-`s` P-256 scalars folded to low-`s`. */
+function canonicalSignatureS(sig: CurveSig): Hex32 {
+  if (sig.kind !== KIND_P256_RAW && sig.kind !== KIND_P256_WEBAUTHN) {
+    return sig.s;
+  }
+  const value = bytesToUint(hexToBytes(sig.s, "signature.s", WORD_LENGTH));
+  if (value > P256_HALF_N && value < P256_N) {
+    return bytesToHex(uintToBytes(P256_N - value, WORD_LENGTH));
+  }
+  return sig.s;
+}
+
 function signatureCore(sig: CurveSig): readonly unknown[] {
-  return [sig.kind, sig.authenticatorData ?? null, sig.clientDataFields ?? null, sig.r, sig.s];
+  return [sig.kind, sig.authenticatorData ?? null, sig.clientDataFields ?? null, sig.r, canonicalSignatureS(sig)];
+}
+
+/** Compare the full birth segment with only P-256 `s` normalized. */
+function canonicalBirthSegment(bytes: Hex): Hex {
+  const segment = decodeField("birth.segment_bytes", () => decodeBirthSegment(bytes));
+  const curveProofs = segment.curveProofs.map(({ key, sig }) => ({
+    key,
+    sig: { ...sig, s: canonicalSignatureS(sig) },
+  }));
+  return bytesToHex(encodeBirthSegment({ ...segment, curveProofs }));
 }
 
 /**
@@ -2202,9 +2229,10 @@ function chooseVariants(
 /**
  * Merge two descriptors of one account into one, and validate the result.
  *
- * `account`, `deployment` and the birth commitment and segment must be identical. The birth anchor is the one of
- * `base` when it has one, else the one of `incoming`; two different anchors on one network are refused. The schema
- * and the protocol version are those of `base`.
+ * `account`, `deployment`, the birth commitment and the birth segment must match. In births and updates, P-256
+ * `s` and `P256_N - s` count as the same signature. The merged birth keeps the segment bytes of `base` and its
+ * anchor when present, otherwise the anchor of `incoming`. Two different anchors on one network are refused.
+ * The schema and protocol version are those of `base`.
  *
  * - **Updates.** Two records of one `update_nonce` are the same update when what was signed is the same: the
  *   operation, the index, the new salt, the two voter seats, the incoming key, the reserve of an INIT_RESERVE and
@@ -2242,7 +2270,8 @@ export function mergeRecoveryDescriptors(
   }
   if (
     left.birth.commitment !== right.birth.commitment ||
-    left.birth.segment_bytes !== right.birth.segment_bytes
+    (left.birth.segment_bytes !== right.birth.segment_bytes &&
+      canonicalBirthSegment(left.birth.segment_bytes) !== canonicalBirthSegment(right.birth.segment_bytes))
   ) {
     throw new CommitmentError("cannot merge descriptors with different birth records");
   }

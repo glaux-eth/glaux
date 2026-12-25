@@ -69,7 +69,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.bundler.probe_bundler import Transport, TransportError, http_transport  # noqa: E402
-from scripts.testnet.qualify_network import RpcError  # noqa: E402
+from scripts.testnet.qualify_network import RpcError, is_request_id  # noqa: E402
 from scripts.tools import compare_glaux_safe_eoa as comparator  # noqa: E402
 from scripts.tools import strict_json  # noqa: E402
 from scripts.tools.rpc_url import PLACEHOLDER, redact_and_truncate, validate_rpc_url  # noqa: E402
@@ -85,7 +85,7 @@ MIN_GAS_USED = 21_000
 UINT64_LIMIT = 2**64
 DEFAULT_TIMEOUT_SECONDS = 20.0
 MESSAGE_LIMIT = 500
-_TRANSPORT_ERRORS = (TransportError, http.client.HTTPException, OSError, ValueError, OverflowError)
+_TRANSPORT_ERRORS = (TransportError, http.client.HTTPException, OSError, ValueError, OverflowError, RecursionError)
 
 MANIFEST_FIELDS = frozenset({"chains"})
 CHAIN_FIELDS = frozenset({"chain_id", "txs"})
@@ -246,12 +246,11 @@ def rpc_caller(transport: Transport, rpc_url: str = "") -> RpcCaller:
         except _TRANSPORT_ERRORS:
             # A provider may echo just part of a credential, e.g. one hostname label.
             raise RpcError(_scrub(f"{method}: transport failure: {PLACEHOLDER}", rpc_url)) from None
-        # http_transport sends JSON-RPC 2.0 requests with integer ID 1.
+        # http_transport sends JSON-RPC 2.0 requests with integer ID 1. `jsonrpc` may be absent, not different.
         if (
             not isinstance(response, dict)
-            or response.get("jsonrpc") != "2.0"
-            or type(response.get("id")) is not int
-            or response["id"] != 1
+            or response.get("jsonrpc", "2.0") != "2.0"
+            or not is_request_id(response.get("id"))
         ):
             raise RpcError(f"{method}: malformed JSON-RPC response")
         if "error" in response:
