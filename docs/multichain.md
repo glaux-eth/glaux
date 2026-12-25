@@ -62,7 +62,7 @@ cast code "$ADDRESS" --rpc-url "$RPC_URL" | cast keccak
 cast receipt "$TX" --rpc-url "$RPC_URL" contractAddress status
 ```
 
-A software-signer recovery proof across Ethereum Sepolia and Arbitrum Sepolia ([Issue #46](proofs/issue-46/README.md)), read-only four-Sepolia bundler and ERC-6492 probes ([Issue #47](proofs/issue-47/live-v060-matrix.md)), and the `0.12.0` npm release (`latest` and `alpha` dist-tags; publication of `0.13.0` to npm remains pending) are published. Live cost benchmarks, funded bundler submission and inclusion, and physical-device qualification remain on the [`v0.13.0` milestone](milestones.md#v0130-milestone) and [`v0.12.0` testnet roadmap](milestones.md#v0120-testnet-milestone).
+A software-signer recovery proof across Ethereum Sepolia and Arbitrum Sepolia ([Issue #46](proofs/issue-46/README.md)), read-only four-Sepolia bundler and ERC-6492 probes ([Issue #47](proofs/issue-47/live-v060-matrix.md)), and the `0.12.0` npm release (`latest` and `alpha` dist-tags; publication of `0.13.0` to npm remains pending) are published. Live cost benchmarks, funded bundler submission and inclusion, and physical-device qualification remain on the [`v0.13.0` milestone](milestones.md#v0130-milestone) and its [testnet qualification checklist](milestones.md#testnet-qualification-checklist).
 
 ## Address derivation
 

@@ -26,7 +26,7 @@ Node.js 20 or later. The package is dual ESM + CommonJS with TypeScript declarat
 | `@glaux-eth/sdk/viem` | A viem-compatible smart account and a `fetch` bundler client. viem is not a dependency. |
 | `@glaux-eth/sdk/node` | `FileJournalStore` and `FileEip5792Store`, two durable stores for Node.js. |
 
-`@glaux-eth/sdk/viem`, `FileEip5792Store`, EIP-8141 helpers, `coaLint`, `stagioni`, and `capabilityFragments` are included in `@glaux-eth/sdk` `0.13.0`. To build from source, see [Development](#development).
+`@glaux-eth/sdk/viem`, `FileEip5792Store`, EIP-8141 helpers, `coaLint`, `stagioni`, `capabilityFragments`, and `defiSession` are included in `@glaux-eth/sdk` `0.13.0`. To build from source, see [Development](#development).
 
 ## Quickstart
 

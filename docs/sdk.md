@@ -4,7 +4,7 @@ This page is the technical reference for `@glaux-eth/sdk`, the TypeScript client
 
 ## Package
 
-The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.13.0`. It targets the frozen `v0.6.0` core and supports the opt-in `src/modules/` suite shipped through `v0.13.0`, including `@glaux-eth/sdk/viem`, `FileEip5792Store`, EIP-8141 helpers, `coaLint`, `stagioni`, and `capabilityFragments`. The [specification](spec/README.md) defines the core wire formats.
+The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.13.0`. It targets the frozen `v0.6.0` core and supports the opt-in `src/modules/` suite, including `@glaux-eth/sdk/viem`, `FileEip5792Store`, EIP-8141 helpers, `coaLint`, `stagioni`, `capabilityFragments`, and `defiSession`. The [specification](spec/README.md) defines the core wire formats.
 
 The initial npm package `@glaux-eth/sdk` `0.1.0-alpha.0` shipped with repository release `v0.4.0`. Version `0.12.0` shipped on npm under both `latest` and `alpha` dist-tags (initially published under `alpha` on 2026-12-21 and promoted to `latest` on 2026-12-22; install with `npm install @glaux-eth/sdk`, or pin `npm install @glaux-eth/sdk@0.12.0`); publication of `0.13.0` to npm remains pending. To build `0.13.0` from this checkout, use the commands below.
 
@@ -481,12 +481,13 @@ The `0.13.0` package exports these helpers from `@glaux-eth/sdk`. The associated
 | `TransparentFriBatchVerifier` | `starkBatch` computes the public-input hash. The [reference prover](../scripts/stark/fri_batch_prover.py) runs in Python. Its FRI proof alone cannot verify SLH-DSA signatures. |
 | `GlauxPqAccountFactsLens` | [`pqAccountFacts`](../sdk/src/pqAccountFacts.ts) encodes lens queries, decodes responses from the lens, shim or adapter and classifies core state with `classifyPqAccountFacts`. |
 
-Version `0.13.0` also exports helpers for two additional opt-in contracts (build from this checkout until `0.13.0` is published on npm):
+Version `0.13.0` also exports helpers for three additional opt-in contracts (build from this checkout until `0.13.0` is published on npm):
 
 | Contract | Client workflow |
 |---|---|
 | `GlauxStagioniEscrow` | [`stagioni`](../sdk/src/stagioni.ts) computes tranche commitments with `stagioniCommitment` and encodes configuration, funding, heartbeat renewal, claim opening, veto, finalization, and revocation/reclaim calls (`encodeStagioni*Calldata`). Helpers reject zero salts and terms the escrow could never open. |
 | `GlauxCapabilityFragmentAccount` *(experimental)* | [`capabilityFragments`](../sdk/src/capabilityFragments.ts) builds allowlist proofs (`buildCapabilityFragmentProof`), encodes transfers (`encodeCapabilityFragmentExecute`), frames `Calendar-SHRINCS` fast signatures (`encodeCapabilityFragmentFastSignature`) and `leanSPHINCS-160` fallback signatures (`encodeCapabilityFragmentFallbackSignature`), and encodes 2-of-3 guardian rotations (`rotationDigest`, `encodeRotateClassRoot`). The framing helper checks byte layout only: fast signers must durably reserve each leaf before signing, and the contract is for local test benches only. |
+| `GlauxDefiSessionValidator` | [`defiSession`](../sdk/src/defiSession.ts) builds validator and hook init data (`buildDefiSessionModuleInits`, `encodeDefiInstallValidatorCalldata`, `encodeDefiInstallHookCalldata`), validates session configs offline (`validateDefiSessionConfig`, `validateDefiSessionPermission`), encodes session administration and guardian emergency freeze calls (`encodeDefiCreateSessionCalldata`, `encodeDefiRevokeSessionCalldata`, `encodeDefiEmergencyFreezeCalldata`, `encodeDefiUnfreezeCalldata`), and builds EIP-191 (`0x1900`) digests and 156-byte envelopes (`defiSessionDigest`, `encodeDefiSessionSignature`). See [DeFi session keys](defi-sessions.md). |
 
 [`sponsoredSweep`](../sdk/src/sponsoredSweep.ts) provides `planSponsoredVaultSweep` and `verifySponsoredSweepReceipt`. See [destination checks](#before-signing) and [post-sweep accounting](#receiving-and-verifying-results).
 
@@ -521,7 +522,7 @@ The `sdk` job in `.github/workflows/ci.yml` uses Node.js 22, runs SDK commands f
 2. `npm ci --ignore-scripts`, then `npm run typecheck`, which runs `tsc` on the library and on the library plus tests.
 3. It type-checks both multi-testnet examples with the SDK compiler settings and Node.js types.
 4. `npm run build` produces the ESM, CommonJS, and declaration outputs.
-5. `npm test` runs `node --import tsx --test test/*.test.ts`. The suite covers the codecs against `test/vectors/codec/`, constants and deployment parity against the Solidity sources and the candidate manifest, the built ESM and CommonJS exports, signers and SLH-DSA vectors, ERC-4337, ERC-1271, ERC-6492, the journal, EIP-5792, `GlauxPqPolicyModule` and `StarkBatchAggregator` codecs and both scheme IDs, Poseidon2 DEEP-FRI proof parity, and recovery (descriptors, chain reconstruction, and discovery). `sdk/test/cross-language.test.ts` compares TypeScript encodings with the Python oracle, recovery and STARK batch codecs and checks both EIP-712 type hashes against the Solidity sources. It finds the interpreter through `GLAUX_PYTHON`, which the job points at `.venv`. A missing Python dependency fails the test.
+5. `npm test` runs `node --import tsx --test test/*.test.ts`. The suite covers the codecs against `test/vectors/codec/`, constants and deployment parity against the Solidity sources and the candidate manifest, the built ESM and CommonJS exports, signers and SLH-DSA vectors, ERC-4337, ERC-1271, ERC-6492, the journal, EIP-5792, `GlauxPqPolicyModule` and `StarkBatchAggregator` codecs and both scheme IDs, Poseidon2 DEEP-FRI proof parity, `GlauxDefiSessionValidator` / `defiSession` parity, and recovery (descriptors, chain reconstruction, and discovery). `sdk/test/cross-language.test.ts` compares TypeScript encodings with the Python oracle, recovery and STARK batch codecs and checks both EIP-712 type hashes against the Solidity sources. It finds the interpreter through `GLAUX_PYTHON`, which the job points at `.venv`. A missing Python dependency fails the test.
 6. It runs both multi-testnet examples offline with simulated providers.
 7. It uses `npm pack --offline` to rebuild and pack the SDK, checks the tarball contents, and exercises the CLI and the ESM and CommonJS exports from an external consumer directory.
 

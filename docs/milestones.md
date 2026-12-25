@@ -21,7 +21,7 @@ Release `v0.13.0` (2026-12-24) keeps the six core contracts frozen at `v0.6.0` w
 
 The [external audit](assurance-status.md#b-independent-external-audit-open--pending-funding) remains open and pending funding. The [assurance table](assurance-status.md#c-deferred-work-and-pre-mainnet-checks) separates post-v1 research (#7), post-audit optimizations (#8) and the completed interoperability study (#44) from the checks below.
 
-### v0.12.0 testnet milestone
+### Testnet qualification checklist
 
 The 2026-12-17 broadcasts completed deployment of the `v0.6.0` pre-canonical candidate (`canonical: false`) on Ethereum Sepolia (11155111), Arbitrum Sepolia (421614), Base Sepolia (84532), and OP Sepolia (11155420). Three networks reused both verifiers. See the [shared CREATE2 addresses, deployment transaction hashes and verification commands](multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false).
 

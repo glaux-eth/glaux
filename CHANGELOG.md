@@ -13,6 +13,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Opt-in DeFi session keys.** Added the unaudited [`GlauxDefiSessionValidator`](src/modules/GlauxDefiSessionValidator.sol), an ERC-7579 validator and hook for `Glaux7579Adapter`. Each `secp256k1` session has a `(target, selector)` allowlist, a validity window, a per-call ETH cap, a lifetime ETH cap that includes maximum self-funded UserOperation fees, and a lifetime call cap. A configured guardian address can freeze all sessions with a regular transaction. Call arguments, recipients and ERC-20 amounts are not restricted. [`codehash.lock`](codehash.lock) now pins 49 entries (all `canonical: false`).
 - **Hardware qualification records (#26).** The [device probe](docs/device-probe/README.md) exports a `glaux-device-qualification/1` record, and [`scripts/tools/verify_device_probe.py`](scripts/tools/verify_device_probe.py) validates it and renders a [hardware matrix](docs/device-testing.md#hardware-qualification-matrix) row. The renderer defaults to `untested` and requires an explicit reviewer status and passing proofs for verified rows.
 
+### Changed
+
+- **SDK npm publish metadata and README (#165).** Removed `"tag": "alpha"` from `sdk/package.json` `publishConfig`, added `bugs.email` (`glaux-eth@protonmail.com`), documented `eip8141` helpers in `sdk/README.md`, and pinned package metadata in `sdk/test/package-bin.test.ts`.
+
+### Fixed
+
+- **Bundler probe OOG classification and exit codes (#167).** `scripts/bundler/probe_bundler.py` distinguishes EntryPoint v0.7 validation OOG (`AA36`/`AA95`) from `AA24` signature errors, separates CLI exit codes (`0` ok, `1` rejection, `2` usage/input, `3` network/RPC), and redacts RPC URL credentials on every error path (`scripts/tools/rpc_url.py`, `docs/bundler-and-erc6492.md`).
+- **P-256 low-`s` signature identity normalization (#168, #166).** Normalized P-256/WebAuthn signatures to canonical low-`s` when comparing `signedIdentity` and merging equivalent birth proofs in `sdk/src/recovery/descriptor.ts`, `apps/recovery-web/lib/codec.js`, and `apps/recovery-web/lib/multichain.js`, preventing false equivocation from third-party `n - s` relays.
+- **Testnet tooling RPC validation, redaction, and path safety (#169).** Hardened `scripts/testnet/deploy_dag.py`, `scripts/testnet/qualify_network.py`, `scripts/testnet/collect_cost_receipts.py`, and `scripts/testnet/manifest.py` with strict RPC URL validation, credential and error redaction, and safe output-path checks.
+- **Reordered PQ certificates and recovery CLI hardening (#170).** Handled out-of-order post-quantum certificate delivery when replaying descriptors against live chain state (`scripts/recovery/chain.py`), stopped echoing signer environment-variable names on error, validated RPC URLs before transport, and checked read-only SDK journals before reserving a recovery journal slot (`scripts/recovery/cli.py`, `scripts/recovery/signers.py`, `scripts/recovery/descriptor.py`).
+
 ## [0.13.0] - 2026-12-24
 
 **Pre-canonical testnet reference release.** The six-contract core stays frozen at `v0.6.0` (`d7dfcb46`, `canonical: false`) on four Sepolia testnets. All opt-in contracts under `src/modules/` remain unaudited, off by default, and for local test benches only. `@glaux-eth/sdk` `0.13.0` is prepared in this checkout while npm currently serves `0.12.0` until `0.13.0` is published. [Release status](README.md#status)
@@ -55,7 +66,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Operator acceptance
 
-- Pending live evidence covers [per-network cost measurements (#3)](https://github.com/glaux-eth/glaux/issues/3), [ERC-4337 bundler testing (#4)](https://github.com/glaux-eth/glaux/issues/4), [recovery (#46)](https://github.com/glaux-eth/glaux/issues/46) and [interoperability (#47)](https://github.com/glaux-eth/glaux/issues/47). [SDK npm publication (#5)](https://github.com/glaux-eth/glaux/issues/5) remains a publication-stage item. [Acceptance criteria](docs/milestones.md#v0120-testnet-milestone)
+- Pending live evidence covers [per-network cost measurements (#3)](https://github.com/glaux-eth/glaux/issues/3), [ERC-4337 bundler testing (#4)](https://github.com/glaux-eth/glaux/issues/4), [recovery (#46)](https://github.com/glaux-eth/glaux/issues/46) and [interoperability (#47)](https://github.com/glaux-eth/glaux/issues/47). [SDK npm publication (#5)](https://github.com/glaux-eth/glaux/issues/5) remains a publication-stage item. [Acceptance criteria](docs/milestones.md#testnet-qualification-checklist)
 
 ## [0.11.0] - 2026-12-16
 
