@@ -8,6 +8,7 @@ import "./lib/codec.js";
 import "./lib/planner.js";
 import "./lib/rpc.js";
 import "./lib/history.js";
+import "./lib/multichain.js";
 import "./lib/wallet.js";
 import "./lib/ui.js";
 

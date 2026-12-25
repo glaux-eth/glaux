@@ -99,7 +99,7 @@ function mockNode({
   codes = {},
   views = {},
   maxRange = Infinity,
-  blockHash = word,
+  blockHash = (number) => logs.find((log) => Number(log.blockNumber) === number)?.blockHash ?? word(number),
   transactionCount = 0,
 } = {}) {
   return (method, params) => {
@@ -147,6 +147,30 @@ const accountViews = (state, root = ZERO32) => ({
   [glaux.VIEWS["isPqMode()"]]: word(0),
   [glaux.VIEWS["module()"]]: "0x" + "00".repeat(96),
 });
+
+/** Runs panel 5 on a list of documents, the way the page does. */
+const catchUp = (documents, absent) => glaux.planCatchUp(JSON.stringify(documents), { absent });
+const statuses = (report) => Object.fromEntries(report.chains.map((chain) => [chain.chain_id, chain.status]));
+const rowOf = (report, chainId) => report.chains.find((chain) => chain.chain_id === chainId);
+
+/** A page that keeps what the script puts on it. Elements come into being when they are asked for. */
+function mockPage() {
+  const elements = new Map();
+  const element = () => Object.assign(new EventTarget(), {
+    children: [],
+    append(...children) { this.children = [...this.children, ...children]; },
+    setAttribute() {},
+    removeAttribute() {},
+    replaceChildren(...children) { this.children = children; },
+  });
+  const get = (id) => {
+    if (!elements.has(id)) elements.set(id, element());
+    return elements.get(id);
+  };
+  glaux.startUi({ defaultView: {}, getElementById: get, createElement: element, querySelectorAll: () => [] });
+  return get;
+}
+const textOf = (node) => (typeof node === "string" ? node : node.children.map(textOf).join(" "));
 
 // ------------------------------------------------------------------ tests
 
@@ -218,6 +242,9 @@ describe("parity with v0.6.0", () => {
     assert.equal(topic("KeyChanged"), "0xb0beba35ec5d161b44bf88332855fb35f96d195c4d384f00180e9f34f8785662");
     assert.equal(topic("PqChanged"), "0x42a2c873469a7060a20c1fa4598a753a0bb347b69a9f8a87d3550327b6948020");
     assert.equal(topic("Configured"), "0x0fff46dbe6c7ad70b3ef1ce9feef81f054fc477bbc1ce6001feeb21da59027ff");
+    assert.ok(sdk.includes('hashOf("Discover(bytes32)")'));
+    // The log right after Configured in the recorded birth.
+    assert.equal(glaux.DISCOVER.topic, origin.birth.receipt.logs[1].topics[0]);
   });
 
   test("the descriptor deployment block matches a real descriptor", () => {
@@ -673,6 +700,210 @@ describe("PQ reserve changes and MIGRA", () => {
   };
   const plan = (data, target = freshTarget()) => glaux.planTransactions(data, target);
 
+  // The same history as event logs. Each event is [name, data] and may add the number of its transaction.
+  const emit = {
+    configured: (nonce, epoch) => [
+      "Configured",
+      u(3, 32) + join(...slotsOf(KEYS[nonce]), ZERO32) + u(epoch, 32) + join(...ROOTS[epoch], SALTS[nonce]),
+    ],
+    update: (nonce) => ["KeyChanged", u(nonce, 32) + u(1, 32) + u(2, 32) + join(slotsOf(KEYS[nonce])[2], SALTS[nonce])],
+    reserve: (epoch, ids = ROOTS[epoch]) => ["PqChanged", u(epoch, 32) + join(...ids)],
+    migrated: (module = MODULE) => ["Migrated", "00".repeat(12) + module.slice(2) + "cd".repeat(32) + "ef".repeat(32)],
+  };
+  const exportFor = (account) => (chain_id, ...events) => ({
+    chain_id,
+    logs: events.map(([name, data, tx = 100 + events.length], i) => ({
+      address: account,
+      topics: [glaux.EVENTS.find((event) => event.name === name).topic],
+      data: "0x" + data,
+      blockNumber: "0x64",
+      blockHash: word(100),
+      logIndex: glaux.quantity(i),
+      transactionHash: word(tx),
+    })),
+  });
+  const logsOn = exportFor(glaux.create2Address(C0));
+  const rowInner = (row) => inner({ steps: row.transactions });
+  const rowActions = (row) => row.transactions.map((transaction) => transaction.actions);
+  const signedHistory = (edit) => JSON.parse(descriptor(edit));
+  const WHOLE = [emit.configured(0, 1), emit.reserve(2), emit.update(1), emit.reserve(3), emit.update(2)];
+
+  test("lagging chains get their certificates and updates in the order of the history", () => {
+    const report = catchUp([logsOn(11155111, ...WHOLE), logsOn(421614, ...WHOLE.slice(0, 3)), signedHistory()], "17000");
+    assert.deepEqual(statuses(report), { 17000: "lagging", 421614: "lagging", 11155111: "current" });
+    assert.equal(report.highest_update_nonce, 2);
+    assert.equal(report.highest_pq_epoch, 3);
+    const behind = rowOf(report, 421614);
+    assert.deepEqual([behind.update_nonce, behind.updates_behind, behind.pq_epoch], [1, 1, 2]);
+    assert.deepEqual(rowActions(behind), [["pq_cert"], ["update"]]);
+    assert.deepEqual(rowInner(behind), [pqCert(3, 1), config(2, 3)]);
+    assert.deepEqual(behind.transactions.map(({ order }) => order), [1, 2]);
+    const fresh = rowOf(report, 17000);
+    assert.deepEqual(rowActions(fresh), [["initialize", "pq_cert"], ["update"], ["pq_cert"], ["update"]]);
+    assert.deepEqual(fresh.transactions.map(({ data }) => data), plan(pack()).steps.map(({ data }) => data));
+  });
+
+  test("once one chain has migrated, the others get MIGRA with the certificates they lack", () => {
+    const migrated = logsOn(11155111, emit.configured(0, 1), emit.reserve(2), emit.reserve(3), emit.migrated());
+    const behind = logsOn(421614, ...WHOLE.slice(0, 3));
+    const history = signedHistory((d) => (d.migra = MIGRA_3_FULL));
+    const report = catchUp([migrated, behind, history], "17000");
+    assert.deepEqual(report.conflicts, []);
+    assert.deepEqual(statuses(report), { 17000: "lagging", 421614: "lagging", 11155111: "current" });
+    assert.equal(rowOf(report, 11155111).mode_pq, true);
+    assert.deepEqual(rowActions(rowOf(report, 421614)), [["migra"]]);
+    assert.deepEqual(rowInner(rowOf(report, 421614)), [MIGRA_3_BUNDLED]);
+    assert.deepEqual(rowActions(rowOf(report, 17000)), [["initialize", "migra"]]);
+    assert.match(rowOf(report, 17000).warnings.join(" "), /MIGRA is permanent/);
+
+    // The logs of a migration do not hold its signatures.
+    const unsigned = catchUp([migrated, behind, logsOn(84532, ...WHOLE), signedHistory()]);
+    assert.deepEqual(rowActions(rowOf(unsigned, 421614)), [["pq_cert"], ["update"]]);
+    assert.match(rowOf(unsigned, 421614).warnings.join(" "), /signed MIGRA is not in this data/);
+    assert.equal(rowOf(unsigned, 84532).status, "blocked");
+    assert.match(rowOf(unsigned, 84532).reason, /signed MIGRA is not in this data/);
+  });
+
+  test("a scan observes PQ mode without a Migrated log and plans PQ-format certificates", async () => {
+    const account = glaux.create2Address(C0);
+    const { logs } = logsOn(11155111, ...WHOLE.slice(0, 3));
+    const txs = Object.fromEntries(logs.map(({ transactionHash }) =>
+      [transactionHash, { hash: transactionHash, to: account, input: config(1, 2) }]));
+    const views = accountViews(stateWord({ commitment: commitment(1, 2), updateNonce: 1, modePq: true }), root(2));
+    const node = mockNode({ logs, txs, views, head: 101 });
+    const bundle = await glaux.scanHistory(rpcFor(node), { address: account, fromBlock: 100 });
+    assert.deepEqual(bundle.observed_state, { mode_pq: true, upgraded: false, pq_root: root(2) });
+    const row = rowOf(catchUp([bundle, signedHistory()]), 11155111);
+    assert.deepEqual([row.mode_pq, rowActions(row), rowInner(row)], [true, [["pq_cert"]], [pqCertInPqMode(3)]]);
+  });
+
+  test("a later snapshot cannot clear a mode or upgrade flag observed by a scan", async () => {
+    const account = glaux.create2Address(C0);
+    const history = signedHistory((d) => {
+      d.snapshots = [{
+        chain_id: 11155111, block_number: 101, block_hash: word(101), update_nonce: 0,
+        pq_epoch: 1, pq_root: root(1), commitment: C0, mode_pq: false,
+      }];
+    });
+    for (const flags of [{ modePq: true }, { upgraded: true }]) {
+      const views = accountViews(stateWord({ commitment: C0, ...flags }), root(1));
+      const node = mockNode({ views, logs: [], head: 100 });
+      const bundle = await glaux.scanHistory(rpcFor(node), { address: account, fromBlock: 100 });
+      const [row] = catchUp([history, bundle]).chains;
+      assert.deepEqual([row.status, row.transactions], ["blocked", []]);
+      assert.match(row.reason, /State observations disagree/);
+    }
+  });
+
+  test("newer reserve logs supersede an earlier scan's PQ root", async () => {
+    const account = glaux.create2Address(C0);
+    const views = accountViews(stateWord({ commitment: C0 }), root(1));
+    const node = mockNode({ views, logs: [], head: 99 });
+    const bundle = await glaux.scanHistory(rpcFor(node), { address: account, fromBlock: 99 });
+    const row = rowOf(catchUp([bundle, logsOn(11155111, ...WHOLE), signedHistory()]), 11155111);
+    assert.deepEqual([row.status, row.pq_epoch, row.transactions], ["current", 3, []]);
+  });
+
+  test("documents that place a certificate differently are joined into one history", () => {
+    // Here update 1 went out before the change to epoch 2.
+    const late = signedHistory((d) => {
+      d.updates[0].block_bytes = update(1, 1);
+      d.pq_changes[0].after_update_nonce = 1;
+    });
+    const short = signedHistory((d) => {
+      d.updates.pop();
+      d.pq_changes.pop();
+    });
+    const [row] = catchUp([late, short], "17000").chains;
+    assert.deepEqual(rowInner(row), [pqCert(2, 0), config(1, 2), pqCert(3, 1), config(2, 3)]);
+  });
+
+  test("different signed updates, reserves or migrations at one number stop every chain", () => {
+    const stopped = (report, kind, number, seenIn) => {
+      assert.deepEqual(report.conflicts.map((conflict) => [conflict.kind, conflict.number]), [[kind, number]]);
+      assert.deepEqual(report.conflicts[0].variants.map((variant) => variant.seen_in), seenIn);
+      assert.match(report.stopped, /equivocation/);
+      for (const chain of report.chains) {
+        assert.equal(chain.status, "blocked");
+        assert.deepEqual(chain.transactions, []);
+      }
+    };
+    const fork = signedHistory((d) => {
+      d.updates[1].block_bytes = update(2, 3).replace(curveKey("a5"), curveKey("a6"));
+    });
+    stopped(catchUp([signedHistory(), fork], "17000"), "update", 2, [["document 1"], ["document 2"]]);
+
+    const otherReserve = logsOn(421614, ...WHOLE.slice(0, 3), emit.reserve(3, reserveIds("55", "33")));
+    stopped(catchUp([signedHistory(), otherReserve], "17000"), "pq_reserve", 3, [["document 1"], ["Arbitrum Sepolia"]]);
+
+    const migrated = (chainId, module) =>
+      logsOn(chainId, emit.configured(0, 1), emit.reserve(2), emit.reserve(3), emit.migrated(module));
+    const otherModule = [migrated(11155111), migrated(421614, "0x" + "99".repeat(20)), signedHistory()];
+    stopped(catchUp(otherModule), "migra", 3, [["Ethereum Sepolia"], ["Arbitrum Sepolia"]]);
+  });
+
+  test("a missing reserve change is a gap", () => {
+    const skipped = catchUp([logsOn(421614, emit.configured(0, 1), emit.reserve(3)), signedHistory()]).chains[0];
+    assert.deepEqual(skipped.missing_pq_epochs, [[2, 2]]);
+    assert.equal(skipped.status, "blocked");
+    assert.match(skipped.reason, /PQ epoch 2/);
+
+    // Logs show the change to epoch 3, but nobody holds its certificate.
+    const short = signedHistory((d) => {
+      d.updates.pop();
+      d.pq_changes.pop();
+    });
+    const report = catchUp([logsOn(11155111, ...WHOLE.slice(0, 4)), short], "17000");
+    assert.deepEqual(statuses(report), { 17000: "blocked", 11155111: "current" });
+    assert.match(rowOf(report, 17000).reason, /no certificate/);
+
+    // An absurd epoch in a log must not keep the page busy.
+    const forged = logsOn(421614, ...WHOLE, emit.reserve(0xffffffff, ROOTS[2]));
+    assert.deepEqual(catchUp([forged, signedHistory()]).gaps, [{ kind: "pq_reserve", missing: [[4, 0xfffffffe]] }]);
+  });
+
+  test("a published configuration places a chain whose earlier logs are missing", () => {
+    // publishConfig emits Configured again, with the keys and salt of update 1.
+    const [row] = catchUp([logsOn(421614, emit.configured(1, 2)), signedHistory()]).chains;
+    assert.deepEqual([row.update_nonce, row.missing_updates], [1, []]);
+    assert.deepEqual(rowInner(row), [pqCert(3, 1), config(2, 3)]);
+    // One that the signed history never went through says nothing.
+    const [name, data] = emit.configured(1, 2);
+    const report = catchUp([logsOn(421614, [name, data.slice(0, -64) + "77".repeat(32)]), signedHistory()], "17000");
+    assert.deepEqual(statuses(report), { 17000: "blocked", 421614: "blocked" });
+    assert.match(report.stopped, /Configured log does not fit/);
+  });
+
+  test("publishConfig can report an update whose new salt is zero", () => {
+    const [name, data] = emit.configured(1, 2);
+    const { hex, rootAt } = glaux.decodeBlock(update(1, 2));
+    const saltAt = 2 + 2 * (rootAt + 64);
+    const history = signedHistory((d) => {
+      d.updates = [{ ...d.updates[0], block_bytes: hex.slice(0, saltAt) + join(ZERO32) + hex.slice(saltAt + 64) }];
+      d.pq_changes.pop();
+    });
+    const [row] = catchUp([logsOn(421614, [name, data.slice(0, -64) + join(ZERO32)]), history]).chains;
+    assert.deepEqual([row.status, row.update_nonce], ["current", 1]);
+  });
+
+  test("descriptor snapshots place a chain, and their commitment is checked", () => {
+    const at = (more) =>
+      signedHistory((d) => {
+        const place = { chain_id: 421614, block_number: 5, block_hash: word(5), update_nonce: 1, pq_epoch: 2 };
+        d.snapshots = [{ ...place, commitment: commitment(1, 2), pq_root: root(2), mode_pq: false, ...more }];
+      });
+    const [row] = catchUp([at()]).chains;
+    assert.deepEqual(row.evidence, ["snapshot"]);
+    assert.deepEqual(rowInner(row), [pqCert(3, 1), config(2, 3)]);
+    assert.match(catchUp([at({ commitment: word(1) })]).chains[0].reason, /different configuration at update 1/);
+    assert.deepEqual(catchUp([at({ pq_root: word(1) })]).conflicts.map(({ kind }) => kind), ["pq_reserve"]);
+    assert.deepEqual(catchUp([at({ update_nonce: 3 })]).gaps, [{ kind: "update", missing: [[3, 3]] }]);
+    const late = { block_number: 6, block_hash: word(6) };
+    const report = catchUp([at(), at({ ...late, pq_epoch: 1, pq_root: root(1), commitment: commitment(1, 1) })]);
+    assert.match(report.chains[0].reason, /Snapshots disagree/);
+    assert.throws(() => catchUp([at({ commitment: {} })]), code("not-hex"));
+  });
+
   test("the history links through the certificates (Specification §7.7)", () => {
     const data = pack();
     assert.equal(data.account, glaux.create2Address(C0));
@@ -802,6 +1033,18 @@ describe("PQ reserve changes and MIGRA", () => {
     });
     assert.deepEqual(inner(plan(data)), [SELECTORS["glaux.config"] + init.slice(2), migra]);
     assert.match(plan(data).warnings.join(" "), /1 classical update\(s\) in this data are left out/);
+
+    // In the logs, the PqChanged of INIT_RESERVE belongs to the update after it and is no certificate.
+    const logs = exportFor(account)(
+      421614,
+      ["Configured", u(3, 32) + join(...slotsOf(KEYS[0]), ZERO32) + u(0, 32) + join(...noIds, ZERO32)],
+      [...emit.reserve(1), 1],
+      ["KeyChanged", u(1, 32) + u(4, 32) + u(0, 32) + join(root(1), word(1)), 1],
+    );
+    const [row] = catchUp([logs, { birth, blocks: [init, replace] }]).chains;
+    assert.equal(row.reason, null);
+    assert.equal(row.pq_epoch, 1);
+    assert.deepEqual(rowInner(row), [SELECTORS["glaux.config"] + replace.slice(2)]);
   });
 
   test("a MIGRA payload above the size limit is split", (t) => {
@@ -818,6 +1061,30 @@ describe("PQ reserve changes and MIGRA", () => {
     // Room for one certificate only.
     glaux.MAX_CALLDATA_BYTES = 34 + glaux.hexLength(MIGRA_3_BUNDLED);
     assert.deepEqual(inner(plan(data, chain(0, 1))), [pqCert(2, 0), MIGRA_3_BUNDLED]);
+  });
+
+  test("offline catch-up splits a MIGRA larger than the production calldata cap", () => {
+    const keySets = [["11", "22"], ["31", "32", "33", "34"], ["41", "42", "43", "44"], ["51", "52", "53", "54"]];
+    const open = (i) => u(i + 1, 4) + join(...reserveIds(...keySets[i]));
+    const certificates = keySets.slice(1).map((next, i) => open(i) + join(...reserveIds(...next)) +
+      leg(0, keySets[i][0]) + leg(1, keySets[i][1]) + next.map((key, index) => leg(index, key)).join(""));
+    const tail = open(3) + "00".repeat(84) + leg(0, keySets[3][0]) + leg(1, keySets[3][1]);
+    const migration = SELECTORS["glaux.migra"] + "03" + certificates.join("") + tail;
+    assert.ok(glaux.hexLength(migration) > glaux.MAX_CALLDATA_BYTES);
+    const history = signedHistory((d) => {
+      d.updates = [];
+      d.pq_changes = [];
+      d.snapshots = [{
+        chain_id: 421614, block_number: 1, block_hash: word(1), update_nonce: 0, pq_epoch: 4, mode_pq: true,
+        commitment: C0, pq_root: glaux.pqRoot(4, reserveIds(...keySets[3])), migra: migration,
+      }];
+    });
+    const row = rowOf(catchUp([history], "17000"), 17000);
+    assert.equal(row.reason, null);
+    assert.deepEqual(rowActions(row), [["initialize", "pq_cert"], ["migra"]]);
+    assert.equal(rowInner(row)[1], SELECTORS["glaux.migra"] + "02" + certificates.slice(1).join("") + tail);
+    assert.match(row.warnings.join(" "), /does not fit in one transaction.*MIGRA is permanent/);
+    assert.ok(row.transactions.every(({ data }) => glaux.hexLength(data) <= glaux.MAX_CALLDATA_BYTES));
   });
 
   test("changes signed after the MIGRA reserve follow it, in the PQ mode form", () => {
@@ -838,6 +1105,7 @@ describe("PQ reserve changes and MIGRA", () => {
   test("raw MIGRA is refused once the account is in PQ mode", () => {
     const raw = glaux.parsePackage(JSON.stringify({ commitment: C0, account_calldata: MIGRA_3 }));
     assert.deepEqual(inner(plan(raw, chain(2, 3))), [MIGRA_3]);
+    assert.match(plan(raw, chain(2, 3)).warnings.join(" "), /MIGRA is permanent/);
     assert.throws(() => plan(raw, chain(2, 3, { modePq: true })), code("wrong-state"));
   });
 
@@ -1079,6 +1347,21 @@ describe("RPC client", () => {
     controller.abort();
     await assert.rejects(pending, kind("aborted"));
   });
+
+  test("rejects malformed JSON-RPC envelopes before classifying provider errors", async () => {
+    const error = { code: 3, message: "execution reverted" };
+    for (const fields of [
+      { result: "0x", error },
+      {},
+      { error: null },
+      { error: { ...error, code: "3" } },
+      { error: { ...error, message: null } },
+      { error, jsonrpc: "1.0" },
+    ]) {
+      const fetch = async (_, { body }) => reply(200, { jsonrpc: "2.0", id: JSON.parse(body).id, ...fields });
+      await assert.rejects(glaux.createRpc("https://rpc.example/", { fetch }).call("eth_call"), kind("shape"));
+    }
+  });
 });
 
 describe("account probe", () => {
@@ -1257,6 +1540,491 @@ describe("history bundle", () => {
   });
 });
 
+describe("custom chains and RPC URLs", () => {
+  const CUSTOM = 17000;
+  const PATH_MARKER = ["0123456789abcdef", "0123456789abcdef"].join("");
+  const KEYED = `https://rpc.example/v3/${PATH_MARKER}?token=hunter2-hunter2`;
+  const keyedRpc = (handler) => glaux.createRpc(KEYED, { fetch: mockFetch(handler), sleep: async () => {} });
+  const blocks = JSON.stringify({ birth: BIRTH, blocks: [BLOCK_1, BLOCK_2] });
+  const customReads = {
+    probe: (rpc) => glaux.probeAccount(rpc, { address: ACCOUNT, expectedChainId: CUSTOM }),
+    scan: (rpc) => glaux.scanHistory(rpc, { address: ACCOUNT, fromBlock: FIRST, expectedChainId: CUSTOM }),
+    "dry run": (rpc) => glaux.simulate(rpc, { chainId: CUSTOM, data: origin.birth.input }),
+  };
+
+  function pinnedCodes(t) {
+    // Stub hashing only for the synthetic runtimes. Their pins are checked against the manifest above.
+    const hash = glaux.keccakHex;
+    const pins = new Map(glaux.CONTRACTS.map(({ codeHash }, index) => [glaux.uintHex(index + 1, 1), codeHash]));
+    t.mock.method(glaux, "keccakHex", (code) => pins.get(code) ?? hash(code));
+    return Object.fromEntries(glaux.CONTRACTS.map(({ address }, index) => [address.toLowerCase(), glaux.uintHex(index + 1, 1)]));
+  }
+
+  test("a chain outside the recorded testnets needs its ID", () => {
+    assert.equal(glaux.resolveChainId("base-sepolia", ""), 84532);
+    assert.equal(glaux.resolveChainId("custom", "17000"), CUSTOM);
+    for (const typed of ["", "0x4268", "-1", undefined]) {
+      assert.throws(() => glaux.resolveChainId("custom", typed), code("bad-number"), String(typed));
+    }
+    assert.throws(() => glaux.resolveChainId("custom", "0"), code("out-of-range"));
+  });
+
+  test("a custom chain is inspected, scanned and simulated after all six runtime reads at the same block", async (t) => {
+    const node = mockNode({
+      chainId: CUSTOM,
+      codes: { ...pinnedCodes(t), [ACCOUNT]: glaux.cloneRuntime(IMPLEMENTATION) },
+      views: accountViews(stateWord({ commitment: FINAL_C, nonce: 1, updateNonce: 2 })),
+    });
+    for (const [name, read] of Object.entries(customReads)) {
+      const requests = [];
+      const result = await read(rpcFor((method, params) => method === "eth_estimateGas" ? "0x5208" : node(method, params), { requests }));
+      assert.deepEqual(requests.slice(0, 2).map(({ method }) => method), ["eth_chainId", "eth_getBlockByNumber"], name);
+      assert.deepEqual(requests.slice(2, 8).map(({ method, params }) => [method, ...params]),
+        glaux.CONTRACTS.map(({ address }) => ["eth_getCode", address.toLowerCase(), glaux.quantity(LAST)]), name);
+      assert.ok(requests.filter(({ method }) => method === "eth_call").every(({ params }) => params[1] === glaux.quantity(LAST)), name);
+      if (name === "probe") assert.equal(result.state.updateNonce, 2);
+      else if (name === "scan") assert.equal(result.complete, true);
+      else {
+        assert.equal(result.ok, true);
+        const [estimate] = requests.filter(({ method }) => method === "eth_estimateGas");
+        assert.equal(estimate.params[1], glaux.quantity(LAST));
+      }
+    }
+  });
+
+  test("an RPC on another chain than the one typed is refused before anything else is asked", async () => {
+    const operations = {
+      probe: (rpc) => glaux.probeAccount(rpc, { address: ACCOUNT, expectedChainId: CUSTOM }),
+      scan: (rpc) => glaux.scanHistory(rpc, { address: ACCOUNT, fromBlock: FIRST, expectedChainId: CUSTOM }),
+      deployment: (rpc) => glaux.requireDeployment(rpc, { expectedChainId: CUSTOM }),
+      "dry run": (rpc) => glaux.simulate(rpc, { chainId: CUSTOM, data: origin.birth.input }),
+    };
+    for (const [name, operation] of Object.entries(operations)) {
+      const requests = [];
+      await assert.rejects(operation(rpcFor(mockNode({ chainId: 1 }), { requests })), code("chain-mismatch"), name);
+      assert.deepEqual(requests.map(({ method }) => method), ["eth_chainId"], name);
+    }
+  });
+
+  test("calldata for a custom chain needs the ID a person typed, and carries a warning", () => {
+    const pack = glaux.parsePackage(blocks);
+    const plan = glaux.planTransactions(pack, freshTarget(CUSTOM), { expectedChainId: CUSTOM });
+    const recorded = glaux.planTransactions(pack, freshTarget(), { expectedChainId: 421614 });
+    assert.deepEqual(plan.steps.map(({ data }) => data), recorded.steps.map(({ data }) => data));
+    assert.match(plan.warnings[0], /17000 is not one of the recorded testnets/);
+    assert.doesNotMatch(recorded.warnings.join(" "), /recorded testnets/);
+    assert.match(glaux.formatCastSend(plan.steps[0]), /--chain 17000 /);
+    assert.throws(() => glaux.planTransactions(pack, freshTarget(CUSTOM)), code("wrong-chain"));
+    for (const chainId of [1, 421614]) {
+      assert.throws(() => glaux.planTransactions(pack, freshTarget(chainId), { expectedChainId: CUSTOM }), code("chain-mismatch"));
+    }
+  });
+
+  test("a chain without the pinned contracts is refused", async () => {
+    const node = mockNode({ chainId: CUSTOM, codes: { [ENTRY]: "0x6000" } });
+    await assert.rejects(glaux.requireDeployment(rpcFor(node), { expectedChainId: CUSTOM }), (error) => {
+      assert.match(error.message, /GlauxAccount, GlauxEntry/);
+      return code("wrong-deployment")(error);
+    });
+  });
+
+  test("only the harmless part of an RPC URL is shown", () => {
+    const shown = {
+      "https://sepolia.base.org": "https://sepolia.base.org",
+      "http://localhost:8545": "http://localhost:8545",
+      [KEYED]: "https://rpc.example/redacted",
+      "https://rpc.example/?key=1": "https://rpc.example/redacted",
+      [`https://${PATH_MARKER}.eth.rpc.example:8443/`]: "https://redacted.eth.rpc.example:8443",
+    };
+    for (const [url, expected] of Object.entries(shown)) {
+      assert.equal(glaux.redactRpcUrl(url), expected);
+      assert.equal(glaux.redactRpcUrl(expected), expected);
+    }
+    for (const bad of ["https://user:hunter2@rpc.example", "https://hunter2@rpc.example", "http://rpc.example/hunter2", "wss://rpc.example/hunter2", "data:,hunter2"]) {
+      assert.throws(() => glaux.redactRpcUrl(bad), (error) => {
+        assert.doesNotMatch(error.message, /hunter2/);
+        return code("bad-url")(error);
+      });
+    }
+  });
+
+  test("exports name the RPC without its key", async (t) => {
+    const views = accountViews(stateWord({ commitment: FINAL_C, nonce: 1, updateNonce: 2 }));
+    const node = mockNode({ chainId: CUSTOM, views, codes: { ...pinnedCodes(t), [ACCOUNT]: glaux.cloneRuntime(IMPLEMENTATION) } });
+    const bundle = await glaux.scanHistory(keyedRpc(node), { address: ACCOUNT, fromBlock: FIRST, expectedChainId: CUSTOM });
+    const report = catchUp([bundle], "84532");
+    assert.equal(bundle.rpc, "https://rpc.example/redacted");
+    assert.deepEqual(rowOf(report, CUSTOM).rpcs, ["https://rpc.example/redacted"]);
+    assert.deepEqual(statuses(report), { [CUSTOM]: "current", 84532: "lagging" });
+    // A URL that another tool wrote into the data is redacted as well, or refused.
+    const foreign = catchUp([{ ...bundle, rpc: KEYED }]);
+    assert.deepEqual(rowOf(foreign, CUSTOM).rpcs, ["https://rpc.example/redacted"]);
+    for (const value of [bundle, bundle.descriptor, report, foreign]) {
+      assert.doesNotMatch(JSON.stringify(value), new RegExp(`${PATH_MARKER}|hunter2`));
+    }
+    assert.throws(() => catchUp([{ ...bundle, rpc: "https://user:hunter2@rpc.example" }]), code("bad-url"));
+  });
+
+  test("an RPC error that repeats the key is cleaned", async () => {
+    const failing = keyedRpc(() => {
+      throw rpcError({ code: -32001, message: `project ${PATH_MARKER} is not allowed, see ${KEYED}` });
+    });
+    await assert.rejects(failing.call("eth_chainId"), (error) => {
+      assert.equal(error.message, "eth_chainId: the RPC returned an error");
+      return kind("rpc")(error);
+    });
+  });
+
+  test("each unpinned runtime stops every custom read before account data", async (t) => {
+    const codes = pinnedCodes(t);
+    for (const { role, address } of glaux.CONTRACTS) {
+      const node = mockNode({ chainId: CUSTOM, codes: { ...codes, [address.toLowerCase()]: "0x6000" } });
+      for (const read of Object.values(customReads)) {
+        const requests = [];
+        await assert.rejects(read(rpcFor(node, { requests })), code("wrong-deployment"), role);
+        assert.deepEqual(requests.map(({ method }) => method), ["eth_chainId", "eth_getBlockByNumber", ...Array(6).fill("eth_getCode")]);
+      }
+    }
+  });
+
+  test("custom reads discard results if the checked block changes", async (t) => {
+    const codes = { ...pinnedCodes(t), [ACCOUNT]: glaux.cloneRuntime(IMPLEMENTATION) };
+    for (const [name, read] of Object.entries(customReads)) {
+      let blocks = 0;
+      const node = mockNode({ chainId: CUSTOM, codes, blockHash: () => word(++blocks),
+        views: accountViews(stateWord({ commitment: FINAL_C, updateNonce: 2 })) });
+      await assert.rejects(read(rpcFor((method, params) => method === "eth_estimateGas" ? "0x5208" : node(method, params))),
+        kind("shape"), name);
+    }
+  });
+
+  test("the account panel fetches only on submit and displays the redacted endpoint", async (t) => {
+    const requests = [];
+    t.mock.method(globalThis, "fetch", mockFetch(mockNode({ chainId: CUSTOM, codes: pinnedCodes(t) }), requests));
+    const get = mockPage();
+    get("chain").value = "custom";
+    get("chain").dispatchEvent(new Event("change"));
+    get("chain-id").value = String(CUSTOM);
+    get("account").value = ACCOUNT;
+    get("rpc-url").value = KEYED + "#fragment-marker";
+    assert.deepEqual(requests, []);
+    get("connection").dispatchEvent(new Event("submit"));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(requests[0].url, KEYED);
+    const rendered = textOf(get("probe-output"));
+    assert.match(rendered, /https:\/\/rpc\.example\/redacted/);
+    assert.doesNotMatch(rendered, /hunter2|fragment-marker|0123456789abcdef/);
+  });
+
+  test("URL credential fragments and arbitrary error payloads stay out of surfaced errors", async () => {
+    const url = "https://rpc.example/v2/path-marker?api_key=q1#fragment-marker";
+    const response = "path-marker q1 fragment-marker https://user-marker:pass-marker@example.org/v3/other-marker";
+    const rpc = glaux.createRpc(url, { fetch: mockFetch(() => {
+      throw rpcError({ code: -32000, message: response, data: { details: response } });
+    }) });
+    assert.equal(glaux.redactRpcUrl(url), "https://rpc.example/redacted");
+    assert.equal(new URL(rpc.url).hash, "");
+    await assert.rejects(rpc.call("eth_chainId"), (error) => {
+      assert.doesNotMatch(error.message, /marker|q1/);
+      assert.equal(error.code, -32000);
+      assert.equal(error.data, undefined);
+      return kind("rpc")(error);
+    });
+  });
+});
+
+describe("multichain catch-up", () => {
+  const originLogs = ORIGIN_STEPS.flatMap((step) => step.receipt.logs);
+  // Configured, four Discover, KeyChanged, Discover, KeyChanged, Discover, and the anonymous log of the spend.
+  const deliveryLogs = lagging.delivery.receipt.logs;
+  const ethereum = { chain_id: 11155111, logs: originLogs };
+  const arbitrum = (logs = deliveryLogs) => ({ chain_id: 421614, logs });
+  const signed = { birth: BIRTH, blocks: [BLOCK_1, BLOCK_2] };
+  const updatesOf = (row) => row.transactions.map(({ updates }) => updates);
+
+  test("places the two recorded chains and plans for untouched ones", () => {
+    const report = catchUp([ethereum, arbitrum(), signed], "84532, 17000");
+    assert.deepEqual(statuses(report), { 17000: "lagging", 84532: "lagging", 421614: "current", 11155111: "current" });
+    assert.deepEqual([report.account, report.highest_update_nonce, report.stopped], [ACCOUNT, 2, null]);
+    assert.deepEqual([report.conflicts, report.gaps, report.other_logs], [[], [], 1]);
+    const { steps } = glaux.planTransactions(glaux.parsePackage(JSON.stringify(signed)), freshTarget(84532));
+    const base = rowOf(report, 84532);
+    assert.deepEqual(base.transactions.map(({ data }) => data), steps.map(({ data }) => data));
+    assert.deepEqual(base.transactions.map(({ actions }) => actions), [["initialize", "update"], ["update"]]);
+    assert.deepEqual([base.deployed, base.updates_behind], [false, 2]);
+    assert.match(rowOf(report, 17000).warnings.join(" "), /not one of the recorded testnets/);
+    assert.deepEqual(JSON.parse(JSON.stringify(report)), report);
+  });
+
+  test("finds how far a chain lags behind the highest update seen", () => {
+    const born = rowOf(catchUp([ethereum, arbitrum(deliveryLogs.slice(0, 5)), signed]), 421614);
+    assert.deepEqual([born.status, born.update_nonce, born.updates_behind], ["lagging", 0, 2]);
+    assert.deepEqual(updatesOf(born), [[1], [2]]);
+    const half = rowOf(catchUp([ethereum, arbitrum(deliveryLogs.slice(0, 7)), signed]), 421614);
+    assert.deepEqual([half.status, half.update_nonce, half.updates_behind], ["lagging", 1, 1]);
+    assert.deepEqual(updatesOf(half), [[2]]);
+  });
+
+  test("Discover logs alone give a lower bound", () => {
+    const discover = deliveryLogs.filter((log) => log.topics[0] === glaux.DISCOVER.topic);
+    assert.equal(discover.length, 6);
+    const [row] = catchUp([arbitrum(discover.slice(0, 5)), signed]).chains;
+    assert.deepEqual([row.update_nonce, row.evidence], [1, ["discover"]]);
+    assert.deepEqual(updatesOf(row), [[2]]);
+    assert.match(row.warnings.join(" "), /may be further ahead/);
+
+    // A key nobody signed in: the history here is not the newest one.
+    const stranger = { ...discover[5], topics: [glaux.DISCOVER.topic, word(9)] };
+    const report = catchUp([arbitrum([...discover.slice(0, 5), stranger]), signed], "84532");
+    assert.deepEqual(report.gaps, [{ kind: "discover", chain_id: 421614, slot_hash: word(9) }]);
+    assert.deepEqual(statuses(report), { 84532: "blocked", 421614: "blocked" });
+  });
+
+  test("descriptor anchors show which chains took which update", () => {
+    const anchor = (chain_id) => ({ chain_id, block_number: 1, tx_hash: word(1) });
+    const record = (update_nonce, block_bytes, chains) => ({
+      update_nonce,
+      op: glaux.decodeBlock(block_bytes).opName,
+      block_bytes,
+      published_on: chains.map(anchor),
+    });
+    const updates = [record(1, BLOCK_1, [11155111, 421614]), record(2, BLOCK_2, [11155111])];
+    const report = catchUp({ ...birthDescriptor, updates });
+    assert.deepEqual(statuses(report), { 421614: "lagging", 11155111: "current" });
+    assert.deepEqual(updatesOf(rowOf(report, 421614)), [[2]]);
+  });
+
+  test("a missing signed block stops every chain", () => {
+    const report = catchUp([ethereum, arbitrum(deliveryLogs.slice(0, 5)), { birth: BIRTH, blocks: [BLOCK_1] }], "84532");
+    assert.deepEqual(report.gaps, [{ kind: "update", missing: [[2, 2]] }]);
+    assert.match(report.stopped, /signed block of update 2 is not in this data/);
+    assert.ok(report.chains.every((chain) => chain.status === "blocked" && chain.transactions.length === 0));
+    assert.equal(rowOf(report, 421614).updates_behind, 2);
+    assert.match(catchUp([ethereum]).stopped, /birth segment is not in this data/);
+  });
+
+  test("a missing log makes the state of that chain uncertain", () => {
+    // Without update 1 and its Discover log.
+    const report = catchUp([arbitrum(deliveryLogs.filter((_, i) => i !== 5 && i !== 6)), signed], "84532");
+    assert.deepEqual(statuses(report), { 84532: "lagging", 421614: "blocked" });
+    assert.deepEqual(rowOf(report, 421614).missing_updates, [[1, 1]]);
+    assert.match(rowOf(report, 421614).reason, /logs of update 1 are missing/);
+  });
+
+  test("two chains with different updates at one nonce are a conflict", () => {
+    const forked = deliveryLogs.slice(0, 8);
+    forked[7] = { ...forked[7], data: forked[7].data.slice(0, -64) + "11".repeat(32) };
+    const report = catchUp([ethereum, arbitrum(forked), signed], "84532");
+    assert.equal(report.conflicts.length, 1);
+    const [{ kind: what, number, variants }] = report.conflicts;
+    assert.deepEqual([what, number], ["update", 2]);
+    assert.deepEqual(variants.map((variant) => variant.seen_in), [["document 3", "Ethereum Sepolia"], ["Arbitrum Sepolia"]]);
+    assert.equal(variants[1].new_salt, "0x" + "11".repeat(32));
+    assert.match(report.stopped, /equivocation/);
+    assert.ok(report.chains.every((chain) => chain.status === "blocked" && chain.transactions.length === 0));
+  });
+
+  test("same event fields cannot hide two different signed versions of an update", () => {
+    const block = glaux.decodeBlock(BLOCK_1);
+    const signatureStart = 2 + 2 * (block.xAt + 32);
+    const other = BLOCK_1.slice(0, signatureStart) + (BLOCK_1[signatureStart] === "f" ? "e" : "f") + BLOCK_1.slice(signatureStart + 1);
+    const report = catchUp([signed, { birth: BIRTH, blocks: [other] }, { chain_id: 1, logs: [] }], "84532");
+    assert.deepEqual(report.conflicts.map(({ kind, number }) => [kind, number]), [["update", 1]]);
+    assert.ok(report.chains.every((chain) => chain.status === "blocked" && chain.transactions.length === 0));
+  });
+
+  for (const [op, index, newKind] of [[glaux.OP.REPLACE, 2, 1], [glaux.OP.ADD, 3, 2]]) {
+    test(`${glaux.OP_NAMES[op]} compares P-256 signatures by low-s and delivers the original bytes`, () => {
+      // Synthetic signatures exercise the codec and planner without requiring a signer.
+      const signature = (kind, r = word(1), s = word(2)) => {
+        const webAuthn = kind === 2 ? glaux.concatHex("0x25", "0x" + "05".repeat(37), "0x00027b7d") : "0x";
+        return glaux.concatHex(webAuthn, r, s);
+      };
+      const kinds = [1, 2, 3];
+      const keys = ["0x" + "11".repeat(64), "0x" + "22".repeat(64), "0x" + "33".repeat(20)];
+      const slots = keys.map((key, i) => glaux.slotHash(kinds[i], key));
+      const typedKey = (kind, key) => glaux.concatHex(glaux.uintHex(kind, 1), key);
+      const birth = glaux.concatHex("0x03", ...slots, "0x00000000", ZERO32, ZERO32, ZERO32, ZERO32, ZERO32,
+        ...keys.map((key, i) => glaux.concatHex(typedKey(kinds[i], key), signature(kinds[i]))));
+      const update = ([first, second, proof]) => glaux.concatHex(
+        "0x04", typedKey(1, keys[0]), typedKey(2, keys[1]), slots[2], glaux.commitX(ZERO32, ZERO32),
+        first, second, glaux.uintHex(op, 1), glaux.uintHex(index, 1), ZERO32, ZERO32, word(3),
+        typedKey(newKind, "0x" + "44".repeat(64)), proof,
+      );
+      const sigKinds = [1, 2, newKind];
+      const original = update(sigKinds.map((kind) => signature(kind)));
+      const highS = "0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254f"; // P-256 order minus 2
+      for (const [i, sigKind] of sigKinds.entries()) {
+        const variant = (sig) => update(sigKinds.map((kind, j) => i === j ? sig : signature(kind)));
+        const relayed = variant(signature(sigKind, word(1), highS));
+        assert.equal(glaux.decodeBlock(relayed).hex, relayed);
+        const report = catchUp([{ birth, blocks: [relayed] }, { birth, blocks: [original] }], "84532, 421614");
+        assert.deepEqual(report.conflicts, [], `signature ${i}`);
+        assert.equal(report.stopped, null);
+        assert.deepEqual(statuses(report), { 84532: "lagging", 421614: "lagging" });
+        for (const row of report.chains) {
+          const [transaction] = row.transactions;
+          assert.equal(glaux.decodeEntryCalldata(transaction.data).accountCalldata,
+            glaux.concatHex(SELECTORS["glaux.config"], relayed));
+        }
+
+        const different = variant(signature(sigKind, word(4), highS));
+        const conflict = catchUp([{ birth, blocks: [original] }, { birth, blocks: [different] }], "84532, 421614");
+        assert.deepEqual(conflict.conflicts.map(({ kind, number }) => [kind, number]), [["update", 1]]);
+        assert.match(conflict.stopped, /equivocation/);
+        assert.ok(conflict.chains.every((chain) => chain.status === "blocked" && chain.transactions.length === 0));
+      }
+    });
+  }
+
+  test("forbidden object keys are rejected even inside otherwise unused descriptor metadata", () => {
+    for (const key of ["__proto__", "constructor", "prototype"]) {
+      const text = JSON.stringify({ ...birthDescriptor, snapshots: [JSON.parse(`{"${key}":{}}`)] });
+      assert.throws(() => glaux.parsePackage(text), code("bad-json"));
+      assert.throws(() => glaux.planCatchUp(text), code("bad-json"));
+    }
+  });
+
+  test("duplicate keys are refused in pasted JSON, including escaped spellings", () => {
+    const text = '{"chain_id": 421614, "chain_\\u0069d": 84532, "logs": []}';
+    assert.throws(() => glaux.planCatchUp(text), code("bad-json"));
+    assert.throws(() => glaux.joinDocuments([text]), code("bad-json"));
+    assert.throws(() => glaux.parsePackage('{"blocks": [], "blocks": []}'), code("bad-json"));
+    assert.deepEqual(glaux.parseJson('{"one": "{ \\"x\\": [] }", "two": [{"one": 2}]}'), {
+      one: '{ "x": [] }', two: [{ one: 2 }],
+    });
+  });
+
+  test("the signed parts of an incomplete bundle still count", async () => {
+    const views = accountViews(stateWord({ commitment: FINAL_C, nonce: 1, updateNonce: 2 }));
+    const node = mockNode({ views, logs: ORIGIN_LOGS.slice(1) });
+    const bundle = await glaux.scanHistory(rpcFor(node), { address: ACCOUNT, fromBlock: FIRST });
+    assert.equal(bundle.complete, false);
+    const report = catchUp([bundle, { birth: BIRTH }], "84532");
+    assert.deepEqual(statuses(report), { 84532: "lagging", 11155111: "current" });
+    assert.deepEqual(updatesOf(rowOf(report, 84532)), [[1], [2]]);
+  });
+
+  test("a scan that sees a higher state nonce than its logs exposes the global signed gap", async () => {
+    const views = accountViews(stateWord({ commitment: FINAL_C, updateNonce: 2 }));
+    const node = mockNode({ views, logs: ORIGIN_LOGS.slice(0, 2) });
+    const bundle = await glaux.scanHistory(rpcFor(node), { address: ACCOUNT, fromBlock: FIRST });
+    assert.equal(bundle.complete, false);
+    const report = catchUp([bundle], "84532");
+    assert.deepEqual(report.gaps, [{ kind: "update", missing: [[2, 2]] }]);
+    assert.deepEqual(statuses(report), { 84532: "blocked", 11155111: "blocked" });
+  });
+
+  test("an anchored scan at update zero proves deployment even without account logs", async () => {
+    const views = accountViews(stateWord({ commitment: BIRTH_C }));
+    const node = mockNode({ views, logs: [] });
+    const bundle = await glaux.scanHistory(rpcFor(node), { address: ACCOUNT, fromBlock: FIRST });
+    assert.equal(bundle.observed_update_nonce, 0);
+    assert.throws(() => catchUp([bundle, signed], "11155111"), code("ambiguous"));
+    const row = rowOf(catchUp([bundle, signed]), 11155111);
+    assert.deepEqual([row.status, row.deployed, row.transactions], ["blocked", true, []]);
+    assert.match(row.reason, /does not show where the chain stands/);
+  });
+
+  test("an observed nonce must agree with the update logs at the scan block", async () => {
+    const views = accountViews(stateWord({ commitment: BIRTH_C }));
+    const logs = ORIGIN_LOGS.slice(0, 2);
+    const node = mockNode({ views, logs });
+    const scan = (toBlock) => glaux.scanHistory(rpcFor(node), { address: ACCOUNT, fromBlock: FIRST, toBlock });
+    const inconsistent = await scan(Number(logs[1].blockNumber));
+    assert.deepEqual([inconsistent.complete, inconsistent.observed_update_nonce], [false, 0]);
+    const [blocked] = catchUp([inconsistent, signed]).chains;
+    assert.deepEqual([blocked.status, blocked.transactions], ["blocked", []]);
+    assert.match(blocked.reason, /scan at block .* disagrees with the update logs/);
+
+    const earlier = await scan(Number(logs[0].blockNumber));
+    const [lagging] = catchUp([earlier, { ...ethereum, logs }, signed]).chains;
+    assert.deepEqual([lagging.status, updatesOf(lagging)], ["lagging", [[2]]]);
+  });
+
+  test("a scan observation must agree with the log block hash on its chain", async () => {
+    const logs = ORIGIN_LOGS.slice(0, 2);
+    const last = logs.at(-1);
+    const views = accountViews(stateWord({ commitment: origin.replace_a.after.commitment, updateNonce: 1 }));
+    const node = mockNode({ views, logs });
+    const bundle = await glaux.scanHistory(rpcFor(node), { address: ACCOUNT, fromBlock: FIRST, toBlock: Number(last.blockNumber) });
+    assert.equal(bundle.to_block_hash, last.blockHash);
+    assert.deepEqual(statuses(catchUp([bundle, signed], "84532")), { 84532: "lagging", 11155111: "lagging" });
+
+    const report = catchUp([{ ...bundle, to_block_hash: word(1) }, signed], "84532");
+    assert.deepEqual(statuses(report), { 84532: "lagging", 11155111: "blocked" });
+    const blocked = rowOf(report, 11155111);
+    assert.match(blocked.reason, /a log and a scan disagree on the hash of block/i);
+    assert.deepEqual(blocked.transactions, []);
+  });
+
+  test("anchored scan observations carry upgrade and PQ reserve evidence into catch-up", async () => {
+    const scan = (flags, root) => {
+      const views = accountViews(stateWord({ commitment: BIRTH_C, ...flags }), root);
+      const node = mockNode({ views, logs: ORIGIN_LOGS.slice(0, 1) });
+      return glaux.scanHistory(rpcFor(node), { address: ACCOUNT, fromBlock: FIRST });
+    };
+    const getRow = (bundle) => rowOf(catchUp([bundle, signed]), 11155111);
+    const upgraded = getRow(await scan({ upgraded: true }, ZERO32));
+    assert.deepEqual([upgraded.status, upgraded.transactions], ["blocked", []]);
+    assert.match(upgraded.reason, /has been upgraded/);
+
+    const reserveMismatch = getRow(await scan({}, word(1)));
+    assert.deepEqual([reserveMismatch.status, reserveMismatch.transactions], ["blocked", []]);
+    assert.match(reserveMismatch.reason, /scanned PQ reserve disagrees/);
+  });
+
+  test("an empty export proves nothing", () => {
+    const [row] = catchUp([{ chain_id: 17000, logs: [] }, signed]).chains;
+    assert.deepEqual([row.status, row.deployed, row.transactions], ["unknown", null, []]);
+    assert.equal(catchUp([{ chain_id: 17000, logs: [] }, signed], "17000").chains[0].status, "lagging");
+  });
+
+  test("documents that cannot be trusted are refused", () => {
+    const [first, second] = deliveryLogs;
+    const refused = (documents, expected, absent) =>
+      assert.throws(() => catchUp(documents, absent), code(expected), JSON.stringify(documents).slice(0, 80));
+    refused([], "bad-json");
+    refused([1], "bad-json");
+    refused([{ schema: "other" }], "unknown-schema");
+    refused([{ chain_id: 0, logs: [] }], "out-of-range");
+    refused([{ chain_id: "0x1", logs: [] }], "bad-number");
+    refused([{ chain_id: 1, logs: [], extra: 1 }], "unknown-field");
+    refused([arbitrum([{ ...first, removed: true }])], "bad-log");
+    refused([arbitrum([{ ...first, topics: [first.topics[0], ZERO32] }])], "bad-log");
+    refused([arbitrum([{ ...first, data: "0x" + "ff".repeat(32 * 11) }])], "bad-log");
+    refused([arbitrum([{ ...second, data: "0x00" }])], "bad-log");
+    refused([arbitrum([first, { ...second, address: IMPLEMENTATION }])], "other-account");
+    refused([{ ...arbitrum(), account: IMPLEMENTATION }], "other-account");
+    refused([arbitrum(), arbitrum([{ ...first, blockHash: word(1) }])], "conflicting-logs");
+    refused([arbitrum([deliveryLogs[7], { ...deliveryLogs[5], logIndex: "0xff" }]), signed], "conflicting-logs");
+    refused([{ birth: BIRTH, account_calldata: origin.replace_a.input }], "ambiguous");
+    refused([arbitrum(), signed], "ambiguous", "421614");
+    refused([signed], "bad-number", "17000; 1");
+    // Two overlapping exports of one chain are fine.
+    assert.equal(catchUp([arbitrum(), arbitrum(deliveryLogs.slice(3)), signed]).chains[0].status, "current");
+  });
+
+  test("several files become one list", () => {
+    const joined = glaux.joinDocuments(["", JSON.stringify([ethereum, signed]), JSON.stringify(arbitrum())]);
+    assert.deepEqual(JSON.parse(joined), [ethereum, signed, arbitrum()]);
+    assert.throws(() => glaux.joinDocuments(["{"]), code("bad-json"));
+  });
+
+  test("the page lists the chains and the transactions", async () => {
+    const get = mockPage();
+    get("catch-up-data").value = JSON.stringify([ethereum, signed]);
+    get("absent-chains").value = "17000";
+    get("catch-up-form").dispatchEvent(new Event("submit"));
+    await new Promise((resolve) => setImmediate(resolve));
+    const text = textOf(get("catch-up-output"));
+    assert.match(text, /Ethereum Sepolia \(11155111\) update 2, PQ epoch 0 UP TO DATE/);
+    assert.match(text, /chain 17000 \(17000\) not deployed LAGGING/);
+    assert.match(text, /Transaction 2 of 2: apply update 2/);
+    assert.match(text, /sends to the recorded testnets only/);
+  });
+});
+
 describe("deployment check", () => {
   test("compares runtime code with the pins", async () => {
     const verifier = manifest.steps.find(({ role }) => role === "V");
@@ -1303,8 +2071,10 @@ describe("dry run and wallet", () => {
       if (method === "eth_getCode") return runtime;
       return result(method);
     };
-    const good = await glaux.simulate(rpcFor(node((method) => (method === "eth_call" ? "0x" : "0x5208"))), step);
+    const requests = [];
+    const good = await glaux.simulate(rpcFor(node((method) => (method === "eth_call" ? "0x" : "0x5208")), { requests }), step);
     assert.deepEqual(good, { ok: true, gas: 21000n });
+    assert.equal(requests.find(({ method }) => method === "eth_estimateGas").params.length, 1);
     const reverting = node(() => {
       throw rpcError({ code: 3, message: "execution reverted", data: lagging.negative.revertData });
     });
@@ -1373,24 +2143,25 @@ describe("static page", () => {
   });
 
   test("changing the account or block range clears results tied to the previous input", () => {
-    const elements = new Map();
-    const element = () => Object.assign(new EventTarget(), {
-      append() {},
-      setAttribute() {},
-      removeAttribute() {},
-      replaceChildren(...children) { this.children = children; },
-    });
-    const get = (id) => {
-      if (!elements.has(id)) elements.set(id, element());
-      return elements.get(id);
-    };
-    glaux.startUi({ getElementById: get, createElement: element, querySelectorAll: () => [] });
-    for (const id of ["account", "from-block", "to-block", "chunk-size"]) {
-      const output = get(id === "account" ? "plan-output" : "scan-output");
+    const get = mockPage();
+    const tied = { account: "plan-output", "chain-id": "probe-output", "rpc-url": "verify-output", "absent-chains": "catch-up-output" };
+    for (const id of ["account", "from-block", "to-block", "chunk-size", "chain-id", "rpc-url", "absent-chains"]) {
+      const output = get(tied[id] ?? "scan-output");
       output.replaceChildren("previous result");
       get(id).dispatchEvent(new Event("input"));
       assert.deepEqual(output.children, [], id);
     }
+  });
+
+  test("the chain ID is asked for only on a custom chain", () => {
+    const get = mockPage();
+    const choose = (key) => {
+      get("chain").value = key;
+      get("chain").dispatchEvent(new Event("change"));
+      return [get("custom-chain").hidden, get("chain-id").required, get("rpc-url").value];
+    };
+    assert.deepEqual(choose("base-sepolia"), [true, false, "https://sepolia.base.org"]);
+    assert.deepEqual(choose("custom"), [false, true, ""]);
   });
 
   test("every element the script uses is on the page", () => {

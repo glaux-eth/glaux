@@ -123,6 +123,7 @@
   const OP_NAMES = { 1: "REPLACE", 2: "ADD", 3: "REMOVE", 4: "INIT_RESERVE", 5: "SET_MODULE" };
   const OP = { REPLACE: 1, ADD: 2, REMOVE: 3, INIT_RESERVE: 4, SET_MODULE: 5 };
   const SLH_SIGNATURE_BYTES = 7856;
+  const P256_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
 
   function readKey(r, label) {
     const kind = r.uint(1, `${label} kind`);
@@ -131,8 +132,14 @@
     return { kind, key, slotHash: slotHash(kind, key) };
   }
 
-  /** Skips over one signature after checking its framing. */
-  function readSignature(r, kind, label) {
+  function lowS(hex) {
+    const s = BigInt(hex);
+    return s > P256_N / 2n && s < P256_N ? uintHex(P256_N - s, 32) : hex;
+  }
+
+  /** Checks the framing and optionally returns signature bytes for signedIdentity. */
+  function readSignature(r, kind, label, forIdentity = false) {
+    const start = r.p;
     if (kind === 2) {
       const authenticatorLength = r.uint(1, `${label} authenticator data length`);
       if (authenticatorLength < 37) bad(`${label}: authenticator data is shorter than 37 bytes`);
@@ -141,7 +148,11 @@
       if (fieldsLength > 1966) bad(`${label}: client data is longer than 1966 bytes`);
       r.take(fieldsLength, `${label} client data`);
     }
-    r.take(64, label);
+    const sAt = r.take(64, label) + 32;
+    if (!forIdentity) return;
+    if (kind > 2) return r.slice(start);
+    // GlauxVerify accepts either P-256 s value. Only the identity uses the low-s form.
+    return concatHex(r.slice(start, sAt), lowS(r.slice(sAt)));
   }
 
   function readOpening(r) {
@@ -165,9 +176,10 @@
     return { n, i0, i1, slotHashes, keys, x, commitment: commitC(n, slotHashes, x) };
   }
 
-  function readPair(r, opening) {
-    readSignature(r, opening.keys[0].kind, "first signature");
-    readSignature(r, opening.keys[1].kind, "second signature");
+  function readPair(r, opening, forIdentity = false) {
+    const first = readSignature(r, opening.keys[0].kind, "first signature", forIdentity);
+    const second = readSignature(r, opening.keys[1].kind, "second signature", forIdentity);
+    if (forIdentity) return concatHex(first, second);
   }
 
   const readKeyIds = (r, label) => [0, 1, 2, 3].map((i) => r.hex(32, `${label} ${i}`));
@@ -338,7 +350,7 @@
     const start = r.p;
     const opening = readOpening(r);
     const xAt = r.p - 32 - start;
-    readPair(r, opening);
+    const pairIdentity = readPair(r, opening, true);
     const op = r.uint(1, "operation");
     if (!OP_NAMES[op]) bad(`operation: unknown code ${op}`);
     const index = r.uint(1, "operation index");
@@ -355,9 +367,12 @@
       oldSalt: r.hex(32, "old salt"),
       newSalt: r.hex(32, "new salt"),
     };
+    const bodyStart = r.p;
+    let bodyIdentity;
     if (op === OP.REPLACE || op === OP.ADD) {
       block.newKey = readKey(r, "new key");
-      readSignature(r, block.newKey.kind, "new key signature");
+      const keyHex = r.slice(bodyStart);
+      bodyIdentity = concatHex(keyHex, readSignature(r, block.newKey.kind, "new key signature", true));
     } else if (op === OP.INIT_RESERVE) {
       const old = readPqVector(r);
       const newKeyIds = readKeyIds(r, "new PQ key ID");
@@ -366,6 +381,13 @@
     } else if (op === OP.SET_MODULE) {
       block.module = readModule(r);
     }
+    // Ordinary updates can carry a different unsigned opening.
+    block.signedIdentity = JSON.stringify([
+      op, index, block.newSalt,
+      opening.i0, opening.i1, ...opening.keys.map(({ kind, key }) => [kind, key]),
+      pairIdentity, bodyIdentity ?? r.slice(bodyStart),
+      ...(op === OP.INIT_RESERVE ? [block.pqRoot] : []),
+    ]);
     return block;
   }
 

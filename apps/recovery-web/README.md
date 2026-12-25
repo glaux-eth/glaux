@@ -2,7 +2,7 @@
 
 > Unaudited research software — testnets only; do not use with real funds.
 
-A static page to inspect a glaux v0.6.0 account and to bring it to another testnet from public data. There is no
+A static page to inspect a glaux v0.6.0 account and to bring it to another chain from public data. There is no
 server, no build step and no dependency. The only network traffic goes to the RPC URL in the page.
 
 ## Run it
@@ -28,6 +28,24 @@ pages opened that way.
 3. **Catch-up calldata.** Turns a descriptor, an exported bundle, or signed blocks into `GlauxEntry` calldata. It
    offers a `cast send` command, a dry run, and a send button when a browser wallet is present.
 4. **Deployment check.** Compares the code of the six v0.6.0 contracts with the hashes pinned in the app.
+5. **All chains.** Compares exported data of one account from several chains, finds the ones that lag behind, and
+   builds the transactions each one still needs. It works offline.
+
+### Other EVM chains
+
+Choose "Another EVM chain" in panel 1 and enter its chain ID and RPC URL. The page stops if the RPC reports another
+chain ID. Enter the block that deployed the v0.6.0 contracts as the first block of a scan.
+
+An account can only be recovered where the six v0.6.0 contracts exist at their pinned addresses. Account inspection,
+history scans, planning from live state and dry runs check all six before reading account state on a custom chain.
+An offline plan carries a deployment warning. The page builds calldata and a cast command for these chains. Wallet
+sending is available on the four recorded testnets.
+
+An RPC URL must use `https`, or `http` on `localhost` and `127.0.0.1`. A URL with a username or password is refused.
+The app masks the URL field, drops fragments before sending requests, and redacts paths, queries and host labels
+that look like keys in displayed and saved endpoints. RPC failures use locally generated messages.
+
+### Panel 3 input
 
 Panel 3 also reads this short form. `blocks` holds the signed update blocks in order, starting at update 1, without a
 selector in front:
@@ -72,6 +90,48 @@ update to match.
 If the code of an installed module is missing or different on the target chain, signed updates, certificates and MIGRA
 can still be planned. Spends are refused.
 
+### Catch up all chains
+
+Panel 5 reads one JSON object or a list. All of it must belong to one account:
+
+- recovery descriptors and the short form above, which hold the signed history. The anchors and snapshots in a
+  descriptor also show where a chain stands;
+- bundles exported by panel 2, including incomplete ones;
+- event logs as `eth_getLogs` or `cast logs --json` returns them, together with the chain they come from:
+
+```json
+[{ "chain_id": 421614, "logs": [{ "address": "0x…", "topics": ["0x…"], "data": "0x…" }] }]
+```
+
+Each log needs all its JSON-RPC fields, which the example shortens. Logs are recognised by their first topic.
+`publishConfig` has no event of its own: it emits `Configured` again, with the keys and salt of that moment. A
+`Discover` log only names a key that was installed, so alone it gives a lower bound for the update nonce.
+
+Logs show where a chain stands. The transactions are built from signed blocks, certificates and MIGRA only, so at least
+one document must hold the signed birth, and together they must hold every signed update. Chains without the account are
+listed by their ID.
+
+Each chain is compared with the highest update nonce and PQ epoch seen anywhere:
+
+| Result | Meaning |
+| --- | --- |
+| Up to date | The chain needs nothing from this data. |
+| Lagging | The transactions are listed in order. Each one is marked `initialize`, `update`, `pq_cert` or `migra`, or `initialize` with the first of the others. |
+| Blocked | The reason is shown and nothing is planned. |
+| No data | The data shows no event on this chain, which does not prove that the account is missing there. |
+
+Conflicting signed updates at one nonce, different reserves at one PQ epoch, and different MIGRA module settings at
+one epoch block every chain. Equivalent updates with different unsigned openings can be combined. Gaps in the signed
+update sequence also block every chain, including when a scan observes a newer nonce than its logs show. Bundles
+preserve the nonce, PQ mode, upgrade flag and available PQ root read at the end of an anchored scan. A contradiction
+between that state and the logs blocks the affected chain. A chain that needs a PQ reserve certificate is blocked
+when the certificate is unavailable. The report can be saved as JSON.
+
+The order of certificates and MIGRA follows the rules above. If a descriptor or snapshot holds a signed MIGRA, every
+chain that has not migrated gets it.
+
+### Send the transactions
+
 To use a generated command, set `PAYER` to a cast keystore account and `RPC_URL` to an RPC of the target chain. The
 payer only pays gas.
 
@@ -88,6 +148,8 @@ payer only pays gas.
   but not extracted.
 - **The history scan does not rebuild PQ certificates or a migration.** For such an account, bring a descriptor made
   with the SDK or `scripts/recovery`. Upgraded accounts are only inspected.
+- **Panel 5 is as good as its data.** It cannot see changes that happened after an export, or logs that an RPC left
+  out at the end. Dry-run each transaction. The dry run uses the network and RPC of panel 1.
 - **Sending is limited to the four recorded testnets:** Ethereum, Arbitrum, Base and OP Sepolia. The v0.6.0
   deployment there is a candidate and may be replaced.
 

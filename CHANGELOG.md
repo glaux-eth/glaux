@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- **Custom chains in the recovery app.** The app checks `eth_chainId` before any other RPC read and checks all six pinned runtimes before reading account state on a custom chain. Displayed endpoints and exported bundles redact RPC URL credentials. RPC failures use locally generated messages. [Recovery web app](apps/recovery-web/README.md)
+- **Offline catch-up across chains.** A new panel compares exported event logs, bundles and recovery descriptors from several chains, reports gaps and conflicting changes, and builds the ordered `initialize`, update, PQ certificate and `MIGRA` transactions for each lagging chain.
 - **Opt-in DeFi session keys.** Added the unaudited [`GlauxDefiSessionValidator`](src/modules/GlauxDefiSessionValidator.sol), an ERC-7579 validator and hook for `Glaux7579Adapter`. Each `secp256k1` session has a `(target, selector)` allowlist, a validity window, a per-call ETH cap, a lifetime ETH cap that includes maximum self-funded UserOperation fees, and a lifetime call cap. A configured guardian address can freeze all sessions with a regular transaction. Call arguments, recipients and ERC-20 amounts are not restricted. [`codehash.lock`](codehash.lock) now pins 49 entries (all `canonical: false`).
 - **Hardware qualification records (#26).** The [device probe](docs/device-probe/README.md) exports a `glaux-device-qualification/1` record, and [`scripts/tools/verify_device_probe.py`](scripts/tools/verify_device_probe.py) validates it and renders a [hardware matrix](docs/device-testing.md#hardware-qualification-matrix) row. The renderer defaults to `untested` and requires an explicit reviewer status and passing proofs for verified rows.
 
