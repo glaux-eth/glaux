@@ -33,6 +33,7 @@ text and redact it once, before truncating it: `redact_and_truncate` does both
 in that order, since a secret cut in half would no longer be recognized.
 """
 
+import json
 import re
 import urllib.parse
 
@@ -86,7 +87,7 @@ def _is_benign(token: str) -> bool:
     return len(token) == 1 and token.isascii() and token.isdigit()
 
 
-def _endpoint_parts(url: str) -> tuple[set[str], set[str]]:
+def _endpoint_parts(url: str, *, strict: bool) -> tuple[set[str], set[str]]:
     """Return the tokens of one endpoint to redact wherever they are echoed, and its query keys.
 
     A string that is not an http(s) URL with a host has no parts: it cannot be an endpoint.
@@ -98,19 +99,28 @@ def _endpoint_parts(url: str) -> tuple[set[str], set[str]]:
         return set(), set()
     if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
         return set(), set()
-    tokens = {parts.netloc} | _forms(hostname) | _forms(username) | _forms(password) | _forms(parts.fragment)
+    tokens = {parts.netloc} | _forms(hostname)
+    credentials = _forms(username) | _forms(password) | _forms(parts.fragment)
     keys: set[str] = set()
     for pair in parts.query.split("&"):
         key, separator, value = pair.partition("=")
         if separator:
             keys |= _forms(key, query=True)
-            tokens |= _forms(value, query=True)
+            credentials |= _forms(value, query=True)
         else:
             # A parameter without `=` may be the credential itself.
-            tokens |= _forms(key, query=True)
-    for segment in parts.path.split("/"):
-        tokens |= _forms(segment)
-    return {token for token in tokens if not _is_benign(token)}, keys
+            credentials |= _forms(key, query=True)
+    path_tokens = {token for segment in parts.path.split("/") for token in _forms(segment)}
+    tokens |= path_tokens
+    tokens = {token for token in tokens if not _is_benign(token)}
+    if strict:
+        # Error data may already be serialized as JSON. Match both the literal
+        # credential and its escaped spelling before truncating the diagnostic.
+        tokens |= credentials | path_tokens
+        tokens |= {json.dumps(token, ensure_ascii=ascii_only)[1:-1] for token in tokens for ascii_only in (True, False)}
+    else:
+        tokens |= {token for token in credentials if not _is_benign(token)}
+    return tokens, keys
 
 
 def _longest_first(items: set[str]) -> list[str]:
@@ -118,12 +128,15 @@ def _longest_first(items: set[str]) -> list[str]:
     return sorted(items, key=lambda item: (-len(item), item))
 
 
-def redact(text: str, *urls: str) -> str:
+def redact(text: str, *urls: str, strict: bool = False) -> str:
     """Return `text` without any URL and without the echoes of the endpoints `urls`.
 
     Every replacement is made in one pass, so that a replacement is never scanned again; the placeholder is the
     first alternative and maps to itself, which keeps a short token such as `red` from rewriting a placeholder
     that is already in the text. An empty or non-http(s) entry of `urls` is ignored.
+    Strict mode also scrubs embedded short tokens and explicit credentials with
+    structural names. It is intended for untrusted diagnostics, where masking
+    coincidental matches is preferable to emitting a credential.
     """
     if not text:
         return text
@@ -131,7 +144,7 @@ def redact(text: str, *urls: str) -> str:
     keys: set[str] = set()
     for url in urls:
         if isinstance(url, str) and url:
-            found_tokens, found_keys = _endpoint_parts(url)
+            found_tokens, found_keys = _endpoint_parts(url, strict=strict)
             tokens |= found_tokens
             keys |= found_keys
     alternatives = [re.escape(PLACEHOLDER), f"(?P<url>{_ANY_URL})"]
@@ -140,20 +153,20 @@ def redact(text: str, *urls: str) -> str:
         alternatives.append(rf"(?P<pair>{_LEFT_BOUNDARY}(?:{names})=)[^\s&]*")
     for token in _longest_first(tokens):
         escaped = re.escape(token)
-        standalone = len(token) < _STANDALONE_BELOW
+        standalone = not strict and len(token) < _STANDALONE_BELOW
         alternatives.append(_LEFT_BOUNDARY + escaped + _RIGHT_BOUNDARY if standalone else escaped)
     pattern = re.compile("|".join(alternatives), re.IGNORECASE)
 
     def replace(match: re.Match[str]) -> str:
-        # Only a `key=value` pair keeps a part of the match: its key.
-        return match.group("pair") + PLACEHOLDER if match.lastgroup == "pair" else PLACEHOLDER
+        # A query key can also be a credential in another part of the URL.
+        return match.group("pair") + PLACEHOLDER if match.lastgroup == "pair" and not strict else PLACEHOLDER
 
     return pattern.sub(replace, text)
 
 
-def redact_and_truncate(text: str, limit: int, *urls: str) -> str:
+def redact_and_truncate(text: str, limit: int, *urls: str, strict: bool = False) -> str:
     """Return `redact(text, *urls)` cut to at most `limit` characters, never ending inside a placeholder."""
-    redacted = redact(text, *urls)
+    redacted = redact(text, *urls, strict=strict)
     if len(redacted) <= limit:
         return redacted
     cut = redacted[: max(limit, 0)]
