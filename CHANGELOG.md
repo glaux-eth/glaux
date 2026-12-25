@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - **Custom chains in the recovery app.** The app checks `eth_chainId` before any other RPC read and checks all six pinned runtimes before reading account state on a custom chain. Displayed endpoints and exported bundles redact RPC URL credentials. RPC failures use locally generated messages. [Recovery web app](apps/recovery-web/README.md)
 - **Offline catch-up across chains.** A new panel compares exported event logs, bundles and recovery descriptors from several chains, reports gaps and conflicting changes, and builds the ordered `initialize`, update, PQ certificate and `MIGRA` transactions for each lagging chain.
+- **Hardware qualification records (#26).** The [device probe](docs/device-probe/README.md) exports a `glaux-device-qualification/1` record, and [`scripts/tools/verify_device_probe.py`](scripts/tools/verify_device_probe.py) validates it and renders a [hardware matrix](docs/device-testing.md#hardware-qualification-matrix) row. The renderer defaults to `untested` and requires an explicit reviewer status and passing proofs for verified rows.
 
 ## [0.13.0] - 2026-12-24
 

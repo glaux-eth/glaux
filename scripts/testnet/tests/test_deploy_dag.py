@@ -273,3 +273,46 @@ class DeployDagTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 code, output, _ = self.cli("--validate-record", str(self.record_path), *bad)
                 self.assertEqual((code, output), (2, ""))
+
+    def test_url_in_a_local_path_flag_is_refused_without_echo(self) -> None:
+        misplaced = "https://user:synthetic-secret@other.invalid/v1"
+        for args in (
+            ["--rpc", RPC, "--manifest", misplaced],
+            ["--validate-record", misplaced],
+            ["--rpc", RPC, "--cast-script", misplaced],
+            ["--rpc", RPC, "--broadcast", "--ledger", "--record-out", misplaced],
+        ):
+            with self.subTest(flag=args[-2]):
+                with patch.object(deploy.subprocess, "run") as cast:
+                    code, output, error = self.cli(*args)
+                    cast.assert_not_called()
+                self.assertEqual((code, output, self.requests), (2, "", []))
+                self.assertIn("expected a local file path", error)
+                self.assertNotIn("synthetic-secret", error)
+                self.assertNotIn("other.invalid", error)
+
+    def test_unsafe_output_paths_are_rejected_before_rpc_or_broadcast(self) -> None:
+        target = Path(self.directory) / "target"
+        target.write_text("keep", encoding="utf-8")
+        link = Path(self.directory) / "out-link"
+        link.symlink_to(target)
+        dangling = Path(self.directory) / "dangling-link"
+        dangling.symlink_to(Path(self.directory) / "absent")
+        cases = (
+            ["--cast-script", str(link)],
+            ["--cast-script", str(dangling)],
+            ["--cast-script", str(self.directory)],
+            ["--cast-script", str(self.manifest_path)],
+            ["--broadcast", "--ledger", "--record-out", str(link)],
+            ["--broadcast", "--ledger", "--record-out", str(self.directory)],
+            ["--broadcast", "--ledger", "--record-out", str(self.manifest_path)],
+        )
+        for flags in cases:
+            with self.subTest(flags=flags):
+                self.requests.clear()
+                with patch.object(deploy.subprocess, "run") as cast:
+                    code, output, error = self.cli("--rpc", RPC, *flags)
+                    cast.assert_not_called()
+                self.assertEqual((code, output, self.requests), (2, "", []))
+                self.assertNotIn(RPC, error)
+                self.assertEqual(target.read_text(encoding="utf-8"), "keep")
