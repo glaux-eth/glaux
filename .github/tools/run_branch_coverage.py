@@ -58,7 +58,7 @@ NO_MATCH_TEST = (
     "|test_V19_step7_curveFamilyDigests_badAuth"
     "|test_step7_signatureBitFlip_everyRegion_badAuth"
     "|test_T9_secondNetwork_bornFromPublicDataOfTheFirst_m[34]"
-    "|testRuntimeIdentity)\\("
+    "|testRuntimeIdentity|test_EIP170_EIP3860_defiSessionValidator)\\("
 )
 
 COPY_DIRS = ("src", "test", "lib", "script")

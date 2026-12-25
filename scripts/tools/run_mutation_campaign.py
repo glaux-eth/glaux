@@ -111,6 +111,7 @@ DAILY = "src/modules/GlauxPqDailyModule.sol"
 STARK = "src/modules/StarkBatchAggregator.sol"
 STARK_V2 = "src/modules/StarkBatchAggregatorV2.sol"
 FALCON = "src/modules/FalconSessionValidator.sol"
+DEFI_SESSION = "src/modules/GlauxDefiSessionValidator.sol"
 ADAPTER = "src/modules/Glaux7579Adapter.sol"
 CLASSICAL_POLICY = "src/modules/GlauxClassicalPolicyModule.sol"
 CLASSICAL_VALIDATOR = "src/modules/GlauxClassicalPolicyValidator.sol"
@@ -135,6 +136,7 @@ DAILY_TESTS = "test/modules/GlauxPqDailyModule.t.sol"
 STARK_TESTS = "test/modules/StarkBatchAggregatorProd.t.sol"
 STARK_V2_TESTS = "test/modules/StarkBatchAggregatorV2.t.sol"
 ADAPTER_TESTS = "test/modules/Glaux7579Adapter.t.sol"
+DEFI_SESSION_TESTS = "test/modules/GlauxDefiSessionValidator.t.sol"
 ADAPTER_AGGREGATOR_TESTS = "test/modules/Glaux7579AdapterAggregator.t.sol"
 CLASSICAL_POLICY_TESTS = "test/modules/GlauxClassicalPolicyModule.t.sol"
 CLASSICAL_VALIDATOR_TESTS = "test/GlauxClassicalPolicyValidator.t.sol"
@@ -575,6 +577,63 @@ CATALOG: tuple[Mutant, ...] = (
         test_path=ADAPTER_TESTS,
         test_contracts=("FalconPolicyTest",),
         test_names=("testChecksSelectorTargetSignatureAndVerifierPin",),
+    ),
+    # ---------------------------------------------------------------------- GlauxDefiSessionValidator
+    Mutant(
+        mutant_id="defi-session-allowlist",
+        path=DEFI_SESSION,
+        original=_i(
+            12,
+            "if (!permissions[_permissionKey(key, item.target, bytes4(item.callData))][msg.sender]) return (false, 0);",
+        ),
+        replacement="",
+        guard="a session permission must match both the target and the selector",
+        test_path=DEFI_SESSION_TESTS,
+        test_contracts=("GlauxDefiSessionPolicyTest",),
+        test_names=("test_nonAllowlistedTargetRejected", "test_nonAllowlistedSelectorRejected"),
+    ),
+    Mutant(
+        mutant_id="defi-session-delegated-target",
+        path=DEFI_SESSION,
+        original=_i(8, "return prefix != 0xef0100;"),
+        replacement=_i(8, "return true;"),
+        guard="an allowlisted contract that acquires an EIP-7702 delegation cannot be called",
+        test_path=DEFI_SESSION_TESTS,
+        test_contracts=("GlauxDefiSessionPolicyTest",),
+        test_names=("test_delegatedTargetRejectedAfterPermissionWasGranted",),
+    ),
+    Mutant(
+        mutant_id="defi-session-lifetime-value",
+        path=DEFI_SESSION,
+        original=_i(8, "uint256 available = s.maxTotalWei - s.spentWei - fee;"),
+        replacement=_i(8, "uint256 available = s.maxTotalWei - fee;"),
+        guard="execution enforces the remaining session budget across a bundle",
+        test_path=DEFI_SESSION_TESTS,
+        test_contracts=("GlauxDefiSessionEntryPointTest",),
+        test_names=("test_bundleRechecksLifetimeValueAfterBothOpsValidate",),
+    ),
+    Mutant(
+        mutant_id="defi-session-lifetime-calls",
+        path=DEFI_SESSION,
+        original=_i(8, "if (calls.length > s.maxCalls - s.callsUsed) return (false, 0);"),
+        replacement="",
+        guard="zero-value calls debit the remaining session call count",
+        test_path=DEFI_SESSION_TESTS,
+        test_contracts=("GlauxDefiSessionEntryPointTest",),
+        test_names=("test_bundleRechecksLifetimeCallsBeforeExecution",),
+    ),
+    Mutant(
+        mutant_id="defi-session-ticket-generation",
+        path=DEFI_SESSION,
+        original=_i(8, "if (uint256(key) != validatedKey) revert StateChanged();"),
+        replacement="",
+        guard="a pending ticket cannot authorize a replacement session using the same ID",
+        test_path=DEFI_SESSION_TESTS,
+        test_contracts=("GlauxDefiSessionExecutionTest",),
+        test_names=(
+            "test_frozenTicketCannotAuthorizeReplacementSessionAfterUnfreeze",
+            "test_pendingTicketCannotAuthorizeSessionAfterHookReinstall",
+        ),
     ),
     # ----------------------------------------------------------------------------------- Glaux7579Adapter
     Mutant(
