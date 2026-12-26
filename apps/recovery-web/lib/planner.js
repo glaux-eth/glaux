@@ -8,6 +8,7 @@
 
   const DESCRIPTOR_SCHEMA = "glaux.recovery-descriptor.v1";
   const BUNDLE_SCHEMA = "glaux.recovery-web.bundle.v1";
+  const BACKUP_SCHEMA = "glaux.encrypted-backup.v1";
 
   // The deployment block of a v1 recovery descriptor, for this release.
   const address = (role) => G.CONTRACTS.find((item) => item.role === role).address.toLowerCase();
@@ -314,6 +315,9 @@
       const pack = readDescriptor(source.descriptor);
       if (pack.account !== parseAddress(source.account, "bundle account")) fail("other-account", "bundle: descriptor for another account");
       return { ...pack, source: "exported bundle" };
+    }
+    if (source.schema === BACKUP_SCHEMA) {
+      fail("encrypted-backup", "recovery data: this is an encrypted backup. Decrypt it in panel 3 first");
     }
     if (source.schema !== undefined) fail("unknown-schema", "recovery data: unknown schema");
     checkKeys(source, "recovery data", [], ["birth", "commitment", "blocks", "account_calldata"]);
@@ -667,8 +671,10 @@
   Object.assign(G, {
     DESCRIPTOR_SCHEMA,
     BUNDLE_SCHEMA,
+    BACKUP_SCHEMA,
     DEPLOYMENT,
     readArray,
+    lowerHexOnly,
     parsePackage,
     readMigration,
     parseSpend,

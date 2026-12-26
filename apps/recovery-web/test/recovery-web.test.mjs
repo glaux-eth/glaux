@@ -4,6 +4,7 @@
 // Expected values come from files of this repository that the app does not use: the deployment manifests, the SDK and
 // contract sources, the shared test vectors, and the recorded Sepolia to Arbitrum Sepolia recovery.
 import assert from "node:assert/strict";
+import { createCipheriv, pbkdf2Sync, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 import vm from "node:vm";
@@ -150,14 +151,20 @@ const accountViews = (state, root = ZERO32) => ({
 
 /** Runs panel 5 on a list of documents, the way the page does. */
 const catchUp = (documents, absent) => glaux.planCatchUp(JSON.stringify(documents), { absent });
+const merge = (documents) => glaux.mergeDescriptor(JSON.stringify(documents));
+/** The text of a descriptor whose keys are already in schema order. */
+const canonicalText = (descriptor) => JSON.stringify(descriptor, null, 2) + "\n";
 const statuses = (report) => Object.fromEntries(report.chains.map((chain) => [chain.chain_id, chain.status]));
 const rowOf = (report, chainId) => report.chains.find((chain) => chain.chain_id === chainId);
 
 /** A page that keeps what the script puts on it. Elements come into being when they are asked for. */
-function mockPage() {
+function mockPage(window = {}) {
   const elements = new Map();
   const element = () => Object.assign(new EventTarget(), {
     children: [],
+    click() { this.dispatchEvent(new Event("click")); },
+    remove() {},
+    scrollIntoView() {},
     append(...children) { this.children = [...this.children, ...children]; },
     setAttribute() {},
     removeAttribute() {},
@@ -167,10 +174,22 @@ function mockPage() {
     if (!elements.has(id)) elements.set(id, element());
     return elements.get(id);
   };
-  glaux.startUi({ defaultView: {}, getElementById: get, createElement: element, querySelectorAll: () => [] });
+  const body = element();
+  glaux.startUi({ defaultView: window, body, getElementById: get, createElement: element, querySelectorAll: () => [] });
   return get;
 }
 const textOf = (node) => (typeof node === "string" ? node : node.children.map(textOf).join(" "));
+/** The element that holds exactly this text. */
+const findText = (node, text) => {
+  if (typeof node === "string") return undefined;
+  if (node.children.length === 1 && node.children[0] === text) return node;
+  return node.children.map((child) => findText(child, text)).find(Boolean);
+};
+/** Waits until a panel has finished its task. */
+async function settled(output) {
+  for (let i = 0; i < 1000 && textOf(output) === "Working…"; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  return textOf(output);
+}
 
 // ------------------------------------------------------------------ tests
 
@@ -902,6 +921,76 @@ describe("PQ reserve changes and MIGRA", () => {
     const report = catchUp([at(), at({ ...late, pq_epoch: 1, pq_root: root(1), commitment: commitment(1, 1) })]);
     assert.match(report.chains[0].reason, /Snapshots disagree/);
     assert.throws(() => catchUp([at({ commitment: {} })]), code("not-hex"));
+  });
+
+  const publishedAt = (chain_id, block_number) => ({ chain_id, block_number, tx_hash: word(block_number) });
+  const snapshotOf = (chain_id, block_number, nonce, epoch, more) => ({
+    chain_id, block_number, block_hash: word(block_number), update_nonce: nonce, pq_epoch: epoch,
+    commitment: commitment(nonce, epoch), pq_root: root(epoch), mode_pq: false, ...more,
+  });
+
+  test("a merged descriptor keeps the certificates, anchors and snapshots of every document", () => {
+    const newer = signedHistory((d) => {
+      d.updates[0].published_on = [publishedAt(84532, 7)];
+      d.snapshots = [snapshotOf(421614, 5, 1, 2)];
+    });
+    const stale = signedHistory((d) => {
+      d.birth.anchor = publishedAt(11155111, 3);
+      d.updates.pop();
+      d.pq_changes.pop();
+      d.updates[0].published_on = [publishedAt(11155111, 4)];
+      d.snapshots = [snapshotOf(11155111, 9, 1, 2), snapshotOf(11155111, 3, 0, 2)];
+    });
+    const expected = canonicalText(signedHistory((d) => {
+      d.birth.anchor = publishedAt(11155111, 3);
+      d.updates[0].published_on = [publishedAt(84532, 7), publishedAt(11155111, 4)];
+      d.snapshots = [snapshotOf(421614, 5, 1, 2), snapshotOf(11155111, 3, 0, 2), snapshotOf(11155111, 9, 1, 2)];
+    }));
+    for (const documents of [[stale, newer], [newer, stale]]) {
+      const merged = merge(documents);
+      assert.equal(merged.text, expected);
+      assert.deepEqual([merged.account, merged.notes], [glaux.create2Address(C0), []]);
+    }
+    assert.equal(glaux.mergeDescriptor(expected).text, expected);
+    assert.equal(glaux.serializeDescriptor(JSON.parse(expected)), expected);
+    assert.deepEqual(inner(plan(glaux.parsePackage(expected))), inner(plan(pack())));
+  });
+
+  test("a merged descriptor needs every signed certificate, which may come from MIGRA", () => {
+    const stripped = (migra) => signedHistory((d) => {
+      for (const item of d.pq_changes) delete item.certificate;
+      if (migra) d.migra = migra;
+    });
+    assert.throws(() => merge([stripped()]), code("missing-certificate"));
+    const whole = signedHistory((d) => (d.migra = MIGRA_3_FULL));
+    assert.equal(merge([stripped(MIGRA_3_FULL)]).text, canonicalText(whole));
+    // The canonical form of one descriptor adds nothing to it.
+    assert.equal(glaux.serializeDescriptor(stripped(MIGRA_3_FULL)), canonicalText(stripped(MIGRA_3_FULL)));
+    // The form with the most certificates is kept, and the page says that the other one is not in the file.
+    const both = merge([signedHistory((d) => (d.migra = MIGRA_3)), whole]);
+    assert.equal(both.text, canonicalText(whole));
+    assert.match(both.notes.join(" "), /more than one signed MIGRA/);
+  });
+
+  test("a merged descriptor never carries a snapshot that the SDK would refuse", () => {
+    // This chain took update 1 before the certificate for epoch 2. The descriptor has them the other way round.
+    const other = merge([signedHistory((d) => (d.snapshots = [snapshotOf(421614, 5, 1, 1)]))]);
+    assert.equal(other.text, canonicalText(signedHistory()));
+    assert.match(other.notes.join(" "), /Arbitrum Sepolia at block 5 is left out/);
+
+    const wrong = signedHistory((d) => (d.snapshots = [snapshotOf(421614, 5, 1, 2, { commitment: word(1) })]));
+    assert.throws(() => merge([wrong]), code("state-mismatch"));
+    const upgrade = (epoch, target) => ({
+      epoch, target: "0x" + target.repeat(20), code_hash: word(1), scheme: glaux.ZERO_ADDRESS, scheme_epoch: 0,
+      scheme_code_hash: ZERO32, publication_key: word(2),
+    });
+    const upgraded = (...records) => signedHistory((d) => {
+      d.snapshots = records.map((record, i) => snapshotOf(421614, 5 + i, 1, 2, { upgrade: record }));
+    });
+    const good = upgraded(null, upgrade(1, "aa"), upgrade(2, "bb"));
+    assert.equal(merge([good]).text, canonicalText(good));
+    assert.throws(() => merge([upgraded(upgrade(1, "aa"), upgrade(1, "bb"))]), code("state-mismatch"));
+    assert.throws(() => merge([upgraded(upgrade(2, "aa"), upgrade(1, "bb"))]), code("state-mismatch"));
   });
 
   test("the history links through the certificates (Specification §7.7)", () => {
@@ -2025,6 +2114,276 @@ describe("multichain catch-up", () => {
   });
 });
 
+describe("encrypted backups", () => {
+  const PASSPHRASE = "κλειδί 🗝 backup";
+  const KEY = Buffer.alloc(32, 0x11);
+  const PLAINTEXT = repoFile("docs/proofs/issue-46/birth.json");
+
+  /** Encrypts like encryptRecoveryBackup in sdk/src/recovery/backup.ts, with the crypto of Node instead of WebCrypto. */
+  function seal(plaintext = PLAINTEXT, { account = ACCOUNT, key, iterations = 100_000 } = {}) {
+    const hex = (bytes) => "0x" + bytes.toString("hex");
+    const salt = randomBytes(16);
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", key ?? pbkdf2Sync(PASSPHRASE, salt, iterations, 32, "sha256"), iv);
+    cipher.setAAD(Buffer.from(`glaux.encrypted-backup.v1:${account}`));
+    const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final(), cipher.getAuthTag()]);
+    const parameters = key ? { kdf: "raw-aes256-gcm" } : { kdf: "pbkdf2-sha256", salt: hex(salt), iterations };
+    return { schema: "glaux.encrypted-backup.v1", version: 1, account, ...parameters, iv: hex(iv), ciphertext: hex(ciphertext) };
+  }
+  const open = (backup, secret = PASSPHRASE, options) =>
+    glaux.decryptBackup(typeof backup === "string" ? backup : JSON.stringify(backup), secret, options);
+  const flip = (hex) => `0x${hex[2] === "f" ? "0" : "f"}${hex.slice(3)}`;
+  /** The error has the code and repeats nothing that was inside the backup. */
+  const redacted = (expected) => (error) => {
+    assert.doesNotMatch(`${error.message} ${error.stack}`, /marker|0x[0-9a-f]{8}/);
+    assert.equal(error.cause, undefined);
+    return code(expected)(error);
+  };
+
+  test("the format is the one the SDK writes", () => {
+    const sdk = repoFile("sdk/src/recovery/backup.ts");
+    assert.ok(sdk.includes(`export const ENCRYPTED_BACKUP_SCHEMA = "${glaux.BACKUP_SCHEMA}";`));
+    for (const line of [
+      "encode(`${ENCRYPTED_BACKUP_SCHEMA}:${account}`)",
+      'name: "AES-GCM", tagLength: 128',
+      'name: "PBKDF2", hash: "SHA-256"',
+      'material, { name: "AES-GCM", length: 256 }',
+      'assertHex(fields.iv, "iv", 12)',
+      'assertHex(fields.salt, "salt", 16)',
+      "MIN_ITERATIONS = 100_000;",
+      "MAX_ITERATIONS = 10_000_000;",
+    ]) assert.ok(sdk.includes(line), line);
+  });
+
+  test("a passphrase opens the backup and the descriptor goes straight to the planner", async () => {
+    // 600,000 iterations are the default of the SDK.
+    for (const backup of [seal(), seal(PLAINTEXT, { iterations: 600_000 })]) {
+      const opened = await open(backup);
+      assert.deepEqual(opened, { account: ACCOUNT, text: PLAINTEXT });
+      const { steps } = glaux.planTransactions(glaux.parsePackage(opened.text), freshTarget());
+      assert.deepEqual(steps.map((step) => step.data), [origin.birth.input]);
+    }
+    assert.deepEqual(await open(JSON.stringify(seal(), null, 2) + "\n"), { account: ACCOUNT, text: PLAINTEXT });
+  });
+
+  test("a raw AES key opens the backup it sealed", async () => {
+    const backup = seal(PLAINTEXT, { key: KEY });
+    assert.equal((await open(backup, new Uint8Array(KEY))).text, PLAINTEXT);
+    assert.deepEqual(KEY, Buffer.alloc(32, 0x11));
+    await assert.rejects(open(backup, new Uint8Array(32)), redacted("backup-authentication"));
+    for (const secret of [PASSPHRASE, "0x" + KEY.toString("hex"), new Uint8Array(31), null]) {
+      await assert.rejects(open(backup, secret), redacted("raw-key"));
+    }
+  });
+
+  test("a wrong passphrase or any changed field opens nothing", async () => {
+    const backup = seal();
+    await assert.rejects(open(backup, PASSPHRASE + " "), redacted("backup-authentication"));
+    const end = backup.ciphertext.slice(-1) === "0" ? "1" : "0";
+    for (const change of [
+      { ciphertext: flip(backup.ciphertext) },
+      { ciphertext: backup.ciphertext.slice(0, -1) + end },
+      { ciphertext: backup.ciphertext.slice(0, -2) },
+      { iv: flip(backup.iv) },
+      { salt: flip(backup.salt) },
+      { iterations: 100_001 },
+      { account: IMPLEMENTATION },
+    ]) {
+      await assert.rejects(open({ ...backup, ...change }), redacted("backup-authentication"), JSON.stringify(change).slice(0, 40));
+    }
+  });
+
+  test("a descriptor of another account than the authenticated one is refused", async () => {
+    await assert.rejects(open(seal(PLAINTEXT, { account: IMPLEMENTATION })), redacted("other-account"));
+  });
+
+  test("errors about the content repeat nothing from it", async () => {
+    const changed = (more) => JSON.stringify({ ...birthDescriptor, ...more });
+    for (const plaintext of [
+      '{"private-marker":0}',
+      "private-marker",
+      BIRTH,
+      changed({ "private-marker": 1 }),
+      changed({ protocol_version: "private-marker" }),
+      changed({ account: IMPLEMENTATION }),
+      changed({ updates: [{ update_nonce: 1, op: "private-marker", block_bytes: BLOCK_1, published_on: [] }] }),
+      JSON.stringify({ birth: BIRTH, blocks: [] }),
+      PLAINTEXT.replace('"updates"', '"private-marker": 1, "private-marker": 2, "updates"'),
+      PLAINTEXT.replace('"updates": []', '"updates": [{ "update_nonce": 1.0 }]'),
+      "\ufeff" + PLAINTEXT,
+    ]) {
+      await assert.rejects(open(seal(plaintext, { key: KEY }), new Uint8Array(KEY)), redacted("bad-backup"), plaintext.slice(0, 40));
+    }
+  });
+
+  test("malformed files are refused before any key is derived", async () => {
+    const backup = seal();
+    const { salt, ...unsalted } = backup;
+    const text = JSON.stringify(backup);
+    for (const invalid of [
+      { ...backup, version: 2 }, { ...backup, version: "1" }, { ...backup, schema: "other" }, { ...backup, extra: true },
+      { ...backup, iv: "0x" }, { ...backup, iv: "0x" + "AA".repeat(12) }, { ...backup, ciphertext: "0x01" },
+      { ...backup, kdf: "unknown" }, { ...backup, kdf: "raw-aes256-gcm" }, unsalted, { ...backup, salt: "0x00" },
+      { ...backup, iterations: 99_999 }, { ...backup, iterations: 10_000_001 }, { ...backup, iterations: "100000" },
+      text.replace('"version":1,', '"version":0,"version":1,'), text.replace('"version":1,', '"version":1.0,'),
+      text.replace('"iterations":100000', '"iterations":1e5'), text + "!", "{", "[]",
+    ]) {
+      // Without WebCrypto a well-formed file ends in "no-webcrypto", so another code shows that the file was refused.
+      await assert.rejects(open(invalid, PASSPHRASE, { crypto: {} }), (error) => {
+        assert.ok(error instanceof glaux.InputError, String(error?.stack));
+        assert.notEqual(error.code, "no-webcrypto", JSON.stringify(invalid).slice(0, 120));
+        return true;
+      });
+    }
+    await assert.rejects(open(backup, PASSPHRASE, { crypto: {} }), code("no-webcrypto"));
+    for (const missing of ["", null, new Uint8Array(32)]) await assert.rejects(open(backup, missing), code("missing-passphrase"));
+    await assert.rejects(open(backup, "\ud800"), code("bad-passphrase"));
+  });
+
+  test("panels that need plain data say that the backup is encrypted", () => {
+    const text = JSON.stringify(seal(PLAINTEXT, { key: KEY }));
+    assert.equal(glaux.isEncryptedBackup(text), true);
+    for (const other of [undefined, "", PLAINTEXT, "{", `"${glaux.BACKUP_SCHEMA}"`, JSON.stringify({ note: glaux.BACKUP_SCHEMA })]) {
+      assert.equal(glaux.isEncryptedBackup(other), false);
+    }
+    assert.throws(() => glaux.parsePackage(text), code("encrypted-backup"));
+    assert.throws(() => glaux.planCatchUp(text), code("encrypted-backup"));
+  });
+
+  test("the page opens a backup file without a single request", async (t) => {
+    const fetch = t.mock.method(globalThis, "fetch", async () => {
+      throw new Error("no request is expected");
+    });
+    const get = mockPage();
+    const text = JSON.stringify(seal());
+    const load = async (content) => {
+      get("package-file").files = [{ size: content.length, text: async () => content }];
+      get("package-file").dispatchEvent(new Event("change"));
+      await new Promise((resolve) => setImmediate(resolve));
+    };
+    const submit = async (passphrase) => {
+      get("backup-passphrase").value = passphrase;
+      get("plan-form").dispatchEvent(new Event("submit"));
+      return settled(get("plan-output"));
+    };
+    await load(PLAINTEXT);
+    assert.equal(get("backup").hidden, true);
+    await load(text);
+    assert.equal(get("backup").hidden, false);
+
+    assert.match(await submit("wrong"), /wrong passphrase, or the file was changed/);
+    assert.deepEqual([get("package").value, get("backup").hidden], [text, false]);
+
+    assert.match(await submit(PASSPHRASE), /Backup decrypted/);
+    assert.equal(get("package").value, PLAINTEXT);
+    assert.deepEqual([get("backup").hidden, get("backup-passphrase").value], [true, ""]);
+    get("catch-up-data").value = "";
+    findText(get("plan-output"), "Add to panel 5").click();
+    assert.deepEqual(JSON.parse(get("catch-up-data").value), [birthDescriptor]);
+    assert.equal(fetch.mock.callCount(), 0);
+
+    // Other data hides the field and clears what was typed.
+    await load(text);
+    get("backup-passphrase").value = PASSPHRASE;
+    get("package").value = BIRTH;
+    get("package").dispatchEvent(new Event("input"));
+    assert.deepEqual([get("backup").hidden, get("backup-passphrase").value], [true, ""]);
+  });
+
+  test("data that arrives during decryption is not overwritten", async () => {
+    const get = mockPage();
+    get("package").value = JSON.stringify(seal());
+    get("backup-passphrase").value = PASSPHRASE;
+    get("plan-form").dispatchEvent(new Event("submit"));
+    get("package").value = BIRTH;
+    get("package").dispatchEvent(new Event("input"));
+    await open(seal());
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(get("package").value, BIRTH);
+    assert.deepEqual(get("plan-output").children, []);
+  });
+});
+
+describe("merged descriptor export", () => {
+  const views = accountViews(stateWord({ commitment: FINAL_C, nonce: 1, updateNonce: 2 }));
+  const scan = (logs = ORIGIN_LOGS) =>
+    glaux.scanHistory(rpcFor(mockNode({ views, logs })), { address: ACCOUNT, fromBlock: FIRST });
+
+  test("one descriptor is written byte for byte as the repository stores it", () => {
+    const stored = repoFile("docs/proofs/issue-46/birth.json");
+    assert.equal(glaux.serializeDescriptor(birthDescriptor), stored);
+    assert.equal(glaux.serializeDescriptor(Object.fromEntries(Object.entries(birthDescriptor).reverse())), stored);
+    assert.equal(glaux.mergeDescriptor(stored).text, stored);
+    assert.equal(merge([{ birth: BIRTH }]).text, stored);
+    assert.throws(() => glaux.serializeDescriptor({ birth: BIRTH }), code("unknown-schema"));
+    assert.throws(() => glaux.serializeDescriptor({ ...birthDescriptor, extra: 1 }), code("unknown-field"));
+  });
+
+  test("a stale backup and a scan give one descriptor with the whole history", async () => {
+    const bundle = await scan();
+    const merged = merge([birthDescriptor, bundle]);
+    assert.equal(merged.text, canonicalText(bundle.descriptor));
+    assert.deepEqual([merged.account, merged.notes], [ACCOUNT, []]);
+    assert.equal(glaux.mergeDescriptor(merged.text).text, merged.text);
+    const { steps } = glaux.planTransactions(glaux.parsePackage(merged.text), freshTarget(), { spend: glaux.parseSpend(SPEND) });
+    assert.equal(steps[0].data, lagging.delivery.input);
+  });
+
+  test("a scan that starts after the birth completes a stale backup", async () => {
+    const bundle = await scan(ORIGIN_LOGS.slice(1));
+    assert.equal(bundle.descriptor, null);
+    const descriptor = JSON.parse(merge([birthDescriptor, bundle]).text);
+    assert.deepEqual(descriptor.birth, birthDescriptor.birth);
+    assert.deepEqual(descriptor.updates, bundle.updates);
+    assert.equal(glaux.parsePackage(JSON.stringify(descriptor)).headCommitment, FINAL_C);
+  });
+
+  test("gaps, conflicts and contradicting anchors are refused", async () => {
+    const { descriptor } = await scan();
+    const logs = { chain_id: 11155111, logs: ORIGIN_STEPS.flatMap((step) => step.receipt.logs) };
+    assert.throws(() => merge([birthDescriptor, logs]), code("incomplete-history"));
+    assert.throws(() => merge([logs]), code("incomplete-history"));
+    const moved = structuredClone(descriptor);
+    moved.updates[0].published_on[0].tx_hash = word(1);
+    assert.throws(() => merge([descriptor, moved]), code("conflicting-logs"));
+    // The plan does not use the anchors, so it is not affected.
+    assert.equal(catchUp([descriptor, moved]).stopped, null);
+  });
+
+  test("two copies of a birth may differ only in the s form of a P-256 signature", () => {
+    assert.equal(glaux.decodeBirth(BIRTH).curveKeys[0].kind, 1);
+    // Key count, slot hashes, PQ epoch, PQ key IDs, salt, then the kind, key and r of the first signature.
+    const sAt = 2 + 2 * (1 + 4 * 32 + 4 + 4 * 32 + 32 + 1 + 64 + 32);
+    const withS = (s) => BIRTH.slice(0, sAt) + s.slice(2) + BIRTH.slice(sAt + 64);
+    const order = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+    const twin = withS(word(order - BigInt("0x" + BIRTH.slice(sAt, sAt + 64))));
+    assert.notEqual(twin, BIRTH);
+    assert.equal(JSON.parse(merge([{ birth: BIRTH }, { birth: twin }]).text).birth.segment_bytes, BIRTH);
+    assert.equal(JSON.parse(merge([{ birth: twin }, { birth: BIRTH }]).text).birth.segment_bytes, twin);
+    assert.throws(() => merge([{ birth: BIRTH }, { birth: withS(word(5)) }]), code("commitment-mismatch"));
+  });
+
+  test("the page saves the merged descriptor", async () => {
+    const blobs = [];
+    const URL = { createObjectURL: (blob) => `blob:${blobs.push(blob)}`, revokeObjectURL() {} };
+    const get = mockPage({ URL, Blob, setTimeout() {} });
+    const bundle = await scan();
+    const show = async (documents) => {
+      get("catch-up-data").value = JSON.stringify(documents);
+      get("absent-chains").value = "";
+      get("catch-up-form").dispatchEvent(new Event("submit"));
+      await settled(get("catch-up-output"));
+      return findText(get("catch-up-output"), "Download merged descriptor");
+    };
+    (await show([birthDescriptor, bundle])).click();
+    assert.equal(blobs.length, 1);
+    assert.equal(await blobs[0].text(), canonicalText(bundle.descriptor));
+    assert.match(textOf(get("catch-up-output")), /Merged descriptor saved\. It is not encrypted/);
+    // Without a whole history there is nothing to save.
+    assert.equal(await show([{ ...bundle, descriptor: null, complete: false, birth: null }]), undefined);
+  });
+});
+
 describe("deployment check", () => {
   test("compares runtime code with the pins", async () => {
     const verifier = manifest.steps.find(({ role }) => role === "V");
@@ -2134,6 +2493,18 @@ describe("static page", () => {
       const source = appFile(`lib/${name}.js`);
       assert.doesNotMatch(source, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(|new Function/, name);
     }
+  });
+
+  test("opening a backup and merging descriptors cannot reach the network or storage", () => {
+    for (const name of ["backup", "descriptor", "multichain"]) {
+      const source = appFile(`lib/${name}.js`);
+      assert.doesNotMatch(source, /fetch|XMLHttpRequest|WebSocket|EventSource|sendBeacon|createRpc|localStorage|sessionStorage|indexedDB/, name);
+    }
+    const input = html.match(/<input\s+id="backup-passphrase"[^>]*>/)[0];
+    assert.match(input, /type="password"/);
+    assert.match(input, /autocomplete="off"/);
+    assert.match(html, /<div id="backup" hidden>/);
+    assert.match(html, /Never type a wallet seed phrase or a private key here/);
   });
 
   test("shows the warning", () => {

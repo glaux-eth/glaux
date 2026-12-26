@@ -99,6 +99,10 @@
   const newFindings = () => ({
     account: undefined,
     birth: undefined,
+    birthIdentities: new Set(),
+    published: new Map(),
+    publicationIssue: undefined,
+    snapshots: [],
     updates: new Ledger("update"),
     reserves: new Ledger("pq_reserve"),
     migrations: new Ledger("migra"),
@@ -139,6 +143,25 @@
       });
     }
     return found.chains.get(chainId);
+  }
+
+  function addBirth(found, birth) {
+    found.birth ??= birth.hex;
+    found.birthIdentities.add(birth.signedIdentity);
+  }
+
+  /** Where the birth (nonce 0) or an update was published, at most once per chain. Only the merged descriptor uses it. */
+  function addPublication(found, nonce, value) {
+    const anchor = G.canonicalAnchor(value);
+    if (!anchor) return;
+    if (!found.published.has(nonce)) found.published.set(nonce, new Map());
+    const places = found.published.get(nonce);
+    const known = places.get(anchor.chain_id) ?? anchor;
+    if (JSON.stringify(known) !== JSON.stringify(anchor)) {
+      const what = nonce ? `update ${nonce}` : "the birth";
+      found.publicationIssue ??= `two different transactions are recorded for ${what} on ${G.chainName(anchor.chain_id)}`;
+    }
+    places.set(anchor.chain_id, known);
   }
 
   function addBlock(found, nonce, block, source) {
@@ -309,7 +332,7 @@
     const pack = G.parsePackage(JSON.stringify(value));
     if (pack.accountCalldata) fail("ambiguous", '"account_calldata" cannot be placed in a history; use panel 3 for it');
     claimAccount(found, pack.account);
-    if (pack.birth) found.birth ??= pack.birth.hex;
+    if (pack.birth) addBirth(found, pack.birth);
     for (const reserve of pack.reserves) found.reserves.add(reserve.pqEpoch, source, reserveDetail(reserve.pqRoot));
     for (const block of pack.blocks) addBlock(found, block.updateNonce, block, source);
     for (const change of pack.pqChanges) addChange(found, change, "signed", change.afterUpdateNonce);
@@ -320,6 +343,9 @@
       for (const chainId of chains) addAnchor(found, chainId).nonces.add(i + 1);
     });
     for (const snapshot of pack.snapshots) addSnapshot(found, snapshot, source);
+    addPublication(found, 0, value.birth.anchor);
+    value.updates.forEach((update, i) => update.published_on.forEach((anchor) => addPublication(found, i + 1, anchor)));
+    found.snapshots.push(...value.snapshots.map(G.canonicalSnapshot));
   }
 
   /** A bundle of this app. An incomplete one still holds good logs and signed blocks. */
@@ -378,7 +404,8 @@
       const birth = G.decodeBirth(value.birth.segment_bytes);
       if (birth.commitment !== value.birth.commitment) fail("commitment-mismatch", "bundle: the birth commitment differs");
       claimAccount(found, birth.account);
-      found.birth ??= birth.hex;
+      addBirth(found, birth);
+      addPublication(found, 0, value.birth.anchor);
       found.reserves.add(birth.pqEpoch, source, reserveDetail(birth.pqRoot));
     }
     for (const update of readArray(value.updates, "updates")) {
@@ -387,6 +414,7 @@
       const block = within(`update ${nonce}`, () => G.decodeBlock(update.block_bytes));
       if (update.op !== block.opName) fail("broken-history", `update ${nonce}: the block operation differs`);
       addBlock(found, nonce, block, source);
+      for (const anchor of readArray(update.published_on, `update ${nonce}.published_on`)) addPublication(found, nonce, anchor);
     }
   }
 
@@ -486,7 +514,7 @@
     const alternatives = new Set(found.payloads.map(({ hex }) => hex));
     alternatives.delete(migra?.hex);
     for (const hex of alternatives) G.readMigration(hex, birth, pack.reserves);
-    return pack;
+    return { pack, descriptor };
   }
 
   /** The reserve changes that came from certificates, in order of their epoch. */
@@ -520,7 +548,7 @@
       return { gaps, stop: `The change to PQ epoch ${describeRanges(missingEpochs)} is not in this data, so the history has a gap.` };
     }
     try {
-      return { gaps, pack: joinHistory(found, birth, blocks) };
+      return { gaps, ...joinHistory(found, birth, blocks) };
     } catch (error) {
       if (!(error instanceof G.InputError)) throw error;
       return { gaps, stop: `The signed parts do not form one history: ${error.message}.` };
@@ -769,14 +797,8 @@
     };
   }
 
-  /**
-   * Compares all chains in the data and plans, for each one, the ordered transactions that bring it to the newest
-   * state seen anywhere.
-   * @param text   one document or a list: recovery descriptors, bundles of this app, {chain_id, logs}, {birth, blocks}
-   * @param absent IDs of chains where the account is not deployed, separated by commas or spaces
-   * @returns a plain object, ready for export. It holds no RPC URL beyond its redacted form.
-   */
-  function planCatchUp(text, { absent = "" } = {}) {
+  /** Reads all documents, joins their signed parts into one history and places every chain in it. */
+  function compareChains(text, { absent = "" } = {}) {
     const found = readDocuments(text);
     for (const chain of found.chains.values()) replayLogs(found, chain);
     for (const chainId of parseChainList(absent)) {
@@ -789,7 +811,7 @@
     const reportedNonces = chains.flatMap((chain) => [...chain.observations, ...chain.snapshots].map((state) => state.updateNonce));
     const head = highest([...found.updates.numbers(), ...reportedNonces]);
     const headEpoch = highest(found.reserves.numbers());
-    const { gaps, pack, stop: noHistory } = settleHistory(found, conflicts, head, headEpoch);
+    const { gaps, pack, descriptor, stop: noHistory } = settleHistory(found, conflicts, head, headEpoch);
 
     const places = chains.map((chain) => placeChain(chain, pack));
     let stop = noHistory;
@@ -805,7 +827,19 @@
     });
     const migrated = pack?.birth.form !== "native-pq" &&
       chains.some((chain) => (chain.modePq || chain.snapshotModePq || observedPqMode(chain)) && !chain.native);
-    const context = { pack, stop, head, headEpoch, migrated };
+    return { found, chains, places, conflicts, gaps, pack, descriptor, stop, head, headEpoch, migrated };
+  }
+
+  /**
+   * Compares all chains in the data and plans, for each one, the ordered transactions that bring it to the newest
+   * state seen anywhere.
+   * @param text    one document or a list: recovery descriptors, bundles of this app, {chain_id, logs}, {birth, blocks}
+   * @param options `absent` holds the IDs of chains where the account is not deployed, separated by commas or spaces
+   * @returns a plain object, ready for export. It holds no RPC URL beyond its redacted form.
+   */
+  function planCatchUp(text, options) {
+    const context = compareChains(text, options);
+    const { found, chains, places, conflicts, gaps, stop, head, headEpoch } = context;
     return {
       schema: REPORT_SCHEMA,
       protocol_version: G.PROTOCOL_VERSION,
@@ -821,5 +855,112 @@
     };
   }
 
-  Object.assign(G, { REPORT_SCHEMA, normalizeLog, describeRanges, joinDocuments, planCatchUp });
+  // ---------------------------------------------------------------- one descriptor
+
+  /** The first and last PQ epoch the joined history holds at each update nonce. */
+  function epochsByNonce(pack) {
+    let epoch = pack.birth.pqEpoch;
+    let next = 0;
+    return pack.configs.map((_, nonce) => {
+      const block = pack.blocks[nonce - 1];
+      if (block?.op === G.OP.INIT_RESERVE) epoch = block.after.pqEpoch;
+      const first = epoch;
+      while (pack.pqChanges[next]?.afterUpdateNonce === nonce) epoch = pack.pqChanges[next++].pqEpoch;
+      return [first, epoch];
+    });
+  }
+
+  /** The upgrade records along the blocks of each chain must not contradict each other (checkSnapshotPair in the SDK). */
+  function requireUpgradeOrder(snapshots) {
+    const latest = new Map();
+    const schemes = new Map();
+    for (const { chain_id: chainId, block_number: blockNumber, upgrade } of snapshots) {
+      if (upgrade === undefined) continue;
+      const before = latest.get(chainId);
+      const key = `${chainId}:${upgrade?.scheme_epoch}`;
+      const scheme = `${upgrade?.scheme}:${upgrade?.scheme_code_hash}`;
+      const sameCore = before?.target === upgrade?.target && before?.code_hash === upgrade?.code_hash;
+      if ((before && (!upgrade || upgrade.epoch < before.epoch || (upgrade.epoch === before.epoch && !sameCore))) ||
+          (upgrade && (schemes.get(key) ?? scheme) !== scheme)) {
+        fail("state-mismatch", `the snapshots of ${G.chainName(chainId)} disagree about its upgrade at block ${blockNumber}`);
+      }
+      if (upgrade) {
+        latest.set(chainId, upgrade);
+        schemes.set(key, scheme);
+      }
+    }
+  }
+
+  /** One snapshot per chain and block, in that order. placeChain has compared the states they show. */
+  function joinSnapshots(found, pack, notes) {
+    const places = new Map();
+    for (const snapshot of found.snapshots) {
+      const key = `${snapshot.chain_id}:${snapshot.block_number}`;
+      const known = places.get(key);
+      for (const field of ["upgrade", "migra"]) {
+        const [a, b] = [known?.[field], snapshot[field]];
+        if (a !== undefined && b !== undefined && JSON.stringify(a) !== JSON.stringify(b)) {
+          fail("state-mismatch", `two snapshots of ${G.chainName(snapshot.chain_id)} at block ${snapshot.block_number} hold a different "${field}"`);
+        }
+      }
+      places.set(key, { ...known, ...snapshot });
+    }
+    const snapshots = [...places.values()].sort((a, b) => a.chain_id - b.chain_id || a.block_number - b.block_number);
+    requireUpgradeOrder(snapshots);
+    const epochs = epochsByNonce(pack);
+    return snapshots.filter(({ chain_id: chainId, block_number: blockNumber, update_nonce: nonce, pq_epoch: epoch }) => {
+      const [first, last] = epochs[nonce];
+      if (epoch >= first && epoch <= last) return true;
+      // The chain took a certificate at another place. A descriptor has one order, and the SDK refuses other states.
+      notes.push(`The snapshot of ${G.chainName(chainId)} at block ${blockNumber} is left out: that chain applied updates and PQ certificates in another order.`);
+      return false;
+    });
+  }
+
+  /**
+   * Joins all documents into one recovery descriptor, by the rules of mergeRecoveryDescriptors in the SDK. It is
+   * refused when the history has a gap, a conflict or a PQ certificate without its signed bytes. Signatures are not
+   * checked here: the SDK does that when it loads the descriptor.
+   * @param text, options as for planCatchUp
+   * @returns { account, text, notes } with the canonical JSON text
+   */
+  function mergeDescriptor(text, options) {
+    const { found, chains, places, pack, descriptor, stop, migrated } = compareChains(text, options);
+    if (stop) fail("incomplete-history", `no descriptor can be made. ${stop}`);
+    const broken = places.findIndex((at) => at.stateIssue);
+    if (broken !== -1) fail("state-mismatch", `${G.chainName(chains[broken].chainId)}: ${places[broken].stateIssue}`);
+    if (found.birthIdentities.size > 1) fail("commitment-mismatch", "the data holds two birth segments with different signatures");
+    if (found.publicationIssue) fail("conflicting-logs", found.publicationIssue);
+    const unsigned = descriptor.pq_changes.find((change) => change.certificate === undefined);
+    if (unsigned) fail("missing-certificate", `the signed certificate for PQ epoch ${unsigned.pq_epoch} is not in this data`);
+
+    const notes = [];
+    const publications = (nonce) => [...(found.published.get(nonce)?.values() ?? [])];
+    const snapshots = joinSnapshots(found, pack, notes);
+    const merged = G.serializeDescriptor({
+      ...descriptor,
+      birth: { ...descriptor.birth, anchor: publications(0)[0] ?? null },
+      updates: descriptor.updates.map((update) => ({
+        ...update,
+        published_on: publications(update.update_nonce).sort((a, b) => a.chain_id - b.chain_id),
+      })),
+      snapshots,
+    });
+
+    const kept = new Set([descriptor.migra, ...snapshots.map((snapshot) => snapshot.migra)]);
+    if (found.payloads.some(({ hex }) => !kept.has(hex))) {
+      notes.push("The data holds more than one signed MIGRA. The descriptor keeps the newest one, so keep the older files too.");
+    }
+    if (migrated && descriptor.migra === undefined) {
+      notes.push("MIGRA ran on another chain, but the signed MIGRA is not in this data, so the descriptor does not hold it.");
+    }
+    places.forEach((at, i) => {
+      if (at.reserveMismatch) {
+        notes.push(`The scan of ${G.chainName(chains[i].chainId)} shows a PQ reserve that this data does not have. A PQ certificate may be missing.`);
+      }
+    });
+    return { account: descriptor.account, text: merged, notes };
+  }
+
+  Object.assign(G, { REPORT_SCHEMA, normalizeLog, describeRanges, joinDocuments, planCatchUp, mergeDescriptor });
 })(globalThis);
