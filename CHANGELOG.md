@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - **SDK npm publish metadata and README (#165).** Removed `"tag": "alpha"` from `sdk/package.json` `publishConfig`, added `bugs.email` (`glaux-eth@protonmail.com`), documented `eip8141` helpers in `sdk/README.md`, and pinned package metadata in `sdk/test/package-bin.test.ts`.
+- **Retired companion links.** Removed dead public links to the retired `pq-compact-module` archive from the documentation. The archive is private and has no public URL.
 
 ### Fixed
 
@@ -105,7 +106,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - **Immutable STARK scheme selection.** `StarkBatchAggregator` pins `SCHEME_ID` in its constructor, and `GlauxStarkDailyValidator` reads and pins the same value at deployment. The Poseidon2 integration fixture uses scheme `1` (`0x01`, the SLH-DSA-SHA2-128s identifier). Scheme `3` (`0x03`) selects the companion prover's experimental `P2SPX-C-GL8-128s` signature scheme. The Python batch codec and SDK support both identifiers (`STARK_SCHEME_P2SPX_C_GL8_128S = 3` in the SDK). [Scheme selection](docs/pq-stark-aggregator-spec.md#experimental-daily-scheme)
-- **Companion evidence.** The post-quantum guide records the end-to-end Rust prover and EVM verifier measurements from `glaux-eth/pq-stark-prover`. `P2SpxBatchVerifier` uses `14,264 B` of runtime and direct proof verification costs `6.22M` to `6.90M` gas. The guide also records ERC-4337 flow costs and soundness bounds. `glaux-eth/pq-compact-module` is an archived read-only Falcon-512 benchmark reference. [Companion measurements](docs/post-quantum.md#transparent-stark-prover-and-verifier)
+- **Companion evidence.** The post-quantum guide records the end-to-end Rust prover and EVM verifier measurements from `glaux-eth/pq-stark-prover`. `P2SpxBatchVerifier` uses `14,264 B` of runtime and direct proof verification costs `6.22M` to `6.90M` gas. The guide also records ERC-4337 flow costs and soundness bounds. `glaux-eth/pq-compact-module` is an archived read-only Falcon-512 benchmark reference (later retired to a private archive). [Companion measurements](docs/post-quantum.md#transparent-stark-prover-and-verifier)
 - **Public documentation.** The README consolidates release status, distinguishes the audit-ready core from experimental R&D, and explains how native post-quantum calls fit alongside optional ERC-4337. The guides align custody instructions and qualification limits, and the README carries the project attribution.
 
 ### Verification
@@ -171,7 +172,7 @@ The opt-in modules use external verifier interfaces `IStarkBatchVerifier`, `IDai
 
 **Summary:** Keeps `src/` frozen at `v0.6.0` while adding `GlauxVault`, EntryPoint `v0.8`/`v0.9` hash helpers, durable Node file journaling, ERC-7562/ERC-7579 test suites, and recovery and PQ-AA verification tooling.
 
-**Unaudited reference release (`src/` frozen at `v0.6.0` `d7dfcb46`).** Core contract sources (`src/`) and [`codehash.lock`](codehash.lock) remain byte-identical to the `v0.6.0` (`d7dfcb46`) unaudited baseline for audit. This release adds vault, fanout, and sweep safeguards to the TypeScript SDK, plus EntryPoint `v0.8`/`v0.9` EIP-712 hash helpers and a durable Node file journal. It also adds local ERC-7579 interoperability tests, ERC-7562 validation and non-zero fee profiles, standalone recovery proof verification, and PQ-AA bundler matrix tooling. A companion experimental module repository was published. Do not use any candidate build to hold real funds. [Companion repository](https://github.com/glaux-eth/pq-compact-module)
+**Unaudited reference release (`src/` frozen at `v0.6.0` `d7dfcb46`).** Core contract sources (`src/`) and [`codehash.lock`](codehash.lock) remain byte-identical to the `v0.6.0` (`d7dfcb46`) unaudited baseline for audit. This release adds vault, fanout, and sweep safeguards to the TypeScript SDK, plus EntryPoint `v0.8`/`v0.9` EIP-712 hash helpers and a durable Node file journal. It also adds local ERC-7579 interoperability tests, ERC-7562 validation and non-zero fee profiles, standalone recovery proof verification, and PQ-AA bundler matrix tooling. A companion experimental module repository was published. Do not use any candidate build to hold real funds. Companion repository: `pq-compact-module` (later retired to a private archive).
 
 ### Added
 
@@ -188,7 +189,7 @@ The opt-in modules use external verifier interfaces `IStarkBatchVerifier`, `IDai
   - Added [`scripts/tools/verify_recovery_proof.py`](scripts/tools/verify_recovery_proof.py) and [docs/recovery-proof-runbook.md](docs/recovery-proof-runbook.md) for reproducible offline/RPC multichain recovery proof verification (`#54`).
   - Extended [`scripts/bundler/probe_bundler.py`](scripts/bundler/probe_bundler.py) and added [`scripts/bundler/pq_aa_matrix.py`](scripts/bundler/pq_aa_matrix.py) and [docs/pq-aa-matrix.md](docs/pq-aa-matrix.md) for reproducible PQ-AA bundler and L1 data-cost comparisons (`#53`).
 - **Companion repository, research specs & visual assets.**
-  - Published [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module) as a separate experimental, unaudited, off-by-default repository for `CompactModuleV2`, `CompactKeyRegistry`, and Falcon-512 EVM verifiers.
+  - Published `glaux-eth/pq-compact-module` (later retired to a private archive) as a separate experimental, unaudited, off-by-default repository for `CompactModuleV2`, `CompactKeyRegistry`, and Falcon-512 EVM verifiers.
   - Added the `v0.8+` L1→L2 state-proof keystore research specification in [docs/l1-l2-keystore-proofs.md](docs/l1-l2-keystore-proofs.md) (`#60`).
   - Added pixel-art cover and mark variants under [`docs/assets/`](docs/assets/) (`#57`).
 

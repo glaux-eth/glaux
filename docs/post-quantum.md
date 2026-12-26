@@ -256,7 +256,7 @@ In `v0.11.0`, the experimental proximity and preimage verifiers expose separate 
 
 Daily keys never replace the reserve. While `UPGRADED` is clear, the reserve quorum keeps built-in `pqSpend`, certificates, and `SEL_PQ_MODULE` revocation whether or not a daily module, prover, or aggregator is available.
 
-**[`CompactModule v2`](https://github.com/glaux-eth/pq-compact-module)** is an experimental Falcon-512 singleton (off by default) for daily post-quantum spending via ERC-4337 v0.7, with optional paymasters, published in the separate [`glaux-eth/pq-compact-module`](https://github.com/glaux-eth/pq-compact-module) repository (archived read-only benchmark reference). This repository’s local tests exercise the module interface with mocks and fixtures. The core accepts only SLH-DSA-SHA2-128s for reserve keys. The module interface can support other signature schemes at the same address as implementations become available. [Specification §6.5](spec/spec-part-02.md#65-spending-after-migra), [Milestones](milestones.md#other-work-before-mainnet)
+**`CompactModule v2`** was an experimental Falcon-512 singleton (off by default) for daily post-quantum spending via ERC-4337 v0.7, with optional paymasters. It is kept in a retired private archive (`pq-compact-module`, no public URL). This repository’s local tests exercise the module interface with mocks and fixtures. The core accepts only SLH-DSA-SHA2-128s for reserve keys. The module interface can support other signature schemes at the same address as implementations become available. [Specification §6.5](spec/spec-part-02.md#65-spending-after-migra), [Milestones](milestones.md#other-work-before-mainnet)
 
 ### Transparent STARK prover and verifier
 
