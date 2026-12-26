@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # `@glaux-eth/sdk`
 
 > **Project status:** see [glaux `v0.13.0` Status](https://github.com/glaux-eth/glaux#status). The embedded `TESTNET_CANDIDATE_K1_MANIFEST` records four Sepolia deployments of the Glaux `v0.6.0` frozen core (`canonical: false`). Pass `{ allowNonCanonical: true }` to `loadDeploymentManifest`.
@@ -26,7 +28,7 @@ Node.js 20 or later. The package is dual ESM + CommonJS with TypeScript declarat
 | `@glaux-eth/sdk/viem` | A viem-compatible smart account and a `fetch` bundler client. viem is not a dependency. |
 | `@glaux-eth/sdk/node` | `FileJournalStore` and `FileEip5792Store`, two durable stores for Node.js. |
 
-The `v0.13.0` tag includes `@glaux-eth/sdk/viem`, `FileEip5792Store`, EIP-8141 helpers, `coaLint`, `stagioni`, and `capabilityFragments`. This checkout adds `defiSession` after that tag. To build from source, see [Development](#development).
+The `v0.13.0` tag includes `@glaux-eth/sdk/viem`, `FileEip5792Store`, EIP-8141 helpers, `coaLint`, `stagioni`, and `capabilityFragments`. This checkout adds `defiSession` and `pqSeed` after that tag. To build from source, see [Development](#development).
 
 ## Quickstart
 
@@ -122,6 +124,7 @@ node --import tsx examples/multi-testnet-demo.ts
 | Succession escrow (`stagioni`) | `stagioniCommitment` and `encodeStagioni*Calldata` helpers build commitments and calls for the opt-in `GlauxStagioniEscrow` ETH and ERC-20 inheritance escrow. |
 | Capability fragments (`capabilityFragments`) | `buildCapabilityFragmentProof`, `encodeCapabilityFragmentExecute`, fast/fallback signature encoders, `encodeRotateClassRoot`, and `rotationDigest` support the experimental opt-in `GlauxCapabilityFragmentAccount`. Fast signers must durably reserve each leaf before signing. |
 | DeFi sessions (`defiSession`) | `buildDefiSessionModuleInits` prepares the validator and hook for bootstrap. The `encodeDefi*Calldata` helpers prepare installation, session administration and read calls. `validateDefiSessionConfig` checks session configuration offline. |
+| Deterministic PQ seeds (`pqSeed`) | `deriveMasterPrk` turns the 256-bit entropy of a 24-word BIP-39 or 33-word SLIP-0039 backup into a master key. `deriveSlhDsa128sSeed`, `deriveMlDsa65Seed` and `deriveLeansphincs60bSeed` derive key generation seeds from it, and `scanAccountGap` lists public seeds for recovery. See [seeds from a steel backup](#seeds-from-a-steel-backup). |
 
 For session signing, read `validatorContext(validator)` through the account and
 use `defiInstallationSlot` and `decodeDefiInstallationWord` to read the
@@ -313,6 +316,28 @@ const healthy = verifyPqHealthcheck(signer.pk, challenge, signature);
 ```
 
 Use `validatePqSeedEnvelope` to parse a stored envelope, `unsealPqSeed` to recover a caller-owned seed, and `rekeyPqSeedEnvelope` to rotate its wrapping factor. Before activating a reserve, call `validatePqReserveCustody(slots, 2)` with a stable provider or location identifier for each active slot. At least two independent providers must be accessible in everyday use.
+
+### Seeds from a steel backup
+
+`pqSeed` derives reserve seeds offline from a 256-bit backup. The SDK exports the derivation domain as `PQ_SEED_SPEC_VERSION` (`glaux-pq-v1`) and the coordinate bounds as `PQ_SEED_UINT32_MAX` and `PQ_SEED_UINT64_MAX`. `buildPqSeedVectors()` serializes to the same known-answer JSON as `scripts/tools/glaux_pq_seed.py --vectors`.
+
+```ts
+import {
+  deriveMasterPrk, deriveSlhDsa128sSeed, ephemeralPqSeedBuffer, sealPqSeed, validateBackupPassphrase,
+} from "@glaux-eth/sdk";
+
+if (typeof kek === "string") validateBackupPassphrase(kek);
+// `entropy` is the raw 32-byte entropy of the 24 words, not the 64-byte BIP-39 seed.
+const prk = deriveMasterPrk(entropy, "bip39", undefined, { bip39Passphrase });
+const envelope = await ephemeralPqSeedBuffer(prk, () =>
+  ephemeralPqSeedBuffer(deriveSlhDsa128sSeed(prk, 0, 0), (seed) => sealPqSeed(seed, binding, kek)));
+```
+
+- Raw BIP-39 entropy excludes the optional passphrase (25th word). Pass it as `bip39Passphrase`, otherwise the steel plate alone derives the reserve keys. SLIP-0039 already binds its passphrase, so the `slip39` source refuses one.
+- Record the source, any wallet salt, the chain scope, account index and rotation epoch with the backup. A different value gives different keys. Scope `0` is for multichain reserve keys.
+- Seeds from one backup are compromised together. Use a separate backup for each reserve key that must fail independently.
+- A wallet salt is empty or at least 16 bytes. `validateBackupPassphrase` requires 12 code points after trimming surrounding separators and 6 distinct visible characters. It rejects numeric-only PINs. Backup passphrases and BIP-39 passphrases use the Unicode 15.0 repertoire for consistent validation and normalization.
+- `ephemeralPqSeedBuffer` clears the caller's buffer after the callback completes, including after an asynchronous callback settles. `zeroizePqSeedBuffer` clears it immediately. The JavaScript engine can keep other copies.
 
 ## Security and status
 
