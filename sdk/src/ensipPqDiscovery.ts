@@ -22,7 +22,8 @@ import {
   bytesEqual, bytesToHex, bytesToUint, concatBytes, hexToBytes, isBytes, uintToBytes, utf8ToBytes,
 } from "./bytes.js";
 
-export const ENVELOPE_MAGIC: Uint8Array = utf8ToBytes("GPQD");
+const envelopeMagic = utf8ToBytes("GPQD");
+export const ENVELOPE_MAGIC = envelopeMagic.slice();
 export const ENVELOPE_VERSION = 1;
 /** Envelope flag of an application-defined payload. */
 export const FLAG_GENERIC = 0x00;
@@ -37,10 +38,14 @@ export const MAX_AAD_LEN = 65536;
 export const MAX_SAFE_UINT: number = Number.MAX_SAFE_INTEGER;
 export const SINGLE_BLOB_SCHEMA = "ensip5-pq-single-blob/v1";
 
-export const AAD_DOMAIN: Uint8Array = utf8ToBytes("glaux.ensip5.pq-discovery.aad.v1");
-export const ENC_KEY_DOMAIN: Uint8Array = utf8ToBytes("glaux.ensip5.enc.v1");
-export const MAC_KEY_DOMAIN: Uint8Array = utf8ToBytes("glaux.ensip5.mac.v1");
-export const TAG_DOMAIN: Uint8Array = utf8ToBytes("glaux.ensip5.tag.v1");
+const aadDomain = utf8ToBytes("glaux.ensip5.pq-discovery.aad.v1");
+const encKeyDomain = utf8ToBytes("glaux.ensip5.enc.v1");
+const macKeyDomain = utf8ToBytes("glaux.ensip5.mac.v1");
+const tagDomain = utf8ToBytes("glaux.ensip5.tag.v1");
+export const AAD_DOMAIN = aadDomain.slice();
+export const ENC_KEY_DOMAIN = encKeyDomain.slice();
+export const MAC_KEY_DOMAIN = macKeyDomain.slice();
+export const TAG_DOMAIN = tagDomain.slice();
 
 export type PqSchemeTag = "slh-dsa-sha2-128s:v1" | "erc8569-quorum:0xcf61b5e4" | "leansphincs-160:v1";
 
@@ -241,7 +246,7 @@ export interface CcipSingleBlobPayload {
 /** A gateway answer. Any other field is refused as a topology leak. */
 export interface CcipReadResponse {
   readonly blobHex: string;
-  readonly blobCount?: number;
+  readonly blobCount: number;
   readonly gatewayUrl?: string | null;
 }
 
@@ -263,7 +268,7 @@ export interface VerifyOnchainOptions {
   readonly now?: number | null | undefined;
 }
 
-/** Accepted cross-check. Every value comes from the on-chain state, never from ENS. */
+/** Accepted cross-check. Account values come from on-chain state. Recovery mode describes the checked records. */
 export interface OnchainVerification {
   readonly verified: true;
   readonly authoritativeSource: "onchain_state";
@@ -281,6 +286,9 @@ export interface OnchainVerification {
 
 const ALLOWED_PQ_RECORD_KEYS: readonly string[] = ["pq.scheme", "pq.root", "pq.recovery", "pq.ccip_blob"];
 const ALLOWED_CCIP_RESPONSE_KEYS: readonly string[] = ["blobCount", "blobHex", "gatewayUrl"];
+const ALLOWED_CCIP_PAYLOAD_KEYS: readonly string[] = [
+  "schema", "chainId", "account", "pqRoot", "ensNode", "scheme", "issuedAt", "expiresAt", "recoveryHint",
+];
 
 const STRICT_HEX_RE = /^0x[0-9a-fA-F]+$/;
 const BARE_ADDRESS_RE = /^0[xX][0-9a-fA-F]{40}$/;
@@ -290,6 +298,9 @@ const CAIP10_EIP155_RE = /^eip155:([1-9][0-9]*):(0x[0-9a-fA-F]{40})$/;
 const CCIP_BLOB_REF_RE = /^ccip-blob:v1:sha256=(0x[0-9a-fA-F]{64})$/;
 const HOSTNAME_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$/;
 const DIGITS_ONLY_RE = /^[0-9]+$/;
+const IPV4_NUMBER_RE = /^(?:[0-9]+|0x[0-9a-f]*)$/i;
+const IPV4_OCTET_RE = /^(?:0|[1-9][0-9]{0,2})$/;
+const URL_REWRITTEN_PATH_CHARS_RE = /["<>^`]/;
 
 // Python's case-insensitive matching folds U+0130 and U+0131 to "i", U+017F to "s" and U+212A to "k". JavaScript's
 // does not, so the patterns list them: a homoglyph must not carry guardian metadata past one implementation.
@@ -300,7 +311,7 @@ const SPACE = "[\\s\\x1c-\\x1f\\x85]";
 const FORBIDDEN_RECORD_KEY_RE = new RegExp(QUORUM_WORDS, "i");
 const FORBIDDEN_TOPOLOGY_RE = new RegExp(`${QUORUM_WORDS}|ma[i\\u0130\\u0131]lto:|[@\\[\\]{},]|${SPACE}`, "i");
 const FORBIDDEN_GATEWAY_PATH_RE = new RegExp(
-  `${TOPOLOGY_WORDS}|loo[k\\u212a]up|addre[s\\u017f][s\\u017f]|[i\\u0130\\u0131]ndex|\\{|\\}|%7b|%7d`, "i",
+  `${QUORUM_WORDS}|loo[k\\u212a]up|addre[s\\u017f][s\\u017f]|[i\\u0130\\u0131]ndex|\\{|\\}|%7b|%7d`, "i",
 );
 const EDGE_SPACE_RE = new RegExp(`^${SPACE}|${SPACE}$`);
 const LEADING_SPACE_RE = new RegExp(`^${SPACE}+`);
@@ -308,8 +319,10 @@ const LEADING_SPACE_RE = new RegExp(`^${SPACE}+`);
 type ErrorClass = new (code: DiscoveryErrorCode, message: string) => DiscoveryError;
 
 /** Own properties only: a polluted prototype must not supply a record, a response field or a state field. */
-function own(value: object, name: string): unknown {
-  return Object.hasOwn(value, name) ? (value as Readonly<Record<string, unknown>>)[name] : undefined;
+function own<T extends object, K extends keyof T>(value: T, name: K): T[K] | undefined;
+function own(value: object, name: string): unknown;
+function own(value: object, name: PropertyKey): unknown {
+  return Object.hasOwn(value, name) ? (value as Readonly<Record<PropertyKey, unknown>>)[name] : undefined;
 }
 
 function isObject(value: unknown): value is object {
@@ -477,7 +490,8 @@ function canonicalJson(value: unknown): string {
     return String(value); // "0" for negative zero
   }
   if (Array.isArray(value)) {
-    return `[${Array.from(value as readonly unknown[], canonicalJson).join(",")}]`;
+    const items = Array.from({ length: value.length }, (_, index) => canonicalJson(own(value, index)));
+    return `[${items.join(",")}]`;
   }
   // A Map, a Date or a byte array would otherwise lose its contents silently.
   if (isObject(value) && Object.prototype.toString.call(value) === "[object Object]") {
@@ -493,8 +507,8 @@ function scanHint(node: unknown): number {
   if (typeof node === "string") {
     total = countAddresses(node);
   } else if (Array.isArray(node)) {
-    for (const item of node as readonly unknown[]) {
-      total += scanHint(item);
+    for (let index = 0; index < node.length; index++) {
+      total += scanHint(own(node, index));
     }
   } else if (typeof node === "object" && node !== null) {
     for (const [name, value] of Object.entries(node)) {
@@ -516,8 +530,8 @@ function validateRecoveryHint(
   if (!isObject(value)) {
     throw new ErrorCls(code, "recoveryHint must be a JSON object");
   }
-  scanHint(value);
   const hint: Record<string, unknown> = { ...value };
+  scanHint(hint);
   const recoveryModule = own(hint, "recoveryModule");
   if (recoveryModule !== undefined && recoveryModule !== null) {
     hint.recoveryModule = parseAddress(recoveryModule, "recoveryHint.recoveryModule").hex;
@@ -544,7 +558,7 @@ function parseCcipBlobRecord(value: unknown, commitment: Hex32 | null): Hex {
   }
   const blob = hexToBytes(text.toLowerCase(), "pq.ccip_blob");
   if (
-    !bytesEqual(blob.subarray(0, 4), ENVELOPE_MAGIC) || blob[4] !== ENVELOPE_VERSION ||
+    !bytesEqual(blob.subarray(0, 4), envelopeMagic) || blob[4] !== ENVELOPE_VERSION ||
     blob[5] !== FLAG_CCIP_SINGLE_BLOB
   ) {
     throw new DiscoveryError("INVALID_CCIP_BLOB", "pq.ccip_blob has invalid CCIP single-blob header");
@@ -641,13 +655,13 @@ export function buildAad(chainId: UintLike, accountAddress: string, pqRoot: stri
   }
   const root = parsePqRoot(rootText, (rootText.length - 2) / 2, "pqRoot").bytes;
   const node = parseBytes32(ensNode, "ensNode").bytes;
-  return concatBytes(AAD_DOMAIN, uintToBytes(chain, 8), account, uintToBytes(root.length, 2), root, node);
+  return concatBytes(aadDomain, uintToBytes(chain, 8), account, uintToBytes(root.length, 2), root, node);
 }
 
 function deriveSubkeys(sharedKey: Uint8Array, nonce: Uint8Array) {
   return {
-    encKey: hmac(sha256, sharedKey, concatBytes(ENC_KEY_DOMAIN, nonce)),
-    macKey: hmac(sha256, sharedKey, concatBytes(MAC_KEY_DOMAIN, nonce)),
+    encKey: hmac(sha256, sharedKey, concatBytes(encKeyDomain, nonce)),
+    macKey: hmac(sha256, sharedKey, concatBytes(macKeyDomain, nonce)),
   };
 }
 
@@ -665,7 +679,7 @@ function sha256CtrXor(encKey: Uint8Array, nonce: Uint8Array, data: Uint8Array): 
 }
 
 function computeTag(macKey: Uint8Array, aad: Uint8Array, header: Uint8Array, ciphertext: Uint8Array): Uint8Array {
-  return hmac(sha256, macKey, concatBytes(TAG_DOMAIN, uintToBytes(aad.length, 4), aad, header, ciphertext));
+  return hmac(sha256, macKey, concatBytes(tagDomain, uintToBytes(aad.length, 4), aad, header, ciphertext));
 }
 
 function requireSharedKey(value: unknown): Uint8Array {
@@ -693,7 +707,9 @@ function randomNonce(): Uint8Array {
 export function sealEnvelope(
   sharedKey: Uint8Array, plaintext: Uint8Array, aad: Uint8Array, options: SealEnvelopeOptions = {},
 ): Uint8Array {
-  const { nonce = null, flags = FLAG_GENERIC } = options;
+  const nonce = own(options, "nonce") ?? null;
+  const suppliedFlags = own(options, "flags");
+  const flags = suppliedFlags === undefined ? FLAG_GENERIC : suppliedFlags;
   requireSharedKey(sharedKey);
   if (!isBytes(plaintext) || plaintext.length < 1 || plaintext.length > MAX_CIPHERTEXT_LEN) {
     throw new EnvelopeAuthError("INVALID_PLAINTEXT", "plaintext length must be in 1..65536 bytes");
@@ -708,7 +724,7 @@ export function sealEnvelope(
   const nonceBytes = nonce ?? randomNonce();
   const { encKey, macKey } = deriveSubkeys(sharedKey, nonceBytes);
   const header = concatBytes(
-    ENVELOPE_MAGIC, Uint8Array.of(ENVELOPE_VERSION, flags), nonceBytes, uintToBytes(plaintext.length, 4),
+    envelopeMagic, Uint8Array.of(ENVELOPE_VERSION, flags), nonceBytes, uintToBytes(plaintext.length, 4),
   );
   const ciphertext = sha256CtrXor(encKey, nonceBytes, plaintext);
   return concatBytes(header, ciphertext, computeTag(macKey, aad, header, ciphertext));
@@ -718,13 +734,13 @@ export function sealEnvelope(
 export function openEnvelope(
   sharedKey: Uint8Array, envelope: Uint8Array, aad: Uint8Array, options: OpenEnvelopeOptions = {},
 ): OpenedEnvelope {
-  const { expectedFlags = null } = options;
+  const expectedFlags = own(options, "expectedFlags") ?? null;
   requireSharedKey(sharedKey);
   if (!isBytes(envelope) || envelope.length < HEADER_LEN + 1 + TAG_LEN) {
     throw new EnvelopeAuthError("MALFORMED_ENVELOPE", "envelope is too short");
   }
   requireAad(aad);
-  if (!bytesEqual(envelope.subarray(0, 4), ENVELOPE_MAGIC)) {
+  if (!bytesEqual(envelope.subarray(0, 4), envelopeMagic)) {
     throw new EnvelopeAuthError("MALFORMED_ENVELOPE", "invalid envelope magic");
   }
   const version = envelope[4] as number;
@@ -818,8 +834,8 @@ function checkNoUrlRewrite(raw: string, path: string): void {
 }
 
 /**
- * Accept only an opaque HTTPS endpoint that serves one blob. Queries, fragments, credentials, addresses, digests,
- * numeric indexes and per-guardian segments are refused, encoded or not. Returns the URL unchanged.
+ * Accept only an opaque HTTPS endpoint that serves one blob. Reject queries, fragments, credentials, addresses,
+ * digests and per-guardian hosts or path segments. Returns the URL unchanged.
  */
 export function validateCcipGatewayUrl(url: string): string {
   const raw = requireStr(url, "gatewayUrl");
@@ -843,6 +859,14 @@ export function validateCcipGatewayUrl(url: string): string {
   if (host.includes("..") || !HOSTNAME_RE.test(host)) {
     throw invalidGateway("has invalid hostname");
   }
+  const labels = host.split(".");
+  // Browsers interpret numeric final labels as IPv4. Accept only canonical dotted decimal in that case.
+  if (
+    IPV4_NUMBER_RE.test(labels.at(-1) as string) &&
+    (labels.length !== 4 || !labels.every((label) => IPV4_OCTET_RE.test(label) && Number(label) <= 255))
+  ) {
+    throw invalidGateway("has invalid or non-canonical IPv4 hostname");
+  }
   const port = colon === -1 ? "" : authority.slice(colon + 1);
   if (port !== "" && (!DIGITS_ONLY_RE.test(port) || Number(port) < 1 || Number(port) > 65535)) {
     throw invalidGateway("has invalid port");
@@ -850,11 +874,17 @@ export function validateCcipGatewayUrl(url: string): string {
   if (raw.includes("?") || raw.includes("#")) {
     throw new GuardianTopologyLeakError("CCIP-Read gateway URL must not contain query parameters or fragments");
   }
+  if (FORBIDDEN_RECORD_KEY_RE.test(host) || HEX_40PLUS_RE.test(host)) {
+    throw new GuardianTopologyLeakError("CCIP-Read gateway hostname leaks per-guardian lookup structure");
+  }
 
   const path = authorityEnd === -1 ? "" : rest.slice(authorityEnd);
   const decoded = percentDecodeStrict(path);
   if (decoded.includes("\\")) {
     throw invalidGateway("path must not contain backslashes");
+  }
+  if (decoded.includes("?") || decoded.includes("#")) {
+    throw new GuardianTopologyLeakError("CCIP-Read gateway path must not encode query or fragment delimiters");
   }
   if ([...path.split("/"), ...decoded.split("/")].some((segment) => segment === "." || segment === "..")) {
     throw invalidGateway("path must not contain dot segments");
@@ -870,26 +900,31 @@ export function validateCcipGatewayUrl(url: string): string {
   if (decoded.split("/").some((segment) => DIGITS_ONLY_RE.test(segment))) {
     throw new GuardianTopologyLeakError("CCIP-Read gateway path must not include numeric per-guardian index segments");
   }
+  if (URL_REWRITTEN_PATH_CHARS_RE.test(path)) {
+    throw invalidGateway("path normalization mismatch");
+  }
   checkNoUrlRewrite(raw, path);
   return raw;
 }
 
 /** Seal one CCIP-Read blob bound to a chain, account, PQ root and ENS node. */
 export function sealCcipSingleBlob(sharedKey: Uint8Array, params: CcipSingleBlobParams): Uint8Array {
-  const { nonce = null, issuedAt = 0, expiresAt = 0 } = params;
-  const scheme = validateScheme(params.scheme);
-  const account = parseAddress(params.accountAddress, "accountAddress").hex;
-  const pqRoot = parsePqRootForScheme(params.pqRoot, scheme).hex;
-  const ensNode = parseBytes32(params.ensNode, "ensNode").hex;
-  const chainId = requireChainId(params.chainId, "chainId");
-  requireTimestamp(issuedAt, "issuedAt");
-  requireTimestamp(expiresAt, "expiresAt");
+  const nonce = own(params, "nonce") ?? null;
+  const scheme = validateScheme(own(params, "scheme"));
+  const account = parseAddress(own(params, "accountAddress"), "accountAddress").hex;
+  const pqRoot = parsePqRootForScheme(own(params, "pqRoot"), scheme).hex;
+  const ensNode = parseBytes32(own(params, "ensNode"), "ensNode").hex;
+  const chainId = requireChainId(own(params, "chainId"), "chainId");
+  const rawIssuedAt = own(params, "issuedAt");
+  const rawExpiresAt = own(params, "expiresAt");
+  const issuedAt = requireTimestamp(rawIssuedAt === undefined ? 0 : rawIssuedAt, "issuedAt");
+  const expiresAt = requireTimestamp(rawExpiresAt === undefined ? 0 : rawExpiresAt, "expiresAt");
   if (expiresAt > 0 && expiresAt <= issuedAt) {
     throw new DiscoveryError("INVALID_TIMESTAMP", "expiresAt must be greater than issuedAt");
   }
   const payload: CcipSingleBlobPayload = {
     schema: SINGLE_BLOB_SCHEMA, chainId, account, pqRoot, ensNode, scheme, issuedAt, expiresAt,
-    recoveryHint: validateRecoveryHint(params.recoveryHint),
+    recoveryHint: validateRecoveryHint(own(params, "recoveryHint")),
   };
   return sealEnvelope(
     sharedKey, utf8ToBytes(canonicalJson(payload)), buildAad(chainId, account, pqRoot, ensNode),
@@ -921,24 +956,22 @@ export function verifyCcipReadResponse(
       throw new GuardianTopologyLeakError(`CCIP-Read response contains forbidden unencrypted field '${name}'`);
     }
   }
-  if (Object.hasOwn(response, "blobCount") && response.blobCount !== 1) {
+  if (own(response, "blobCount") !== 1) {
     throw new GuardianTopologyLeakError("CCIP-Read response blobCount must be integer 1");
   }
-  const now = expectations.now ?? null;
-  if (now !== null) {
-    requireTimestamp(now, "now");
-  }
+  const rawNow = own(expectations, "now");
+  const now = rawNow == null ? null : requireTimestamp(rawNow, "now");
   const gatewayUrl = own(response, "gatewayUrl");
   if (gatewayUrl !== undefined && gatewayUrl !== null) {
     validateCcipGatewayUrl(gatewayUrl as string);
   }
   const blob = decodeBlobHex(requireStr(own(response, "blobHex"), "blobHex"), "blobHex");
 
-  const scheme = validateScheme(expectations.expectedScheme);
-  const account = parseAddress(expectations.expectedAccount, "expectedAccount").hex;
-  const pqRoot = parsePqRootForScheme(expectations.expectedPqRoot, scheme).hex;
-  const ensNode = parseBytes32(expectations.expectedEnsNode, "expectedEnsNode").hex;
-  const chainId = requireChainId(expectations.expectedChainId, "expectedChainId");
+  const scheme = validateScheme(own(expectations, "expectedScheme"));
+  const account = parseAddress(own(expectations, "expectedAccount"), "expectedAccount").hex;
+  const pqRoot = parsePqRootForScheme(own(expectations, "expectedPqRoot"), scheme).hex;
+  const ensNode = parseBytes32(own(expectations, "expectedEnsNode"), "expectedEnsNode").hex;
+  const chainId = requireChainId(own(expectations, "expectedChainId"), "expectedChainId");
   const { plaintext } = openEnvelope(
     sharedKey, blob, buildAad(chainId, account, pqRoot, ensNode), { expectedFlags: FLAG_CCIP_SINGLE_BLOB },
   );
@@ -953,6 +986,14 @@ export function verifyCcipReadResponse(
     throw new EnvelopeAuthError("INVALID_SCHEMA", "unexpected CCIP single-blob schema");
   }
   const payload: object = decoded;
+  for (const name of Object.keys(payload)) {
+    if (FORBIDDEN_RECORD_KEY_RE.test(name)) {
+      throw new GuardianTopologyLeakError(`CCIP payload field '${name}' leaks guardian-topology metadata`);
+    }
+    if (!ALLOWED_CCIP_PAYLOAD_KEYS.includes(name)) {
+      throw new EnvelopeAuthError("MALFORMED_PAYLOAD", `CCIP payload contains unexpected field '${name}'`);
+    }
+  }
   const payloadChainId = own(payload, "chainId");
   if (typeof payloadChainId !== "number" || !Number.isSafeInteger(payloadChainId)) {
     throw new EnvelopeAuthError("MALFORMED_PAYLOAD", "CCIP payload chainId must be an integer");
@@ -1049,7 +1090,7 @@ export function verifyAgainstOnchainState(
     rawRecoveryChainId === null ? chainId : requireChainId(rawRecoveryChainId, "onchain.recoveryChainId");
   const rawBlobHash = own(onchainState, "allowedCcipBlobHash") ?? null;
   const pinnedBlobHash = rawBlobHash === null ? null : parseBytes32(rawBlobHash, "onchain.allowedCcipBlobHash").hex;
-  const now = options.now ?? null;
+  const now = own(options, "now") ?? null;
   if (now !== null) {
     requireTimestamp(now, "now");
   }
@@ -1075,6 +1116,10 @@ export function verifyAgainstOnchainState(
     throw new OnChainMismatchError(
       "CCIP_BLOB_REQUIRED", "On-chain state pins allowedCcipBlobHash; ENS must supply matching ccip-blob",
     );
+  }
+  const rawBlobHex: unknown = own(parsedEns, "ccipBlobHex");
+  if (recoveryKind !== "ccip_blob" && rawBlobHex != null && rawBlobHex !== "") {
+    throw new DiscoveryError("UNBOUND_CCIP_BLOB", "pq.ccip_blob requires pq.recovery=ccip-blob:v1:sha256=<digest>");
   }
 
   // 4. The recovery binding.
@@ -1102,7 +1147,6 @@ export function verifyAgainstOnchainState(
         "CCIP_BLOB_HASH_MISMATCH", "ENS ccip-blob digest does not match on-chain allowedCcipBlobHash",
       );
     }
-    const rawBlobHex = own(parsedEns, "ccipBlobHex");
     if (rawBlobHex === undefined || rawBlobHex === null || rawBlobHex === "") {
       throw new OnChainMismatchError(
         "MISSING_CCIP_BLOB", "pq.recovery references ccip-blob but no pq.ccip_blob payload was supplied",
@@ -1120,14 +1164,14 @@ export function verifyAgainstOnchainState(
         "CCIP_BLOB_HASH_MISMATCH", "Recomputed sha256(ccipBlobHex) does not match on-chain allowedCcipBlobHash",
       );
     }
-    const envelopeKey = options.ccipEnvelopeKey ?? null;
+    const envelopeKey = own(options, "ccipEnvelopeKey") ?? null;
     if (envelopeKey === null) {
       throw new OnChainMismatchError(
         "MISSING_CCIP_KEY", "ccipEnvelopeKey is required to authenticate pq.ccip_blob fail-closed",
       );
     }
     const { recoveryHint } = verifyCcipReadResponse(
-      { blobCount: 1, blobHex, gatewayUrl: options.ccipGatewayUrl ?? null }, envelopeKey,
+      { blobCount: 1, blobHex, gatewayUrl: own(options, "ccipGatewayUrl") ?? null }, envelopeKey,
       {
         expectedChainId: chainId, expectedAccount: account, expectedPqRoot: pqRoot, expectedEnsNode: ensNode,
         expectedScheme: scheme, now,

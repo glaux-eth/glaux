@@ -122,7 +122,7 @@ node --import tsx examples/multi-testnet-demo.ts
 | Succession escrow (`stagioni`) | `stagioniCommitment` and `encodeStagioni*Calldata` helpers build commitments and calls for the opt-in `GlauxStagioniEscrow` ETH and ERC-20 inheritance escrow. |
 | Capability fragments (`capabilityFragments`) | `buildCapabilityFragmentProof`, `encodeCapabilityFragmentExecute`, fast/fallback signature encoders, `encodeRotateClassRoot`, and `rotationDigest` support the experimental opt-in `GlauxCapabilityFragmentAccount`. Fast signers must durably reserve each leaf before signing. |
 | DeFi sessions (`defiSession`) | `buildDefiSessionModuleInits` prepares the validator and hook for bootstrap. The `encodeDefi*Calldata` helpers prepare installation, session administration and read calls. `validateDefiSessionConfig` checks session configuration offline. |
-| Post-quantum ENS discovery (`ensipPqDiscovery`) | `parseEnsip5Records` validates the ENSIP-5 `pq.scheme`, `pq.root`, `pq.recovery` and `pq.ccip_blob` text records. It refuses classical schemes and guardian lists. `sealCcipSingleBlob` and `verifyCcipReadResponse` handle one encrypted CCIP-Read blob bound to the chain, account, PQ root and ENS node. Records and gateway answers are untrusted hints: call `verifyAgainstOnchainState` with independently read account state before using them. Any mismatch throws a `DiscoveryError` with a stable `code`. |
+| Post-quantum ENS discovery (`ensipPqDiscovery`) | `parseEnsip5Records` validates the ENSIP-5 `pq.scheme`, `pq.root`, `pq.recovery` and `pq.ccip_blob` text records. It refuses classical schemes and guardian lists. `sealCcipSingleBlob` and `verifyCcipReadResponse` handle one encrypted CCIP-Read blob bound to the chain, account, PQ root and ENS node. Responses must supply `blobCount: 1`. |
 
 For session signing, read `validatorContext(validator)` through the account and
 use `defiInstallationSlot` and `decodeDefiInstallationWord` to read the
@@ -134,6 +134,10 @@ the compact `r` and `vs` to `encodeDefiSessionSignature`.
 A permission authorizes every argument of the target selector. The wei caps
 cover ETH value and self-funded fees. Token amounts follow the target contract's
 own rules.
+
+For ENS discovery, call `validateCcipGatewayUrl` before requesting a blob. Treat ENS records and gateway answers as
+untrusted hints. Call `verifyAgainstOnchainState` with independently read account state, including ENS expiry and
+the pinned owner when available. Validation errors are instances of `EnsipPqDiscoveryError` and have a stable `code`.
 
 ## Personal vault
 

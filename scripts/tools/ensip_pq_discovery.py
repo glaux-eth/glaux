@@ -47,6 +47,9 @@ ALLOWED_PQ_RECORD_KEYS: frozenset[str] = frozenset(
 ALLOWED_CCIP_RESPONSE_KEYS: frozenset[str] = frozenset(
     {"blobCount", "blobHex", "gatewayUrl"}
 )
+ALLOWED_CCIP_PAYLOAD_KEYS: frozenset[str] = frozenset(
+    {"schema", "chainId", "account", "pqRoot", "ensNode", "scheme", "issuedAt", "expiresAt", "recoveryHint"}
+)
 
 AAD_DOMAIN = b"glaux.ensip5.pq-discovery.aad.v1"
 ENC_KEY_DOMAIN = b"glaux.ensip5.enc.v1"
@@ -93,19 +96,24 @@ _DIGITS_ONLY_RE = re.compile(r"^[0-9]+$")
 _BACKSLASH_ESCAPE_RE = re.compile(r"%5c", re.IGNORECASE)
 _CAIP10_EIP155_RE = re.compile(r"^eip155:([1-9][0-9]*):(0x[0-9a-fA-F]{40})$")
 _CCIP_BLOB_REF_RE = re.compile(r"^ccip-blob:v1:sha256=(0x[0-9a-fA-F]{64})$")
+_EDGE_SPACE_RE = re.compile(r"^[\s\ufeff]|[\s\ufeff]$")
+_LEADING_SPACE_RE = re.compile(r"^[\s\ufeff]+")
 _FORBIDDEN_RECORD_KEY_RE = re.compile(
     r"(guardian|signer|member|quorum_list|threshold)",
     re.IGNORECASE,
 )
 _FORBIDDEN_TOPOLOGY_RE = re.compile(
-    r"(guardian|signer|member|quorum_list|threshold|mailto:|@|\[|\]|\{|\}|,|\s)",
+    r"(guardian|signer|member|quorum_list|threshold|mailto:|@|\[|\]|\{|\}|,|[\s\ufeff])",
     re.IGNORECASE,
 )
 _FORBIDDEN_GATEWAY_PATH_RE = re.compile(
-    r"(guardian|signer|member|lookup|address|index|\{|\}|%7b|%7d)",
+    r"(guardian|signer|member|quorum_list|threshold|lookup|address|index|\{|\}|%7b|%7d)",
     re.IGNORECASE,
 )
 _HOSTNAME_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$")
+_IPV4_NUMBER_RE = re.compile(r"(?:[0-9]+|0x[0-9a-f]*)", re.IGNORECASE)
+_IPV4_OCTET_RE = re.compile(r"(?:0|[1-9][0-9]{0,2})")
+_URL_REWRITTEN_PATH_CHARS_RE = re.compile(r'["<>^`]')
 
 
 class DiscoveryError(ValueError):
@@ -253,7 +261,7 @@ def _parse_bytes32(value: Any, field_name: str) -> tuple[str, bytes]:
 
 def _validate_scheme(scheme: Any, *, field_name: str = "pq.scheme") -> tuple[str, dict[str, Any]]:
     raw = _require_str(scheme, field_name)
-    if not raw or raw != raw.strip():
+    if not raw or _EDGE_SPACE_RE.search(raw):
         raise DiscoveryError("INVALID_SCHEME", f"{field_name} must be non-empty without whitespace")
     lower = raw.lower()
     for prefix in CLASSICAL_DOWNGRADE_PREFIXES:
@@ -402,7 +410,7 @@ def parse_ensip5_records(records: dict[str, str]) -> ParsedEnsip5Records:
             raise GuardianTopologyLeakError(
                 f"ENSIP-5 record key '{key_str}' leaks guardian-topology metadata"
             )
-        if key_str.strip().lower().startswith("pq.") and key_str not in ALLOWED_PQ_RECORD_KEYS:
+        if _LEADING_SPACE_RE.sub("", key_str).lower().startswith("pq.") and key_str not in ALLOWED_PQ_RECORD_KEYS:
             raise DiscoveryError(
                 "UNSUPPORTED_PQ_RECORD",
                 f"Unsupported or non-canonical ENSIP-5 PQ record '{key_str}'",
@@ -693,8 +701,15 @@ def validate_ccip_gateway_url(url: str) -> str:
         raise DiscoveryError("INVALID_GATEWAY_URL", "CCIP-Read gateway must use https://")
     if "@" in parts.netloc or parts.username is not None or parts.password is not None:
         raise DiscoveryError("INVALID_GATEWAY_URL", "CCIP-Read gateway must not include credentials")
-    if not parts.hostname or ".." in parts.hostname or not _HOSTNAME_RE.match(parts.hostname):
+    host = parts.hostname
+    if not host or ".." in host or not _HOSTNAME_RE.fullmatch(host):
         raise DiscoveryError("INVALID_GATEWAY_URL", "CCIP-Read gateway has invalid hostname")
+    labels = host.split(".")
+    # Browsers interpret numeric final labels as IPv4. Accept only canonical dotted decimal in that case.
+    if _IPV4_NUMBER_RE.fullmatch(labels[-1]) and (
+        len(labels) != 4 or any(not _IPV4_OCTET_RE.fullmatch(label) or int(label) > 255 for label in labels)
+    ):
+        raise DiscoveryError("INVALID_GATEWAY_URL", "CCIP-Read gateway has invalid or non-canonical IPv4 hostname")
     try:
         port = parts.port
     except ValueError as exc:
@@ -705,6 +720,8 @@ def validate_ccip_gateway_url(url: str) -> str:
         raise GuardianTopologyLeakError(
             "CCIP-Read gateway URL must not contain query parameters or fragments"
         )
+    if _FORBIDDEN_RECORD_KEY_RE.search(host) or _HEX_40PLUS_RE.search(host):
+        raise GuardianTopologyLeakError("CCIP-Read gateway hostname leaks per-guardian lookup structure")
     rest = raw[8:]
     slash_idx = rest.find("/")
     raw_path = "" if slash_idx == -1 else rest[slash_idx:]
@@ -713,6 +730,8 @@ def validate_ccip_gateway_url(url: str) -> str:
     decoded_path = _percent_decode_strict(parts.path)
     if "\\" in decoded_path:
         raise DiscoveryError("INVALID_GATEWAY_URL", "CCIP-Read gateway path must not contain backslashes")
+    if "?" in decoded_path or "#" in decoded_path:
+        raise GuardianTopologyLeakError("CCIP-Read gateway path must not encode query or fragment delimiters")
     for seg in raw_path.split("/") + decoded_path.split("/"):
         if seg in (".", ".."):
             raise DiscoveryError("INVALID_GATEWAY_URL", "CCIP-Read gateway path must not contain dot segments")
@@ -729,6 +748,8 @@ def validate_ccip_gateway_url(url: str) -> str:
             raise GuardianTopologyLeakError(
                 "CCIP-Read gateway path must not include numeric per-guardian index segments"
             )
+    if _URL_REWRITTEN_PATH_CHARS_RE.search(raw_path):
+        raise DiscoveryError("INVALID_GATEWAY_URL", "CCIP-Read gateway path normalization mismatch")
     return raw
 
 
@@ -801,10 +822,9 @@ def verify_ccip_read_response(
             raise GuardianTopologyLeakError(
                 f"CCIP-Read response contains forbidden unencrypted field '{resp_key}'"
             )
-    if "blobCount" in response:
-        blob_count = response["blobCount"]
-        if isinstance(blob_count, bool) or not isinstance(blob_count, int) or blob_count != 1:
-            raise GuardianTopologyLeakError("CCIP-Read response blobCount must be integer 1")
+    blob_count = response.get("blobCount")
+    if isinstance(blob_count, bool) or not isinstance(blob_count, int) or blob_count != 1:
+        raise GuardianTopologyLeakError("CCIP-Read response blobCount must be integer 1")
 
     validated_now: int | None = None
     if now is not None:
@@ -844,6 +864,11 @@ def verify_ccip_read_response(
 
     if not isinstance(payload, dict) or payload.get("schema") != SINGLE_BLOB_SCHEMA:
         raise EnvelopeAuthError("INVALID_SCHEMA", "unexpected CCIP single-blob schema")
+    for field in payload:
+        if _FORBIDDEN_RECORD_KEY_RE.search(field):
+            raise GuardianTopologyLeakError(f"CCIP payload field '{field}' leaks guardian-topology metadata")
+        if field not in ALLOWED_CCIP_PAYLOAD_KEYS:
+            raise EnvelopeAuthError("MALFORMED_PAYLOAD", f"CCIP payload contains unexpected field '{field}'")
 
     payload_cid = payload.get("chainId")
     if isinstance(payload_cid, bool) or not isinstance(payload_cid, int):
@@ -985,6 +1010,11 @@ def verify_against_onchain_state(
             "CCIP_BLOB_REQUIRED",
             "On-chain state pins allowed_ccip_blob_hash; ENS must supply matching ccip-blob",
         )
+    if parsed_ens.recovery_kind != "ccip_blob" and parsed_ens.ccip_blob_hex not in (None, ""):
+        raise DiscoveryError(
+            "UNBOUND_CCIP_BLOB",
+            "pq.ccip_blob requires pq.recovery=ccip-blob:v1:sha256=<digest>",
+        )
 
     # 5. Cross-check recovery binding.
     verified_ccip_payload: dict[str, Any] | None = None
@@ -1020,7 +1050,7 @@ def verify_against_onchain_state(
                 "CCIP_BLOB_HASH_MISMATCH",
                 "ENS ccip-blob digest does not match on-chain allowed_ccip_blob_hash",
             )
-        if parsed_ens.ccip_blob_hex is None:
+        if parsed_ens.ccip_blob_hex in (None, ""):
             raise OnChainMismatchError(
                 "MISSING_CCIP_BLOB",
                 "pq.recovery references ccip-blob but no pq.ccip_blob payload was supplied",

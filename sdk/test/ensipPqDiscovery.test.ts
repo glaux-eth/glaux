@@ -12,12 +12,17 @@ import { describe, it } from "node:test";
 import * as direct from "../src/ensipPqDiscovery.js";
 import * as sdk from "../src/index.js";
 import {
-  type CcipReadExpectations, type CcipSingleBlobParams, type DiscoveryErrorCode, type OnChainAccountState,
-  type ParsedEnsip5Records, type RecoveryHint,
-  DiscoveryError, EnvelopeAuthError, FLAG_CCIP_SINGLE_BLOB, FLAG_GENERIC, GuardianTopologyLeakError, HEADER_LEN,
-  MAX_CIPHERTEXT_LEN, MAX_SAFE_UINT, OnChainMismatchError, SINGLE_BLOB_SCHEMA, TAG_LEN,
-  buildAad, bytesToHex, generateParityVectors, hexToBytes, openEnvelope, parseEnsip5Records, sealCcipSingleBlob,
-  sealEnvelope, utf8ToBytes, validateCcipGatewayUrl, verifyAgainstOnchainState, verifyCcipReadResponse,
+  type CcipReadExpectations, type CcipSingleBlobParams, type EnsipPqDiscoveryErrorCode as DiscoveryErrorCode,
+  type EnsipPqOnChainAccountState as OnChainAccountState, type EnsipPqRecoveryHint as RecoveryHint,
+  type ParsedEnsip5Records,
+  EnsipPqDiscoveryError as DiscoveryError, EnsipPqEnvelopeAuthError as EnvelopeAuthError,
+  ENSIP_PQ_FLAG_CCIP_SINGLE_BLOB as FLAG_CCIP_SINGLE_BLOB, ENSIP_PQ_FLAG_GENERIC as FLAG_GENERIC,
+  EnsipPqGuardianTopologyLeakError as GuardianTopologyLeakError, ENSIP_PQ_HEADER_LEN as HEADER_LEN,
+  ENSIP_PQ_MAX_CIPHERTEXT_LEN as MAX_CIPHERTEXT_LEN, ENSIP_PQ_MAX_SAFE_UINT as MAX_SAFE_UINT,
+  EnsipPqOnChainMismatchError as OnChainMismatchError, ENSIP_PQ_SINGLE_BLOB_SCHEMA as SINGLE_BLOB_SCHEMA,
+  ENSIP_PQ_TAG_LEN as TAG_LEN, buildEnsipPqAad as buildAad, buildEnsipPqVectors, bytesToHex, hexToBytes,
+  openEnsipPqEnvelope as openEnvelope, parseEnsip5Records, sealCcipSingleBlob, sealEnsipPqEnvelope as sealEnvelope,
+  utf8ToBytes, validateCcipGatewayUrl, verifyAgainstOnchainState, verifyCcipReadResponse,
 } from "../src/index.js";
 
 const HERE: string = import.meta.dirname ?? path.join(process.cwd(), "test");
@@ -152,7 +157,7 @@ const AAD_PREFIX = `${Buffer.from("glaux.ensip5.pq-discovery.aad.v1").toString("
 
 describe("ENSIP-5 discovery vectors", () => {
   it("matches the specification for every canonical vector", () => {
-    const vectors = generateParityVectors();
+    const vectors = buildEnsipPqVectors();
     assert.equal(vectors.aadSlhHex, `0x${AAD_PREFIX}0020${"aa".repeat(32)}${"55".repeat(32)}`);
     assert.equal(vectors.aadLeanHex, `0x${AAD_PREFIX}0028${"cc".repeat(40)}${"55".repeat(32)}`);
     assert.equal(
@@ -193,7 +198,7 @@ describe("ENSIP-5 discovery vectors", () => {
 
   it("prints the same vector document as the Python reference, byte for byte", () => {
     const python = runPython(["scripts/tools/ensip_pq_discovery.py", "--vectors"]);
-    assert.equal(`${JSON.stringify(generateParityVectors(), null, 2)}\n`, python);
+    assert.equal(`${JSON.stringify(buildEnsipPqVectors(), null, 2)}\n`, python);
   });
 
   it("gives the same refusal codes as the Python reference", () => {
@@ -208,6 +213,9 @@ describe("ENSIP-5 discovery vectors", () => {
       "https://h/v1/7", "https://h/v1/%37", "https://h/v1/%D9%A3", `https://h/v1/${recoveryModule}`,
       `https://h/v1/%30x${"33".repeat(20)}`, `https://h/v1/${"33".repeat(20)}`, "https://h/v1/loo%E2%84%AAup",
       "https://h/v1/gu%61rd%C4%B1an", "https://h/v1/%C5%BFigner",
+      "https://127.0.0.1/v1", "https://127.0.0.01/v1", "https://1.2.3.999/v1", "https://example.1/v1",
+      'https://h/v1/a"b', "https://h/v1/a^b", "https://h/v1/a%5Eb", "https://h/v1/blob%3Fpart",
+      "https://guardians.example.invalid/v1", "https://h/v1/threshold", "https://h/v1/blob%23meta",
     ];
     const recoveries = [
       "", recoveryModule, `0X${"33".repeat(20)}`, `${account},${owner}`, `${account}${owner}`, "guardians=2-of-3",
@@ -216,10 +224,13 @@ describe("ENSIP-5 discovery vectors", () => {
       `eip155:${2n ** 53n}:${recoveryModule}`, `eip155:${"9".repeat(5000)}:${recoveryModule}`, "a b", "a\u0085b",
       `ccip-blob:v1:sha256=0x${"00".repeat(32)}`, `ccip-blob:v1:sha256=0x${"ab".repeat(32)}`, "ccip-blob:v2:sha256=0x",
     ];
-    const names = ["pq.extra", " PQ.root", "\u001cpq.root", "Pq.Scheme", "pq.guardians", "com.example", "SIGNER", "guard\u0130an"];
+    const names = [
+      "pq.extra", " PQ.root", "\u001cpq.root", "\ufeffpq.root", "Pq.Scheme", "pq.guardians", "com.example",
+      "SIGNER", "guard\u0130an",
+    ];
     const schemes = [
       SLH, "", " ecdsa", "ECDSA", "ecdsa:v1", "P-256", "p256k", "rsa-dkim", "none", "bls12", "toString", "__proto__",
-      "SLH-DSA-SHA2-128S:v1", `${SLH}\u0085`,
+      "SLH-DSA-SHA2-128S:v1", `${SLH}\u0085`, `\ufeff${SLH}`,
     ];
     const hints: readonly RecoveryHint[] = [
       {}, { a: [account, { b: owner }] }, { [account]: 1, x: owner }, { nested: { threshold: 2 } }, { note: account },
@@ -345,6 +356,25 @@ describe("ENSIP-5 record parsing", () => {
 describe("ENSIP-5 discovery envelope", () => {
   const aad = buildAad(chainId, account, slhRoot, ensNode);
 
+  it("uses fixed wire constants even if callers mutate the exported byte arrays", () => {
+    const publicBytes = [
+      sdk.ENSIP_PQ_ENVELOPE_MAGIC, sdk.ENSIP_PQ_AAD_DOMAIN, sdk.ENSIP_PQ_ENC_KEY_DOMAIN,
+      sdk.ENSIP_PQ_MAC_KEY_DOMAIN, sdk.ENSIP_PQ_TAG_DOMAIN,
+    ];
+    const originals = publicBytes.map((bytes) => [bytes, bytes.slice()] as const);
+    const vectors = buildEnsipPqVectors();
+    try {
+      for (const bytes of publicBytes) {
+        bytes.fill(0);
+      }
+      assert.deepEqual(buildEnsipPqVectors(), vectors);
+    } finally {
+      for (const [bytes, original] of originals) {
+        bytes.set(original);
+      }
+    }
+  });
+
   it("round-trips every keystream boundary and draws a fresh nonce", () => {
     for (const length of [1, 31, 32, 33, 64, 1000, MAX_CIPHERTEXT_LEN]) {
       const plaintext = new Uint8Array(length).fill(0x5a);
@@ -446,6 +476,9 @@ describe("single-blob CCIP-Read", () => {
     refuses(() => seal({}, { issuedAt: 10, expiresAt: 10 }), "INVALID_TIMESTAMP");
     refuses(() => seal({}, { issuedAt: -1 }), "INVALID_TIMESTAMP");
     refuses(() => seal({}, { scheme: "ecdsa" }), "SCHEME_DOWNGRADE");
+    const sparse = [, 1];
+    Object.setPrototypeOf(sparse, Object.assign(Object.create(Array.prototype) as object, { 0: "inherited" }));
+    refuses(() => seal({ value: sparse }), "INVALID_JSON_VALUE");
   });
 
   it("refuses guardian lists anywhere in a recovery hint", () => {
@@ -486,12 +519,27 @@ describe("single-blob CCIP-Read", () => {
       { blobCount: 2, blobs: ["0x00", "0x01"] }, { blobHex: "0x00", guardians: [] },
       { blobCount: 1, blobHex: "0x00", guardianCount: 3 }, { blobCount: true, blobHex: "0x00" },
       { blobCount: null, blobHex: "0x00" }, { blobCount: 2, blobHex: "0x00" },
-      { blobHex: "0x00", gatewayUrl: `${gatewayUrl}/0` },
+      { blobCount: 1, blobHex: "0x00", gatewayUrl: `${gatewayUrl}/0` },
     ]) {
       leaks(() => verifyCcipReadResponse(response as never, shared, expected));
     }
     refuses(() => verifyCcipReadResponse(null as never, shared, expected), "INVALID_CCIP_RESPONSE");
-    refuses(() => verifyCcipReadResponse({} as never, shared, expected), "INVALID_TYPE");
+    refuses(() => verifyCcipReadResponse({ blobCount: 1 } as never, shared, expected), "INVALID_TYPE");
+  });
+
+  it("requires an explicit own blob count of one", () => {
+    const blobHex = bytesToHex(seal({}));
+    leaks(() => verifyCcipReadResponse({ blobHex } as never, shared, expected));
+    const response = Object.assign(Object.create({ blobCount: 1 }) as { blobCount: number }, { blobHex });
+    leaks(() => verifyCcipReadResponse(response, shared, expected));
+  });
+
+  it("requires own expected bindings and an own timestamp for an expiring payload", () => {
+    const response = { blobCount: 1, blobHex: bytesToHex(seal({}, { expiresAt: 300 })) };
+    const inheritedBindings = Object.create(expected) as CcipReadExpectations;
+    refuses(() => verifyCcipReadResponse(response, shared, inheritedBindings), "INVALID_TYPE");
+    const inheritedTime = Object.assign(Object.create({ now: 100 }) as CcipReadExpectations, expected);
+    refuses(() => verifyCcipReadResponse(response, shared, inheritedTime), "MISSING_TIMESTAMP", OnChainMismatchError);
   });
 
   it("refuses authenticated payloads that are malformed or bound to other fields", () => {
@@ -525,12 +573,19 @@ describe("single-blob CCIP-Read", () => {
     leaks(() => verifyCcipReadResponse(
       craft({ ...slhPayload, recoveryHint: { list: [account, owner] } }), shared, expected,
     ));
+    leaks(() => verifyCcipReadResponse(craft({ ...slhPayload, guardianCount: 3 }), shared, expected));
+    refuses(
+      () => verifyCcipReadResponse(craft({ ...slhPayload, extra: "unsupported" }), shared, expected),
+      "MALFORMED_PAYLOAD", EnvelopeAuthError,
+    );
   });
 });
 
 describe("CCIP-Read gateway URL", () => {
   it("accepts opaque endpoints unchanged", () => {
-    for (const url of [gatewayUrl, "https://ccip.example.invalid:8443/v1/blob", "https://h/v1/%D9%A3", "https://h"]) {
+    for (const url of [
+      gatewayUrl, "https://ccip.example.invalid:8443/v1/blob", "https://h/v1/%D9%A3", "https://h", "https://127.0.0.1/v1",
+    ]) {
       assert.equal(validateCcipGatewayUrl(url), url);
     }
   });
@@ -539,9 +594,15 @@ describe("CCIP-Read gateway URL", () => {
     for (const suffix of [
       "guardian/1", "blob?guardian=0", recoveryModule, "lookup/{id}", "%67uardian/0", "%2567uardian",
       `%30x${"33".repeat(20)}`, "33".repeat(20), "blob/0", "blob?", "blob#", "loo%E2%84%AAup",
+      "threshold", "blob%3Fpart", "blob%23meta",
     ]) {
       leaks(() => validateCcipGatewayUrl(`https://ccip.example.invalid/v1/${suffix}`));
     }
+  });
+
+  it("refuses guardian metadata in the hostname", () => {
+    leaks(() => validateCcipGatewayUrl("https://guardians.example.invalid/v1/blob"));
+    leaks(() => validateCcipGatewayUrl(`https://${recoveryModule}.example.invalid/v1/blob`));
   });
 
   it("refuses malformed URLs and URLs that a client would rewrite", () => {
@@ -640,6 +701,19 @@ describe("on-chain cross-check", () => {
     }
   });
 
+  it("refuses a directly built record object with an unbound blob", () => {
+    const ccipBlobHex = bytesToHex(seal({ recoveryModule }));
+    refuses(() => verifyAgainstOnchainState({ ...slhEip155(), ccipBlobHex }, state), "UNBOUND_CCIP_BLOB");
+  });
+
+  it("requires an own envelope key and timestamp from the on-chain verification caller", () => {
+    const parsed = parseQuorumBlob(sealQuorum({ recoveryModule }, { expiresAt: 300 }));
+    const inherited = Object.create({ ccipEnvelopeKey: shared, now: 100 }) as sdk.VerifyEnsipPqOnchainOptions;
+    refuses(() => verifyAgainstOnchainState(parsed, quorumState, inherited), "MISSING_CCIP_KEY", OnChainMismatchError);
+    const ownKey = Object.assign(inherited, { ccipEnvelopeKey: shared });
+    refuses(() => verifyAgainstOnchainState(parsed, quorumState, ownKey), "MISSING_TIMESTAMP", OnChainMismatchError);
+  });
+
   it("refuses malformed state and record objects", () => {
     const parsed = slhEip155();
     const invalid: readonly (readonly [object, DiscoveryErrorCode])[] = [
@@ -666,10 +740,25 @@ describe("on-chain cross-check", () => {
 });
 
 describe("package surface", () => {
-  it("re-exports every runtime member from the main entry point", () => {
+  it("re-exports discovery members under feature-specific names where needed", () => {
     const root = sdk as unknown as Record<string, unknown>;
+    const aliases: Record<string, string> = {
+      DiscoveryError: "EnsipPqDiscoveryError",
+      EnvelopeAuthError: "EnsipPqEnvelopeAuthError",
+      GuardianTopologyLeakError: "EnsipPqGuardianTopologyLeakError",
+      OnChainMismatchError: "EnsipPqOnChainMismatchError",
+      SUPPORTED_PQ_SCHEMES: "ENSIP_PQ_SUPPORTED_SCHEMES",
+      buildAad: "buildEnsipPqAad",
+      generateParityVectors: "buildEnsipPqVectors",
+      openEnvelope: "openEnsipPqEnvelope",
+      sealEnvelope: "sealEnsipPqEnvelope",
+    };
     for (const [name, value] of Object.entries(direct)) {
-      assert.equal(root[name], value, name);
+      const exported = aliases[name] ?? (/^[A-Z_]+$/.test(name) ? `ENSIP_PQ_${name}` : name);
+      assert.equal(root[exported], value, exported);
+      if (exported !== name) {
+        assert.equal(Object.hasOwn(root, name), false, name);
+      }
     }
   });
 

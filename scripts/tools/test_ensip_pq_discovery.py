@@ -15,6 +15,7 @@ import json
 import subprocess
 import sys
 import unittest
+from dataclasses import replace
 
 from scripts.tools import ensip_pq_discovery as discovery
 from scripts.tools.ensip_pq_discovery import (
@@ -726,6 +727,54 @@ class TestEnsipPqDiscovery(unittest.TestCase):
                 parse_ensip5_records({**self._slh_records(), name: "1"})
         with self.assertRaises(GuardianTopologyLeakError):
             validate_ccip_gateway_url("https://ccip.example.invalid/v1/loo%E2%84%AAup")
+
+
+    def test_requires_an_explicit_blob_count_of_one(self) -> None:
+        blob = self._seal({})
+        with self.assertRaises(GuardianTopologyLeakError):
+            self._verify({"blobHex": "0x" + blob.hex()})
+
+    def test_rejects_fields_outside_the_single_blob_payload_schema(self) -> None:
+        with self.assertRaises(GuardianTopologyLeakError):
+            self._verify(self._craft(self._slh_payload(guardianCount=3), self.slh_root))
+        with self.assertRaises(EnvelopeAuthError) as malformed:
+            self._verify(self._craft(self._slh_payload(extra="unsupported"), self.slh_root))
+        self.assertEqual(malformed.exception.code, "MALFORMED_PAYLOAD")
+
+    def test_rejects_guardian_hostname_and_path_metadata(self) -> None:
+        for url in (
+            "https://guardians.example.invalid/v1/blob",
+            f"https://{self.recovery_mod}.example.invalid/v1/blob",
+            "https://ccip.example.invalid/v1/threshold",
+            "https://ccip.example.invalid/v1/blob%3Fpart",
+            "https://ccip.example.invalid/v1/blob%23meta",
+        ):
+            with self.subTest(url=url), self.assertRaises(GuardianTopologyLeakError):
+                validate_ccip_gateway_url(url)
+
+    def test_rejects_endpoints_rewritten_by_browsers(self) -> None:
+        for url in (
+            "https://127.0.0.01/v1",
+            "https://1.2.3.999/v1",
+            "https://example.1/v1",
+            'https://ccip.example.invalid/v1/a"b',
+            "https://ccip.example.invalid/v1/a^b",
+        ):
+            with self.subTest(url=url):
+                with self.assertRaises(DiscoveryError) as malformed:
+                    validate_ccip_gateway_url(url)
+                self.assertEqual(malformed.exception.code, "INVALID_GATEWAY_URL")
+        canonical_ip = "https://127.0.0.1/v1"
+        self.assertEqual(validate_ccip_gateway_url(canonical_ip), canonical_ip)
+
+    def test_onchain_verifier_rejects_a_direct_record_with_an_unbound_blob(self) -> None:
+        parsed = parse_ensip5_records(
+            self._slh_records(pq_recovery=f"eip155:{self.chain_id}:{self.recovery_mod}")
+        )
+        blob_hex = "0x" + self._seal({"recoveryModule": self.recovery_mod}).hex()
+        with self.assertRaises(DiscoveryError) as unbound:
+            verify_against_onchain_state(replace(parsed, ccip_blob_hex=blob_hex), self._base_state())
+        self.assertEqual(unbound.exception.code, "UNBOUND_CCIP_BLOB")
 
 
 if __name__ == "__main__":
