@@ -9,13 +9,15 @@ import { test } from "node:test";
 import * as sdk from "../src/index.js";
 
 const {
-  CborError, WebAuthnError, FLAG_UP, FLAG_UV, FLAG_BE, FLAG_BS, FLAG_AT, FLAG_ED,
+  CborError, WebAuthnError,
+  WEBAUTHN_FLAG_UP: FLAG_UP, WEBAUTHN_FLAG_UV: FLAG_UV, WEBAUTHN_FLAG_BE: FLAG_BE,
+  WEBAUTHN_FLAG_BS: FLAG_BS, WEBAUTHN_FLAG_AT: FLAG_AT, WEBAUTHN_FLAG_ED: FLAG_ED,
   MAX_CBOR_DEPTH, MAX_CREDENTIAL_ID_LEN, P256_N, P256_HALF_N, P256_P, P256_GX, P256_GY,
   decodeCbor, decodeCborPrefix, encodeCbor, parseCosePublicKey, parseCosePublicKeyMap,
   encodeCoseAkpPublicKey, encodeCoseEs256PublicKey, encodeSpkiDerMlDsa, decodeSpkiDerMlDsa,
   encodeAuthenticatorData, parseAuthenticatorData, encodeAttestationObject, parseAttestationObject,
-  p256IsOnCurve, p256ScalarMultG, es256DerToRaw, es256RawToDer, generateVectors,
-  concatBytes, uintToBytes,
+  p256IsOnCurve, p256ScalarMultG, es256DerToRaw, es256RawToDer,
+  generateWebAuthnPqcVectors: generateVectors, concatBytes, uintToBytes,
 } = sdk;
 
 function hex(text: string): Uint8Array {
@@ -31,6 +33,13 @@ const gx = uintToBytes(P256_GX, 32);
 const gy = uintToBytes(P256_GY, 32);
 const es256Cose = encodeCoseEs256PublicKey(gx, gy);
 const attested = { aaguid, credentialId, coseKeyBytes: es256Cose };
+
+test("the package root exposes only WebAuthn-specific names for flags and vectors", () => {
+  assert.deepEqual([FLAG_UP, FLAG_UV, FLAG_BE, FLAG_BS, FLAG_AT, FLAG_ED], [0x01, 0x04, 0x08, 0x10, 0x40, 0x80]);
+  for (const name of ["generateVectors", "FLAG_UP", "FLAG_UV", "FLAG_BE", "FLAG_BS", "FLAG_AT", "FLAG_ED"]) {
+    assert.equal(name in sdk, false, name);
+  }
+});
 
 test("CBOR encoding uses RFC 8949 bytewise key order and preserves UTF-8 BOMs", () => {
   const value = new Map<sdk.CborMapKey, sdk.CborValue>([
@@ -169,6 +178,9 @@ test("authenticatorData validates AT, ED, BS/BE, lengths and full consumption", 
   assert.throws(() => parseAuthenticatorData(withoutAt), /missing AT flag/);
   assert.throws(() => parseAttestationObject(encodeAttestationObject(withoutAt)), /missing AT flag/);
   assert.equal(parseAuthenticatorData(withoutAt, opts).publicKey, null);
+  const unset = { requireAttestedCredential: undefined } as never;
+  assert.throws(() => parseAuthenticatorData(withoutAt, unset), /missing AT flag/);
+  assert.throws(() => parseAttestationObject(encodeAttestationObject(withoutAt), unset), /missing AT flag/);
   const noAtWithExtensions = encodeAuthenticatorData(rpIdHash, FLAG_UP | FLAG_ED, 9,
     { extensions: { credProps: { rk: true } } });
   assert.deepEqual(parseAuthenticatorData(noAtWithExtensions, opts).extensions,
