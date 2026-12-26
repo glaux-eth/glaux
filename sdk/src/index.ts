@@ -6,6 +6,7 @@
  * spend, ERC-4337 user operations, ERC-1271 and ERC-6492 message signatures, the journal written before a
  * signature, the EIP-5792 wallet call interface, the assisted migration of an externally owned account, and recovery:
  * the Recovery Descriptor, the chain evidence of an account, its reconstruction from the chain and account discovery.
+ * ENSIP-5 post-quantum discovery is a separate, untrusted hint that is cross-checked against on-chain state.
  */
 
 export {
@@ -1573,3 +1574,53 @@ export {
   validateDefiSessionConfig,
   validateDefiSessionPermission,
 } from "./defiSession.js";
+
+export {
+  type CcipReadExpectations,
+  type CcipReadResponse,
+  type CcipSingleBlobParams,
+  type CcipSingleBlobPayload,
+  type DiscoveryErrorCode,
+  type Ensip5Records,
+  type EnsipRecoveryKind,
+  type OnChainAccountState,
+  type OnchainVerification,
+  type OpenEnvelopeOptions,
+  type OpenedEnvelope,
+  type ParityVectors,
+  type ParsedEnsip5Records,
+  type PqSchemeMeta,
+  type PqSchemeTag,
+  type RecoveryHint,
+  type SealEnvelopeOptions,
+  type VerifyOnchainOptions,
+  AAD_DOMAIN,
+  CLASSICAL_DOWNGRADE_PREFIXES,
+  DiscoveryError,
+  ENC_KEY_DOMAIN,
+  ENVELOPE_MAGIC,
+  ENVELOPE_VERSION,
+  EnvelopeAuthError,
+  FLAG_CCIP_SINGLE_BLOB,
+  FLAG_GENERIC,
+  GuardianTopologyLeakError,
+  HEADER_LEN,
+  MAC_KEY_DOMAIN,
+  MAX_AAD_LEN,
+  MAX_CIPHERTEXT_LEN,
+  MAX_SAFE_UINT,
+  OnChainMismatchError,
+  SINGLE_BLOB_SCHEMA,
+  SUPPORTED_PQ_SCHEMES,
+  TAG_DOMAIN,
+  TAG_LEN,
+  buildAad,
+  generateParityVectors,
+  openEnvelope,
+  parseEnsip5Records,
+  sealCcipSingleBlob,
+  sealEnvelope,
+  validateCcipGatewayUrl,
+  verifyAgainstOnchainState,
+  verifyCcipReadResponse,
+} from "./ensipPqDiscovery.js";
