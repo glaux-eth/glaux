@@ -481,7 +481,7 @@ The `0.13.0` package exports these helpers from `@glaux-eth/sdk`. The associated
 | `TransparentFriBatchVerifier` | `starkBatch` computes the public-input hash. The [reference prover](../scripts/stark/fri_batch_prover.py) runs in Python. Its FRI proof alone cannot verify SLH-DSA signatures. |
 | `GlauxPqAccountFactsLens` | [`pqAccountFacts`](../sdk/src/pqAccountFacts.ts) encodes lens queries, decodes responses from the lens, shim or adapter and classifies core state with `classifyPqAccountFacts`. |
 
-Version `0.13.0` also exports helpers for three additional opt-in contracts (build from this checkout until `0.13.0` is published on npm):
+This checkout exports helpers for three additional opt-in contracts. The `v0.13.0` tag includes the escrow and capability-fragment helpers. Build from this checkout for the post-tag DeFi session helpers.
 
 | Contract | Client workflow |
 |---|---|
