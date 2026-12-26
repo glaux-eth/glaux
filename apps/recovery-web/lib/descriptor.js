@@ -42,6 +42,73 @@
     };
   }
 
+  const compareSnapshots = (a, b) => a.chain_id - b.chain_id || a.block_number - b.block_number;
+
+  /** The window of reserve epochs the replay visits at each update nonce. */
+  function epochsByNonce(pack) {
+    let epoch = pack.birth.pqEpoch;
+    let next = 0;
+    return pack.configs.map((_, nonce) => {
+      const block = pack.blocks[nonce - 1];
+      if (block?.op === G.OP.INIT_RESERVE) epoch = block.after.pqEpoch;
+      const first = epoch;
+      while (pack.pqChanges[next]?.afterUpdateNonce === nonce) epoch = pack.pqChanges[next++].pqEpoch;
+      return [first, epoch];
+    });
+  }
+
+  /** Compares the state records of one chain in block order. Omitted upgrades are unknown. */
+  function checkSnapshotOrder(snapshots) {
+    const stateFields = ["block_hash", "update_nonce", "pq_epoch", "commitment", "pq_root", "mode_pq"];
+    let previous;
+    let latestUpgrade;
+    const schemes = new Map();
+    for (const snapshot of snapshots.slice().sort(compareSnapshots)) {
+      const { chain_id: chainId, block_number: blockNumber, upgrade } = snapshot;
+      const mismatch = () => fail("state-mismatch", `the snapshots of ${G.chainName(chainId)} disagree at block ${blockNumber}`);
+      if (previous?.chain_id !== chainId) {
+        previous = undefined;
+        latestUpgrade = undefined;
+        schemes.clear();
+      }
+      if (previous?.block_number === blockNumber) {
+        if (stateFields.some((field) => previous[field] !== snapshot[field]) ||
+            (previous.upgrade !== undefined && upgrade !== undefined &&
+             JSON.stringify(previous.upgrade) !== JSON.stringify(upgrade))) mismatch();
+      } else if (previous && (snapshot.update_nonce < previous.update_nonce ||
+          snapshot.pq_epoch < previous.pq_epoch || (previous.mode_pq && !snapshot.mode_pq))) {
+        mismatch();
+      }
+      if (upgrade !== undefined && latestUpgrade &&
+          (!upgrade || upgrade.epoch < latestUpgrade.epoch ||
+           (upgrade.epoch === latestUpgrade.epoch && (upgrade.target !== latestUpgrade.target ||
+            upgrade.code_hash !== latestUpgrade.code_hash)))) mismatch();
+      if (upgrade) {
+        const scheme = `${upgrade.scheme}:${upgrade.scheme_code_hash}`;
+        if ((schemes.get(upgrade.scheme_epoch) ?? scheme) !== scheme) mismatch();
+        schemes.set(upgrade.scheme_epoch, scheme);
+        latestUpgrade = upgrade;
+      }
+      previous = previous?.block_number === blockNumber ? { ...previous, ...snapshot } : snapshot;
+    }
+  }
+
+  function checkSnapshotHistory(pack, snapshots) {
+    if (!snapshots.length) return;
+    const epochs = epochsByNonce(pack);
+    const reserves = new Map(pack.reserves.map((reserve) => [reserve.pqEpoch, reserve]));
+    for (const snapshot of snapshots) {
+      const { update_nonce: nonce, pq_epoch: epoch, pq_root: root, commitment, mode_pq: pq } = snapshot;
+      const [first, last] = epochs[nonce] ?? [];
+      const reserve = reserves.get(epoch);
+      if (!reserve || first === undefined || epoch < first || epoch > last || reserve.pqRoot !== root ||
+          (!pq && (pack.birth.form === "native-pq" || G.commitmentAt(pack, nonce, reserve) !== commitment))) {
+        fail("state-mismatch", "the snapshot does not match the descriptor history");
+      }
+      if (snapshot.migra !== undefined) G.readMigration(snapshot.migra, pack.birth, pack.reserves);
+    }
+  }
+
   /** Checks a descriptor as panel 3 does and returns it with every key in schema order. */
   function canonicalDescriptor(source) {
     if (!G.isObject(source) || source.schema !== G.DESCRIPTOR_SCHEMA) fail("unknown-schema", "descriptor: unknown schema");
@@ -81,5 +148,7 @@
   // Every string in a canonical descriptor is a fixed name or checked hex, so JSON.stringify writes plain ASCII.
   const serializeDescriptor = (source) => JSON.stringify(canonicalDescriptor(source), null, 2) + "\n";
 
-  Object.assign(G, { canonicalAnchor, canonicalSnapshot, serializeDescriptor });
+  Object.assign(G, {
+    canonicalAnchor, canonicalSnapshot, compareSnapshots, epochsByNonce, checkSnapshotOrder, checkSnapshotHistory, serializeDescriptor,
+  });
 })(globalThis);

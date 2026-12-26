@@ -157,6 +157,18 @@ const canonicalText = (descriptor) => JSON.stringify(descriptor, null, 2) + "\n"
 const statuses = (report) => Object.fromEntries(report.chains.map((chain) => [chain.chain_id, chain.status]));
 const rowOf = (report, chainId) => report.chains.find((chain) => chain.chain_id === chainId);
 
+/** Independent fixture writer for the SDK backup wire format. */
+function sealBackup(plaintext, { account = ACCOUNT, key, passphrase, iterations = 100_000 } = {}) {
+  const hex = (bytes) => "0x" + bytes.toString("hex");
+  const salt = randomBytes(16);
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key ?? pbkdf2Sync(passphrase, salt, iterations, 32, "sha256"), iv);
+  cipher.setAAD(Buffer.from(`glaux.encrypted-backup.v1:${account}`));
+  const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final(), cipher.getAuthTag()]);
+  const parameters = key ? { kdf: "raw-aes256-gcm" } : { kdf: "pbkdf2-sha256", salt: hex(salt), iterations };
+  return { schema: "glaux.encrypted-backup.v1", version: 1, account, ...parameters, iv: hex(iv), ciphertext: hex(ciphertext) };
+}
+
 /** A page that keeps what the script puts on it. Elements come into being when they are asked for. */
 function mockPage(window = {}) {
   const elements = new Map();
@@ -801,7 +813,7 @@ describe("PQ reserve changes and MIGRA", () => {
     const history = signedHistory((d) => {
       d.snapshots = [{
         chain_id: 11155111, block_number: 101, block_hash: word(101), update_nonce: 0,
-        pq_epoch: 1, pq_root: root(1), commitment: C0, mode_pq: false,
+        pq_epoch: 1, pq_root: root(1), commitment: C0, mode_pq: false, upgrade: null,
       }];
     });
     for (const flags of [{ modePq: true }, { upgraded: true }]) {
@@ -972,6 +984,25 @@ describe("PQ reserve changes and MIGRA", () => {
     assert.match(both.notes.join(" "), /more than one signed MIGRA/);
   });
 
+  test("equivalent PQ certificates select the same bytes in either document order", () => {
+    const first = signedHistory();
+    const second = structuredClone(first);
+    const certificate = second.pq_changes[0].certificate;
+    second.pq_changes[0].certificate = certificate.slice(0, -2) + (certificate.endsWith("ff") ? "00" : "ff");
+    const expected = [certificate, second.pq_changes[0].certificate].sort()[0];
+    for (const documents of [[first, second], [second, first]]) {
+      assert.ok(JSON.parse(merge(documents).text).pq_changes[0].certificate === expected);
+    }
+  });
+
+  test("a backup requires the certificate to be recorded on each PQ change", async () => {
+    const descriptor = signedHistory((d) => (d.migra = MIGRA_3_FULL));
+    delete descriptor.pq_changes[0].certificate;
+    const key = Buffer.alloc(32, 0x11);
+    const backup = sealBackup(canonicalText(descriptor), { account: descriptor.account, key });
+    await assert.rejects(glaux.decryptBackup(backup, key), code("bad-backup"));
+  });
+
   test("a merged descriptor never carries a snapshot that the SDK would refuse", () => {
     // This chain took update 1 before the certificate for epoch 2. The descriptor has them the other way round.
     const other = merge([signedHistory((d) => (d.snapshots = [snapshotOf(421614, 5, 1, 1)]))]);
@@ -991,6 +1022,13 @@ describe("PQ reserve changes and MIGRA", () => {
     assert.equal(merge([good]).text, canonicalText(good));
     assert.throws(() => merge([upgraded(upgrade(1, "aa"), upgrade(1, "bb"))]), code("state-mismatch"));
     assert.throws(() => merge([upgraded(upgrade(2, "aa"), upgrade(1, "bb"))]), code("state-mismatch"));
+    const partial = signedHistory((d) => (d.snapshots = [snapshotOf(421614, 5, 1, 2)]));
+    const detailed = upgraded(upgrade(1, "aa"));
+    for (const documents of [[partial, detailed], [detailed, partial]]) {
+      assert.equal(merge(documents).text, canonicalText(detailed));
+    }
+    const later = signedHistory((d) => (d.snapshots = [snapshotOf(421614, 6, 1, 2)]));
+    assert.deepEqual(JSON.parse(merge([detailed, later]).text).snapshots, [...detailed.snapshots, ...later.snapshots]);
   });
 
   test("the history links through the certificates (Specification §7.7)", () => {
@@ -2119,17 +2157,7 @@ describe("encrypted backups", () => {
   const KEY = Buffer.alloc(32, 0x11);
   const PLAINTEXT = repoFile("docs/proofs/issue-46/birth.json");
 
-  /** Encrypts like encryptRecoveryBackup in sdk/src/recovery/backup.ts, with the crypto of Node instead of WebCrypto. */
-  function seal(plaintext = PLAINTEXT, { account = ACCOUNT, key, iterations = 100_000 } = {}) {
-    const hex = (bytes) => "0x" + bytes.toString("hex");
-    const salt = randomBytes(16);
-    const iv = randomBytes(12);
-    const cipher = createCipheriv("aes-256-gcm", key ?? pbkdf2Sync(PASSPHRASE, salt, iterations, 32, "sha256"), iv);
-    cipher.setAAD(Buffer.from(`glaux.encrypted-backup.v1:${account}`));
-    const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final(), cipher.getAuthTag()]);
-    const parameters = key ? { kdf: "raw-aes256-gcm" } : { kdf: "pbkdf2-sha256", salt: hex(salt), iterations };
-    return { schema: "glaux.encrypted-backup.v1", version: 1, account, ...parameters, iv: hex(iv), ciphertext: hex(ciphertext) };
-  }
+  const seal = (plaintext = PLAINTEXT, options) => sealBackup(plaintext, { passphrase: PASSPHRASE, ...options });
   const open = (backup, secret = PASSPHRASE, options) =>
     glaux.decryptBackup(typeof backup === "string" ? backup : JSON.stringify(backup), secret, options);
   const flip = (hex) => `0x${hex[2] === "f" ? "0" : "f"}${hex.slice(3)}`;
@@ -2169,11 +2197,19 @@ describe("encrypted backups", () => {
   test("a raw AES key opens the backup it sealed", async () => {
     const backup = seal(PLAINTEXT, { key: KEY });
     assert.equal((await open(backup, new Uint8Array(KEY))).text, PLAINTEXT);
+    const otherRealmKey = vm.runInNewContext("new Uint8Array(32).fill(17)");
+    assert.equal((await glaux.decryptBackup(backup, otherRealmKey)).text, PLAINTEXT);
     assert.deepEqual(KEY, Buffer.alloc(32, 0x11));
     await assert.rejects(open(backup, new Uint8Array(32)), redacted("backup-authentication"));
     for (const secret of [PASSPHRASE, "0x" + KEY.toString("hex"), new Uint8Array(31), null]) {
       await assert.rejects(open(backup, secret), redacted("raw-key"));
     }
+  });
+
+  test("PBKDF2 uses the complete Unicode passphrase with embedded whitespace", async () => {
+    const passphrase = " \t\r\n" + PASSPHRASE.repeat(1024) + "\u0000 ";
+    const backup = seal(PLAINTEXT, { passphrase, iterations: 10_000_000 });
+    assert.equal((await open(backup, passphrase)).text, PLAINTEXT);
   });
 
   test("a wrong passphrase or any changed field opens nothing", async () => {
@@ -2216,6 +2252,25 @@ describe("encrypted backups", () => {
     }
   });
 
+  test("authenticated plaintext follows the SDK field types, casing and snapshot replay", async () => {
+    const snapshot = {
+      chain_id: Number.MAX_SAFE_INTEGER, block_number: Number.MAX_SAFE_INTEGER, block_hash: word(1),
+      update_nonce: 0, pq_epoch: 0, commitment: BIRTH_C, pq_root: ZERO32, mode_pq: false,
+    };
+    const descriptor = (snapshots) => JSON.stringify({ ...birthDescriptor, snapshots });
+    const openRaw = (text) => open(seal(text, { key: KEY }), new Uint8Array(KEY));
+    assert.equal((await openRaw(descriptor([snapshot]))).text, descriptor([snapshot]));
+    for (const text of [
+      descriptor([{ ...snapshot, chain_id: String(snapshot.chain_id) }]),
+      descriptor([{ ...snapshot, block_number: Number.MAX_SAFE_INTEGER + 1 }]),
+      descriptor([{ ...snapshot, commitment: "0x" + BIRTH_C.slice(2).toUpperCase() }]),
+      descriptor([{ ...snapshot, commitment: word(99) }]),
+      descriptor([{ ...snapshot, update_nonce: 1 }]),
+      descriptor([snapshot, { ...snapshot, block_hash: word(2) }]),
+      PLAINTEXT.replace(ACCOUNT, glaux.checksumAddress(ACCOUNT)),
+    ]) await assert.rejects(openRaw(text), redacted("bad-backup"));
+  });
+
   test("malformed files are refused before any key is derived", async () => {
     const backup = seal();
     const { salt, ...unsalted } = backup;
@@ -2226,6 +2281,8 @@ describe("encrypted backups", () => {
       { ...backup, kdf: "unknown" }, { ...backup, kdf: "raw-aes256-gcm" }, unsalted, { ...backup, salt: "0x00" },
       { ...backup, iterations: 99_999 }, { ...backup, iterations: 10_000_001 }, { ...backup, iterations: "100000" },
       text.replace('"version":1,', '"version":0,"version":1,'), text.replace('"version":1,', '"version":1.0,'),
+      text.replace('"version":1,', '"versi\\u006fn":0,"version":1,'),
+      text.replace('"version":1,', '"__proto__":{},"version":1,'),
       text.replace('"iterations":100000', '"iterations":1e5'), text + "!", "{", "[]",
     ]) {
       // Without WebCrypto a well-formed file ends in "no-webcrypto", so another code shows that the file was refused.
@@ -2236,6 +2293,13 @@ describe("encrypted backups", () => {
       });
     }
     await assert.rejects(open(backup, PASSPHRASE, { crypto: {} }), code("no-webcrypto"));
+    await assert.rejects(open({ ...backup, "private-marker": 0 }), redacted("unknown-field"));
+    await assert.rejects(open(backup, PASSPHRASE, {
+      crypto: { subtle: { importKey: async () => { throw new Error("private-marker"); } } },
+    }), redacted("backup-key"));
+    for (const iv of ["AAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAA==", "AAAAAAAAAAAAAA-_", backup.iv + "\n"]) {
+      await assert.rejects(open({ ...backup, iv }), code(iv.startsWith("0x") ? "bad-length" : "not-hex"));
+    }
     for (const missing of ["", null, new Uint8Array(32)]) await assert.rejects(open(backup, missing), code("missing-passphrase"));
     await assert.rejects(open(backup, "\ud800"), code("bad-passphrase"));
   });
@@ -2243,6 +2307,7 @@ describe("encrypted backups", () => {
   test("panels that need plain data say that the backup is encrypted", () => {
     const text = JSON.stringify(seal(PLAINTEXT, { key: KEY }));
     assert.equal(glaux.isEncryptedBackup(text), true);
+    assert.equal(glaux.isEncryptedBackup(text.replace("glaux.encrypted", "glaux.\\u0065ncrypted")), true);
     for (const other of [undefined, "", PLAINTEXT, "{", `"${glaux.BACKUP_SCHEMA}"`, JSON.stringify({ note: glaux.BACKUP_SCHEMA })]) {
       assert.equal(glaux.isEncryptedBackup(other), false);
     }
@@ -2302,6 +2367,66 @@ describe("encrypted backups", () => {
     assert.equal(get("package").value, BIRTH);
     assert.deepEqual(get("plan-output").children, []);
   });
+
+  test("passphrase edits, file changes and reset discard pending decryption, and duplicate submits do not restart it", async (t) => {
+    const decrypt = t.mock.method(glaux, "decryptBackup", () => {});
+    for (const change of ["input", "file", "reset"]) {
+      let finish;
+      decrypt.mock.mockImplementation(() => new Promise((resolve) => (finish = resolve)));
+      const get = mockPage();
+      const submit = () => get("plan-form").dispatchEvent(new Event("submit"));
+      const backup = JSON.stringify(seal());
+      get("package").value = backup;
+      get("package").dispatchEvent(new Event("input"));
+      get("backup-passphrase").value = PASSPHRASE;
+      const before = decrypt.mock.callCount();
+      submit();
+      submit();
+      assert.equal(decrypt.mock.callCount(), before + 1);
+      let expected = backup;
+      if (change === "reset") {
+        get("plan-form").dispatchEvent(new Event("reset"));
+        get("package").value = "";
+        expected = "";
+      } else if (change === "file") {
+        get("package-file").files = [{ size: BIRTH.length, text: async () => BIRTH }];
+        get("package-file").dispatchEvent(new Event("change"));
+        expected = BIRTH;
+      } else {
+        get("backup-passphrase").value = "changed";
+        get("backup-passphrase").dispatchEvent(new Event("input"));
+      }
+      finish({ account: ACCOUNT, text: PLAINTEXT });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(get("package").value, expected);
+      assert.deepEqual(get("plan-output").children, []);
+      assert.equal(get("backup-passphrase").value, change === "input" ? "changed" : "");
+    }
+  });
+
+  test("only the latest file read can replace panel 3", async () => {
+    const get = mockPage();
+    const load = () => {
+      let finish;
+      const input = get("package-file");
+      input.files = [{ size: 20, text: () => new Promise((resolve) => (finish = resolve)) }];
+      input.dispatchEvent(new Event("change"));
+      return finish;
+    };
+    const older = load();
+    const newer = load();
+    newer(BIRTH);
+    await settled(get("plan-output"));
+    older(PLAINTEXT);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(get("package").value, BIRTH);
+    const pending = load();
+    get("package").value = "";
+    get("package").dispatchEvent(new Event("input"));
+    pending(PLAINTEXT);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(get("package").value, "");
+  });
 });
 
 describe("merged descriptor export", () => {
@@ -2348,6 +2473,12 @@ describe("merged descriptor export", () => {
     assert.throws(() => merge([descriptor, moved]), code("conflicting-logs"));
     // The plan does not use the anchors, so it is not affected.
     assert.equal(catchUp([descriptor, moved]).stopped, null);
+  });
+
+  test("a scan with an unknown newer reserve cannot produce a complete descriptor", async () => {
+    const node = mockNode({ logs: [], views: accountViews(stateWord({ commitment: BIRTH_C }), word(99)) });
+    const bundle = await glaux.scanHistory(rpcFor(node), { address: ACCOUNT, fromBlock: FIRST });
+    assert.throws(() => merge([birthDescriptor, bundle]), code("incomplete-history"));
   });
 
   test("two copies of a birth may differ only in the s form of a P-256 signature", () => {
@@ -2492,6 +2623,7 @@ describe("static page", () => {
     for (const name of [...library, "start"]) {
       const source = appFile(`lib/${name}.js`);
       assert.doesNotMatch(source, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(|new Function/, name);
+      assert.doesNotMatch(source, /localStorage|sessionStorage|indexedDB/, name);
     }
   });
 
@@ -2544,10 +2676,21 @@ describe("static page", () => {
 
   test("a page opened from disk loads the same files in the same order", () => {
     const loaded = [];
-    const element = () => ({ addEventListener() {} });
+    const listeners = new Map();
+    const element = () => ({ addEventListener(type, handler) {
+      if (type === "load") listeners.set(this, handler);
+    } });
     const document = { createElement: element, head: { append: (script) => loaded.push(script) } };
-    vm.runInNewContext(appFile("lib/start.js"), { document, location: { protocol: "file:" } });
+    const context = vm.createContext({ document, location: { protocol: "file:" }, TextEncoder, TextDecoder, Uint8Array, URL });
+    vm.runInContext(appFile("lib/start.js"), context);
     assert.deepEqual(loaded.map(({ src }) => src), library.map((name) => `./lib/${name}.js`));
     assert.ok(loaded.every((script) => script.async === false));
+    for (const script of loaded) vm.runInContext(appFile(script.src), context);
+    assert.equal(typeof context.GlauxRecovery.decryptBackup, "function");
+    assert.equal(typeof context.GlauxRecovery.mergeDescriptor, "function");
+    let started = false;
+    context.GlauxRecovery.startUi = (root) => { started = root === document; };
+    listeners.get(loaded.at(-1))();
+    assert.equal(started, true);
   });
 });

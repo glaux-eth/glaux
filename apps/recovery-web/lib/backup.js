@@ -7,7 +7,7 @@
 (function (root) {
   "use strict";
   const G = (root.GlauxRecovery = root.GlauxRecovery || {});
-  const { fail, checkKeys, parseHex, hexToBytes } = G;
+  const { fail, parseHex, hexToBytes } = G;
 
   // Ciphertext is hex, so a backup takes twice the room of its descriptor.
   const MAX_BACKUP_CHARS = 2 * G.MAX_JSON_CHARS + 1024;
@@ -17,7 +17,7 @@
 
   /** True for text that says it is an encrypted backup. Its fields are checked when it is opened. */
   function isEncryptedBackup(text) {
-    if (typeof text !== "string" || text.length > MAX_BACKUP_CHARS || !text.includes(G.BACKUP_SCHEMA)) return false;
+    if (typeof text !== "string" || text.length > MAX_BACKUP_CHARS || !/^[ \t\r\n]*\{/.test(text)) return false;
     try {
       return JSON.parse(text)?.schema === G.BACKUP_SCHEMA;
     } catch {
@@ -34,10 +34,22 @@
   const strictHex = (value, label, options) =>
     parseHex(G.lowerHexOnly(value, label), { label, maxBytes: MAX_BACKUP_CHARS, ...options });
 
-  function readBackup(text) {
-    const value = G.parseJsonObject(text, "backup", MAX_BACKUP_CHARS);
-    requireWholeNumbers(text, "backup");
-    checkKeys(value, "backup", ["schema", "version", "account", "iv", "ciphertext", "kdf"], ["salt", "iterations"]);
+  function readBackup(input) {
+    const source = typeof input === "string" ? G.parseJsonObject(input, "backup", MAX_BACKUP_CHARS) : input;
+    if (typeof input === "string") requireWholeNumbers(input, "backup");
+    if (!G.isObject(source)) fail("bad-json", "backup: expected a JSON object");
+    const required = ["schema", "version", "account", "iv", "ciphertext", "kdf"];
+    const known = new Set([...required, "salt", "iterations"]);
+    const value = Object.create(null);
+    for (const key of Reflect.ownKeys(source)) {
+      if (!known.has(key)) fail("unknown-field", "backup: unexpected field");
+      const field = Object.getOwnPropertyDescriptor(source, key);
+      if (!field || !Object.hasOwn(field, "value")) fail("bad-json", "backup: expected a data field");
+      value[key] = field.value;
+    }
+    for (const key of required) {
+      if (!Object.hasOwn(value, key)) fail("missing-field", `backup: missing "${key}"`);
+    }
     if (value.schema !== G.BACKUP_SCHEMA || value.version !== 1) fail("unknown-schema", "backup: unknown schema or version");
     const backup = {
       kdf: value.kdf,
@@ -61,7 +73,8 @@
 
   async function backupKey(subtle, { kdf, salt, iterations }, secret) {
     if (kdf === "raw-aes256-gcm") {
-      if (!(secret instanceof Uint8Array) || secret.length !== 32) {
+      const isBytes = ArrayBuffer.isView(secret) && Object.prototype.toString.call(secret) === "[object Uint8Array]";
+      if (!isBytes || secret.length !== 32) {
         fail("raw-key", "backup: sealed with a raw AES key, not with a passphrase. Open it with the SDK");
       }
       const copy = Uint8Array.from(secret);
@@ -84,14 +97,32 @@
     }
   }
 
+  /** After the planner checks the schema, all strings except fixed names must be lowercase hex. */
+  function requireDescriptorEncoding(value) {
+    for (const [field, member] of Object.entries(value)) {
+      if (member && typeof member === "object") requireDescriptorEncoding(member);
+      if (typeof member === "string" && !["schema", "protocol_version", "op"].includes(field) &&
+          (!member.startsWith("0x") || /[^0-9a-f]/.test(member.slice(2)))) {
+        fail("bad-json", "descriptor: expected lowercase hex or an unquoted integer");
+      }
+    }
+  }
+
   /** The descriptor inside decrypted bytes. Whatever is wrong with it, the error repeats nothing from it. */
   function readPlaintext(bytes) {
     try {
       const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-      const { schema } = G.parseJsonObject(text, "descriptor");
-      if (schema !== G.DESCRIPTOR_SCHEMA) fail("unknown-schema", "descriptor: unknown schema");
+      const descriptor = G.parseJsonObject(text, "descriptor");
       requireWholeNumbers(text, "descriptor");
-      return { text, account: G.parsePackage(text).account };
+      const pack = G.readDescriptor(descriptor);
+      requireDescriptorEncoding(descriptor);
+      if (descriptor.pq_changes?.some((change) => change.certificate === undefined)) {
+        fail("missing-certificate", "descriptor: a reserve change has no signed certificate");
+      }
+      const snapshots = descriptor.snapshots.map(G.canonicalSnapshot);
+      G.checkSnapshotOrder(snapshots);
+      G.checkSnapshotHistory(pack, snapshots);
+      return { text, account: pack.account };
     } catch {
       return fail("bad-backup", `backup: it was decrypted, but it holds no v${G.PROTOCOL_VERSION} recovery descriptor that this app can read`);
     }
@@ -99,17 +130,23 @@
 
   /**
    * Opens an encrypted backup in memory.
-   * @param text   the JSON text of the backup
+   * @param input  the SDK backup object or its JSON text
    * @param secret the passphrase, or the 32 bytes of a raw AES key
    * @returns { account, text } with the text of the recovery descriptor inside, once it is checked
    */
-  async function decryptBackup(text, secret, { crypto = root.crypto } = {}) {
-    const backup = readBackup(text);
+  async function decryptBackup(input, secret, { crypto = root.crypto } = {}) {
+    const backup = readBackup(input);
     const subtle = crypto?.subtle;
     if (!subtle) {
       fail("no-webcrypto", "this browser offers no WebCrypto here. Open the page over https, from localhost or from disk");
     }
-    const key = await backupKey(subtle, backup, secret);
+    let key;
+    try {
+      key = await backupKey(subtle, backup, secret);
+    } catch (error) {
+      if (error instanceof G.InputError) throw error;
+      fail("backup-key", "backup: the browser could not prepare the decryption key");
+    }
     const algorithm = {
       name: "AES-GCM",
       tagLength: 128,

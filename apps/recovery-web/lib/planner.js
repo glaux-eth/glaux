@@ -243,7 +243,7 @@
       pqRoot: parseHex(value.pq_root, { label: "snapshot.pq_root", bytes: 32 }),
       commitment: parseHex(value.commitment, { label: "snapshot.commitment", bytes: 32 }),
       modePq: value.mode_pq,
-      upgraded: Boolean(upgrade),
+      upgraded: upgrade === undefined ? undefined : Boolean(upgrade),
       migra: value.migra === undefined ? undefined : G.decodeMigraCalldata(lowerHexOnly(value.migra, "snapshot.migra")),
     };
   }
@@ -675,6 +675,7 @@
     DEPLOYMENT,
     readArray,
     lowerHexOnly,
+    readDescriptor,
     parsePackage,
     readMigration,
     parseSpend,

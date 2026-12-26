@@ -61,21 +61,20 @@ complete goes in `account_calldata` instead of `blocks`.
 
 ### Encrypted backups
 
-Panel 3 opens the `glaux.encrypted-backup.v1` files that `encryptRecoveryBackup` of the SDK writes. When the pasted text
-or the loaded file is one, the page asks for its passphrase. "Decrypt backup" then replaces it with the recovery
-descriptor inside. This step makes no request, whatever is chosen in the rest of the form. Press "Check and build"
-afterwards to plan, or add the descriptor to panel 5.
+Panel 3 opens `glaux.encrypted-backup.v1` files from the SDK for the v0.6.0 testnet deployment. When the pasted text or
+the loaded file is one, the page asks for its passphrase. "Decrypt backup" then replaces it with the recovery descriptor
+inside. This step makes no request. Press "Check and build" afterwards to plan, or add the descriptor to panel 5.
 
 - Decryption uses the WebCrypto of the browser: PBKDF2-SHA256 and AES-256-GCM. Browsers offer it over `https`, on
   `localhost` and usually for pages opened from disk, but not over plain `http` from another host.
-- The passphrase is used exactly as typed, including spaces. It is never sent or stored, and the field is cleared once
-  the backup is open. It is the passphrase of the file, not a wallet seed phrase.
+- The passphrase field preserves spaces and accepts a single line. It is never sent or stored, and the field is cleared
+  once the backup is open. Use the SDK or `decryptBackup` for passphrases containing line breaks.
 - A wrong passphrase and a changed file give the same error. The account named in the file is authenticated, and must
   be the account of the descriptor inside. If the content is not a descriptor this app can read, the error repeats
   nothing from it.
 - Backups sealed with a raw AES key have no passphrase, and the page does not ask for keys. Open those with the SDK, or
   with `decryptBackup` in `lib/backup.js`.
-- Chain IDs and block numbers above 2^53 - 1 are refused here. The SDK reads them.
+- Panel 3 requires a descriptor of at most 4 MiB with chain IDs and block numbers at most 2^53 - 1.
 
 ### PQ reserve changes and MIGRA
 

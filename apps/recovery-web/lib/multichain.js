@@ -173,7 +173,9 @@
   function addChange(found, { pqEpoch, keyIds, certificate }, field, place) {
     const change = found.changes.get(pqEpoch) ?? { pqEpoch, keyIds };
     if (place !== undefined) change[field] = Math.min(change[field] ?? place, place);
-    change.certificate ??= certificate?.hex;
+    if (certificate && (change.certificate === undefined || certificate.hex < change.certificate)) {
+      change.certificate = certificate.hex;
+    }
     found.changes.set(pqEpoch, change);
   }
 
@@ -581,7 +583,7 @@
     for (const state of states) {
       const { blockNumber, blockHash, updateNonce, pqEpoch, pqRoot, modePq, commitment } = state;
       if (previous?.blockNumber === blockNumber) {
-        const fields = ["blockHash", "updateNonce", "modePq", "upgraded", "pqRoot"];
+        const fields = ["blockHash", "updateNonce", "modePq", "upgraded", "pqEpoch", "pqRoot", "commitment"];
         if (fields.some((field) => previous[field] !== undefined && state[field] !== undefined && previous[field] !== state[field])) {
           return `State observations disagree at block ${blockNumber}.`;
         }
@@ -598,7 +600,9 @@
       }
       if (modePq) pqNonce = updateNonce;
       upgraded ||= state.upgraded === true;
-      previous = previous?.blockNumber === blockNumber ? { ...previous, ...state } : state;
+      previous = previous?.blockNumber === blockNumber
+        ? { ...previous, ...Object.fromEntries(Object.entries(state).filter(([, value]) => value !== undefined)) }
+        : state;
       if (pack.birth.form === "native-pq" && modePq === false) return "A native PQ account must be in post-quantum mode.";
       const logHash = chain.blockHashes.get(blockNumber);
       if (logHash !== undefined && logHash !== blockHash) {
@@ -606,9 +610,6 @@
       }
       if (pqEpoch === undefined) continue;
 
-      if (previousSnapshot?.blockNumber === blockNumber && JSON.stringify(previousSnapshot) !== JSON.stringify(state)) {
-        return `Two snapshots disagree on block ${blockNumber}.`;
-      }
       if (previousSnapshot?.pqEpoch > pqEpoch) return "Snapshots disagree on the order of the chain's reserves.";
       const reserve = reserves.get(pqEpoch);
       const inconsistent = ({ updateNonce: at, after }) => (updateNonce >= at) !== (pqEpoch >= after.pqEpoch);
@@ -857,57 +858,20 @@
 
   // ---------------------------------------------------------------- one descriptor
 
-  /** The first and last PQ epoch the joined history holds at each update nonce. */
-  function epochsByNonce(pack) {
-    let epoch = pack.birth.pqEpoch;
-    let next = 0;
-    return pack.configs.map((_, nonce) => {
-      const block = pack.blocks[nonce - 1];
-      if (block?.op === G.OP.INIT_RESERVE) epoch = block.after.pqEpoch;
-      const first = epoch;
-      while (pack.pqChanges[next]?.afterUpdateNonce === nonce) epoch = pack.pqChanges[next++].pqEpoch;
-      return [first, epoch];
-    });
-  }
-
-  /** The upgrade records along the blocks of each chain must not contradict each other (checkSnapshotPair in the SDK). */
-  function requireUpgradeOrder(snapshots) {
-    const latest = new Map();
-    const schemes = new Map();
-    for (const { chain_id: chainId, block_number: blockNumber, upgrade } of snapshots) {
-      if (upgrade === undefined) continue;
-      const before = latest.get(chainId);
-      const key = `${chainId}:${upgrade?.scheme_epoch}`;
-      const scheme = `${upgrade?.scheme}:${upgrade?.scheme_code_hash}`;
-      const sameCore = before?.target === upgrade?.target && before?.code_hash === upgrade?.code_hash;
-      if ((before && (!upgrade || upgrade.epoch < before.epoch || (upgrade.epoch === before.epoch && !sameCore))) ||
-          (upgrade && (schemes.get(key) ?? scheme) !== scheme)) {
-        fail("state-mismatch", `the snapshots of ${G.chainName(chainId)} disagree about its upgrade at block ${blockNumber}`);
-      }
-      if (upgrade) {
-        latest.set(chainId, upgrade);
-        schemes.set(key, scheme);
-      }
-    }
-  }
-
   /** One snapshot per chain and block, in that order. placeChain has compared the states they show. */
   function joinSnapshots(found, pack, notes) {
+    G.checkSnapshotOrder(found.snapshots);
     const places = new Map();
     for (const snapshot of found.snapshots) {
       const key = `${snapshot.chain_id}:${snapshot.block_number}`;
       const known = places.get(key);
-      for (const field of ["upgrade", "migra"]) {
-        const [a, b] = [known?.[field], snapshot[field]];
-        if (a !== undefined && b !== undefined && JSON.stringify(a) !== JSON.stringify(b)) {
-          fail("state-mismatch", `two snapshots of ${G.chainName(snapshot.chain_id)} at block ${snapshot.block_number} hold a different "${field}"`);
-        }
+      if (known?.migra !== undefined && snapshot.migra !== undefined && known.migra !== snapshot.migra) {
+        fail("state-mismatch", `two snapshots of ${G.chainName(snapshot.chain_id)} at block ${snapshot.block_number} hold a different MIGRA`);
       }
       places.set(key, { ...known, ...snapshot });
     }
-    const snapshots = [...places.values()].sort((a, b) => a.chain_id - b.chain_id || a.block_number - b.block_number);
-    requireUpgradeOrder(snapshots);
-    const epochs = epochsByNonce(pack);
+    const snapshots = [...places.values()].sort(G.compareSnapshots);
+    const epochs = G.epochsByNonce(pack);
     return snapshots.filter(({ chain_id: chainId, block_number: blockNumber, update_nonce: nonce, pq_epoch: epoch }) => {
       const [first, last] = epochs[nonce];
       if (epoch >= first && epoch <= last) return true;
@@ -929,6 +893,14 @@
     if (stop) fail("incomplete-history", `no descriptor can be made. ${stop}`);
     const broken = places.findIndex((at) => at.stateIssue);
     if (broken !== -1) fail("state-mismatch", `${G.chainName(chains[broken].chainId)}: ${places[broken].stateIssue}`);
+    const knownRoots = new Set(pack.reserves.map((reserve) => reserve.pqRoot));
+    for (const chain of chains) {
+      if (chain.logIssue) fail("conflicting-logs", `${G.chainName(chain.chainId)}: ${chain.logIssue}`);
+      if (chain.observations.some(({ blockNumber, pqRoot }) =>
+        blockNumber >= chain.reserveEvidenceBlock && pqRoot !== undefined && !knownRoots.has(pqRoot))) {
+        fail("incomplete-history", `the scan of ${G.chainName(chain.chainId)} shows a PQ reserve missing from the signed history`);
+      }
+    }
     if (found.birthIdentities.size > 1) fail("commitment-mismatch", "the data holds two birth segments with different signatures");
     if (found.publicationIssue) fail("conflicting-logs", found.publicationIssue);
     const unsigned = descriptor.pq_changes.find((change) => change.certificate === undefined);
@@ -937,6 +909,7 @@
     const notes = [];
     const publications = (nonce) => [...(found.published.get(nonce)?.values() ?? [])];
     const snapshots = joinSnapshots(found, pack, notes);
+    G.checkSnapshotHistory(pack, snapshots);
     const merged = G.serializeDescriptor({
       ...descriptor,
       birth: { ...descriptor.birth, anchor: publications(0)[0] ?? null },

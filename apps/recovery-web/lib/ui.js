@@ -145,11 +145,15 @@
       reset("scan", $("scan"), $("scan-output"));
     }
     const planChanged = () => reset("plan", $("plan"), $("plan-output"));
+    function showBackupFields(encrypted) {
+      $("backup").hidden = !encrypted;
+      $("backup-passphrase").value = "";
+      $("plan").textContent = encrypted ? "Decrypt backup" : "Check and build";
+    }
     /** Asks for a passphrase only while panel 3 holds an encrypted backup. Other data also clears what was typed. */
     function packageChanged() {
       planChanged();
-      $("backup").hidden = !G.isEncryptedBackup($("package").value);
-      $("backup-passphrase").value = "";
+      showBackupFields(G.isEncryptedBackup($("package").value));
     }
     // Panel 5 has its own data, so a change of network does not clear it.
     const catchUpChanged = () => reset("catch-up", $("catch-up"), $("catch-up-output"));
@@ -498,8 +502,7 @@
       // Other data may have come in meanwhile.
       if (signal.aborted) return [];
       $("package").value = text;
-      $("backup").hidden = true;
-      $("backup-passphrase").value = "";
+      showBackupFields(false);
       const collect = el("button", { type: "button", class: "quiet" }, "Add to panel 5");
       collect.addEventListener("click", () => {
         if (addDocuments([text])) $("panel-catch-up").scrollIntoView();
@@ -513,6 +516,7 @@
 
     $("plan-form").addEventListener("submit", (event) => {
       event.preventDefault();
+      if (tasks.has("plan")) return;
       run("plan", $("plan"), $("plan-output"), async (signal) => {
         // Opening a backup stops here, so that it never leads straight to a request.
         if (G.isEncryptedBackup($("package").value)) return openBackup(signal);
@@ -525,21 +529,29 @@
         return renderPlan(pack, plan);
       });
     });
-    $("package").addEventListener("input", packageChanged);
-    for (const id of ["spend", "target"]) $(id).addEventListener("input", planChanged);
-    $("package-file").addEventListener("change", async () => {
-      const file = $("package-file").files[0];
-      if (!file) return;
+    $("plan-form").addEventListener("reset", () => {
       planChanged();
-      // An encrypted backup is hex, so it may be larger than the descriptor inside.
-      const text = file.size > G.MAX_BACKUP_CHARS ? undefined : await file.text();
-      if (text === undefined || (file.size > G.MAX_JSON_CHARS && !G.isEncryptedBackup(text))) {
-        $("plan-output").replaceChildren(note("bad", "The file is too large."));
-      } else {
+      showBackupFields(false);
+    });
+    $("package").addEventListener("input", packageChanged);
+    for (const id of ["spend", "target", "backup-passphrase"]) $(id).addEventListener("input", planChanged);
+    $("package-file").addEventListener("change", () => {
+      const input = $("package-file");
+      const file = input.files[0];
+      if (!file) return;
+      input.value = "";
+      $("backup-passphrase").value = "";
+      run("plan", $("plan"), $("plan-output"), async (signal) => {
+        // An encrypted backup is hex, so it may be larger than the descriptor inside.
+        if (file.size > G.MAX_BACKUP_CHARS) return [note("bad", "The file is too large.")];
+        const text = await file.text();
+        if (signal.aborted) return [];
+        const encrypted = G.isEncryptedBackup(text);
+        if (file.size > G.MAX_JSON_CHARS && !encrypted) return [note("bad", "The file is too large.")];
         $("package").value = text;
-        packageChanged();
-      }
-      $("package-file").value = "";
+        showBackupFields(encrypted);
+        return [];
+      });
     });
 
     // -------------------------------------------------------------- panel 4: deployment
@@ -713,6 +725,7 @@
     });
 
     chainChanged();
+    showBackupFields(G.isEncryptedBackup($("package").value));
     $("loading").hidden = true;
     for (const control of document.querySelectorAll("fieldset[data-app]")) control.disabled = false;
   }
