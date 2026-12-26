@@ -592,9 +592,9 @@ export function parseAuthenticatorData(
   authData: Uint8Array,
   options: ParseAuthenticatorDataOptions = {},
 ): ParsedAuthenticatorData {
-  // An explicit undefined counts as omitted, so that forwarding an unset option cannot turn the check off.
-  const requireAttestedCredential = (options && typeof options === "object"
-    && Object.hasOwn(options, "requireAttestedCredential") ? options.requireAttestedCredential : undefined) ?? true;
+  // Only an explicit own boolean false disables the check; omitted, nullish, or falsy non-false values stay fail-closed.
+  const requireAttestedCredential = !(options && typeof options === "object"
+    && Object.hasOwn(options, "requireAttestedCredential") && options.requireAttestedCredential === false);
   if (!(authData instanceof Uint8Array)) throw new WebAuthnError("authData must be Uint8Array");
   if (authData.length < 37) {
     throw new WebAuthnError(`authenticatorData too short: ${authData.length} bytes (minimum 37)`);

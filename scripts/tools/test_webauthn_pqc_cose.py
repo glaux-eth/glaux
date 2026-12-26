@@ -164,6 +164,13 @@ class TestWebAuthnPqcCose(unittest.TestCase):
         with self.assertRaises(wpc.WebAuthnError):
             wpc.parse_attestation_object(wpc.encode_attestation_object(no_at), require_attested_credential=True)
         self.assertIsNone(wpc.parse_authenticator_data(no_at, require_attested_credential=False).public_key)
+        for bad_opt in (None, 0, ""):
+            with self.assertRaisesRegex(wpc.WebAuthnError, "missing AT flag"):
+                wpc.parse_authenticator_data(no_at, require_attested_credential=bad_opt)
+            with self.assertRaisesRegex(wpc.WebAuthnError, "missing AT flag"):
+                wpc.parse_attestation_object(
+                    wpc.encode_attestation_object(no_at), require_attested_credential=bad_opt
+                )
 
         pub = b"\x55" * 1952
         cose = wpc.encode_cose_akp_public_key(-49, pub)

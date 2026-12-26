@@ -554,7 +554,8 @@ def parse_authenticator_data(
     flags, sign_count = struct.unpack_from(">BI", raw, 32)
     _check_backup_flags(flags)
     pos = 37
-    if require_attested_credential and not flags & FLAG_AT:
+    require_at = require_attested_credential is not False
+    if require_at and not flags & FLAG_AT:
         raise WebAuthnError("authenticatorData missing AT flag (0x40); no credentialPublicKey")
 
     aaguid = credential_id = cose_key_bytes = public_key = None

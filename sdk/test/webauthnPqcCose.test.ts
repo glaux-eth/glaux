@@ -178,9 +178,11 @@ test("authenticatorData validates AT, ED, BS/BE, lengths and full consumption", 
   assert.throws(() => parseAuthenticatorData(withoutAt), /missing AT flag/);
   assert.throws(() => parseAttestationObject(encodeAttestationObject(withoutAt)), /missing AT flag/);
   assert.equal(parseAuthenticatorData(withoutAt, opts).publicKey, null);
-  const unset = { requireAttestedCredential: undefined } as never;
-  assert.throws(() => parseAuthenticatorData(withoutAt, unset), /missing AT flag/);
-  assert.throws(() => parseAttestationObject(encodeAttestationObject(withoutAt), unset), /missing AT flag/);
+  for (const badOpt of [undefined, null, 0, "", NaN]) {
+    const unset = { requireAttestedCredential: badOpt } as never;
+    assert.throws(() => parseAuthenticatorData(withoutAt, unset), /missing AT flag/);
+    assert.throws(() => parseAttestationObject(encodeAttestationObject(withoutAt), unset), /missing AT flag/);
+  }
   const noAtWithExtensions = encodeAuthenticatorData(rpIdHash, FLAG_UP | FLAG_ED, 9,
     { extensions: { credProps: { rk: true } } });
   assert.deepEqual(parseAuthenticatorData(noAtWithExtensions, opts).extensions,
