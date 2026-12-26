@@ -61,11 +61,13 @@ def _untouched_rpc() -> FakeRpcClient:
     return FakeRpcClient(chain_id=8453, head_block=10)
 
 
-def _migrated_rpc() -> FakeRpcClient:
-    """Return a copy that ran the whole history and then MIGRA."""
-    state = _copy_state("both")
+def _migrated_rpc(ran: str = "both") -> FakeRpcClient:
+    """Return a copy that migrated at the given point in the history."""
+    state = _copy_state(ran)
     rpc = _certified_copy_rpc(state, chain_id=10)
-    word = _pack_state_word(bytes.fromhex("77" * 32), update_nonce=1, mode_pq=True, rotated=True, anchored=True)
+    word = _pack_state_word(
+        bytes.fromhex("77" * 32), update_nonce=state.update_nonce, mode_pq=True, rotated=True, anchored=True
+    )
     rpc.calls[(state.account, crypto.ABI_STATE)] = word.to_bytes(32, "big")
     return rpc
 
@@ -212,6 +214,81 @@ def test_oversized_migra_sends_its_certificates_first(monkeypatch: pytest.Monkey
     assert txs[-1].calldata == _signed_migra()
 
 
+def test_migra_enforces_the_real_calldata_limit_with_or_without_pending_records() -> None:
+    account, birth, _, _, _ = _signed_certified_history()
+    current = _slh_keypairs()
+    alternate = (oracle_slh.keypair(bytes([0xCC]) * 48), oracle_slh.keypair(bytes([0xDD]) * 48))
+    opening = codec.PqOpening(pq_epoch=1, key_ids=birth.opening.key_ids, pq_root=birth.opening.pq_root)
+    certificates = []
+    changes = []
+
+    def sign_leg(index: int, keypair: tuple[bytes, bytes], digest: bytes) -> codec.PqSig:
+        sk, pk = keypair
+        return codec.PqSig(index=index, pk=pk, sig=oracle_slh.sign(sk, digest))
+
+    def pair_for(reserve: tuple[tuple[bytes, bytes], tuple[bytes, bytes]], digest: bytes) -> codec.PqPair:
+        return codec.PqPair(
+            a=sign_leg(0, reserve[0], digest),
+            b=sign_leg(1, reserve[1], digest),
+        )
+
+    for epoch in range(2, 6):
+        key_ids = (crypto.key_id(alternate[0][1]), crypto.key_id(alternate[1][1]), crypto.ZERO_WORD, crypto.ZERO_WORD)
+        root = crypto.pq_root(epoch, key_ids)
+        proofs = tuple(
+            sign_leg(index, keypair, crypto.pq_cert_key_digest(account, opening.pq_root, root, index, key_ids[index]))
+            for index, keypair in enumerate(alternate)
+        )
+        certificate = codec.PqCertificate(
+            opening=opening,
+            new_key_ids=key_ids,
+            pair=pair_for(current, crypto.pq_cert_digest(account, opening.pq_root, root)),
+            proofs=proofs,
+        )
+        certificates.append(certificate)
+        changes.append(
+            descriptor.PqChangeRecord(
+                after_update_nonce=0,
+                pq_epoch=epoch,
+                key_ids=key_ids,
+                certificate=codec.encode_pq_certificate(certificate),
+            )
+        )
+        opening = codec.PqOpening(pq_epoch=epoch, key_ids=key_ids, pq_root=root)
+        current, alternate = alternate, current
+
+    digest = crypto.migra_digest(account, opening.pq_root, crypto.ZERO_ADDRESS, crypto.ZERO_WORD, crypto.ZERO_WORD)
+    payload = codec.MigraPayload(
+        certificates=tuple(certificates),
+        opening=opening,
+        module=crypto.ZERO_ADDRESS,
+        module_code_hash=crypto.ZERO_WORD,
+        init_policy_hash=crypto.ZERO_WORD,
+        pair=pair_for(current, digest),
+    )
+    raw = codec.encode_migra_calldata(payload)
+    assert len(raw) > 131_072
+    desc = dataclasses.replace(_certified_descriptor(), updates=(), pq_changes=tuple(changes), migra=raw)
+    view = chain.reconstruct_with_descriptor(_untouched_rpc(), desc)
+    with_records = signers.build_catchup_transactions(view, deployment=desc.deployment, pq_changes=changes, migra=raw)
+    bundle_only = signers.build_catchup_transactions(view, deployment=desc.deployment, migra=raw)
+    assert len(bundle_only) == len(with_records) == 2
+    assert all(len(tx.calldata) <= 131_072 for tx in bundle_only)
+    assert bundle_only == with_records
+    first, migration = bundle_only
+    entry = codec.parse_entry_payload(first.calldata)
+    assert entry.birth == birth
+    (sent,) = codec.parse_pq_cert_calldata(entry.account_calldata, mode_pq=False).certificates
+    assert codec.certificate_pq_form(sent) == certificates[0]
+    suffix = dataclasses.replace(payload, certificates=tuple(certificates[1:]))
+    assert codec.parse_migra_calldata(migration.calldata) == suffix
+
+    # An anchored copy that already ran the first certificate needs only the trimmed, direct MIGRA.
+    state = descriptor.apply_pq_change(descriptor.birth_state(desc), changes[0])
+    (direct,) = _plan(_certified_copy_rpc(state, chain_id=10), desc, raw)
+    assert (direct.to, direct.calldata) == (account, migration.calldata)
+
+
 def test_certificates_after_the_signed_reserve_follow_migra() -> None:
     _, _, change, _, _ = _signed_certified_history()
     desc = dataclasses.replace(_certified_descriptor(), updates=(), migra=_birth_reserve_migra())
@@ -221,6 +298,12 @@ def test_certificates_after_the_signed_reserve_follow_migra() -> None:
     # MODE_PQ is set by then, so the certificate travels under its PqOpening.
     (sent,) = codec.parse_pq_cert_calldata(txs[1].calldata, mode_pq=True).certificates
     assert sent == descriptor.parse_change_certificate(change)
+    assert _plan(_migrated_rpc("nothing"), desc, desc.migra) == (txs[1],)
+
+    view = chain.reconstruct_with_descriptor(_untouched_rpc(), desc)
+    missing = dataclasses.replace(change, certificate=b"")
+    with pytest.raises(signers.SignerError, match="carries no signed certificate"):
+        signers.build_catchup_transactions(view, deployment=desc.deployment, pq_changes=(missing,), migra=desc.migra)
 
 
 def test_migrated_copy_gets_no_second_migra(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -290,6 +373,7 @@ def test_migra_that_disagrees_with_the_planned_state_is_refused() -> None:
     flipped = bytearray(payload.pair.b.sig)
     flipped[100] ^= 0x01
     bad_leg = dataclasses.replace(payload.pair.b, sig=bytes(flipped))
+    no_reserve_key = dataclasses.replace(payload.pair.b, pk=payload.pair.a.pk)
     refusals = (
         # The certificate that installs the signed reserve is missing.
         (born, _signed_migra(), "certificates in between are missing"),
@@ -306,6 +390,8 @@ def test_migra_that_disagrees_with_the_planned_state_is_refused() -> None:
             "unknown reserve",
         ),
         (done, changed(module=bytes([0x78]) * crypto.ADDRESS_LEN), "MIGRA signature"),
+        (done, changed(pair=codec.PqPair(a=payload.pair.b, b=payload.pair.a)), "two ordered reserve keys"),
+        (done, changed(pair=dataclasses.replace(payload.pair, b=no_reserve_key)), "key is outside the reserve"),
         (done, changed(pair=dataclasses.replace(payload.pair, b=bad_leg)), "MIGRA signature"),
         # The older layout without an initial policy, and bytes that are no MIGRA.
         (done, changed(init_policy_hash=None), "legacy protocol"),
@@ -315,7 +401,23 @@ def test_migra_that_disagrees_with_the_planned_state_is_refused() -> None:
         with pytest.raises(signers.SignerError, match=message):
             signers.build_catchup_transactions(view, deployment=dep, migra=migra)
 
+    cert = descriptor.parse_change_certificate(change)
+    corrupt_leg = dataclasses.replace(cert.pair.a, sig=bytes(crypto.SLH_SIG_LEN))
+    corrupt_cert = dataclasses.replace(cert, pair=dataclasses.replace(cert.pair, a=corrupt_leg))
+    with pytest.raises(signers.SignerError, match="certificate signature"):
+        signers.build_catchup_transactions(born, deployment=dep, migra=changed(certificates=(corrupt_cert,)))
+
     # A pending record that names another reserve than the certificate inside MIGRA.
     other = dataclasses.replace(change, key_ids=birth_seg.opening.key_ids)
     with pytest.raises(signers.SignerError, match="installs another reserve"):
         signers.build_catchup_transactions(born, deployment=dep, pq_changes=(other,), migra=_bundled_migra())
+
+
+def test_migra_refuses_duplicate_pending_certificate_epochs() -> None:
+    _, _, change, _, _ = _signed_certified_history()
+    desc = _certified_descriptor()
+    born = chain.reconstruct_with_descriptor(_certified_copy_rpc(_copy_state("nothing"), chain_id=10), desc)
+    with pytest.raises(signers.SignerError, match="pending certificate epochs must be strictly increasing"):
+        signers.build_catchup_transactions(
+            born, deployment=desc.deployment, pq_changes=(change, change), migra=_bundled_migra()
+        )

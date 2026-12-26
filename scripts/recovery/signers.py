@@ -850,15 +850,17 @@ def _parse_migra(calldata: bytes) -> codec.MigraPayload:
 
 
 def _split_migra_steps(
-    steps: Sequence[_Step], migra: codec.MigraPayload, *, birth_len: int
+    steps: Sequence[_Step], migra: codec.MigraPayload
 ) -> tuple[list[_Step], list[_Step], list[_Step]]:
     """Split `steps` into those sent before MIGRA, the certificates MIGRA carries, and those sent after it.
 
     A certificate that MIGRA holds and that no update follows travels inside it: there it opens the reserve alone, so
     no classical update can land in between and stale it. MIGRA is signed for one reserve, so later certificates
-    follow it. `birth_len` is what a birth adds to the first transaction. When MIGRA would exceed `MAX_TX_CALLDATA`,
-    its first certificates are sent on their own.
+    follow it.
     """
+    epochs = [step.change.pq_epoch for step in steps if step.change is not None]
+    if any(current <= previous for previous, current in zip(epochs, epochs[1:])):
+        raise SignerError("pending certificate epochs must be strictly increasing")
     end = migra.opening.pq_epoch
     start = end - len(migra.certificates)
     before = list(steps)
@@ -866,22 +868,19 @@ def _split_migra_steps(
     after: list[_Step] = []
     while before and (change := before[-1].change) is not None and change.pq_epoch > start:
         (after if change.pq_epoch > end else carried).insert(0, before.pop())
-    while carried and (change := carried[0].change) is not None:
-        kept = migra.certificates[change.pq_epoch - 1 - start :]
-        size = len(codec.encode_migra_calldata(replace(migra, certificates=kept))) + (0 if before else birth_len)
-        if size <= MAX_TX_CALLDATA:
-            break
-        before.append(carried.pop(0))
     return before, carried, after
 
 
 def _prepare_migra(
-    state: descriptor.DerivedAccountState, migra: codec.MigraPayload, carried: Sequence[_Step]
-) -> tuple[bytes, descriptor.DerivedAccountState]:
-    """Encode `migra` for a copy that holds `state` and return the calldata with the state it leaves.
+    state: descriptor.DerivedAccountState, migra: codec.MigraPayload, carried: Sequence[_Step], *, birth_len: int
+) -> tuple[
+    list[tuple[descriptor.DerivedAccountState, descriptor.PqChangeRecord]], bytes, descriptor.DerivedAccountState
+]:
+    """Return the certificates that must go first, MIGRA calldata, and the final reserve state.
 
     Certificates the copy already ran are left out: nothing signs their number. The others and the tail are verified
     with their signatures, and `carried` (the pending records sent inside MIGRA) must install the same reserves.
+    If the resulting transaction is too large, move the first certificates to standalone calls until it fits.
     """
     end = migra.opening.pq_epoch
     start = end - len(migra.certificates)
@@ -896,6 +895,7 @@ def _prepare_migra(
         )
     kept = migra.certificates[state.pq_epoch - start :]
     installed: dict[int, tuple[bytes, ...]] = {}
+    verified: list[tuple[descriptor.DerivedAccountState, descriptor.PqChangeRecord]] = []
     try:
         for cert in kept:
             change = descriptor.PqChangeRecord(
@@ -904,6 +904,7 @@ def _prepare_migra(
                 key_ids=cert.new_key_ids,
                 certificate=codec.encode_pq_certificate(cert),
             )
+            verified.append((state, change))
             state = descriptor.apply_pq_change(state, change, verify_signatures=True)
             installed[state.pq_epoch] = state.key_ids
         descriptor.check_migra_tail(state, migra, verify_signatures=True)
@@ -913,7 +914,14 @@ def _prepare_migra(
     for step in carried:
         if step.change is not None and installed.get(step.change.pq_epoch) != step.change.key_ids:
             raise SignerError(f"migra installs another reserve than {step.label}")
-    return calldata, state
+    split = 0
+    while len(calldata) + birth_len > MAX_TX_CALLDATA:
+        if split == len(kept):
+            raise SignerError("glaux.migra does not fit within the transaction calldata limit")
+        split += 1
+        birth_len = 0  # The first standalone certificate now carries the birth, if needed.
+        calldata = codec.encode_migra_calldata(replace(migra, certificates=kept[split:]))
+    return verified[:split], calldata, state
 
 
 def build_catchup_transactions(
@@ -969,9 +977,7 @@ def build_catchup_transactions(
     if mode_pq:
         migration = None
     if migration is not None:
-        # The entry payload puts the commitment (32 bytes) and the birth length (2 bytes) in front of the birth.
-        birth_len = 34 + len(view.birth.segment_bytes) if birth_seg is not None and view.birth is not None else 0
-        steps, carried, after_migra = _split_migra_steps(steps, migration, birth_len=birth_len)
+        steps, carried, after_migra = _split_migra_steps(steps, migration)
     met = _require_operations_chain(view, deployment, birth_seg, steps, spend)
     txs: list[PreparedTx] = []
     needs_birth = view.needs_birth
@@ -1023,7 +1029,12 @@ def build_catchup_transactions(
         for position in range(len(steps)):
             _emit_step(position)
         if migration is not None:
-            calldata, state = _prepare_migra(met[-1], migration, carried)
+            # The entry payload puts the commitment (32 bytes) and the birth length (2 bytes) in front of the birth.
+            birth_len = 34 + len(view.birth.segment_bytes) if needs_birth and view.birth is not None else 0
+            separate, calldata, state = _prepare_migra(met[-1], migration, carried, birth_len=birth_len)
+            for opening_state, change in separate:
+                cert_calldata = _pq_cert_calldata(opening_state, change, mode_pq=False)
+                _emit_entry_or_direct(cert_calldata, f"pqCert[pq_epoch={change.pq_epoch}]")
             _emit_entry_or_direct(calldata, f"migra[pq_epoch={state.pq_epoch}]")
             for step in after_migra:
                 if step.change is not None:
