@@ -8,9 +8,11 @@ import { performance } from "node:perf_hooks";
 import { slotMaterialLength } from "../commitment.js";
 import { buildDailyAuthorization, type BuildDailyAuthorizationParams } from "../pqDaily.js";
 import { AddressVerificationError, hexValue, verifyAddressClaim, type BirthProofMode } from "../verifyAddress.js";
+import { pqRecovery } from "./pqRecovery.js";
 
 const help = `Usage: glaux-sdk verify-address --claim FILE|- [options]
        glaux-sdk daily-auth [--allow-exceeded-fee] [--json] <daily-auth.json|->
+       glaux-sdk pq-recovery plan|pq-cert|migra|pq-spend [options] <input.json|->
 
 verify-address
 Read an address claim, recovery descriptor, hex segment, or binary segment.
@@ -34,7 +36,17 @@ Build a PQ daily authorization from a JSON description and print its commitments
   --allow-exceeded-fee   build even when the estimated fee is above the fee cap
   --json                 print one JSON line
 
-Run glaux-sdk daily-auth --help for the input fields and the exit codes.`;
+Run glaux-sdk daily-auth --help for the input fields and the exit codes.
+
+pq-recovery
+Plan, sign and assemble post-quantum recovery operations offline.
+
+  plan       plan the calls that bring each network copy up to date
+  pq-cert    certify a new PQ reserve
+  migra      move the account to PQ mode
+  pq-spend   spend with the PQ reserve
+
+Run glaux-sdk pq-recovery --help for the options, the input fields and the exit codes.`;
 
 const started = performance.now();
 const elapsed = () => Math.round((performance.now() - started) * 1000) / 1000;
@@ -258,6 +270,7 @@ function dailyAuth(argv: string[]): number {
 }
 
 if (process.argv[2] === "daily-auth") process.exitCode = dailyAuth(process.argv.slice(3));
+else if (process.argv[2] === "pq-recovery") process.exitCode = pqRecovery(process.argv.slice(3), jsonLine);
 else try { main(); }
 catch (error) {
   const failure = error instanceof AddressVerificationError ? error :
