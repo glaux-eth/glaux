@@ -17,6 +17,7 @@ installation path that works under that lock. [Adapter source](../src/modules/Gl
 | Cold-storage policy hook (type 4) | Standard hook ABI for one global hook in the current namespace. The reference filters targets before execution and enforces a minimum ETH reserve afterward. | Use the adapter's execution callback inputs. Module lifecycle calls and native compact spends do not pass through these execution hooks. The upstream ColdStorageHook's timelocks, asset rules, and additional module roles need separate integration and verification. |
 | `GlauxClassicalPolicyValidator` (types 1 and 4) | Install as an ERC-7579 validator and hook in `Glaux7579Adapter`. | The hook enforces freezes for adapter-mediated execution. |
 | `GlauxStarkDailyValidator` (type 1) | Install as an ERC-7579 validator with the adapter’s configured aggregator pin. | The validator checks enrolled signer IDs and the threshold before returning the aggregator. |
+| `GlauxDefiSessionValidator` (types 1 and 4) | Install as both an ERC-7579 validator (`0x01`) and execution hook (`0x04 \|\| abi.encode(guardian)`) in the same `Glaux7579Adapter` namespace. | Occupies the adapter's single hook slot; enforces `(target, selector)` allowlists, ETH and call caps, and guardian `emergencyFreeze`. See [DeFi session keys](defi-sessions.md). |
 | Namespace-aware validator (type 1) | Standard validator ABI plus the Glaux install and live context interfaces. | The same address can be installed again with state and authorization scoped to the current account, namespace, and generation. |
 
 ## Validation and execution envelopes
@@ -30,6 +31,7 @@ installation path that works under that lock. [Adapter source](../src/modules/Gl
   ERC-4337 nonce, the validator address occupies the high 160 bits, followed
   by 32 bits of free key space and the low 64-bit sequence. Only validators
   that report `IFalconSessionChargeable` through ERC-165 at installation
+  (such as `FalconSessionValidator` and `GlauxDefiSessionValidator`)
   instead require `op.nonce >> 64 == 0` and a 32-byte session ID after the
   60-byte prefix. Use the validator's own signing rules for the inner
   signature. The in-repository OwnableValidator reference signs the EIP-191
