@@ -12,19 +12,20 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { runInNewContext } from "node:vm";
 
 import * as sdk from "../src/index.js";
 import {
-  type AccountGapEntry,
+  type PqSeedAccountGapEntry,
   type PqSeedSourceTag,
-  DEFAULT_GAP_LIMIT,
+  PQ_SEED_DEFAULT_GAP_LIMIT,
   LEANSPHINCS_KEYGEN_SEED_BYTES,
-  MAX_GAP_LIMIT,
-  MAX_SCAN_TOTAL,
-  UINT32_MAX,
-  UINT64_MAX,
-  VALID_SOURCE_TAGS,
-  buildVectors,
+  PQ_SEED_MAX_GAP_LIMIT,
+  PQ_SEED_MAX_SCAN_TOTAL,
+  PQ_SEED_UINT32_MAX,
+  PQ_SEED_UINT64_MAX,
+  PQ_SEED_VALID_SOURCE_TAGS,
+  buildPqSeedVectors,
   bytesToHex,
   concatBytes,
   deriveArgon2Salt,
@@ -36,16 +37,16 @@ import {
   deriveMlDsa65Seed,
   deriveSlhDsa128sPkSeed,
   deriveSlhDsa128sSeed,
-  ephemeralBuffer,
+  ephemeralPqSeedBuffer,
   hexToBytes,
-  hkdfExpand,
-  hkdfExtract,
+  pqSeedHkdfExpand,
+  pqSeedHkdfExtract,
   scanAccountGap,
   slhKeygen,
   uintToBytes,
   utf8ToBytes,
   validateBackupPassphrase,
-  zeroize,
+  zeroizePqSeedBuffer,
 } from "../src/index.js";
 import * as pqSeed from "../src/pqSeed.js";
 
@@ -120,6 +121,9 @@ const REJECTED_PASSPHRASES: readonly string[] = [
   // Format characters are neither visible nor a way to hide digits.
   "\u200b\u200c\u200d\u2060\u2061\u2062\u2063\u2064\u00ad\u061c\u180e\u200e",
   "1234\u200b5678\u200c9012",
+  // The checked Unicode repertoire is shared with the Python reference.
+  "012345678901\u{1e5f1}",
+  "\u180b\u180c\u180d\u180f\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07",
   // 11 code points once the surrounding spaces are trimmed.
   "  abcdefghijk\u3000",
 ];
@@ -130,6 +134,7 @@ const ACCEPTED_PASSPHRASES: readonly string[] = [
   `\u00a0${STRONG}\u3000`,
   TWELVE_EMOJI,
   "abcdefghijkl",
+  "Kawi \u{11f50}\u{11f51}\u{11f52}\u{11f53} text",
 ];
 
 describe("RFC 5869 HKDF-SHA-256", () => {
@@ -154,29 +159,29 @@ describe("RFC 5869 HKDF-SHA-256", () => {
   ];
   for (const vector of cases) {
     it(`reproduces test case ${vector.name}`, () => {
-      const prk = hkdfExtract(vector.salt, vector.ikm);
+      const prk = pqSeedHkdfExtract(vector.salt, vector.ikm);
       assert.equal(hex(prk), spaced(vector.prk));
-      assert.equal(hex(hkdfExpand(prk, vector.info, vector.length)), spaced(vector.okm));
+      assert.equal(hex(pqSeedHkdfExpand(prk, vector.info, vector.length)), spaced(vector.okm));
     });
   }
 
   it("bounds the output length and gives prefixes of one stream", () => {
     const prk = deriveMasterPrk(ROOT, "bip39");
-    const longest = hkdfExpand(prk, SALT, 255 * 32);
+    const longest = pqSeedHkdfExpand(prk, SALT, 255 * 32);
     assert.equal(longest.length, 255 * 32);
     for (const length of [1, 20, 31, 32, 33, 64, 65]) {
-      assert.equal(hex(hkdfExpand(prk, SALT, length)), hex(longest.subarray(0, length)), String(length));
+      assert.equal(hex(pqSeedHkdfExpand(prk, SALT, length)), hex(longest.subarray(0, length)), String(length));
     }
     for (const length of [0, -1, 255 * 32 + 1]) {
-      assert.throws(() => hkdfExpand(prk, SALT, length), RangeError);
+      assert.throws(() => pqSeedHkdfExpand(prk, SALT, length), RangeError);
     }
     for (const length of [1.5, Number.NaN, "32", true, 32n]) {
-      assert.throws(() => hkdfExpand(prk, SALT, length as never), TypeError);
+      assert.throws(() => pqSeedHkdfExpand(prk, SALT, length as never), TypeError);
     }
-    assert.throws(() => hkdfExpand(new Uint8Array(31), SALT, 32), RangeError);
-    assert.throws(() => hkdfExpand(prk, "info" as never, 32), TypeError);
-    assert.throws(() => hkdfExtract("salt" as never, ROOT), TypeError);
-    assert.throws(() => hkdfExtract(SALT, [1, 2] as never), TypeError);
+    assert.throws(() => pqSeedHkdfExpand(new Uint8Array(31), SALT, 32), RangeError);
+    assert.throws(() => pqSeedHkdfExpand(prk, "info" as never, 32), TypeError);
+    assert.throws(() => pqSeedHkdfExtract("salt" as never, ROOT), TypeError);
+    assert.throws(() => pqSeedHkdfExtract(SALT, [1, 2] as never), TypeError);
   });
 
   it("does not change its inputs", () => {
@@ -220,7 +225,7 @@ describe("known-answer vectors", () => {
   });
 
   it("serializes the vector document exactly as the Python reference", () => {
-    assert.equal(`${JSON.stringify(buildVectors(), null, 2)}\n`, runPython([REFERENCE, "--vectors"]));
+    assert.equal(`${JSON.stringify(buildPqSeedVectors(), null, 2)}\n`, runPython([REFERENCE, "--vectors"]));
   });
 
   it("matches the Python reference on boundary coordinates, salts and Unicode passphrases", () => {
@@ -230,12 +235,13 @@ describe("known-answer vectors", () => {
       readonly root: Uint8Array; readonly tag: PqSeedSourceTag; readonly salt: Uint8Array; readonly phrase: string;
       readonly scope: bigint; readonly account: number; readonly epoch: number;
     }[] = [
-      { root: ROOT, tag: "slip39", salt: SALT, phrase: "", scope: UINT64_MAX, account: UINT32_MAX, epoch: UINT32_MAX },
+      { root: ROOT, tag: "slip39", salt: SALT, phrase: "", scope: PQ_SEED_UINT64_MAX, account: PQ_SEED_UINT32_MAX, epoch: PQ_SEED_UINT32_MAX },
       { root: flipped, tag: "bip39", salt: range(0, 200), phrase: "", scope: 2n ** 53n, account: 0, epoch: 1 },
       { root: ROOT, tag: "bip39", salt: NO_SALT, phrase: "TREZOR-passphrase-2026", scope: 1n, account: 3, epoch: 2 },
       { root: ROOT, tag: "bip39", salt: SALT, phrase: "TREZOR-passphrase-2026", scope: 0n, account: 0, epoch: 0 },
       { root: ROOT, tag: "bip39", salt: NO_SALT, phrase: "caf\u00e9-passphrase", scope: 0n, account: 0, epoch: 0 },
       { root: ROOT, tag: "bip39", salt: NO_SALT, phrase: "cafe\u0301-passphrase", scope: 0n, account: 0, epoch: 0 },
+      { root: ROOT, tag: "bip39", salt: NO_SALT, phrase: "\u{1e030}-passphrase", scope: 0n, account: 0, epoch: 0 },
       // Longer than one SHA-512 block, with compatibility and supplementary characters.
       {
         root: ROOT, tag: "bip39", salt: SALT, phrase: `\ufb01${TWELVE_EMOJI.repeat(4)}`,
@@ -316,8 +322,8 @@ describe("master PRK", () => {
       assert.throws(() => deriveMasterPrk(ROOT, tag as never), RangeError);
       assert.throws(() => deriveArgon2Salt(ROOT, tag as never), RangeError);
     }
-    assert.deepEqual([...VALID_SOURCE_TAGS], ["bip39", "slip39"]);
-    assert.ok(Object.isFrozen(VALID_SOURCE_TAGS));
+    assert.deepEqual([...PQ_SEED_VALID_SOURCE_TAGS], ["bip39", "slip39"]);
+    assert.ok(Object.isFrozen(PQ_SEED_VALID_SOURCE_TAGS));
   });
 
   it("requires an empty wallet salt or at least 16 bytes", () => {
@@ -343,6 +349,8 @@ describe("master PRK", () => {
     assert.throws(() => deriveMasterPrk(ROOT, "slip39", NO_SALT, { bip39Passphrase: "x" }), RangeError);
     assert.throws(() => derive("lone-\ud800-surrogate"), RangeError);
     assert.throws(() => derive("lone-\udc00-surrogate"), RangeError);
+    // This compatibility character acquired an NFKD mapping after Unicode 15.0.
+    assert.throws(() => derive("later-\u{1ccd6}"), /outside Unicode 15.0/);
     for (const value of [undefined, null, 1234, utf8ToBytes("bytes")]) {
       assert.throws(() => derive(value as never), TypeError);
     }
@@ -367,10 +375,10 @@ describe("child seeds", () => {
     const seed = deriveSlhDsa128sSeed(prk, 1, 7, 3);
     assert.equal(seed.length, 48);
     assert.equal(hex(seed.subarray(32)), hex(deriveSlhDsa128sPkSeed(prk, 1, 7, 3)));
-    const chained = hkdfExpand(prk, info("slh-dsa-sha2-128s", 1n, 7, 3, "/sk"), 48);
+    const chained = pqSeedHkdfExpand(prk, info("slh-dsa-sha2-128s", 1n, 7, 3, "/sk"), 48);
     assert.equal(hex(seed.subarray(0, 32)), hex(chained.subarray(0, 32)));
     assert.notEqual(hex(seed.subarray(32)), hex(chained.subarray(32)));
-    assert.equal(hex(seed.subarray(32)), hex(hkdfExpand(prk, info("slh-dsa-sha2-128s", 1n, 7, 3, "/pk"), 16)));
+    assert.equal(hex(seed.subarray(32)), hex(pqSeedHkdfExpand(prk, info("slh-dsa-sha2-128s", 1n, 7, 3, "/pk"), 16)));
     assert.notEqual(hex(seed.subarray(32)), hex(seed.subarray(0, 16)));
     assert.notEqual(hex(seed.subarray(32)), hex(seed.subarray(16, 32)));
   });
@@ -395,7 +403,7 @@ describe("child seeds", () => {
     const distinct = [parts.skSeed, parts.skPrf, parts.pkSeed, subseed.subarray(0, 20)];
     assert.ok(distinct.every((part) => part.length === 20));
     assert.equal(new Set(distinct.map(hex)).size, 4);
-    const chained = hkdfExpand(prk, info("lean-sphincs-160", 1n, 3, 2, "/sk"), 60);
+    const chained = pqSeedHkdfExpand(prk, info("lean-sphincs-160", 1n, 3, 2, "/sk"), 60);
     assert.notEqual(hex(joined), hex(chained));
     assert.notEqual(hex(parts.pkSeed), hex(chained.subarray(40)));
   });
@@ -403,8 +411,8 @@ describe("child seeds", () => {
   it("isolates schemes, chains, accounts and epochs", () => {
     const prk = deriveMasterPrk(ROOT, "bip39", SALT);
     const coordinates: readonly (readonly [number | bigint, number, number])[] = [
-      [0, 0, 0], [1, 0, 0], [11155111, 0, 0], [UINT64_MAX, 0, 0], [0, 1, 0], [0, UINT32_MAX, 0], [0, 0, 1],
-      [0, 0, UINT32_MAX], [1, 2, 3], [1, 3, 2], [2, 1, 3],
+      [0, 0, 0], [1, 0, 0], [11155111, 0, 0], [PQ_SEED_UINT64_MAX, 0, 0], [0, 1, 0], [0, PQ_SEED_UINT32_MAX, 0], [0, 0, 1],
+      [0, 0, PQ_SEED_UINT32_MAX], [1, 2, 3], [1, 3, 2], [2, 1, 3],
     ];
     const seen = new Set<string>();
     for (const [derive, length] of [
@@ -430,13 +438,13 @@ describe("child seeds", () => {
         assert.throws(() => derive(new Uint8Array(length), 0, 0), RangeError);
       }
       assert.throws(() => derive(hex(prk) as never, 0, 0), TypeError);
-      for (const scope of [-1, -1n, UINT64_MAX + 1n]) {
+      for (const scope of [-1, -1n, PQ_SEED_UINT64_MAX + 1n]) {
         assert.throws(() => derive(prk, scope, 0), RangeError);
       }
       for (const scope of [2 ** 53, 1.5, Number.NaN, true, "1", null]) {
         assert.throws(() => derive(prk, scope as never, 0), TypeError);
       }
-      for (const index of [-1, UINT32_MAX + 1]) {
+      for (const index of [-1, PQ_SEED_UINT32_MAX + 1]) {
         assert.throws(() => derive(prk, 0, index), RangeError);
         assert.throws(() => derive(prk, 0, 0, index), RangeError);
       }
@@ -453,21 +461,21 @@ describe("scanAccountGap", () => {
 
   it("returns the public window 0..15 by default", () => {
     const entries = scanAccountGap(prk, 0);
-    assert.equal(entries.length, DEFAULT_GAP_LIMIT);
+    assert.equal(entries.length, PQ_SEED_DEFAULT_GAP_LIMIT);
     entries.forEach((entry, index) => {
       assert.deepEqual(entry, {
         chain_scope: 0, account_idx: index, rotation_epoch: 0,
         pk_seed_hex: hex(deriveSlhDsa128sSeed(prk, 0, index).subarray(32)),
       });
     });
-    assert.equal(new Set(entries.map((entry) => entry.pk_seed_hex)).size, DEFAULT_GAP_LIMIT);
-    assert.equal(scanAccountGap(prk, 0, MAX_GAP_LIMIT).length, MAX_GAP_LIMIT);
+    assert.equal(new Set(entries.map((entry) => entry.pk_seed_hex)).size, PQ_SEED_DEFAULT_GAP_LIMIT);
+    assert.equal(scanAccountGap(prk, 0, PQ_SEED_MAX_GAP_LIMIT).length, PQ_SEED_MAX_GAP_LIMIT);
   });
 
   it("stops after gapLimit consecutive inactive accounts", () => {
     const scan = (active: readonly number[]) => {
       const visited: number[] = [];
-      const isActive = (entry: AccountGapEntry) => {
+      const isActive = (entry: PqSeedAccountGapEntry) => {
         visited.push(entry.account_idx);
         return active.includes(entry.account_idx);
       };
@@ -486,27 +494,27 @@ describe("scanAccountGap", () => {
       visited += 1;
       return true;
     });
-    assert.equal(found.length, MAX_SCAN_TOTAL);
-    assert.equal(visited, MAX_SCAN_TOTAL);
+    assert.equal(found.length, PQ_SEED_MAX_SCAN_TOTAL);
+    assert.equal(visited, PQ_SEED_MAX_SCAN_TOTAL);
   });
 
   it("reads options, normalizes -0 and keeps large chain scopes exact", () => {
     const active = () => true;
-    const first = scanAccountGap(prk, -0, 1, { rotationEpoch: -0 })[0] as AccountGapEntry;
+    const first = scanAccountGap(prk, -0, 1, { rotationEpoch: -0 })[0] as PqSeedAccountGapEntry;
     assert.ok(Object.is(first.chain_scope, 0));
     assert.ok(Object.is(first.rotation_epoch, 0));
     const rotated = scanAccountGap(prk, 1, 2, 7);
     assert.deepEqual(scanAccountGap(prk, 1n, 2, { rotationEpoch: 7 }), rotated);
     assert.deepEqual(scanAccountGap(prk, 1, 2, { rotation_epoch: 7 }), rotated);
     assert.equal(rotated[1]?.pk_seed_hex, hex(deriveSlhDsa128sPkSeed(prk, 1, 1, 7)));
-    assert.equal(scanAccountGap(prk, 0, 1, { is_active: active }).length, MAX_SCAN_TOTAL);
+    assert.equal(scanAccountGap(prk, 0, 1, { is_active: active }).length, PQ_SEED_MAX_SCAN_TOTAL);
     assert.equal(scanAccountGap(prk, 0, 1, { isActive: null }, active).length, 1);
-    assert.equal(scanAccountGap(prk, UINT64_MAX, 1)[0]?.chain_scope, UINT64_MAX);
+    assert.equal(scanAccountGap(prk, PQ_SEED_UINT64_MAX, 1)[0]?.chain_scope, PQ_SEED_UINT64_MAX);
     assert.equal(scanAccountGap(prk, BigInt(Number.MAX_SAFE_INTEGER), 1)[0]?.chain_scope, Number.MAX_SAFE_INTEGER);
   });
 
   it("refuses invalid bounds and predicates", () => {
-    for (const limit of [0, -1, MAX_GAP_LIMIT + 1, UINT32_MAX + 1]) {
+    for (const limit of [0, -1, PQ_SEED_MAX_GAP_LIMIT + 1, PQ_SEED_UINT32_MAX + 1]) {
       assert.throws(() => scanAccountGap(prk, 0, limit), RangeError);
     }
     assert.throws(() => scanAccountGap(prk, 0, 1.5), TypeError);
@@ -520,6 +528,15 @@ describe("scanAccountGap", () => {
     assert.throws(() => scanAccountGap(prk, 0, 16, { isActive: "bad" as never }), TypeError);
     // A promise is truthy: every account would read as active.
     assert.throws(() => scanAccountGap(prk, 0, 16, 0, (async () => false) as never), TypeError);
+  });
+
+  it("rejects an asynchronous predicate without leaving an unhandled rejection", async () => {
+    const failing = async () => {
+      throw new Error("activity lookup failed");
+    };
+    assert.throws(() => scanAccountGap(prk, 0, 1, { isActive: failing as never }), /must be synchronous/);
+    assert.throws(() => scanAccountGap(prk, 0, 1, { isActive: (async function* () {}) as never }), TypeError);
+    await new Promise<void>((resolve) => setImmediate(resolve));
   });
 });
 
@@ -562,38 +579,45 @@ describe("memory clearing", () => {
   it("zeroizes in place", () => {
     const seed = freshSeed();
     assert.ok(!isZero(seed));
-    zeroize(seed);
+    zeroizePqSeedBuffer(seed);
     assert.ok(isZero(seed));
     const buffer = Buffer.from("sensitive-material");
-    zeroize(buffer.subarray(0, 9));
+    zeroizePqSeedBuffer(buffer.subarray(0, 9));
     assert.equal(buffer.toString("latin1"), `${"\0".repeat(9)}-material`);
     for (const value of ["not_bytes", [1, 2], new ArrayBuffer(4), null]) {
-      assert.throws(() => zeroize(value as never), TypeError);
+      assert.throws(() => zeroizePqSeedBuffer(value as never), TypeError);
     }
+  });
+
+  it("uses byte arrays created in another realm", () => {
+    const root = runInNewContext("Uint8Array.from({ length: 32 }, (_, i) => i)") as Uint8Array;
+    assert.equal(hex(deriveMasterPrk(root, "bip39")), hex(deriveMasterPrk(ROOT, "bip39")));
+    ephemeralPqSeedBuffer(root, () => undefined);
+    assert.ok(isZero(root));
   });
 
   it("clears an ephemeral buffer after a return and after a throw", () => {
     const seed = freshSeed();
     const expected = hex(seed);
-    assert.equal(ephemeralBuffer(seed, (buf) => hex(buf)), expected);
+    assert.equal(ephemeralPqSeedBuffer(seed, (buf) => hex(buf)), expected);
     assert.ok(isZero(seed));
 
     const thrown = freshSeed();
     assert.throws(
-      () => ephemeralBuffer(thrown, () => {
+      () => ephemeralPqSeedBuffer(thrown, () => {
         throw new Error("boom");
       }),
       /boom/,
     );
     assert.ok(isZero(thrown));
-    assert.throws(() => ephemeralBuffer("seed" as never, () => 0), TypeError);
-    assert.throws(() => ephemeralBuffer(freshSeed(), "callback" as never), TypeError);
+    assert.throws(() => ephemeralPqSeedBuffer("seed" as never, () => 0), TypeError);
+    assert.throws(() => ephemeralPqSeedBuffer(freshSeed(), "callback" as never), TypeError);
   });
 
   it("keeps an ephemeral buffer until an asynchronous callback settles", async () => {
     const seed = freshSeed();
     const expected = hex(seed);
-    const pending = ephemeralBuffer(seed, async (buf) => {
+    const pending = ephemeralPqSeedBuffer(seed, async (buf) => {
       await new Promise<void>((resolve) => setImmediate(resolve));
       return hex(buf);
     });
@@ -602,21 +626,64 @@ describe("memory clearing", () => {
     assert.ok(isZero(seed));
 
     const rejected = freshSeed();
-    await assert.rejects(ephemeralBuffer(rejected, async () => {
+    await assert.rejects(ephemeralPqSeedBuffer(rejected, async () => {
       await Promise.resolve();
       throw new Error("boom");
     }), /boom/);
     assert.ok(isZero(rejected));
   });
+
+  it("reads a thenable's then method once and waits to clear the buffer", async () => {
+    const seed = freshSeed();
+    const expected = hex(seed);
+    let reads = 0;
+    const pending: Promise<string> = ephemeralPqSeedBuffer(seed, (buf) => ({
+      get then(): PromiseLike<string>["then"] {
+        assert.equal(++reads, 1);
+        const value = Promise.resolve().then(() => hex(buf));
+        return value.then.bind(value);
+      },
+    }));
+    assert.equal(await pending, expected);
+    assert.ok(isZero(seed));
+  });
 });
 
 describe("packaging", () => {
   it("re-exports every runtime symbol from the package entry point", () => {
+    const aliases: Readonly<Record<string, string>> = {
+      DEFAULT_GAP_LIMIT: "PQ_SEED_DEFAULT_GAP_LIMIT",
+      MAX_GAP_LIMIT: "PQ_SEED_MAX_GAP_LIMIT",
+      MAX_SCAN_TOTAL: "PQ_SEED_MAX_SCAN_TOTAL",
+      MIN_PASSPHRASE_LENGTH: "PQ_SEED_MIN_PASSPHRASE_LENGTH",
+      MIN_WALLET_SALT_BYTES: "PQ_SEED_MIN_WALLET_SALT_BYTES",
+      PRK_BYTES: "PQ_SEED_PRK_BYTES",
+      ROOT_ENTROPY_BYTES: "PQ_SEED_ROOT_ENTROPY_BYTES",
+      SPEC_VERSION: "PQ_SEED_SPEC_VERSION",
+      UINT32_MAX: "PQ_SEED_UINT32_MAX",
+      UINT64_MAX: "PQ_SEED_UINT64_MAX",
+      VALID_SOURCE_TAGS: "PQ_SEED_VALID_SOURCE_TAGS",
+      buildVectors: "buildPqSeedVectors",
+      ephemeralBuffer: "ephemeralPqSeedBuffer",
+      hkdfExpand: "pqSeedHkdfExpand",
+      hkdfExtract: "pqSeedHkdfExtract",
+      zeroize: "zeroizePqSeedBuffer",
+    };
     const entry = sdk as Readonly<Record<string, unknown>>;
     for (const [name, value] of Object.entries(pqSeed)) {
-      assert.ok(Object.hasOwn(entry, name), name);
-      assert.equal(entry[name], value, name);
+      const publicName = aliases[name] ?? name;
+      assert.ok(Object.hasOwn(entry, publicName), publicName);
+      assert.equal(entry[publicName], value, publicName);
     }
+  });
+
+  it("uses the same pinned Unicode ranges as the Python reference", () => {
+    const ts = readFileSync(path.join(REPO_ROOT, "sdk", "src", "pqSeed.ts"), "utf8");
+    const py = readFileSync(REFERENCE, "utf8");
+    const tsRanges = [...ts.matchAll(/const (UNICODE_15_\w+) = unicodeRangePattern\(\x60([\s\S]*?)\x60\)/g)];
+    const pyRanges = [...py.matchAll(/_(UNICODE_15_\w+) = _unicode_range_pattern\("""([\s\S]*?)"""\)/g)];
+    assert.equal(tsRanges.length, 5);
+    assert.deepEqual(tsRanges.map((match) => match.slice(1)), pyRanges.map((match) => match.slice(1)));
   });
 
   it("imports only @noble/hashes and the byte helpers", () => {

@@ -566,11 +566,14 @@ class TestGlauxPqSeed(unittest.TestCase):
             "abcdefghijkl\x85",
             "\u200b\u200c\u200d\u2060\u2061\u2062\u2063\u2064\u00ad\u061c\u180e\u200e",
             "1234\u200b5678\u200c9012",
+            "012345678901\U0001e5f1",
+            "\u180b\u180c\u180d\u180f\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07",
         ]
         accepted_cases = [
             "correct-horse-battery-staple-92!",
             "  correct-horse-battery-staple-92!  ",
             "\u00a0correct-horse-battery-staple-92!\u3000",
+            "Kawi \U00011f50\U00011f51\U00011f52\U00011f53 text",
         ]
         for bad in rejected_cases:
             with self.assertRaises(ValueError, msg=f"expected rejection for {bad!r}"):
@@ -600,6 +603,9 @@ class TestGlauxPqSeed(unittest.TestCase):
             gpq.derive_master_prk(self.root_a, "bip39", b"short", bip39_passphrase="valid-pw")
         with self.assertRaises(ValueError):
             gpq.derive_master_prk(self.root_a, "bip39", b"", bip39_passphrase="lone-\ud800-surrogate")
+        # This compatibility character acquired an NFKD mapping after Unicode 15.0.
+        with self.assertRaisesRegex(ValueError, "outside Unicode 15.0"):
+            gpq.derive_master_prk(self.root_a, "bip39", bip39_passphrase="later-\U0001ccd6")
         with self.assertRaises(TypeError):
             gpq.derive_master_prk(self.root_a, "bip39", b"", bip39_passphrase=None)  # type: ignore[arg-type]
 
@@ -631,6 +637,20 @@ class TestGlauxPqSeed(unittest.TestCase):
 
         for buf in (prk, sk_seed, sk_prf, pk_seed, pk_only, seed_60, master_32, naive_60):
             gpq.zeroize(buf)
+
+    def test_20_gap_scan_rejects_an_awaitable(self) -> None:
+        async def inactive() -> bool:
+            return False
+
+        prk = gpq.derive_master_prk(self.root_a, "bip39")
+        pending = inactive()
+        try:
+            with self.assertRaisesRegex(TypeError, "must be synchronous"):
+                gpq.scan_account_gap(prk, 0, 1, is_active=lambda _: pending)  # type: ignore[arg-type]
+        finally:
+            pending.close()
+        with self.assertRaisesRegex(TypeError, "must return a boolean"):
+            gpq.scan_account_gap(prk, 0, 1, is_active=lambda _: 1)  # type: ignore[arg-type,return-value]
 
 
 if __name__ == "__main__":

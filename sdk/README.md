@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # `@glaux-eth/sdk`
 
 > **Project status:** see [glaux `v0.13.0` Status](https://github.com/glaux-eth/glaux#status). The embedded `TESTNET_CANDIDATE_K1_MANIFEST` records four Sepolia deployments of the Glaux `v0.6.0` frozen core (`canonical: false`). Pass `{ allowNonCanonical: true }` to `loadDeploymentManifest`.
@@ -317,22 +319,25 @@ Use `validatePqSeedEnvelope` to parse a stored envelope, `unsealPqSeed` to recov
 
 ### Seeds from a steel backup
 
-`pqSeed` implements `glaux-pq-seed-v1`, which derives the same reserve seeds again from a 256-bit backup. It runs offline and matches the Python reference `scripts/tools/glaux_pq_seed.py` byte for byte.
+`pqSeed` derives reserve seeds offline from a 256-bit backup. The SDK exports the derivation domain as `PQ_SEED_SPEC_VERSION` (`glaux-pq-v1`) and the coordinate bounds as `PQ_SEED_UINT32_MAX` and `PQ_SEED_UINT64_MAX`. `buildPqSeedVectors()` serializes to the same known-answer JSON as `scripts/tools/glaux_pq_seed.py --vectors`.
 
 ```ts
-import { deriveMasterPrk, deriveSlhDsa128sSeed, ephemeralBuffer, sealPqSeed } from "@glaux-eth/sdk";
+import {
+  deriveMasterPrk, deriveSlhDsa128sSeed, ephemeralPqSeedBuffer, sealPqSeed, validateBackupPassphrase,
+} from "@glaux-eth/sdk";
 
+if (typeof kek === "string") validateBackupPassphrase(kek);
 // `entropy` is the raw 32-byte entropy of the 24 words, not the 64-byte BIP-39 seed.
 const prk = deriveMasterPrk(entropy, "bip39", undefined, { bip39Passphrase });
-const envelope = await ephemeralBuffer(prk, () =>
-  ephemeralBuffer(deriveSlhDsa128sSeed(prk, 0, 0), (seed) => sealPqSeed(seed, binding, kek)));
+const envelope = await ephemeralPqSeedBuffer(prk, () =>
+  ephemeralPqSeedBuffer(deriveSlhDsa128sSeed(prk, 0, 0), (seed) => sealPqSeed(seed, binding, kek)));
 ```
 
 - Raw BIP-39 entropy excludes the optional passphrase (25th word). Pass it as `bip39Passphrase`, otherwise the steel plate alone derives the reserve keys. SLIP-0039 already binds its passphrase, so the `slip39` source refuses one.
 - Record the source, any wallet salt, the chain scope, account index and rotation epoch with the backup. A different value gives different keys. Scope `0` is for multichain reserve keys.
 - Seeds from one backup are compromised together. Use a separate backup for each reserve key that must fail independently.
-- A wallet salt is empty or at least 16 bytes. `validateBackupPassphrase` refuses short and numeric passphrases for an offline backup.
-- `ephemeralBuffer` and `zeroize` clear the caller's buffer. The JavaScript engine can keep other copies.
+- A wallet salt is empty or at least 16 bytes. `validateBackupPassphrase` requires 12 code points after trimming surrounding separators and 6 distinct visible characters. It rejects numeric-only PINs. Backup passphrases and BIP-39 passphrases use the Unicode 15.0 repertoire for consistent validation and normalization.
+- `ephemeralPqSeedBuffer` clears the caller's buffer after the callback completes, including after an asynchronous callback settles. `zeroizePqSeedBuffer` clears it immediately. The JavaScript engine can keep other copies.
 
 ## Security and status
 
