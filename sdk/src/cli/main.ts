@@ -270,8 +270,9 @@ function dailyAuth(argv: string[]): number {
 }
 
 if (process.argv[2] === "daily-auth") process.exitCode = dailyAuth(process.argv.slice(3));
-else if (process.argv[2] === "pq-recovery") process.exitCode = pqRecovery(process.argv.slice(3), jsonLine);
-else try { main(); }
+else if (process.argv[2] === "pq-recovery") {
+  void pqRecovery(process.argv.slice(3), jsonLine).then((code) => { process.exitCode = code; });
+} else try { main(); }
 catch (error) {
   const failure = error instanceof AddressVerificationError ? error :
     new AddressVerificationError("BAD_INPUT", 2, error instanceof Error ? error.message : "invalid input");

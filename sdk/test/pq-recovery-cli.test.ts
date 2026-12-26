@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -12,11 +12,13 @@ import {
   type Hex, type RecoveryDescriptor,
   DEFAULT_PROTOCOL_VERSION, DESCRIPTOR_SCHEMA, TESTNET_CANDIDATE_MANIFESTS, ZERO_ADDRESS, ZERO_WORD,
   bytesToHex, callsHash, decodeMigraCalldata, decodePqCertCalldata, decodePqCertificate, decodePqSpendCalldata,
-  deploymentInitHash, encodePqCertificate, encodePqSig, hashOpeningCommitment, hexToBytes, journalPositionKey,
+  deploymentInitHash, encodeMigraCalldata, encodePqCertificate, encodePqSig, encodePqSpendCalldata,
+  hashOpeningCommitment, hexToBytes, journalPositionKey,
   migraDigest, planMultichainFanout, pqRoot, pqcertDigest, pqcertkeyDigest, pqspendDigest,
   serializeRecoveryDescriptor, signSlhDsaSha2_128s, slhKeygen, verifyPqPair, verifyPqSig,
 } from "../src/index.js";
 import { FileJournalStore } from "../src/node/fileJournal.js";
+import { hashText } from "../src/strict.js";
 import { classicalBirth } from "./fixtures/classical-birth.js";
 
 const sdk = fileURLToPath(new URL("../", import.meta.url));
@@ -79,6 +81,23 @@ function tempDir(t: TestContext): string {
   const dir = mkdtempSync(join(tmpdir(), "pq-recovery-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
+}
+
+/** Give the subprocess an earlier or different descriptor stat without timing-dependent filesystem changes. */
+function descriptorStat(file: string, field: "ino" | "size", value: number): Record<string, string> {
+  const { dev, ino } = lstatSync(file);
+  const preload = `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const fstat = fs.fstatSync;
+    fs.fstatSync = (fd, ...args) => {
+      const stat = fstat(fd, ...args);
+      if (stat.dev === ${dev} && stat.ino === ${ino}) stat.${field} = ${value};
+      return stat;
+    };
+    syncBuiltinESMExports();
+  `;
+  return { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(preload)}` };
 }
 
 const without = (value: Record<string, unknown>, field: string): Record<string, unknown> =>
@@ -156,7 +175,7 @@ test("plan matches the library for fresh, synced and diverged copies", async () 
 });
 
 test("plan refuses lossy numbers, malformed integers, duplicate keys and unknown fields", async () => {
-  const { text } = await planFixture();
+  const { manifest, text } = await planFixture();
   const target = (chainId: string, rest = ""): string =>
     `[{"chainId":${chainId},"anchored":false,"updateNonce":0,"pqEpoch":0,"modePq":false${rest}}]`;
   assert.equal(run(["plan", "-"], text(target("1"))).status, 0);
@@ -164,11 +183,33 @@ test("plan refuses lossy numbers, malformed integers, duplicate keys and unknown
     text(target("9007199254740993")), text(target("1.0")), text(target("1e3")), text(target("-1")), text(target("01")),
     text(target('"01"')), text(target('"-1"')), text(target('"1.5"')), text(target('""')), text(target("0")), text(target("true")),
     text(target("1", ',"chainId":2')), text(target("1", ',"extra":1')), text(target("1"), ',"extra":1'),
-    text(target("1"), ',"options":{"extra":1}'), text("{}"), "{not json", "[]", '{"targets":[]}',
+    text(target("1"), ',"options":{"extra":1}'), text(target("1"), ',"options":null'),
+    text("{}"), "{not json", "[]", '{"targets":[]}',
   ]) {
     const out = runJson(["plan"], input, 2);
     assert.equal(out.status, "ERROR");
   }
+  const options = (trustedManifest: string): string =>
+    `,"options":{"allowNonCanonical":true,"trustedManifest":${trustedManifest}}`;
+  const manifestJson = JSON.stringify(manifest);
+  const planWithTextManifest = (json: string, status = 0): Output =>
+    runJson(["plan"], text(target("1"), options(JSON.stringify(json))), status);
+  assert.deepEqual(planWithTextManifest(manifestJson), runJson(["plan"], text(target("1"), options(manifestJson))));
+  assert.match(planWithTextManifest("{not json", 2).error, /options\.trustedManifest JSON/);
+  assert.match(planWithTextManifest("null", 2).error, /trustedManifest must be an object/);
+  const duplicate = manifestJson.replace(/^\{/, '{"canonical":false,');
+  assert.match(runJson(["plan"], text(target("1"), options(duplicate)), 2).error, /duplicate key/);
+  assert.match(planWithTextManifest(duplicate, 2).error, /duplicate key/);
+  for (const field of ["__proto__", "constructor", "prototype"]) {
+    const prototypeField = manifestJson.replace(/^\{/, `{"${field}":{},`);
+    assert.match(runJson(["plan"], text(target("1"), options(prototypeField)), 2).error, /forbidden prototype field/);
+    assert.match(planWithTextManifest(prototypeField, 2).error, /forbidden prototype field/);
+  }
+  const secretField = manifestJson.replace(/^\{/, '{"secretKey":null,');
+  assert.match(planWithTextManifest(secretField, 2).error, /must not carry a secret key/);
+  const lossyInteger = manifestJson.replace('"deployable":true', '"deployable":9007199254740993');
+  assert.match(planWithTextManifest(lossyInteger, 2).error, /above 2\^53 - 1/);
+  assert.match(runJson(["plan"], text(target("1", ',"\\u0063hainId":2')), 2).error, /duplicate key/);
 });
 
 test("pq-cert --digest-only needs no key and no journal", () => {
@@ -268,16 +309,28 @@ test("a conflicting journal entry stops pq-cert and migra with exit 1 before any
   runJson(["pq-cert", "--sk-env", "TEST_SLOT_A", "--journal", damaged], certInput, 2);
 });
 
-test("the journal entry is written before the key signs", (t) => {
-  const journal = join(tempDir(t), "journal.json");
+test("all three signing commands keep their reservations after signing fails", (t) => {
+  const dir = tempDir(t);
+  const journal = join(dir, "journal.json");
+  const spendJournal = join(dir, "spend.json");
   // Keep the public half and damage the secret half: the key passes the slot check and its signature does not verify.
   const damaged = `0x${"32".repeat(16)}${first.sk.slice(34)}`;
-  const out = runJson(["migra", "--journal", journal, "--sk-env-a", "TEST_DAMAGED"], { ...migraInput, indexA: 0 }, 2,
-    { TEST_DAMAGED: damaged });
-  assert.match(out.error, /does not verify/);
+  const files = [
+    ["pq-cert", "--sk-env", journal, certInput],
+    ["migra", "--sk-env-a", journal, { ...migraInput, indexA: 0 }],
+    ["pq-spend", "--sk-env-a", spendJournal, { ...spendInput, indexA: 0 }],
+  ] as const;
+  for (const [command, keyOption, path, input] of files) {
+    const out = runJson([command, "--journal", path, keyOption, "TEST_DAMAGED"], input, 2, { TEST_DAMAGED: damaged });
+    assert.match(out.error, /does not verify/);
+    assert.equal(out.signatures, undefined);
+  }
+  const store = new FileJournalStore(journal, { requireExisting: true });
+  assert.equal(store.get(journalPositionKey({ kind: "pqCert", account, oldPqRoot: root, payloadHash: certDigest }).key), certDigest);
   const digest = migraDigest(account, root, ZERO_ADDRESS, ZERO_WORD, ZERO_WORD);
-  assert.equal(new FileJournalStore(journal, { requireExisting: true }).get(
-    journalPositionKey({ kind: "migra", account, pqRoot: root, payloadHash: digest }).key), digest);
+  assert.equal(store.get(journalPositionKey({ kind: "migra", account, pqRoot: root, payloadHash: digest }).key), digest);
+  const spendHash = runJson(["pq-spend", "--digest-only"], spendInput).digest;
+  assert.deepEqual(JSON.parse(readFileSync(spendJournal, "utf8")).entries, [[`${account}:8453:7`, spendHash]]);
 });
 
 test("signing requires a journal or an explicit opt-out, and never both", (t) => {
@@ -291,6 +344,8 @@ test("signing requires a journal or an explicit opt-out, and never both", (t) =>
     assert.match(runJson([...args, "--journal", journal, "--unsafe-no-journal"], input, 2).error, /exclusive/);
     assert.equal(runJson([...args, "--journal", ""], input, 2).status, "ERROR");
   }
+  assert.match(runJson(["pq-cert", "--sk-env", "TEST_SLOT_A", "--journal", journal],
+    { ...certInput, signatures: null }, 2).error, /signatures must be an array/);
   assert.ok(!existsSync(journal));
 });
 
@@ -314,6 +369,12 @@ test("secret keys are refused in arguments and in the JSON input, and never prin
     assert.equal(run(args, certInput).status, 2);
   }
   assert.equal(run(["pq-cert", "--digest-only", "-"], first.sk).status, 2);
+  assert.match(runJson(["pq-cert", "--digest-only", `--journal=${first.sk}`], certInput, 2).error,
+    /never accepted as an argument/);
+  const diagnostic = run(["pq-cert", "--digest-only", "-"], { ...certInput, ["line\n\u001b[0m"]: true });
+  assert.equal(diagnostic.status, 2);
+  assert.equal(diagnostic.stderr.trimEnd().split("\n").length, 1);
+  assert.ok(!diagnostic.stderr.includes("\u001b"));
 });
 
 test("a key source must hold one well-formed key of the reserve", (t) => {
@@ -347,6 +408,7 @@ test("a key file must be a private regular file", { skip: !posix }, (t) => {
   assert.match(runJson([...args, join(dir, "missing")], certInput, 2).error, /ENOENT/);
   writeFileSync(file, `${first.sk}${" ".repeat(400)}`);
   assert.match(runJson([...args, file], certInput, 2).error, /too long/);
+  assert.match(runJson([...args, file], certInput, 2, descriptorStat(file, "size", 256)).error, /too long/);
 });
 
 test("migra signs with two keys, signs one side alone and assembles existing signatures", (t) => {
@@ -365,6 +427,7 @@ test("migra signs with two keys, signs one side alone and assembles existing sig
   const decoded = decodeMigraCalldata(full.callData!);
   assert.deepEqual(decoded.opening, opening);
   assert.deepEqual(decoded.certificates, []);
+  assert.equal(bytesToHex(encodeMigraCalldata(decoded)), full.callData);
   assert.deepEqual([decoded.pair.a.index, decoded.pair.b.index], [0, 1]);
   assert.ok(verifyPqPair(digest, keyIds, decoded.pair));
 
@@ -395,6 +458,9 @@ test("migra signs with two keys, signs one side alone and assembles existing sig
     [/not a signature of this digest/, ["--sig-a", forged], sides],
     [/for reserve slot 1, not 0/, ["--sig-a", high.pqSig], sides],
     [/input\.pkB/, ["--sig-b", high.sig], sides],
+    [/does not match input\.pkB/, ["--sig-b", high.pqSig], { ...sides, pkB: first.pk }],
+    [/does not match input\.pkA/, ["--sk-env-a", "TEST_SLOT_A", "--unsafe-no-journal"], { ...sides, pkA: second.pk }],
+    [/input\.indexB/, ["--sig-a", low.pqSig], { ...migraInput, indexA: 0, indexB: null }],
     [/bytes, got/, ["--sig-a", "0x00"], sides],
     [/input\.indexA/, ["--sig-a", low.pqSig], migraInput],
     [/not both/, ["--sig-a", low.pqSig, "--sk-env-a", "TEST_SLOT_A", "--unsafe-no-journal"], sides],
@@ -408,19 +474,29 @@ test("migra signs with two keys, signs one side alone and assembles existing sig
 test("migra checks the certificates it carries", () => {
   const leg = (key: Pair, index: number, digest: Hex) =>
     ({ index, pk: key.pk, sig: bytesToHex(signSlhDsaSha2_128s(key.sk, digest, { deterministic: true })) });
-  const rotated = pqcertDigest(account, root, pqRoot(2, keyIds));
-  const pair = { a: leg(first, 0, rotated), b: leg(second, 1, rotated) };
-  const certificate = bytesToHex(encodePqCertificate({ opening, newKeyIds: keyIds, pair, proofs: [] }));
-  const input = { ...migraInput, opening: { pqEpoch: 2, keyIds }, certificates: [certificate] };
+  const pair = { a: leg(first, 0, certDigest), b: leg(second, 1, certDigest) };
+  const proof = leg(third, 2, pqcertkeyDigest(account, root, nextRoot, 2, third.keyId));
+  const carried = { opening, newKeyIds: nextKeyIds, pair, proofs: [proof] };
+  const certificate = bytesToHex(encodePqCertificate(carried));
+  const input = { ...migraInput, opening: { pqEpoch: 2, keyIds: nextKeyIds }, certificates: [certificate] };
   const args = ["migra", "--digest-only"];
   const out = runJson(args, input);
   assert.equal(out["certificateCount"], 1);
-  assert.equal(out.digest, migraDigest(account, pqRoot(2, keyIds), ZERO_ADDRESS, ZERO_WORD, ZERO_WORD));
+  assert.equal(out.digest, migraDigest(account, nextRoot, ZERO_ADDRESS, ZERO_WORD, ZERO_WORD));
 
   assert.match(runJson(args, { ...input, opening }, 2).error, /does not lead to/);
   assert.match(runJson(args, { ...input, account: payee }, 2).error, /does not verify/);
   assert.match(runJson(args, { ...input, certificates: [certificate, certificate] }, 2).error, /does not lead to/);
+  assert.match(runJson(args, { ...input, certificates: null }, 2).error, /certificates must be an array/);
+  const wrongProof = bytesToHex(encodePqCertificate({ ...carried, proofs: [{ ...proof, sig: pair.a.sig }] }));
+  assert.match(runJson(args, { ...input, certificates: [wrongProof] }, 2).error, /does not verify/);
   runJson(args, { ...input, certificates: [`${certificate}00`] }, 2);
+
+  const signed = runJson(["migra", "--unsafe-no-journal", "--sk-env-a", "TEST_SLOT_A", "--sk-env-b", "TEST_SLOT_B"],
+    { ...input, indexA: 0, indexB: 1 });
+  const decoded = decodeMigraCalldata(signed.callData!);
+  assert.equal(bytesToHex(encodePqCertificate(decoded.certificates[0]!)), certificate);
+  assert.equal(bytesToHex(encodeMigraCalldata(decoded)), signed.callData);
 });
 
 test("pq-spend shows every decoded call before anything is signed", () => {
@@ -444,6 +520,14 @@ test("pq-spend shows every decoded call before anything is signed", () => {
   assert.match(human.stdout, /^validUntilUtc 2027-01-15T08:00:00\.000Z$/m);
   assert.match(human.stdout, new RegExp(`^call 0 to ${payee} value 1000000000000000000 wei selector 0x calldata 0 bytes`, "m"));
   assert.match(human.stdout, new RegExp(`^call 1 to ${payee} value 0 wei selector 0xa9059cbb calldata 68 bytes`, "m"));
+});
+
+test("the CLI reads a recovery request larger than the stdin pipe buffer", () => {
+  const dataLength = 128 * 1024;
+  const calls = [{ ...spendInput.calls[0]!, data: `0x${"00".repeat(dataLength)}` }];
+  const out = runJson(["pq-spend", "--digest-only"], { ...spendInput, calls });
+  assert.equal(out.status, "DIGEST_ONLY");
+  assert.equal((out["decodedCalls"] as [{ dataLength: number }])[0].dataLength, dataLength);
 });
 
 test("pq-spend refuses malformed spends", () => {
@@ -481,6 +565,7 @@ test("pq-spend signs, assembles and holds one spend per nonce in its own journal
   const spend = decodePqSpendCalldata(full.callData!);
   assert.equal(spend.validUntil, 1_800_000_000n);
   assert.deepEqual(spend.opening, opening);
+  assert.equal(bytesToHex(encodePqSpendCalldata(spend)), full.callData);
   assert.equal(pqspendDigest(account, root, 8453n, 7n, spend.validUntil, callsHash(spend.calls)), full.digest);
   assert.ok(verifyPqPair(full.digest, keyIds, spend.pair));
 
@@ -494,6 +579,8 @@ test("pq-spend signs, assembles and holds one spend per nonce in its own journal
   const before = readFileSync(journal, "utf8");
   const conflict = runJson(["pq-spend", "--journal", journal, ...keys], { ...input, validUntil: "1800000001" }, 1);
   assert.equal(conflict.status, "EQUIVOCATION");
+  const changedCalls = { ...input, chainId: 8453, nonce: "0x7", calls: input.calls.slice().reverse() };
+  assert.equal(runJson(["pq-spend", "--journal", journal, ...keys], changedCalls, 1).status, "EQUIVOCATION");
   assert.equal(readFileSync(journal, "utf8"), before);
   assert.ok(!existsSync(`${journal}.lock`));
 
@@ -506,4 +593,40 @@ test("pq-spend signs, assembles and holds one spend per nonce in its own journal
   assert.match(runJson(["pq-spend", "--journal", damaged, ...keys], input, 2).error, /not a valid PQ spend journal/);
   writeFileSync(`${journal}.lock`, "");
   assert.match(runJson(["pq-spend", "--journal", journal, ...keys], input, 2).error, /journal lock/);
+});
+
+test("pq-spend refuses noncanonical journals and reads only the checked regular file", (t) => {
+  const dir = tempDir(t);
+  const journal = join(dir, "spends.json");
+  const args = ["pq-spend", "--journal", journal, "--sk-env-a", "TEST_SLOT_A"];
+  const input = { ...spendInput, indexA: 0 };
+  const digest = runJson(["pq-spend", "--digest-only"], input).digest;
+  const body = { schema: "glaux-pq-spend-journal/v1", entries: [[`${account}:8453:7`, digest]] };
+  const encode = (snapshot: typeof body) =>
+    `${JSON.stringify({ ...snapshot, checksum: hashText(JSON.stringify(snapshot)) })}\n`;
+  const before = encode(body);
+  for (const invalid of [
+    before.replace(/^\{/, '{"schema":"glaux-pq-spend-journal/v1",'),
+    before.replace(/^\{/, '{"__proto__":{},'),
+    encode({ ...body, entries: [...body.entries, ...body.entries] }),
+    encode({ ...body, entries: [[`${account}:8453:07`, digest]] }),
+    encode({ ...body, entries: [[`${account}:8453:7`, "0x00"]] }),
+  ]) {
+    writeFileSync(journal, invalid);
+    assert.match(runJson(args, input, 2).error, /not a valid PQ spend journal/);
+    assert.equal(readFileSync(journal, "utf8"), invalid);
+    assert.ok(!existsSync(`${journal}.lock`));
+  }
+  writeFileSync(journal, before);
+  const ino = lstatSync(journal).ino;
+  assert.match(runJson(args, input, 2, descriptorStat(journal, "ino", ino + 1)).error, /journal changed/);
+  if (posix) {
+    const link = join(dir, "link.json");
+    symlinkSync(journal, link);
+    assert.match(runJson(["pq-spend", "--journal", link, "--sk-env-a", "TEST_SLOT_A"], input, 2).error, /regular file/);
+    assert.ok(lstatSync(link).isSymbolicLink());
+  }
+  assert.equal(readFileSync(journal, "utf8"), before);
+  assert.ok(!existsSync(`${journal}.lock`));
+  assert.equal(runJson(args, input).journal, "existing");
 });

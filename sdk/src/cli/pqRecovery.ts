@@ -9,8 +9,9 @@
  * is made only after its position is reserved in a journal, unless the caller opts out by name.
  */
 
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, unlinkSync } from "node:fs";
-import { resolve } from "node:path";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, unlinkSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { buffer } from "node:stream/consumers";
 import { parseArgs } from "node:util";
 
 import { type Address, type Hex32, WORD_LENGTH, assertHex, bytesToHex, toUint } from "../bytes.js";
@@ -55,6 +56,7 @@ pq-spend  Spend with the PQ reserve. Fields: account, chainId, opening, nonce, v
 JOURNAL   --journal FILE         reserve the operation in FILE before signing (required to sign)
           --unsafe-no-journal    sign without a journal: nothing then stops a second, conflicting signature
           pq-cert and migra share one journal. pq-spend needs a journal file of its own.
+          Keep journals in a private directory on a local filesystem. Use the same journal for every signer.
 KEY       --sk-env VAR           read the 64-byte secret key, as hex, from the environment variable VAR
           --sk-file FILE         read it from FILE, as hex or raw bytes: a regular file with mode 0600 or less
 KEY-A     --sk-env-a, --sk-file-a, or --sig-a HEX for an existing signature
@@ -90,6 +92,8 @@ const UINT_TEXT = /^(?:0|[1-9][0-9]*|0x[0-9a-fA-F]+)$/;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SECRET_OPTION = /^--?(?:sk|secret|secret-?key|private-?key|seed|mnemonic)(?:-?[ab])?(?:=|$)/i;
 const SECRET_FIELD = /^(?:sk|secret|secretkey|privatekey|seed|skseed|mnemonic)[ab]?$/;
+const SECRET_ARGUMENT = /^(?:--[^=]+=)?(?:0x)?[0-9a-f]{128}$/i;
+const PROTOTYPE_FIELDS = new Set(["__proto__", "constructor", "prototype"]);
 /** Hex text long enough to hold a secret key or its seed. No message of this command needs it. */
 const LONG_HEX = /[0-9a-fA-F]{96,}/g;
 
@@ -105,7 +109,7 @@ function text(values: OptionValues, name: string): string | undefined {
 }
 
 function parseCommandLine(argv: readonly string[], allowed: readonly string[]) {
-  if (argv.some((arg) => SECRET_OPTION.test(arg))) {
+  if (argv.some((arg) => SECRET_OPTION.test(arg) || SECRET_ARGUMENT.test(arg))) {
     throw new SignerError("a secret key is never accepted as an argument: use --sk-env or --sk-file");
   }
   const parsed = parseArgs({ args: [...argv], allowPositionals: true, tokens: true, options: {
@@ -127,33 +131,39 @@ function parseCommandLine(argv: readonly string[], allowed: readonly string[]) {
   return { values, positionals: parsed.positionals };
 }
 
-function refuseSecretFields(value: unknown): void {
+function checkInputFields(value: unknown): void {
   if (typeof value !== "object" || value === null) return;
   for (const [key, item] of Object.entries(value)) {
     if (SECRET_FIELD.test(key.replace(/[_-]/g, "").toLowerCase())) {
       throw new SignerError("the JSON input must not carry a secret key: use --sk-env or --sk-file");
     }
-    refuseSecretFields(item);
+    if (PROTOTYPE_FIELDS.has(key)) throw new CodecError("the JSON input contains a forbidden prototype field");
+    checkInputFields(item);
   }
 }
 
-/** Read the input with the strict scanner: duplicate keys, signs, fractions and exponents are refused. */
-function readInput(path: string): Fields {
-  let content: string;
-  try {
-    content = new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(path === "-" ? 0 : path));
-  } catch (cause) {
-    throw new CodecError(`cannot read the JSON input${errno(cause)}`);
-  }
+/** Use the same strict scanner and field checks for the request and a JSON-text manifest. */
+function parseInputJson(content: string, name: string): unknown {
   let raw: unknown;
   try {
     raw = new JsonScanner(content).document();
   } catch (cause) {
     const message = cause instanceof Error ? cause.message : "invalid JSON";
-    throw new CodecError(message.replace(/^descriptor JSON/, "input JSON"));
+    throw new CodecError(message.replace(/^descriptor JSON/, `${name} JSON`));
   }
-  refuseSecretFields(raw);
-  return requireRecord(raw, "input");
+  checkInputFields(raw);
+  return raw;
+}
+
+async function readInput(path: string): Promise<Fields> {
+  let content: string;
+  try {
+    const bytes = path === "-" ? await buffer(process.stdin) : readFileSync(path);
+    content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch (cause) {
+    throw new CodecError(`cannot read the JSON input${errno(cause)}`);
+  }
+  return requireRecord(parseInputJson(content, "input"), "input");
 }
 
 /** An unsigned integer of the JSON input. A number that other JSON tools would round must be written as a string. */
@@ -221,6 +231,7 @@ function slotIndex(value: unknown, name: string): number {
 
 /** No accepted key file is longer: 128 hex digits, a prefix and a few bytes of trailing whitespace. */
 const KEY_FILE_MAX = 256;
+const READ_REGULAR = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 
 function hexNibble(code: number | undefined): number {
   if (code === undefined) return -1;
@@ -229,25 +240,23 @@ function hexNibble(code: number | undefined): number {
   return lower >= 0x61 && lower <= 0x66 ? lower - 0x57 : -1;
 }
 
-/** Decode a key from bytes to bytes, so that no copy of it is left in a string. */
+/** Decode in place, then copy exactly the key bytes. The caller wipes the input buffer. */
 function decodeSecret(raw: Uint8Array, option: string, allowRaw: boolean): Uint8Array {
   if (allowRaw && raw.length === SLH_SK_LEN) return new Uint8Array(raw);
   let end = raw.length;
   while (end > 0 && [0x09, 0x0a, 0x0d, 0x20].includes(raw[end - 1] as number)) end--;
   const start = raw[0] === 0x30 && raw[1] === 0x78 ? 2 : 0;
-  const out = new Uint8Array(SLH_SK_LEN);
-  let valid = end - start === 2 * SLH_SK_LEN;
-  for (let index = 0; valid && index < SLH_SK_LEN; index++) {
-    const high = hexNibble(raw[start + 2 * index]);
-    const low = hexNibble(raw[start + 2 * index + 1]);
-    valid = high >= 0 && low >= 0;
-    if (valid) out[index] = (high << 4) | low;
+  let index = 0;
+  if (end - start === 2 * SLH_SK_LEN) {
+    for (; index < SLH_SK_LEN; index++) {
+      const high = hexNibble(raw[start + 2 * index]);
+      const low = hexNibble(raw[start + 2 * index + 1]);
+      if (high < 0 || low < 0) break;
+      raw[index] = (high << 4) | low;
+    }
   }
-  if (!valid) {
-    out.fill(0);
-    throw new SignerError(`${option} must give a ${SLH_SK_LEN}-byte secret key as ${2 * SLH_SK_LEN} hex digits${allowRaw ? " or raw bytes" : ""}`);
-  }
-  return out;
+  if (index === SLH_SK_LEN) return new Uint8Array(raw.subarray(0, SLH_SK_LEN));
+  throw new SignerError(`${option} must give a ${SLH_SK_LEN}-byte secret key as ${2 * SLH_SK_LEN} hex digits${allowRaw ? " or raw bytes" : ""}`);
 }
 
 function secretFromEnv(name: string, option: string): Uint8Array {
@@ -264,29 +273,39 @@ function secretFromEnv(name: string, option: string): Uint8Array {
 }
 
 function secretFromFile(path: string, option: string): Uint8Array {
-  let fd: number | undefined;
   let raw: Uint8Array | undefined;
   try {
     const link = lstatSync(path);
     if (!link.isFile()) throw new SignerError(`${option} must name a regular file, not a symbolic link or a device`);
     // The checks are repeated on the open descriptor: the path may have been replaced in between.
-    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.dev !== link.dev || stat.ino !== link.ino) {
-      throw new SignerError(`the file named by ${option} changed while it was opened`);
+    const fd = openSync(path, READ_REGULAR);
+    let length = 0;
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.dev !== link.dev || stat.ino !== link.ino) {
+        throw new SignerError(`the file named by ${option} changed while it was opened`);
+      }
+      if (process.platform !== "win32" && (stat.mode & 0o077) !== 0) {
+        throw new SignerError(`the file named by ${option} is open to group or others: set its mode to 0600`);
+      }
+      if (stat.size > KEY_FILE_MAX) throw new SignerError(`the file named by ${option} is too long for a secret key`);
+      // The file can grow after fstat. Read at most one byte past the cap to detect this.
+      raw = new Uint8Array(KEY_FILE_MAX + 1);
+      while (length < raw.length) {
+        const count = readSync(fd, raw, length, raw.length - length, null);
+        if (count === 0) break;
+        length += count;
+      }
+      if (length > KEY_FILE_MAX) throw new SignerError(`the file named by ${option} is too long for a secret key`);
+    } finally {
+      closeSync(fd);
     }
-    if (process.platform !== "win32" && (stat.mode & 0o077) !== 0) {
-      throw new SignerError(`the file named by ${option} is open to group or others: set its mode to 0600`);
-    }
-    if (stat.size > KEY_FILE_MAX) throw new SignerError(`the file named by ${option} is too long for a secret key`);
-    raw = readFileSync(fd);
-    return decodeSecret(raw, option, true);
+    return decodeSecret(raw.subarray(0, length), option, true);
   } catch (cause) {
     if (cause instanceof GlauxError) throw cause;
     throw new SignerError(`cannot read the file named by ${option}${errno(cause)}`);
   } finally {
     raw?.fill(0);
-    if (fd !== undefined) closeSync(fd);
   }
 }
 
@@ -344,41 +363,74 @@ function journalPath(values: OptionValues, signing: boolean): string | undefined
   if (path === undefined && signing && !unsafe) {
     throw new SignerError("--journal FILE is required to sign: --unsafe-no-journal gives up the protection against conflicting signatures");
   }
-  return path;
+  if (path === undefined) return undefined;
+  const file = resolve(path);
+  try {
+    return join(realpathSync(dirname(file)), basename(file));
+  } catch (cause) {
+    throw new GlauxError(`cannot resolve the directory named by --journal${errno(cause)}`);
+  }
 }
 
 function reserveRecord(path: string, record: PqCertJournalRecord | MigraJournalRecord): JournalStatus {
-  const answer = new FileJournalStore(path).reserveOrVerify(record);
-  if (answer.payloadHash !== record.payloadHash) {
-    throw new EquivocationError("the journal holds another payload for this operation: nothing was signed");
+  try {
+    const answer = new FileJournalStore(path).reserveOrVerify(record);
+    if (answer.payloadHash !== record.payloadHash) {
+      throw new EquivocationError("the journal holds another payload for this operation: nothing was signed");
+    }
+    return answer.status;
+  } catch (cause) {
+    if (cause instanceof EquivocationError) throw cause;
+    if (cause instanceof GlauxError) {
+      throw new GlauxError(cause.message.replaceAll(path, "--journal"), { cause });
+    }
+    throw new GlauxError(`cannot reserve the journal${errno(cause)}`, { cause });
   }
-  return answer.status;
 }
 
 const SPEND_JOURNAL_SCHEMA = "glaux-pq-spend-journal/v1";
+const SPEND_POSITION = /^0x[0-9a-f]{40}:([1-9][0-9]{0,77}):(0|[1-9][0-9]{0,12})$/;
 
 function encodeSpendJournal(entries: ReadonlyMap<string, string>): string {
   const body = { schema: SPEND_JOURNAL_SCHEMA, entries: [...entries] };
   return JSON.stringify({ ...body, checksum: hashText(JSON.stringify(body)) }) + "\n";
 }
 
-function readSpendJournal(path: string): Map<string, string> {
-  let raw: string;
+function readSpendJournal(path: string): Map<string, Hex32> {
+  let link;
   try {
-    const stat = lstatSync(path);
-    if (!stat.isFile() || stat.nlink !== 1) throw new GlauxError("the journal must be a regular file with a single link");
-    raw = readFileSync(path, "utf8");
+    link = lstatSync(path);
   } catch (cause) {
     if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") return new Map();
     throw cause;
   }
-  const entries = new Map<string, string>();
+  if (!link.isFile() || link.nlink !== 1) throw new GlauxError("the journal must be a regular file with a single link");
+
+  const fd = openSync(path, READ_REGULAR);
+  let raw: string;
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.dev !== link.dev || stat.ino !== link.ino) {
+      throw new GlauxError("the journal changed while it was opened");
+    }
+    raw = readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+
+  const entries = new Map<string, Hex32>();
   try {
     const document = requireRecord(JSON.parse(raw), "journal");
     for (const entry of list(document.entries, "entries")) {
       const [position, digest] = list(entry, "entry");
-      if (typeof position !== "string" || typeof digest !== "string") throw new CodecError("invalid journal entry");
-      entries.set(position, digest);
+      if (typeof position !== "string") throw new CodecError("invalid spend journal position");
+      const [, chainId, nonce] = SPEND_POSITION.exec(position) ?? [];
+      if (chainId === undefined || nonce === undefined || uint(nonce, 40, "journal nonce") >= NONCE_MAX) {
+        throw new CodecError("invalid spend journal position");
+      }
+      requireChainId(uint(chainId, 256, "journal chainId"), "journal chainId");
+      if (entries.has(position)) throw new CodecError("duplicate spend journal position");
+      entries.set(position, word(digest, "journal digest"));
     }
     // Comparing the exact bytes also refuses another schema, extra fields, duplicates and a wrong checksum.
     if (encodeSpendJournal(entries) !== raw) throw new CodecError("invalid journal encoding");
@@ -392,29 +444,37 @@ function readSpendJournal(path: string): Map<string, string> {
  * Hold one digest per account, network and nonce. `FileJournalStore` records the operations that travel between
  * networks and has no record for a spend, so spends are kept in a separate file with the same write discipline.
  */
-function reserveSpend(path: string, position: string, digest: Hex32): JournalStatus {
-  const file = resolve(path);
+function reserveSpend(file: string, position: string, digest: Hex32): JournalStatus {
   const lock = `${file}.lock`;
+  let fd: number;
   try {
-    closeSync(openSync(lock, "wx", 0o600));
+    fd = openSync(lock, "wx", 0o600);
   } catch (cause) {
-    throw new GlauxError(`cannot acquire journal lock ${lock}${errno(cause)}: check for an active writer or a stale lock`);
+    throw new GlauxError(`cannot acquire journal lock${errno(cause)}: check for an active writer or a stale lock`);
   }
+  let completed = false;
   try {
+    closeSync(fd);
     const entries = readSpendJournal(file);
     const held = entries.get(position);
     if (held !== undefined && held !== digest) {
-      throw new EquivocationError(
-        `the journal holds the spend ${held} for ${position}, not ${digest}: nothing was signed. ` +
-        "Use a new journal file to replace a spend that expired or was abandoned.",
-      );
+      throw new EquivocationError(`the journal already holds a different spend for ${position}: nothing was signed`);
     }
     if (held === undefined) replace(file, encodeSpendJournal(entries.set(position, digest)));
     // A rename can be visible before its directory is synced: an identical retry syncs it again.
     syncDirectory(file);
+    completed = true;
     return held === undefined ? "reserved" : "existing";
+  } catch (cause) {
+    if (cause instanceof GlauxError) throw cause;
+    throw new GlauxError(`cannot reserve the spend journal${errno(cause)}`, { cause });
   } finally {
-    unlinkSync(lock);
+    try {
+      unlinkSync(lock);
+    } catch (cause) {
+      // Keep the reservation error, in particular an equivocation, when cleanup also fails.
+      if (completed) throw new GlauxError(`cannot remove the spend journal lock${errno(cause)}`, { cause });
+    }
   }
 }
 
@@ -462,13 +522,17 @@ const PAIR_FIELDS = ["indexA", "indexB", "pkA", "pkB"] as const;
 const SIDES = [["A", "a"], ["B", "b"]] as const;
 
 /** An existing signature: a `pqSig`, or a bare signature whose public value is in the input. */
-function suppliedSignature(value: string, option: string, index: number, pk: unknown, pkName: string): PqSig {
+function suppliedSignature(value: string, option: string, index: number, pk: Hex32 | undefined, pkName: string): PqSig {
   const hex = assertHex(value, option);
   const length = (hex.length - 2) / 2;
-  if (length === SLH_SIG_LEN) return { index, pk: word(pk, pkName), sig: hex };
+  if (length === SLH_SIG_LEN) {
+    if (pk === undefined) throw new CodecError(`${pkName} is required with a bare signature`);
+    return { index, pk, sig: hex };
+  }
   if (length !== PQ_SIG_LEN) throw new CodecError(`${option} must be ${PQ_SIG_LEN} or ${SLH_SIG_LEN} bytes, got ${length}`);
   const decoded = decodePqSig(hex);
   if (decoded.index !== index) throw new SignerError(`${option} is for reserve slot ${decoded.index}, not ${index}`);
+  if (pk !== undefined && decoded.pk !== pk) throw new SignerError(`${option} does not match ${pkName}`);
   return decoded;
 }
 
@@ -476,9 +540,9 @@ function suppliedSignature(value: string, option: string, index: number, pk: unk
 function collectPair(
   input: Fields, values: OptionValues, digest: Hex32, reserve: Reserve, record: (path: string) => JournalStatus,
 ): { readonly journal: JournalStatus; readonly legs: readonly Leg[]; readonly pair?: PqPair } {
-  const { indexA, indexB } = input;
-  if (indexA !== undefined && indexB !== undefined &&
-      slotIndex(indexA, "input.indexA") === slotIndex(indexB, "input.indexB")) {
+  const indexA = input.indexA === undefined ? undefined : slotIndex(input.indexA, "input.indexA");
+  const indexB = input.indexB === undefined ? undefined : slotIndex(input.indexB, "input.indexB");
+  if (indexA !== undefined && indexA === indexB) {
     throw new SignerError("indexA and indexB must be two different reserve slots");
   }
   const signing = SIDES.map(([, side]) => hasSecret(values, `-${side}`)).includes(true);
@@ -489,13 +553,17 @@ function collectPair(
     for (const [label, side] of SIDES) {
       const supplied = text(values, `sig-${side}`);
       const secret = hasSecret(values, `-${side}`);
+      const pkName = `input.pk${label}`;
+      const publicKey = input[`pk${label}`];
+      const pk = publicKey === undefined ? undefined : word(publicKey, pkName);
       if (supplied === undefined && !secret) continue;
       if (supplied !== undefined && secret) throw new SignerError(`give a key or --sig-${side} for side ${label}, not both`);
-      const index = slotIndex(input[`index${label}`], `input.index${label}`);
+      const index = label === "A" ? indexA : indexB;
+      if (index === undefined) throw new CodecError(`input.index${label} is required for side ${label}`);
       const expected = reserve.keyIds[index] as Hex32;
       if (expected === ZERO_WORD) throw new SignerError(`reserve slot ${index} is empty`);
       if (supplied !== undefined) {
-        const sig = suppliedSignature(supplied, `--sig-${side}`, index, input[`pk${label}`], `input.pk${label}`);
+        const sig = suppliedSignature(supplied, `--sig-${side}`, index, pk, pkName);
         if (!verifyPqSig(digest, expected, sig)) {
           throw new SignerError(`--sig-${side} is not a signature of this digest by the key of reserve slot ${index}`);
         }
@@ -504,6 +572,7 @@ function collectPair(
         const key = loadKey(values, `-${side}`);
         keys.push({ key, index });
         if (key.id !== expected) throw new SignerError(`the key of side ${label} is not the key of reserve slot ${index}`);
+        if (pk !== undefined && key.pk !== pk) throw new SignerError(`the key of side ${label} does not match ${pkName}`);
       }
     }
     if (sigs.length + keys.length === 0) throw new SignerError("give a key or a signature for side A or side B, or --digest-only");
@@ -547,9 +616,14 @@ function planTarget(value: unknown, index: number): MultichainCopyStatus {
 
 function plan(input: Fields): Report {
   requireKnownFields(input, ["descriptor", "targets", "options"], "input", "a plan request");
-  const options: Record<string, unknown> = { ...requireRecord(input.options ?? {}, "options") };
+  const options: Record<string, unknown> = { ...requireRecord(input.options === undefined ? {} : input.options, "options") };
   if (options.now !== undefined) options.now = uint(options.now, 40, "options.now");
-  if (options.trustedManifest !== undefined) options.trustedManifest = withNumbers(options.trustedManifest);
+  if (options.trustedManifest !== undefined) {
+    const value = options.trustedManifest;
+    const name = "options.trustedManifest";
+    const manifest = typeof value === "string" ? parseInputJson(value, name) : value;
+    options.trustedManifest = withNumbers(requireRecord(manifest, name));
+  }
   const { account, targets } = planMultichainFanout(
     input.descriptor as RecoveryDescriptor, list(input.targets, "targets").map(planTarget),
     options as unknown as MultichainFanoutOptions,
@@ -631,7 +705,8 @@ function pqCert(input: Fields, values: OptionValues): Report {
   };
   const signing = hasSecret(values, "");
   const path = journalPath(values, signing);
-  list(input.signatures ?? [], "input.signatures").forEach((item, position) => {
+  const signerIndex = input.signerIndex === undefined ? undefined : slotIndex(input.signerIndex, "input.signerIndex");
+  list(input.signatures === undefined ? [] : input.signatures, "input.signatures").forEach((item, position) => {
     const name = `input.signatures[${position}]`;
     const sig = decodePqSig(assertHex(item, name, PQ_SIG_LEN));
     const id = keyId(sig.pk);
@@ -651,7 +726,7 @@ function pqCert(input: Fields, values: OptionValues): Report {
     const key = loadKey(values, "");
     try {
       const seat = seatOf(key.id);
-      if (input.signerIndex !== undefined && slotIndex(input.signerIndex, "input.signerIndex") !== seat.index) {
+      if (signerIndex !== undefined && signerIndex !== seat.index) {
         throw new SignerError(`the key belongs to slot ${seat.index}, not to input.signerIndex`);
       }
       requireFree(seat.role, seat.index);
@@ -696,7 +771,7 @@ function pqCert(input: Fields, values: OptionValues): Report {
 
 /** Certificates bundled with MIGRA: each one must verify and lead to the next reserve, the last to `reserve`. */
 function readBundle(value: unknown, account: Address, reserve: Reserve): PqCertificate[] {
-  const items = list(value ?? [], "input.certificates");
+  const items = list(value === undefined ? [] : value, "input.certificates");
   if (items.length > CERTIFICATES_MAX) throw new CodecError(`input.certificates must have at most ${CERTIFICATES_MAX} entries`);
   const certificates = items.map((item, index) => decodePqCertificate(assertHex(item, `input.certificates[${index}]`)));
   certificates.forEach(({ opening, newKeyIds, pair, proofs }, index) => {
@@ -706,13 +781,14 @@ function readBundle(value: unknown, account: Address, reserve: Reserve): PqCerti
       throw new CommitmentError(`${name} does not lead to the reserve that follows it`);
     }
     reserveKeyIds(newKeyIds, `${name}.newKeyIds`);
-    const oldRoot = pqRoot(opening.pqEpoch, opening.keyIds);
+    const oldKeyIds = reserveKeyIds(opening.keyIds, `${name}.opening.keyIds`);
+    const oldRoot = pqRoot(opening.pqEpoch, oldKeyIds);
     const newRoot = pqRoot(next.pqEpoch, next.keyIds);
     const proven = proofs.every((proof) => {
       const id = newKeyIds[proof.index] as Hex32;
       return verifyPqSig(pqcertkeyDigest(account, oldRoot, newRoot, proof.index, id), id, proof);
     });
-    if (!proven || !verifyPqPair(pqcertDigest(account, oldRoot, newRoot), opening.keyIds, pair)) {
+    if (!proven || !verifyPqPair(pqcertDigest(account, oldRoot, newRoot), oldKeyIds, pair)) {
       throw new CommitmentError(`${name} has a signature that does not verify for this account`);
     }
   });
@@ -811,7 +887,7 @@ const COMMANDS: ReadonlyMap<string, Command> = new Map<string, Command>([
 ]);
 
 /** Run `pq-recovery` with the arguments after its name and return the exit code. */
-export function pqRecovery(argv: readonly string[], jsonLine: (value: unknown) => string): number {
+export async function pqRecovery(argv: readonly string[], jsonLine: (value: unknown) => string): Promise<number> {
   try {
     const [name = "", ...rest] = argv;
     if (rest.length === 0 && (name === "--help" || name === "-h")) {
@@ -827,7 +903,7 @@ export function pqRecovery(argv: readonly string[], jsonLine: (value: unknown) =
     }
     const [path] = positionals;
     if (path === undefined || positionals.length !== 1) throw new CodecError("supply exactly one input: <input.json|->");
-    const report = command.run(readInput(path), values);
+    const report = command.run(await readInput(path), values);
     console.log(values.json === true ? jsonLine(report.json) : report.text.join("\n"));
     return 0;
   } catch (error) {
@@ -835,7 +911,7 @@ export function pqRecovery(argv: readonly string[], jsonLine: (value: unknown) =
     const status = conflict ? "EQUIVOCATION" : "ERROR";
     const message = (error instanceof Error ? error.message : "invalid input").replace(LONG_HEX, "[redacted]");
     if (argv.includes("--json")) console.log(jsonLine({ status, error: message }));
-    else console.error(`pq_recovery: ${status} (${message})`);
+    else console.error(`pq_recovery: ${status} (${message.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")})`);
     return conflict ? 1 : 2;
   }
 }
