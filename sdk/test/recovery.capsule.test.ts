@@ -2,7 +2,9 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync, linkSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
@@ -12,10 +14,11 @@ import {
   type Ballot, type CapsuleLineageStore, type CurveSigner, type Eip1193Provider, type Hex, type RecoveryCapsule,
   type RecoveryDescriptor, type StoredCapsuleHead, type UpdateOpName, type VerifyCapsuleLiveOptions,
   ANCHORED, CAPSULE_MAGIC, CAPSULE_SCHEMA, CodecError, CommitmentError, DEFAULT_PROTOCOL_VERSION, DESCRIPTOR_SCHEMA,
-  EquivocationError, GlauxError, InMemoryCapsuleStore, InMemorySlhCounterStore, LocalSlhSigner,
-  MAX_CAPSULE_FRAME_BYTES, MAX_CAPSULE_LINEAGE_STEPS, MODE_PQ, NonCanonicalManifestError, OP_ADD, OP_INIT_RESERVE,
+  EquivocationError, GlauxError, INIT_POLICY_SLOT, InMemoryCapsuleStore, InMemorySlhCounterStore, LocalSlhSigner,
+  MAX_CAPSULE_FRAME_BYTES, MAX_CAPSULE_LINEAGE_STEPS, MODE_PQ, MODULE_HASH_SLOT, MODULE_SLOT,
+  NonCanonicalManifestError, OP_ADD, OP_INIT_RESERVE,
   OP_REMOVE, OP_REPLACE, OP_SET_MODULE, P256RawSigner, PQ_ROOT_SLOT, ROTATED, RecoveryCapsuleGuard, STATE_SLOT,
-  Secp256k1RawSigner, StaleCapsuleError, TESTNET_CANDIDATE_MANIFESTS, UPDATE_NONCE_SHIFT, UPGRADED, ZERO_ADDRESS,
+  Secp256k1RawSigner, StaleCapsuleError, TESTNET_CANDIDATE_MANIFESTS, UPDATE_NONCE_SHIFT, UPGRADED, WebAuthnP256Signer, ZERO_ADDRESS,
   ZERO_WORD, birthpqDigest, buildRecoveryCapsule, bytesToHex, checkModuleCode, cloneRuntime, commitC, commitX,
   computePqBirthCommitment, concatBytes, configBallot, configStructHash, create2Address, decodePqCertificate,
   decodeRecoveryCapsule, decodeUpdateBlock, decryptRecoveryBackup, deploymentInitHash, encodeMigraCalldata,
@@ -132,8 +135,8 @@ async function certify(history: History, keys: readonly LocalSlhSigner[]): Promi
   return { ...history, pqEpoch, descriptor: { ...descriptor, pq_changes: [...descriptor.pq_changes, change] } };
 }
 
-async function setModule(history: History, salt: Hex): Promise<History> {
-  const triple = { module: deployment.entry, moduleCodeHash, initPolicyHash: ZERO_WORD };
+async function setModule(history: History, salt: Hex, initPolicyHash = ZERO_WORD): Promise<History> {
+  const triple = { module: deployment.entry, moduleCodeHash, initPolicyHash };
   const ballot = moduleConfigBallot(history.descriptor.account, nextNonce(history), triple, salt);
   const quorum = await quorumOf(history, ballot, salt);
   return withUpdate(history, "SET_MODULE", encodeUpdateBlock({ op: OP_SET_MODULE, index: 0, ...triple, ...quorum }), { salt });
@@ -193,19 +196,25 @@ async function signedFixture() {
   const forkThree = await removeSeat(forkTwo, word(0x33));
 
   const { account } = born.descriptor;
-  const migra = bytesToHex(encodeMigraCalldata({
+  const migration = {
     opening: { pqEpoch: twiceCertified.pqEpoch, keyIds }, certificates: [],
     module: ZERO_ADDRESS, moduleCodeHash: ZERO_WORD, initPolicyHash: ZERO_WORD,
     pair: await pairOf(keys, migraDigest(account, rootOf(twiceCertified), ZERO_ADDRESS, ZERO_WORD, ZERO_WORD)),
+  };
+  const migra = bytesToHex(encodeMigraCalldata(migration));
+  const bundledMigra = bytesToHex(encodeMigraCalldata({
+    ...migration, certificates: [decodePqCertificate(twiceCertified.descriptor.pq_changes[1]!.certificate!)],
   }));
 
   return {
-    account, genesis: birth.commitment, history: { certified, full },
+    account, genesis: birth.commitment, history: { certified, twiceCertified, full, one },
     born: packed(born.descriptor), one: packed(one.descriptor), two: packed(two.descriptor),
     three: packed(three.descriptor), four: packed(four.descriptor), certified: packed(certified.descriptor),
     twiceCertified: packed(twiceCertified.descriptor), full: packed(full.descriptor),
     forkOne: packed(forkOne.descriptor), forkTwo: packed(forkTwo.descriptor), forkThree: packed(forkThree.descriptor),
-    migrated: packed({ ...twiceCertified.descriptor, migra }), native: packed(await nativeBirth(keys, keyIds)),
+    migrated: packed({ ...twiceCertified.descriptor, migra }),
+    migratedWithCertificate: packed({ ...twiceCertified.descriptor, migra: bundledMigra }),
+    native: packed(await nativeBirth(keys, keyIds)),
     offline: { expectedGenesisCommitment: birth.commitment, ...trust },
   };
 }
@@ -266,6 +275,8 @@ interface Observed {
   readonly anchored?: boolean;
   readonly code?: Hex;
   readonly core?: { readonly epoch: number; readonly target: Hex; readonly codeHash: Hex };
+  readonly coreCode?: Hex;
+  readonly policy?: { readonly epoch: number; readonly target: Hex; readonly codeHash: Hex; readonly initPolicyHash: Hex };
   /** The number of block reads after which the block has another hash. */
   readonly reorgAfter?: number;
 }
@@ -275,7 +286,9 @@ const BLOCK_HASH = word(0xb1);
 
 function chainOf(account: Hex, observed: Observed): Eip1193Provider & { readonly calls: string[] } {
   const calls: string[] = [];
-  const { core } = observed;
+  const { core, policy } = observed;
+  const routing = core ?? policy;
+  const selector = { blockHash: BLOCK_HASH, requireCanonical: true };
   const state = observed.anchored === false ? 0n :
     ((BigInt(observed.commitment) >> 64n) << 64n) | ANCHORED | (BigInt(observed.updateNonce) << UPDATE_NONCE_SHIFT) | 7n |
     (observed.commitment === ZERO_WORD ? 0n : ROTATED) | (observed.modePq ? MODE_PQ : 0n) | (core ? UPGRADED : 0n);
@@ -289,25 +302,28 @@ function chainOf(account: Hex, observed: Observed): Eip1193Provider & { readonly
         case "eth_chainId":
           return "0x1";
         case "eth_getBlockByNumber":
-          assert.ok(["finalized", "0x2a"].includes(String(list[0])));
+          assert.ok(["finalized", "safe", "latest", "0x2a"].includes(String(list[0])));
+          assert.equal(list[1], false);
           return {
             number: "0x2a", timestamp: "0x64",
             hash: ++blockReads > (observed.reorgAfter ?? Infinity) ? word(0xb2) : BLOCK_HASH,
           };
         case "eth_getCode":
-          assert.equal(list[1], "0x2a");
-          return list[0] === account
-            ? observed.code ?? bytesToHex(cloneRuntime(deployment.implementation))
-            : MODULE_CODE;
+          assert.deepEqual(list[1], selector);
+          if (list[0] === account) return observed.code ?? bytesToHex(cloneRuntime(deployment.implementation));
+          assert.equal(list[0], core?.target);
+          return observed.coreCode ?? MODULE_CODE;
         case "eth_getStorageAt":
-          assert.equal(list[2], "0x2a");
+          assert.equal(list[0], account);
+          assert.deepEqual(list[2], selector);
           if (list[1] === STATE_SLOT) return bytesToHex(uintToBytes(state, 32));
-          return list[1] === PQ_ROOT_SLOT ? observed.pqRoot : ZERO_WORD;
-        case "eth_call":
-          assert.ok(core !== undefined);
-          return bytesToHex(concatBytes(
-            uintToBytes(BigInt(core.target), 32), uintToBytes(core.epoch, 32), uintToBytes(BigInt(core.codeHash), 32),
-          ));
+          if (list[1] === PQ_ROOT_SLOT) return observed.pqRoot;
+          if (list[1] === MODULE_SLOT) {
+            return bytesToHex(uintToBytes((BigInt(routing?.epoch ?? 0) << 160n) | BigInt(routing?.target ?? ZERO_ADDRESS), 32));
+          }
+          if (list[1] === MODULE_HASH_SLOT) return routing?.codeHash ?? ZERO_WORD;
+          if (list[1] === INIT_POLICY_SLOT && core === undefined) return policy?.initPolicyHash ?? ZERO_WORD;
+          assert.fail(`unexpected storage slot ${String(list[1])}`);
         default:
           throw new Error(`unexpected request ${method}`);
       }
@@ -363,11 +379,26 @@ test("the framing refuses another magic, a short header, a wrong length and a tr
   assert.throws(() => decodeRecoveryCapsule(frame.subarray(0, -1)), CodecError);
 });
 
+test("the exported magic cannot change the wire format", async () => {
+  const { capsule, frame } = (await fixture).two;
+  const first = CAPSULE_MAGIC[0]!;
+  try {
+    CAPSULE_MAGIC[0] = 0;
+    assert.deepEqual(encodeRecoveryCapsule(capsule), frame);
+    assert.deepEqual(decodeRecoveryCapsule(frame), capsule);
+  } finally {
+    CAPSULE_MAGIC[0] = first;
+  }
+});
+
 test("a frame of more than 2 MiB is refused before its body is read", async () => {
   const { capsule } = (await fixture).born;
   const body = new Uint8Array(MAX_CAPSULE_FRAME_BYTES - 7);
   const oversized = concatBytes(CAPSULE_MAGIC, uintToBytes(body.length, 4), body);
   assert.throws(() => decodeRecoveryCapsule(oversized), { name: "CodecError", message: /at most 2097152 bytes/ });
+  const text = textOf(encodeRecoveryCapsule(capsule));
+  assert.throws(() => decodeRecoveryCapsule(frameOf(text.padEnd(MAX_CAPSULE_FRAME_BYTES - 8, " "))),
+    { name: "CodecError", message: /not canonical/ });
   const descriptor = { ...capsule.descriptor, protocol_version: "x".repeat(MAX_CAPSULE_FRAME_BYTES) };
   assert.throws(() => encodeRecoveryCapsule({ ...capsule, descriptor }), CodecError);
 });
@@ -410,6 +441,7 @@ test("a key written twice is refused at the root and in a nested object", async 
   const text = textOf(frame);
   requireRefusedTexts(text, [
     text.replace("{", `{"account":"${capsule.account}",`),
+    text.replace("{", `{"\\u0061ccount":"${capsule.account}",`),
     text.replace('"lineage":[{', `"lineage":[{"commitment":"${capsule.lineage[0]!.commitment}",`),
     text.replace('"descriptor":{', `"descriptor":{"account":"${capsule.account}",`),
   ]);
@@ -425,6 +457,9 @@ test("an unknown or a missing field is refused at every level", async () => {
   const text = textOf((await fixture).two.frame);
   requireRefusedTexts(text, [
     text.replace("{", '{"aaa":1,'),
+    text.replace("{", '{"__proto__":{},'),
+    text.replace('"lineage":[{', '"lineage":[{"constructor":{},'),
+    text.replace('"descriptor":{', '"descriptor":{"__proto__":{},'),
     text.replace('"lineage":[{', '"lineage":[{"aaa":1,'),
     text.replace('"descriptor":{', '"descriptor":{"aaa":1,'),
     text.replace('"module_epoch":0,', ""),
@@ -517,10 +552,15 @@ test("the digests match a second implementation of the format", async () => {
     let previous = ZERO_WORD;
     for (const [sequence, entry] of capsule.lineage.entries()) {
       assert.equal(entry.prev_digest, previous);
+      const update = entry.kind === "update" ? capsule.descriptor.updates[entry.update_nonce - 1] : undefined;
+      const block = update?.op === "SET_MODULE" ? decodeUpdateBlock(update.block_bytes) : undefined;
       previous = referenceDigest("checkpoint", {
         account: capsule.account, init_hash: capsule.descriptor.deployment.init_hash, kind: entry.kind,
         module_epoch: entry.module_epoch, pq_epoch: entry.pq_epoch, pq_root: entry.pq_root, prev_digest: previous,
         sequence, state_commitment: entry.commitment, update_nonce: entry.update_nonce,
+        ...(block?.op === OP_SET_MODULE ? {
+          module: block.module, module_code_hash: block.moduleCodeHash, init_policy_hash: block.initPolicyHash,
+        } : {}),
       });
       assert.equal(entry.checkpoint_digest, previous);
     }
@@ -579,6 +619,24 @@ test("a curve vote or a certificate signature that does not verify is refused", 
   }
 });
 
+test("WebAuthn possession proofs are verified during capsule replay", async () => {
+  const { history, offline } = await fixture;
+  const passkey = new WebAuthnP256Signer(new Uint8Array(32).fill(0x35));
+  const next = await seatKey(history.one, OP_REPLACE, passkey, word(0x36));
+  const { capsule, frame } = packed(next.descriptor);
+  assert.equal(verifyRecoveryCapsuleOffline(frame, offline).derivedState.slotHashes[2], passkey.slotHash);
+
+  const block = decodeUpdateBlock(next.descriptor.updates[1]!.block_bytes);
+  assert.ok(block.op === OP_REPLACE && block.newSig.kind === passkey.kind);
+  const newSig = await passkey.signDigest(word(0x37));
+  const updates = [...next.descriptor.updates];
+  updates[1] = { ...updates[1]!, block_bytes: bytesToHex(encodeUpdateBlock({ ...block, newSig })) };
+  const rejected = encodeRecoveryCapsule(sealed({ ...capsule, descriptor: { ...next.descriptor, updates } }));
+  assert.deepEqual(decodeRecoveryCapsule(rejected).lineage, capsule.lineage);
+  assert.throws(() => verifyRecoveryCapsuleOffline(rejected, offline),
+    { name: "CommitmentError", message: /possession proof of the incoming key/ });
+});
+
 test("the descriptor of a decoded capsule serves completeness, fan-out and encrypted backups", async () => {
   const { full, account } = await fixture;
   const { descriptor } = decodeRecoveryCapsule(full.frame);
@@ -613,7 +671,7 @@ test("an offline verification never claims freshness", async () => {
   }
 });
 
-test("a new guard accepts the current capsule from two storage slots and without any log", async () => {
+test("a new guard accepts the current capsule using pinned storage reads and no logs", async () => {
   const { two, account, offline } = await fixture;
   const provider = chainOf(account, appliedTo(two.capsule));
   const { freshness } = await new RecoveryCapsuleGuard().acceptLive(two.frame, { ...offline, provider });
@@ -626,9 +684,19 @@ test("a new guard accepts the current capsule from two storage slots and without
   assert.equal(freshness.anchor.stateWord.updateNonce, 2);
   const count = (method: string): number => provider.calls.filter((call) => call === method).length;
   assert.equal(count("eth_getLogs"), 0);
-  assert.equal(count("eth_getStorageAt"), 2);
-  assert.equal(count("eth_getBlockByNumber"), 3);
+  assert.equal(count("eth_call"), 0);
+  assert.equal(count("eth_getStorageAt"), 3);
+  assert.equal(count("eth_getBlockByNumber"), 2);
   assert.ok(Object.isFrozen(freshness) && Object.isFrozen(freshness.anchor.stateWord));
+});
+
+test("live verification requires an authenticated capsule before reading the provider", async () => {
+  const { two, account, offline } = await fixture;
+  const provider = chainOf(account, appliedTo(two.capsule));
+  const otherVote = withForeignVote(two.capsule, 1, 0);
+  await assert.rejects(verifyRecoveryCapsuleLive(otherVote, { ...offline, provider, verifySignatures: false }), CodecError);
+  await assert.rejects(verifyRecoveryCapsuleLive(otherVote, { ...offline, provider }), CommitmentError);
+  assert.deepEqual(provider.calls, []);
 });
 
 test("a capsule behind the chain is stale, and a guard does not store it", async () => {
@@ -663,6 +731,35 @@ test("a capsule from before the migration is stale on a migrated chain", async (
   assert.equal((await verifyLive(migrated, observed)).freshness.status, "live_fresh");
 });
 
+test("a migrated copy must retain a reachable commitment while certificates advance its root", async () => {
+  const { migrated, migratedWithCertificate, certified } = await fixture;
+  const head = { ...appliedTo(migrated.capsule), modePq: true };
+  const frozen = { ...head, commitment: appliedTo(certified.capsule).commitment };
+  assert.equal((await verifyLive(migratedWithCertificate, frozen)).freshness.status, "live_fresh");
+  await assert.rejects(verifyLive(migrated, { ...head, commitment: word(0xc5) }), EquivocationError);
+  const { freshness } = await verifyLive(migrated, { ...head, commitment: word(0xc5) }, { failOnStaleOrDiverged: false });
+  assert.equal(freshness.status, "diverged_from_chain");
+});
+
+test("a migrated copy cannot catch up its classical counter", async () => {
+  const { migrated, full, account, offline } = await fixture;
+  assert.ok(migrated.capsule.descriptor.migra);
+  const later = packed({ ...full.capsule.descriptor, migra: migrated.capsule.descriptor.migra });
+  const observed = { ...appliedTo(migrated.capsule), modePq: true };
+  await assert.rejects(verifyLive(later, observed), EquivocationError);
+  const store = new InMemoryCapsuleStore();
+  const { freshness } = await new RecoveryCapsuleGuard(store).acceptLive(later.frame, {
+    ...offline, provider: chainOf(account, observed), failOnStaleOrDiverged: false,
+  });
+  assert.equal(freshness.status, "diverged_from_chain");
+  assert.equal(store.get(account), undefined);
+});
+
+test("a native PQ copy cannot carry a classical commitment", async () => {
+  const { native } = await fixture;
+  await assert.rejects(verifyLive(native, { ...appliedTo(native.capsule), modePq: true }), CommitmentError);
+});
+
 test("a chain that has to catch up is reported with its distance and does not throw", async () => {
   const { two, full, history } = await fixture;
   const lagging = async (entry: typeof two, observed: Observed) => {
@@ -679,8 +776,32 @@ test("a chain that has to catch up is reported with its distance and does not th
   const root = rootOf(history.certified);
   const commuted = {
     updateNonce: 5, pqRoot: root, commitment: commitC(3, seats.map((seat) => seat.slotHash), commitX(root, salt)),
+    policy: { epoch: 1, target: deployment.entry, codeHash: moduleCodeHash, initPolicyHash: ZERO_WORD },
   };
   assert.deepEqual(await lagging(full, commuted), [5, 0, 1]);
+});
+
+test("module settings are bound to the lineage and checked against live storage", async () => {
+  const { full, history, offline } = await fixture;
+  const otherPolicy = word(0xc6);
+  const different = packed((await setModule(history.twiceCertified, history.full.salt, otherPolicy)).descriptor);
+  const noModule = packed((await seatKey(
+    history.twiceCertified, OP_REPLACE, history.twiceCertified.seats[2]!, history.full.salt,
+  )).descriptor);
+  assert.equal(appliedTo(full.capsule).commitment, appliedTo(different.capsule).commitment);
+  assert.equal(appliedTo(noModule.capsule).commitment, appliedTo(different.capsule).commitment);
+  assert.notEqual(full.capsule.head_digest, different.capsule.head_digest);
+  const guard = new RecoveryCapsuleGuard();
+  await guard.acceptOffline(full.frame, offline);
+  await assert.rejects(guard.acceptOffline(different.frame, offline), EquivocationError);
+
+  const observed = {
+    ...appliedTo(full.capsule),
+    policy: { epoch: 1, target: deployment.entry, codeHash: moduleCodeHash, initPolicyHash: otherPolicy },
+  };
+  await assert.rejects(verifyLive(full, observed), EquivocationError);
+  await assert.rejects(verifyLive(noModule, observed), EquivocationError);
+  assert.equal((await verifyLive(different, observed)).freshness.status, "live_fresh");
 });
 
 test("a chain on another branch is an equivocation at the head and behind it", async () => {
@@ -694,9 +815,21 @@ test("a chain on another branch is an equivocation at the head and behind it", a
 });
 
 test("a block that changes during the read is an equivocation", async () => {
-  const { two } = await fixture;
+  const { two, account, offline } = await fixture;
   for (const extras of [{}, { failOnStaleOrDiverged: false }]) {
-    await assert.rejects(verifyLive(two, { ...appliedTo(two.capsule), reorgAfter: 2 }, extras), EquivocationError);
+    await assert.rejects(verifyLive(two, { ...appliedTo(two.capsule), reorgAfter: 1 }, extras), EquivocationError);
+  }
+  await assert.rejects(verifyLive(two, { ...appliedTo(two.capsule), code: "0x", reorgAfter: 1 }), EquivocationError);
+  for (const field of [{ number: "0x2b" }, { timestamp: "0x65" }]) {
+    const chain = chainOf(account, appliedTo(two.capsule));
+    const provider: Eip1193Provider = { async request(request) {
+      const result = await chain.request(request);
+      if (request.method === "eth_getBlockByNumber" && (request.params as readonly unknown[])[0] === "0x2a") {
+        return { ...(result as object), ...field };
+      }
+      return result;
+    } };
+    await assert.rejects(verifyRecoveryCapsuleLive(two.frame, { ...offline, provider }), EquivocationError);
   }
 });
 
@@ -764,6 +897,9 @@ test("a core upgrade must be the one the capsule records", async () => {
   assert.equal(freshness.anchor.moduleEpoch, 1);
   assert.equal(freshness.anchor.moduleAddress, target);
   assert.equal(freshness.anchor.moduleCodeHash, moduleCodeHash);
+  for (const coreCode of ["0x", "0x6001"] as const) {
+    await assert.rejects(verifyLive(recording(moduleCodeHash), { ...upgraded, coreCode }), CommitmentError);
+  }
   await assert.rejects(verifyLive(recording(word(0xc0)), upgraded), EquivocationError);
   // The same network was already seen upgraded, so a block without the upgrade is an earlier one.
   assert.equal((await verifyLive(recording(moduleCodeHash), appliedTo(four.capsule))).freshness.status, "chain_lagging");
@@ -893,6 +1029,16 @@ test("separate file stores on one path cannot install two branches", async (cont
   assert.equal(existsSync(`${path}.lock`), false);
 });
 
+test("separate file stores cannot both accept the same head concurrently", async (context) => {
+  const { two, offline } = await fixture;
+  const path = storePath(context);
+  const results = await Promise.allSettled([new FileCapsuleStore(path), new FileCapsuleStore(path)].map((store) =>
+    new RecoveryCapsuleGuard(store).acceptOffline(two.frame, offline)));
+  assert.equal(results.filter((result) => result.status === "fulfilled").length, 1);
+  const failure = results.find((result) => result.status === "rejected");
+  assert.ok(failure?.reason instanceof StaleCapsuleError);
+});
+
 test("a file store compares the history again when it writes", async (context) => {
   const { one, two, forkOne, account, offline } = await fixture;
   const heads = new InMemoryCapsuleStore();
@@ -908,7 +1054,7 @@ test("a file store compares the history again when it writes", async (context) =
   const branch = await headOf(forkOne.frame);
   assert.throws(() => store.put(older), StaleCapsuleError);
   assert.throws(() => store.put(branch), EquivocationError);
-  store.put(await headOf(two.frame));
+  assert.throws(() => store.put(heads.get(account)!), StaleCapsuleError);
   assert.deepEqual(store.get(account), heads.get(account));
 });
 
@@ -945,4 +1091,30 @@ test("a file store refuses a damaged, a missing and a locked file and leaves it 
 
   unlinkSync(path);
   assert.throws(() => store.get(account), { name: "GlauxError", message: /not found/ });
+});
+
+test("a file store refuses linked data and lock files", async (context) => {
+  const { two, three, account, offline } = await fixture;
+  const path = storePath(context);
+  const original = join(path, "..", "original.json");
+  const guard = new RecoveryCapsuleGuard(new FileCapsuleStore(original));
+  await guard.acceptOffline(two.frame, offline);
+  const good = readFileSync(original, "utf8");
+
+  for (const makeLink of [symlinkSync, linkSync]) {
+    makeLink(original, path);
+    const store = new FileCapsuleStore(path);
+    assert.throws(() => store.get(account), GlauxError);
+    await assert.rejects(new RecoveryCapsuleGuard(store).acceptOffline(three.frame, offline), GlauxError);
+    assert.equal(readFileSync(original, "utf8"), good);
+    assert.equal(existsSync(`${path}.lock`), false);
+    unlinkSync(path);
+  }
+
+  symlinkSync(original, `${path}.lock`);
+  const candidate = new FileCapsuleStore(path);
+  await assert.rejects(new RecoveryCapsuleGuard(candidate).acceptOffline(two.frame, offline),
+    { name: "GlauxError", message: /lock/ });
+  assert.equal(readFileSync(original, "utf8"), good);
+  assert.equal(existsSync(path), false);
 });

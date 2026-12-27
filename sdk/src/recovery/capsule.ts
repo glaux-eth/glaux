@@ -7,6 +7,7 @@
  *     frame               = "GLXC" || uint32 big-endian body length || canonical ASCII JSON body
  *     H(domain, x)        = sha256("glaux.recovery-capsule.v1/" || domain || 0x00 || canonicalJson(x))
  *     checkpoint_digest   = H("checkpoint", the state after one transition and the digest of the one before it)
+ *                           Module-setting updates also include the signed module, code hash and policy hash.
  *     capsule_digest      = H("capsule", every other field of the capsule)
  *
  * A capsule proves which transitions the account signed. It cannot prove that no later one exists: an offline check
@@ -24,6 +25,7 @@
  */
 
 import { sha256 } from "@noble/hashes/sha2";
+import { keccak_256 } from "@noble/hashes/sha3";
 
 import {
   type Address,
@@ -54,6 +56,9 @@ import {
 } from "../commitment.js";
 import {
   COMMITMENT_SHIFT,
+  INIT_POLICY_SLOT,
+  MODULE_HASH_SLOT,
+  MODULE_SLOT,
   OP_ADD,
   OP_INIT_RESERVE,
   OP_REMOVE,
@@ -67,15 +72,14 @@ import {
 import { type DeploymentManifest, loadDeploymentManifest } from "../deployments.js";
 import { CodecError, CommitmentError, EquivocationError, GlauxError, StaleCapsuleError } from "../errors.js";
 import type { Eip1193Provider } from "../signers/types.js";
+import { readPlainArray, readPlainObject } from "../strict.js";
 import {
   type Fields,
-  optionalRecord,
-  pinBlockTag,
-  readCode,
-  requireKnownFields,
+  requireChainId,
   requireProvider,
   requireRecord,
   rpcData,
+  rpcQuantity,
   rpcRead,
   toQuantity,
 } from "../support.js";
@@ -88,7 +92,7 @@ import {
   validateRecoveryDescriptor,
   validatedRecoveryTimeline,
 } from "./descriptor.js";
-import { readModuleRouting, resolvePinnedBlock } from "./events.js";
+import type { PinnedBlock } from "./events.js";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Schema.
@@ -96,8 +100,9 @@ import { readModuleRouting, resolvePinnedBlock } from "./events.js";
 
 /** The only capsule schema this module reads and writes. It also prefixes every digest of a capsule. */
 export const CAPSULE_SCHEMA = "glaux.recovery-capsule.v1";
+const FRAME_MAGIC = Uint8Array.of(0x47, 0x4c, 0x58, 0x43);
 /** The first four bytes of a frame, `GLXC` in ASCII. */
-export const CAPSULE_MAGIC = Uint8Array.of(0x47, 0x4c, 0x58, 0x43);
+export const CAPSULE_MAGIC = FRAME_MAGIC.slice();
 /** Most bytes of a frame, its 8-byte header included. */
 export const MAX_CAPSULE_FRAME_BYTES = 2 * 1024 * 1024;
 /** Most transitions after the birth: a lineage has at most one entry more. */
@@ -159,8 +164,9 @@ export interface LiveStateAnchor {
  * What is known about the freshness of a capsule. Only `live_fresh` has `fresh: true`, and only a read of the chain
  * produces it.
  *
- * `live_fresh` covers the configuration, the PQ root and the core upgrade. In PQ mode an account can also replace its
- * policy module without moving either counter: read `module()` to learn the installed one.
+ * `live_fresh` covers the configuration, the active classical policy, the PQ root and the core upgrade.
+ * In PQ mode an account can also replace its policy module without moving either counter: read `module()` to learn
+ * the installed one.
  */
 export type CapsuleFreshnessVerdict =
   | {
@@ -219,7 +225,7 @@ export interface VerifyCapsuleOfflineOptions {
   readonly trustedManifest?: DeploymentManifest;
   /** Accept a `trustedManifest` that is not marked canonical. */
   readonly allowNonCanonical?: boolean;
-  /** Verify every signature of the history. `true` when omitted. */
+  /** Verify every signature of the history. `true` when omitted. Only offline inspection may skip signatures. */
   readonly verifySignatures?: boolean;
 }
 
@@ -313,10 +319,10 @@ function readFrame(frame: Uint8Array): string {
   if (bytes.length > MAX_CAPSULE_FRAME_BYTES) {
     throw new CodecError(`a capsule frame has at most ${MAX_CAPSULE_FRAME_BYTES} bytes, got ${bytes.length}`);
   }
-  if (!bytesEqual(bytes.subarray(0, CAPSULE_MAGIC.length), CAPSULE_MAGIC)) {
+  if (!bytesEqual(bytes.subarray(0, FRAME_MAGIC.length), FRAME_MAGIC)) {
     throw new CodecError("the frame does not start with the capsule magic");
   }
-  const declared = Number(bytesToUint(bytes.subarray(CAPSULE_MAGIC.length, FRAME_HEADER_LENGTH)));
+  const declared = Number(bytesToUint(bytes.subarray(FRAME_MAGIC.length, FRAME_HEADER_LENGTH)));
   if (declared !== bytes.length - FRAME_HEADER_LENGTH) {
     throw new CodecError(
       `the frame declares a body of ${declared} bytes and holds ${bytes.length - FRAME_HEADER_LENGTH}`,
@@ -360,8 +366,7 @@ const LINEAGE_KEYS = [
 const TRANSITION_KINDS: readonly unknown[] = ["birth", "update", "pq_change"] satisfies readonly CapsuleTransitionKind[];
 
 function readLineageEntry(value: unknown, name: string): CapsuleLineageEntry {
-  const source = requireRecord(value, name);
-  requireKnownFields(source, LINEAGE_KEYS, name, "a lineage entry");
+  const source = readPlainObject(value, LINEAGE_KEYS, name, "a lineage entry");
   const uint = (field: string, bits: number): number => Number(toUint(source[field], bits, `${name}.${field}`));
   const word = (field: string): Hex32 => assertHex(source[field], `${name}.${field}`, WORD_LENGTH);
   if (!TRANSITION_KINDS.includes(source.kind)) {
@@ -382,14 +387,13 @@ function readLineageEntry(value: unknown, name: string): CapsuleLineageEntry {
 
 /** The strict, frozen form of a capsule. Its derived fields are read here and not recomputed. */
 function readCapsule(value: unknown): RecoveryCapsule {
-  const source = requireRecord(value, "capsule");
-  requireKnownFields(source, CAPSULE_KEYS, "capsule", "a recovery capsule");
+  const source = readPlainObject(value, CAPSULE_KEYS, "capsule", "a recovery capsule");
   if (source.schema !== CAPSULE_SCHEMA) {
     throw new CodecError(`capsule.schema must be "${CAPSULE_SCHEMA}"`);
   }
-  const lineage: unknown = source.lineage;
-  if (!Array.isArray(lineage) || lineage.length === 0 || lineage.length > MAX_CAPSULE_LINEAGE_STEPS + 1) {
-    throw new CodecError(`capsule.lineage must be an array of 1 to ${MAX_CAPSULE_LINEAGE_STEPS + 1} entries`);
+  const lineage = readPlainArray(source.lineage, "capsule.lineage", MAX_CAPSULE_LINEAGE_STEPS + 1);
+  if (lineage.length === 0) {
+    throw new CodecError("capsule.lineage must contain a birth entry");
   }
   return deepFreeze<RecoveryCapsule>({
     schema: CAPSULE_SCHEMA,
@@ -410,7 +414,8 @@ function readCapsule(value: unknown): RecoveryCapsule {
 interface LineageState
   extends Pick<
     DerivedHistoryState,
-    "n" | "slotHashes" | "salt" | "updateNonce" | "pqEpoch" | "pqRoot" | "commitment"
+    "n" | "slotHashes" | "salt" | "updateNonce" | "pqEpoch" | "pqRoot" | "keyIds" | "commitment" |
+    "module" | "moduleCodeHash" | "initPolicyHash"
   > {
   readonly kind: CapsuleTransitionKind;
   readonly moduleEpoch: number;
@@ -447,6 +452,7 @@ function structuralStates(descriptor: RecoveryDescriptor): LineageState[] {
     updateNonce: 0,
     pqEpoch: opening.pqEpoch,
     pqRoot: pqRoot(opening.pqEpoch, opening.keyIds),
+    keyIds: opening.keyIds,
     commitment: descriptor.birth.commitment,
     moduleEpoch: "initialModule" in opening && opening.initialModule !== ZERO_ADDRESS ? 1 : 0,
   };
@@ -462,7 +468,10 @@ function structuralStates(descriptor: RecoveryDescriptor): LineageState[] {
   const applyChangesAfter = (updateNonce: number): void => {
     for (const change of descriptor.pq_changes) {
       if (change.after_update_nonce === updateNonce) {
-        advance({ kind: "pq_change", pqEpoch: change.pq_epoch, pqRoot: pqRoot(change.pq_epoch, change.key_ids) });
+        advance({
+          kind: "pq_change", pqEpoch: change.pq_epoch, pqRoot: pqRoot(change.pq_epoch, change.key_ids),
+          keyIds: change.key_ids,
+        });
       }
     }
   };
@@ -470,16 +479,21 @@ function structuralStates(descriptor: RecoveryDescriptor): LineageState[] {
   for (const record of descriptor.updates) {
     const block = decodeUpdateBlock(record.block_bytes);
     const slotHashes = [...state.slotHashes];
-    let { pqEpoch, pqRoot: root, moduleEpoch } = state;
+    let { pqEpoch, pqRoot: root, keyIds } = state;
+    let moduleChange: Partial<LineageState> = {};
     if (block.op === OP_REPLACE || block.op === OP_ADD) {
       slotHashes[block.index] = slotHash(block.newKey.kind, block.newKey.key);
     } else if (block.op === OP_REMOVE) {
       slotHashes.pop();
     } else if (block.op === OP_SET_MODULE) {
-      moduleEpoch += 1;
+      moduleChange = {
+        moduleEpoch: state.moduleEpoch + 1,
+        module: block.module, moduleCodeHash: block.moduleCodeHash, initPolicyHash: block.initPolicyHash,
+      };
     } else if (block.op === OP_INIT_RESERVE) {
       pqEpoch += 1;
-      root = pqRoot(pqEpoch, block.newKeyIds);
+      keyIds = block.newKeyIds;
+      root = pqRoot(pqEpoch, keyIds);
     }
     advance({
       kind: "update",
@@ -489,7 +503,8 @@ function structuralStates(descriptor: RecoveryDescriptor): LineageState[] {
       updateNonce: record.update_nonce,
       pqEpoch,
       pqRoot: root,
-      moduleEpoch,
+      keyIds,
+      ...moduleChange,
     });
     applyChangesAfter(record.update_nonce);
   }
@@ -505,6 +520,10 @@ function buildLineage(descriptor: RecoveryDescriptor, states: readonly LineageSt
       init_hash: descriptor.deployment.init_hash,
       kind: state.kind,
       module_epoch: state.moduleEpoch,
+      // The classical commitment omits these signed settings. The birth already binds its own module.
+      ...(sequence > 0 && state.moduleEpoch !== states[sequence - 1]!.moduleEpoch ? {
+        module: state.module, module_code_hash: state.moduleCodeHash, init_policy_hash: state.initPolicyHash,
+      } : {}),
       pq_epoch: state.pqEpoch,
       pq_root: state.pqRoot,
       prev_digest: previous,
@@ -572,7 +591,10 @@ export function buildRecoveryCapsule(
   descriptor: RecoveryDescriptor,
   options?: Pick<VerifyCapsuleOfflineOptions, "trustedManifest" | "allowNonCanonical">,
 ): RecoveryCapsule {
-  const manifest = readManifest(optionalRecord(options, "options", ["trustedManifest", "allowNonCanonical"]));
+  const manifest = readManifest(
+    readPlainObject(options === undefined ? {} : options, ["trustedManifest", "allowNonCanonical"], "options",
+      "capsule build options"),
+  );
   const source = readRecoveryDescriptor(descriptor, "descriptor");
   requireStepBound(source);
   const { timeline } = validatedRecoveryTimeline(source, manifest);
@@ -588,7 +610,7 @@ export function encodeRecoveryCapsule(capsule: RecoveryCapsule): Uint8Array {
   if (body.length > MAX_CAPSULE_FRAME_BYTES - FRAME_HEADER_LENGTH) {
     throw new CodecError(`the capsule does not fit a frame of ${MAX_CAPSULE_FRAME_BYTES} bytes`);
   }
-  return concatBytes(CAPSULE_MAGIC, uintToBytes(body.length, FRAME_HEADER_LENGTH - CAPSULE_MAGIC.length), body);
+  return concatBytes(FRAME_MAGIC, uintToBytes(body.length, FRAME_HEADER_LENGTH - FRAME_MAGIC.length), body);
 }
 
 const DERIVED_FIELDS = ["account", "genesis_commitment", "lineage", "head_digest", "capsule_digest"] as const;
@@ -692,8 +714,7 @@ export function verifyRecoveryCapsuleOffline(
   frame: Uint8Array,
   options: VerifyCapsuleOfflineOptions,
 ): VerifiedRecoveryCapsule {
-  const fields = requireRecord(options, "options");
-  requireKnownFields(fields, OFFLINE_KEYS, "options", "VerifyCapsuleOfflineOptions");
+  const fields = readPlainObject(options, OFFLINE_KEYS, "options", "VerifyCapsuleOfflineOptions");
   return proveOffline(frame, fields).verified;
 }
 
@@ -734,57 +755,125 @@ function readLiveRequest(fields: Fields): LiveRequest {
   };
 }
 
-/**
- * Read the account at one pinned block: its code and its state and PQ root slots, then the core record of an upgraded
- * account. No log is requested. The hash of the block is read again at the end, since every read names the block by
- * its number only.
- */
-async function readAnchor(descriptor: RecoveryDescriptor, request: LiveRequest): Promise<LiveStateAnchor> {
+interface ModuleRecord {
+  readonly moduleEpoch: number;
+  readonly moduleAddress: Address;
+  readonly moduleCodeHash: Hex32;
+}
+
+interface LiveRead {
+  readonly anchor: LiveStateAnchor;
+  readonly policy?: ModuleRecord & { readonly initPolicyHash: Hex32 };
+}
+
+async function readBlock(provider: Eip1193Provider, tag: string): Promise<PinnedBlock | undefined> {
+  const [chain, value] = await Promise.all([
+    rpcRead(provider, "eth_chainId", []),
+    rpcRead(provider, "eth_getBlockByNumber", [tag, false]),
+  ]);
+  if (value === null || value === undefined) return undefined;
+  const block = requireRecord(value, "block");
+  return {
+    chainId: requireChainId(rpcQuantity(chain, "chainId"), "chainId"),
+    blockNumber: toUint(rpcQuantity(block.number, "block.number"), 64, "block.number"),
+    blockHash: assertHex(rpcData(block.hash, "block.hash"), "block.hash", WORD_LENGTH),
+    timestamp: rpcQuantity(block.timestamp, "block.timestamp"),
+  };
+}
+
+/** Read code and storage by block hash so that even a temporary reorg cannot mix states from two forks. */
+async function readAnchor(
+  descriptor: RecoveryDescriptor, states: readonly LineageState[], request: LiveRequest,
+): Promise<LiveRead> {
   const { provider, expectedBlockHash } = request;
   const { account, deployment } = descriptor;
-  const target = request.toBlock ?? BigInt(await pinBlockTag(provider, request.blockTag));
-  const pinned = await resolvePinnedBlock(provider, target, expectedBlockHash);
-  const blockTag = toQuantity(pinned.blockNumber);
+  const target = request.toBlock === undefined ? request.blockTag : toQuantity(request.toBlock);
+  const pinned = await readBlock(provider, target);
+  if (pinned === undefined) throw new GlauxError(`block ${target} is missing or pruned`);
+  if (request.toBlock !== undefined && pinned.blockNumber !== request.toBlock) {
+    throw new EquivocationError(`asked for block ${request.toBlock}, the provider answered with block ${pinned.blockNumber}`);
+  }
+  if (expectedBlockHash !== undefined && expectedBlockHash !== pinned.blockHash) {
+    throw new EquivocationError(`block ${pinned.blockNumber} has hash ${pinned.blockHash}, expected ${expectedBlockHash}`);
+  }
+  const selector = Object.freeze({ blockHash: pinned.blockHash, requireCanonical: true });
+  const readCode = async (address: Address) =>
+    rpcData(await rpcRead(provider, "eth_getCode", [address, selector]), "eth_getCode");
   const readSlot = async (slot: Hex32, name: string): Promise<Hex32> =>
     assertHex(
-      rpcData(await rpcRead(provider, "eth_getStorageAt", [account, slot, blockTag]), name),
+      rpcData(await rpcRead(provider, "eth_getStorageAt", [account, slot, selector]), name),
       name,
       WORD_LENGTH,
     );
-  const [code, state, root] = await Promise.all([
-    readCode(provider, account, blockTag),
-    readSlot(STATE_SLOT, "the state slot"),
-    readSlot(PQ_ROOT_SLOT, "the PQ root slot"),
-  ]);
 
-  const cloneVerified = code !== "0x";
-  if (!cloneVerified) {
-    if (state !== ZERO_WORD || root !== ZERO_WORD) {
-      throw new CommitmentError("the account has no code, yet its storage is not empty");
+  try {
+    const [code, state, root] = await Promise.all([
+      readCode(account),
+      readSlot(STATE_SLOT, "the state slot"),
+      readSlot(PQ_ROOT_SLOT, "the PQ root slot"),
+    ]);
+
+    const cloneVerified = code !== "0x";
+    if (!cloneVerified) {
+      if (state !== ZERO_WORD || root !== ZERO_WORD) {
+        throw new CommitmentError("the account has no code, yet its storage is not empty");
+      }
+    } else if (hasDelegationPrefix(hexToBytes(code))) {
+      throw new CommitmentError("clone verification refuses the 0xef01 delegation prefix");
+    } else if (code !== bytesToHex(cloneRuntime(deployment.implementation))) {
+      throw new CommitmentError("the account code is not the clone runtime of the implementation");
     }
-  } else if (hasDelegationPrefix(hexToBytes(code))) {
-    throw new CommitmentError("clone verification refuses the 0xef01 delegation prefix");
-  } else if (code !== bytesToHex(cloneRuntime(deployment.implementation))) {
-    throw new CommitmentError("the account code is not the clone runtime of the implementation");
-  }
 
-  const stateWord = decodeStateWord(state);
-  const core = stateWord.upgraded ? await readModuleRouting(provider, account, blockTag, true) : undefined;
+    const stateWord = decodeStateWord(state);
+    const configuration = states.find((entry) => entry.updateNonce === stateWord.updateNonce);
+    const readPolicy = stateWord.anchored && !stateWord.upgraded && !stateWord.modePq &&
+      configuration !== undefined && stateWord.updateNonce > 0;
+    let core: ModuleRecord | undefined;
+    let policy: LiveRead["policy"];
+    if (stateWord.upgraded || readPolicy) {
+      const word = await readSlot(MODULE_SLOT, "the module slot");
+      const checkPolicy = readPolicy && (word !== ZERO_WORD || (configuration?.moduleEpoch ?? 0) > 0);
+      const [moduleCodeHash, initPolicyHash] = await Promise.all([
+        stateWord.upgraded || checkPolicy ? readSlot(MODULE_HASH_SLOT, "the module code hash slot") : ZERO_WORD,
+        checkPolicy ? readSlot(INIT_POLICY_SLOT, "the module policy slot") : ZERO_WORD,
+      ]);
+      const routing = {
+        moduleAddress: assertHex(`0x${word.slice(-40)}`, "module address", ADDRESS_LENGTH),
+        moduleEpoch: Number(toUint(BigInt(word) >> 160n, 32, "module epoch")),
+        moduleCodeHash,
+      };
+      if (stateWord.upgraded) {
+        if (routing.moduleAddress === ZERO_ADDRESS || routing.moduleEpoch === 0) {
+          throw new CommitmentError("invalid active core record");
+        }
+        const runtime = hexToBytes(await readCode(routing.moduleAddress));
+        if (runtime.length === 0 || hasDelegationPrefix(runtime) || bytesToHex(keccak_256(runtime)) !== moduleCodeHash) {
+          throw new CommitmentError("the active core runtime does not match its stored code hash");
+        }
+        core = routing;
+      } else {
+        policy = { ...routing, initPolicyHash };
+      }
+    }
 
-  const again = await resolvePinnedBlock(provider, pinned.blockNumber);
-  if (again.chainId !== pinned.chainId || again.blockHash !== pinned.blockHash) {
-    throw new EquivocationError(`block ${pinned.blockNumber} changed during the read: retry the verification`);
+    return {
+      anchor: deepFreeze<LiveStateAnchor>({
+        ...pinned,
+        cloneVerified,
+        stateWord,
+        pqRoot: root,
+        ...core,
+        ...(expectedBlockHash === undefined ? {} : { l1BlockHash: expectedBlockHash }),
+      }),
+      ...(policy === undefined ? {} : { policy }),
+    };
+  } finally {
+    const again = await readBlock(provider, toQuantity(pinned.blockNumber));
+    if (again === undefined || again.chainId !== pinned.chainId || again.blockNumber !== pinned.blockNumber ||
+        again.blockHash !== pinned.blockHash || again.timestamp !== pinned.timestamp) {
+      throw new EquivocationError(`block ${pinned.blockNumber} changed during the read: retry the verification`);
+    }
   }
-  return deepFreeze<LiveStateAnchor>({
-    ...pinned,
-    cloneVerified,
-    stateWord,
-    pqRoot: root,
-    ...(core === undefined
-      ? {}
-      : { moduleEpoch: core.moduleEpoch, moduleAddress: core.moduleAddress, moduleCodeHash: core.moduleCodeHash }),
-    ...(expectedBlockHash === undefined ? {} : { l1BlockHash: expectedBlockHash }),
-  });
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -815,7 +904,6 @@ function holdsCommitment(word: StateWord, state: LineageState, root: Hex32): boo
  */
 function findReserve(states: readonly LineageState[], anchor: LiveStateAnchor): LineageState | undefined {
   const { stateWord: word } = anchor;
-  const head = states[states.length - 1]!;
   const reserve = states.find((state) => state.pqRoot === anchor.pqRoot);
   const configuration = states.find((state) => state.updateNonce === word.updateNonce);
   if (reserve === undefined || configuration === undefined) {
@@ -829,22 +917,20 @@ function findReserve(states: readonly LineageState[], anchor: LiveStateAnchor): 
       return undefined;
     }
   }
-  if (holdsCommitment(word, configuration, reserve.pqRoot)) {
-    return reserve;
+  if (!word.modePq || configuration.n === 0) {
+    return holdsCommitment(word, configuration, reserve.pqRoot) ? reserve : undefined;
   }
-  if (!word.modePq) {
-    return undefined;
-  }
-  // A migration freezes the commitment under the reserve it started from, and later certificates leave it there. At
-  // the nonce of the head the PQ root alone decides, as it does for the head itself.
+  // MIGRA freezes the commitment at the root before any certificates bundled in the migration. Later certificates
+  // can advance the root while leaving the classical commitment untouched.
   const frozen = states.some(
     (state) =>
-      state.pqEpoch > 0 && state.pqEpoch < reserve.pqEpoch && holdsCommitment(word, configuration, state.pqRoot),
+      state.pqEpoch > 0 && state.pqEpoch <= reserve.pqEpoch && state.keyIds.filter((id) => id !== ZERO_WORD).length >= 2 &&
+      holdsCommitment(word, configuration, state.pqRoot),
   );
-  return frozen || word.updateNonce === head.updateNonce ? reserve : undefined;
+  return frozen ? reserve : undefined;
 }
 
-function judge(descriptor: RecoveryDescriptor, states: readonly LineageState[], anchor: LiveStateAnchor): Judgement {
+function judge(descriptor: RecoveryDescriptor, states: readonly LineageState[], { anchor, policy }: LiveRead): Judgement {
   const { stateWord: live } = anchor;
   const { snapshots } = descriptor;
   const head = states[states.length - 1]!;
@@ -857,6 +943,9 @@ function judge(descriptor: RecoveryDescriptor, states: readonly LineageState[], 
     refusal: new ErrorClass(reason),
   });
 
+  if (live.lock || live.reserved !== 0 || (!live.anchored && live.nonce !== 0n)) {
+    throw new CommitmentError("the account has an invalid state word at the pinned block");
+  }
   if (!live.anchored) {
     if (
       live.updateNonce !== 0 ||
@@ -877,11 +966,31 @@ function judge(descriptor: RecoveryDescriptor, states: readonly LineageState[], 
   const recordsMigration =
     descriptor.migra !== undefined ||
     snapshots.some((snapshot) => snapshot.mode_pq || snapshot.migra !== undefined);
-  if (live.modePq && head.n !== 0 && !recordsMigration) {
-    return stale("the account migrated to PQ mode on-chain and the capsule records no migration");
+  if (head.n === 0 && (!live.modePq || live.rotated || live.commitmentHigh !== 0n)) {
+    return diverged("the live state word is incompatible with a native PQ birth", CommitmentError);
   }
-  if (!live.modePq && head.n === 0) {
-    return diverged("a native PQ account cannot be anchored in classical mode", CommitmentError);
+  if (head.n !== 0 && !live.rotated) {
+    return diverged("the live state word is missing the classical commitment flag", CommitmentError);
+  }
+
+  for (const snapshot of snapshots) {
+    if (snapshot.chain_id !== anchor.chainId || snapshot.block_number !== anchor.blockNumber) continue;
+    if (snapshot.block_hash !== anchor.blockHash) {
+      return diverged("the capsule and provider disagree on the pinned block hash");
+    }
+    if (snapshot.mode_pq !== live.modePq || snapshot.update_nonce !== live.updateNonce ||
+        snapshot.pq_root !== anchor.pqRoot ||
+        (snapshot.upgrade !== undefined && Boolean(snapshot.upgrade) !== live.upgraded)) {
+      return diverged("the capsule and provider disagree on the state at the pinned block");
+    }
+  }
+  if (policy !== undefined) {
+    const configuration = states.find((state) => state.updateNonce === live.updateNonce)!;
+    if (policy.moduleEpoch !== configuration.moduleEpoch || policy.moduleAddress !== (configuration.module ?? ZERO_ADDRESS) ||
+        policy.moduleCodeHash !== (configuration.moduleCodeHash ?? ZERO_WORD) ||
+        policy.initPolicyHash !== (configuration.initPolicyHash ?? ZERO_WORD)) {
+      return diverged("the on-chain policy module differs from the signed configuration");
+    }
   }
 
   // A copy that a snapshot of the same chain already shows further on is behind the capsule, not equal to it.
@@ -893,7 +1002,7 @@ function judge(descriptor: RecoveryDescriptor, states: readonly LineageState[], 
   if (live.upgraded) {
     const epoch = anchor.moduleEpoch ?? 0;
     const upgrades = snapshots.flatMap((snapshot) => (snapshot.upgrade ? [snapshot.upgrade] : []));
-    if (epoch > Math.max(0, ...upgrades.map((upgrade) => upgrade.epoch))) {
+    if (upgrades.every((upgrade) => epoch > upgrade.epoch)) {
       return stale("the on-chain core upgrade is ahead of every upgrade the capsule records");
     }
     const recorded = upgrades.filter((upgrade) => upgrade.epoch === epoch);
@@ -908,21 +1017,22 @@ function judge(descriptor: RecoveryDescriptor, states: readonly LineageState[], 
   }
 
   const atHeadNonce = live.updateNonce === head.updateNonce;
-  if (atHeadNonce && anchor.pqRoot === head.pqRoot) {
-    if (!live.modePq && BigInt(head.commitment) >> COMMITMENT_SHIFT !== live.commitmentHigh) {
-      return diverged("the chain holds another configuration at the updateNonce and PQ root of the capsule head");
-    }
-    if (!copyIsBehind) {
-      return { freshness: { status: "live_fresh", fresh: true, anchor } };
-    }
-  }
-
   const reserve = findReserve(states, anchor);
   if (reserve === undefined) {
-    // A root the capsule never saw is a newer certificate or a conflicting one: the storage does not tell which.
-    return atHeadNonce && !states.some((state) => state.pqRoot === anchor.pqRoot)
+    // When the classical configuration still matches, an unknown root could be from a later or conflicting certificate.
+    const unknownRoot = anchor.pqRoot !== ZERO_WORD && !states.some((state) => state.pqRoot === anchor.pqRoot);
+    return atHeadNonce && unknownRoot && (live.modePq || holdsCommitment(live, head, anchor.pqRoot))
       ? diverged("the chain holds a PQ root that the capsule does not know at its head updateNonce", StaleCapsuleError)
       : diverged("the chain holds a state that the signed history of the capsule does not reach");
+  }
+  if (live.modePq && !atHeadNonce) {
+    return diverged("the account migrated before the classical updates at the capsule head");
+  }
+  if (live.modePq && head.n !== 0 && !recordsMigration) {
+    return stale("the account migrated to PQ mode on-chain and the capsule records no migration");
+  }
+  if (atHeadNonce && anchor.pqRoot === head.pqRoot && !copyIsBehind) {
+    return { freshness: { status: "live_fresh", fresh: true, anchor } };
   }
   // Neither counter ever decreases, so the entries within both live counters are a prefix of the lineage.
   const applied = states.filter(
@@ -943,8 +1053,8 @@ function judge(descriptor: RecoveryDescriptor, states: readonly LineageState[], 
 /**
  * Verify a capsule offline, then compare the end of its history with the storage of the account at one block.
  *
- * The capsule is proven before the first request. The comparison uses the state and PQ root slots only, so it needs no
- * history from the provider. A chain ahead of the capsule is `stale_against_chain`, a chain on another history is
+ * The capsule is proven before the first request. The comparison reads code and storage using EIP-1898 block hashes,
+ * including the module slots when needed. A chain ahead of the capsule is `stale_against_chain`, a chain on another history is
  * `diverged_from_chain`, and both throw unless `failOnStaleOrDiverged` is `false`. A chain that only has to catch up is
  * `chain_lagging` and never throws.
  *
@@ -956,8 +1066,8 @@ export async function verifyRecoveryCapsuleLive(
   frame: Uint8Array,
   options: VerifyCapsuleLiveOptions,
 ): Promise<VerifiedRecoveryCapsule> {
-  const fields = requireRecord(options, "options");
-  requireKnownFields(fields, LIVE_KEYS, "options", "VerifyCapsuleLiveOptions");
+  const fields = readPlainObject(options, LIVE_KEYS, "options", "VerifyCapsuleLiveOptions");
+  requireSignatures(fields);
   const request = readLiveRequest(fields);
   const { verified, states } = proveOffline(frame, fields);
   const { capsule, derivedState } = verified;
@@ -967,8 +1077,8 @@ export async function verifyRecoveryCapsuleLive(
   if (request.expectedHeadPqRoot !== undefined && request.expectedHeadPqRoot !== derivedState.pqRoot) {
     throw new CommitmentError("the capsule does not end in the expected head PQ root");
   }
-  const anchor = await readAnchor(capsule.descriptor, request);
-  const { freshness, refusal } = judge(capsule.descriptor, states, anchor);
+  const observed = await readAnchor(capsule.descriptor, states, request);
+  const { freshness, refusal } = judge(capsule.descriptor, states, observed);
   if (refusal !== undefined && request.failOnStaleOrDiverged) {
     throw refusal;
   }
@@ -1037,8 +1147,9 @@ export class RecoveryCapsuleGuard {
 
   /** `verifyRecoveryCapsuleOffline`, then the stored head. The verdict still does not claim freshness. */
   async acceptOffline(frame: Uint8Array, options: VerifyCapsuleOfflineOptions): Promise<VerifiedRecoveryCapsule> {
-    requireSignatures(options);
-    const verified = verifyRecoveryCapsuleOffline(frame, options);
+    const fields = readPlainObject(options, OFFLINE_KEYS, "options", "VerifyCapsuleOfflineOptions");
+    requireSignatures(fields);
+    const { verified } = proveOffline(frame, fields);
     await this.#install(verified);
     return verified;
   }
@@ -1048,7 +1159,6 @@ export class RecoveryCapsuleGuard {
    * is returned with its verdict and is not stored.
    */
   async acceptLive(frame: Uint8Array, options: VerifyCapsuleLiveOptions): Promise<VerifiedRecoveryCapsule> {
-    requireSignatures(options);
     const verified = await verifyRecoveryCapsuleLive(frame, options);
     const { status } = verified.freshness;
     if (status !== "stale_against_chain" && status !== "diverged_from_chain") {
@@ -1091,8 +1201,8 @@ export class RecoveryCapsuleGuard {
 }
 
 /** An unverified history must not become the reference that later capsules are refused against. */
-function requireSignatures(options: VerifyCapsuleOfflineOptions): void {
-  if (requireRecord(options, "options").verifySignatures === false) {
-    throw new CodecError("a capsule is accepted only with its signatures verified");
+function requireSignatures(options: Fields): void {
+  if (options.verifySignatures === false) {
+    throw new CodecError("capsule acceptance and live verification require signature verification");
   }
 }

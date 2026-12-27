@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import { createHash } from "node:crypto";
-import { closeSync, lstatSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pid } from "node:process";
 
@@ -15,8 +15,8 @@ import {
   MAX_CAPSULE_LINEAGE_STEPS,
 } from "../recovery/capsule.js";
 import { JsonScanner, deepFreeze } from "../recovery/descriptor.js";
-import { readPlainObject } from "../strict.js";
-import { type Fields, requireChainId, requireKnownFields, requireRecord } from "../support.js";
+import { readPlainArray, readPlainObject } from "../strict.js";
+import { type Fields, requireChainId } from "../support.js";
 import { replace, syncDirectory } from "./fileJournal.js";
 
 const SCHEMA = "glaux-capsule-store/v1";
@@ -53,8 +53,7 @@ function readerOf(source: Fields, name: string) {
 }
 
 function canonicalStateWord(value: unknown, name: string): StateWord {
-  const source = requireRecord(value, name);
-  requireKnownFields(source, STATE_WORD_KEYS, name, "a state word");
+  const source = readPlainObject(value, STATE_WORD_KEYS, name, "a state word");
   const read = readerOf(source, name);
   return {
     nonce: read.uint("nonce", 40),
@@ -70,8 +69,7 @@ function canonicalStateWord(value: unknown, name: string): StateWord {
 }
 
 function canonicalAnchor(value: unknown, name: string): LiveStateAnchor {
-  const source = requireRecord(value, name);
-  requireKnownFields(source, ANCHOR_KEYS, name, "a live state anchor");
+  const source = readPlainObject(value, ANCHOR_KEYS, name, "a live state anchor");
   const read = readerOf(source, name);
   return {
     chainId: requireChainId(source["chainId"], `${name}.chainId`),
@@ -90,12 +88,11 @@ function canonicalAnchor(value: unknown, name: string): LiveStateAnchor {
 
 /** Check every field of a head and return a frozen copy with its fields in one fixed order. */
 function canonicalHead(value: unknown, name: string): StoredCapsuleHead {
-  const source = requireRecord(value, name);
-  requireKnownFields(source, HEAD_KEYS, name, "a stored capsule head");
+  const source = readPlainObject(value, HEAD_KEYS, name, "a stored capsule head");
   const read = readerOf(source, name);
-  const digests: unknown = source["lineageDigests"];
-  if (!Array.isArray(digests) || digests.length === 0 || digests.length > MAX_CAPSULE_LINEAGE_STEPS + 1) {
-    throw new CodecError(`${name}.lineageDigests must be an array of 1 to ${MAX_CAPSULE_LINEAGE_STEPS + 1} digests`);
+  const digests = readPlainArray(source["lineageDigests"], `${name}.lineageDigests`, MAX_CAPSULE_LINEAGE_STEPS + 1);
+  if (digests.length === 0) {
+    throw new CodecError(`${name}.lineageDigests must contain a birth digest`);
   }
   return deepFreeze<StoredCapsuleHead>({
     account: read.address("account"),
@@ -134,7 +131,7 @@ function encode(heads: Heads): string {
 
 function decode(raw: string): Heads {
   try {
-    const doc = requireRecord(new JsonScanner(raw).document(), "store");
+    const doc = readPlainObject(new JsonScanner(raw).document(), ["schema", "heads", "checksum"], "store", "a capsule store");
     const list: unknown = doc["heads"];
     if (doc["schema"] !== SCHEMA || !Array.isArray(list)) throw new CodecError("Invalid schema");
     const heads: Heads = new Map();
@@ -151,7 +148,7 @@ function decode(raw: string): Heads {
   }
 }
 
-/** Refuse a head that leaves or shortens the stored history. The same history again only renews its anchor. */
+/** Refuse a head that leaves the stored history or fails to extend it. */
 function requireExtension(stored: StoredCapsuleHead, next: StoredCapsuleHead): void {
   const shared = Math.min(stored.lineageDigests.length, next.lineageDigests.length);
   for (let index = 0; index < shared; index++) {
@@ -159,8 +156,8 @@ function requireExtension(stored: StoredCapsuleHead, next: StoredCapsuleHead): v
       throw new EquivocationError(`the head leaves the stored history at lineage entry ${index}`);
     }
   }
-  if (next.lineageDigests.length < stored.lineageDigests.length) {
-    throw new StaleCapsuleError("the head is older than the stored history");
+  if (next.lineageDigests.length <= stored.lineageDigests.length) {
+    throw new StaleCapsuleError("the head does not extend the stored history");
   }
 }
 
@@ -176,8 +173,8 @@ export interface FileCapsuleStoreOptions {
  *
  * Every write replaces the whole file through a synced temporary file with mode `0600`, under an exclusive
  * `<path>.lock`. The stored history is compared again under that lock, so two processes that accept two branches at
- * once cannot both store theirs. Both operations are synchronous: writes of one process never overlap. A lock left by
- * a crash is never taken over: stop every writer, then remove it.
+ * once cannot both store theirs, and a concurrent replay cannot replace the accepted anchor. Both operations are
+ * synchronous. A lock left by a crash remains until an operator stops every writer and removes it.
  *
  * A file that is corrupt or was altered is refused with `GlauxError` and left as it is. By default the first `put`
  * creates the file; once an instance has seen or created it, a file that disappears is an error and not an empty
@@ -244,19 +241,29 @@ export class FileCapsuleStore implements CapsuleLineageStore {
   }
 
   #load(): Heads {
-    let raw: string;
+    let fd: number;
     try {
-      const stat = lstatSync(this.#path);
-      this.#requireExisting = true;
-      if (!stat.isFile() || stat.nlink !== 1) {
-        throw new GlauxError("The capsule store must be a regular file with a single link");
-      }
-      raw = readFileSync(this.#path, "utf8");
+      fd = openSync(this.#path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     } catch (cause) {
-      if (!(cause instanceof Error && "code" in cause && cause.code === "ENOENT")) throw cause;
+      if (!(cause instanceof Error && "code" in cause)) throw cause;
+      if (cause.code === "ELOOP") {
+        this.#requireExisting = true;
+        throw new GlauxError("The capsule store cannot be a symbolic link", { cause });
+      }
+      if (cause.code !== "ENOENT") throw cause;
       if (this.#requireExisting) throw new GlauxError("capsule store file not found", { cause });
       return new Map();
     }
-    return decode(raw);
+    this.#requireExisting = true;
+    try {
+      const stat = fstatSync(fd);
+      // An atomic replacement can unlink the old inode while a reader still holds it open.
+      if (!stat.isFile() || stat.nlink > 1) {
+        throw new GlauxError("The capsule store must be a regular file with at most one link");
+      }
+      return decode(readFileSync(fd, "utf8"));
+    } finally {
+      closeSync(fd);
+    }
   }
 }
