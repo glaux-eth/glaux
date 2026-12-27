@@ -28,7 +28,7 @@ Node.js 20 or later. The package is dual ESM + CommonJS with TypeScript declarat
 | `@glaux-eth/sdk/viem` | A viem-compatible smart account and a `fetch` bundler client. viem is not a dependency. |
 | `@glaux-eth/sdk/node` | `FileJournalStore` and `FileEip5792Store`, two durable stores for Node.js. |
 
-The `v0.13.0` tag includes `@glaux-eth/sdk/viem`, `FileEip5792Store`, EIP-8141 helpers, `coaLint`, `stagioni`, and `capabilityFragments`. This checkout adds `defiSession` and `pqSeed` after that tag. To build from source, see [Development](#development).
+The `v0.13.0` tag includes `@glaux-eth/sdk/viem`, `FileEip5792Store`, EIP-8141 helpers, `coaLint`, `stagioni`, and `capabilityFragments`. This checkout adds `defiSession`, `pqSeed` and `ensipPqDiscovery` after that tag. To build from source, see [Development](#development).
 
 ## Quickstart
 
@@ -126,6 +126,7 @@ node --import tsx examples/multi-testnet-demo.ts
 | Capability fragments (`capabilityFragments`) | `buildCapabilityFragmentProof`, `encodeCapabilityFragmentExecute`, fast/fallback signature encoders, `encodeRotateClassRoot`, and `rotationDigest` support the experimental opt-in `GlauxCapabilityFragmentAccount`. Fast signers must durably reserve each leaf before signing. |
 | DeFi sessions (`defiSession`) | `buildDefiSessionModuleInits` prepares the validator and hook for bootstrap. The `encodeDefi*Calldata` helpers prepare installation, session administration and read calls. `validateDefiSessionConfig` checks session configuration offline. |
 | Deterministic PQ seeds (`pqSeed`) | `deriveMasterPrk` turns the 256-bit entropy of a 24-word BIP-39 or 33-word SLIP-0039 backup into a master key. `deriveSlhDsa128sSeed`, `deriveMlDsa65Seed` and `deriveLeansphincs60bSeed` derive key generation seeds from it, and `scanAccountGap` lists public seeds for recovery. See [seeds from a steel backup](#seeds-from-a-steel-backup). |
+| Post-quantum ENS discovery (`ensipPqDiscovery`) | `parseEnsip5Records` validates the ENSIP-5 `pq.scheme`, `pq.root`, `pq.recovery` and `pq.ccip_blob` text records. It refuses classical schemes and guardian lists. `sealCcipSingleBlob` and `verifyCcipReadResponse` handle one encrypted CCIP-Read blob bound to the chain, account, PQ root and ENS node. Responses must supply `blobCount: 1`. |
 
 For session signing, read `validatorContext(validator)` through the account and
 use `defiInstallationSlot` and `decodeDefiInstallationWord` to read the
@@ -137,6 +138,10 @@ the compact `r` and `vs` to `encodeDefiSessionSignature`.
 A permission authorizes every argument of the target selector. The wei caps
 cover ETH value and self-funded fees. Token amounts follow the target contract's
 own rules.
+
+For ENS discovery, call `validateCcipGatewayUrl` before requesting a blob. Treat ENS records and gateway answers as
+untrusted hints. Call `verifyAgainstOnchainState` with independently read account state, including ENS expiry and
+the pinned owner when available. Validation errors are instances of `EnsipPqDiscoveryError` and have a stable `code`.
 
 ## Personal vault
 

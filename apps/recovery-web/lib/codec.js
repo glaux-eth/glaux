@@ -210,7 +210,9 @@
     initPolicyHash: r.hex(32, "module policy hash"),
   });
 
+  /** `signedIdentity` is the segment with every P-256 signature in its low-s form, to compare two copies of a birth. */
   function readBirthSegment(r) {
+    const start = r.p;
     const n = r.uint(1, "birth key count");
     if (n === 0) {
       const vector = readPqVector(r);
@@ -219,7 +221,10 @@
       const x = commitX(vector.pqRoot, salt);
       const commitment = commitPqBirth(x, module);
       const pqProofs = readPqProofs(r, usedPositions(vector.keyIds));
-      return { form: "native-pq", n, slotHashes: [], ...vector, salt, x, commitment, module, curveKeys: [], pqProofs };
+      const signedIdentity = r.slice(start);
+      return {
+        form: "native-pq", n, slotHashes: [], ...vector, salt, x, commitment, module, curveKeys: [], pqProofs, signedIdentity,
+      };
     }
     if (n !== 3 && n !== 4) bad(`birth: a classical account has 3 or 4 keys, not ${n}`);
     const slotHashes = [];
@@ -228,13 +233,17 @@
     const salt = r.hex(32, "birth salt");
     const x = commitX(vector.pqRoot, salt);
     const commitment = commitC(n, slotHashes, x);
+    const identity = [r.slice(start)];
     const curveKeys = slotHashes.map((_, i) => {
+      const keyAt = r.p;
       const key = readKey(r, `key ${i}`);
-      readSignature(r, key.kind, `signature of key ${i}`);
+      identity.push(r.slice(keyAt), readSignature(r, key.kind, `signature of key ${i}`, true));
       return key;
     });
+    const proofsAt = r.p;
     const pqProofs = readPqProofs(r, usedPositions(vector.keyIds));
-    return { form: "classical", n, slotHashes, ...vector, salt, x, commitment, curveKeys, pqProofs };
+    const signedIdentity = concatHex(...identity, r.slice(proofsAt));
+    return { form: "classical", n, slotHashes, ...vector, salt, x, commitment, curveKeys, pqProofs, signedIdentity };
   }
 
   // ---------------------------------------------------------------- PQ certificates and MIGRA

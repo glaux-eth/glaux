@@ -145,6 +145,16 @@
       reset("scan", $("scan"), $("scan-output"));
     }
     const planChanged = () => reset("plan", $("plan"), $("plan-output"));
+    function showBackupFields(encrypted) {
+      $("backup").hidden = !encrypted;
+      $("backup-passphrase").value = "";
+      $("plan").textContent = encrypted ? "Decrypt backup" : "Check and build";
+    }
+    /** Asks for a passphrase only while panel 3 holds an encrypted backup. Other data also clears what was typed. */
+    function packageChanged() {
+      planChanged();
+      showBackupFields(G.isEncryptedBackup($("package").value));
+    }
     // Panel 5 has its own data, so a change of network does not clear it.
     const catchUpChanged = () => reset("catch-up", $("catch-up"), $("catch-up-output"));
 
@@ -276,11 +286,11 @@
       const actions = el("div", { class: "actions" }, download, collect);
       if (result.complete) {
         const descriptor = el("button", { type: "button", class: "quiet" }, "Download SDK descriptor");
-        descriptor.addEventListener("click", () => saveJson(result.descriptor, `glaux-descriptor-${result.account}.json`));
+        descriptor.addEventListener("click", () => saveText(G.serializeDescriptor(result.descriptor), `glaux-descriptor-${result.account}.json`));
         const use = el("button", { type: "button", class: "quiet" }, "Use in panel 3");
         use.addEventListener("click", () => {
           $("package").value = JSON.stringify(result.descriptor, null, 2);
-          planChanged();
+          packageChanged();
           $("panel-build").scrollIntoView();
           $("package").focus({ preventScroll: true });
         });
@@ -304,8 +314,10 @@
       return nodes;
     }
 
-    function saveJson(value, name) {
-      const url = window.URL.createObjectURL(new window.Blob([JSON.stringify(value, null, 2) + "\n"], { type: "application/json" }));
+    const saveJson = (value, name) => saveText(JSON.stringify(value, null, 2) + "\n", name);
+
+    function saveText(text, name) {
+      const url = window.URL.createObjectURL(new window.Blob([text], { type: "application/json" }));
       const link = el("a", { href: url, download: name });
       document.body.append(link);
       link.click();
@@ -484,9 +496,30 @@
       return nodes;
     }
 
+    /** Puts the descriptor inside the backup in its place. The passphrase and the backup are gone after that. */
+    async function openBackup(signal) {
+      const { account, text } = await G.decryptBackup($("package").value, $("backup-passphrase").value);
+      // Other data may have come in meanwhile.
+      if (signal.aborted) return [];
+      $("package").value = text;
+      showBackupFields(false);
+      const collect = el("button", { type: "button", class: "quiet" }, "Add to panel 5");
+      collect.addEventListener("click", () => {
+        if (addDocuments([text])) $("panel-catch-up").scrollIntoView();
+      });
+      return [
+        note("good", "Backup decrypted. The recovery descriptor of ", mono(G.checksumAddress(account)), " is loaded above. Nothing was sent."),
+        note("info", "Build transactions from it here, or add it to panel 5 to join it with a newer scan."),
+        el("div", { class: "actions" }, collect),
+      ];
+    }
+
     $("plan-form").addEventListener("submit", (event) => {
       event.preventDefault();
+      if (tasks.has("plan")) return;
       run("plan", $("plan"), $("plan-output"), async (signal) => {
+        // Opening a backup stops here, so that it never leads straight to a request.
+        if (G.isEncryptedBackup($("package").value)) return openBackup(signal);
         const pack = G.parsePackage($("package").value);
         const spendText = $("spend").value.trim();
         const spend = spendText ? G.parseSpend(spendText) : undefined;
@@ -496,17 +529,29 @@
         return renderPlan(pack, plan);
       });
     });
-    for (const id of ["package", "spend", "target"]) $(id).addEventListener("input", planChanged);
-    $("package-file").addEventListener("change", async () => {
-      const file = $("package-file").files[0];
-      if (!file) return;
+    $("plan-form").addEventListener("reset", () => {
       planChanged();
-      if (file.size > G.MAX_JSON_CHARS) {
-        $("plan-output").replaceChildren(note("bad", "The file is too large."));
-      } else {
-        $("package").value = await file.text();
-      }
-      $("package-file").value = "";
+      showBackupFields(false);
+    });
+    $("package").addEventListener("input", packageChanged);
+    for (const id of ["spend", "target", "backup-passphrase"]) $(id).addEventListener("input", planChanged);
+    $("package-file").addEventListener("change", () => {
+      const input = $("package-file");
+      const file = input.files[0];
+      if (!file) return;
+      input.value = "";
+      $("backup-passphrase").value = "";
+      run("plan", $("plan"), $("plan-output"), async (signal) => {
+        // An encrypted backup is hex, so it may be larger than the descriptor inside.
+        if (file.size > G.MAX_BACKUP_CHARS) return [note("bad", "The file is too large.")];
+        const text = await file.text();
+        if (signal.aborted) return [];
+        const encrypted = G.isEncryptedBackup(text);
+        if (file.size > G.MAX_JSON_CHARS && !encrypted) return [note("bad", "The file is too large.")];
+        $("package").value = text;
+        showBackupFields(encrypted);
+        return [];
+      });
     });
 
     // -------------------------------------------------------------- panel 4: deployment
@@ -598,7 +643,26 @@
         .join(", ");
     }
 
-    function renderCatchUp(report) {
+    /** `merge` runs on click, with the data the report was made from. */
+    function mergedDownload(merge) {
+      const status = el("div", { "aria-live": "polite" });
+      const button = el("button", { type: "button", class: "quiet" }, "Download merged descriptor");
+      button.addEventListener("click", () => {
+        try {
+          const { account, text, notes } = merge();
+          saveText(text, `glaux-descriptor-${account}.json`);
+          status.replaceChildren(
+            note("good", "Merged descriptor saved. It is not encrypted: it holds no key, but it shows the history of the account."),
+            ...(notes.length ? [list(notes)] : []),
+          );
+        } catch (error) {
+          status.replaceChildren(note("bad", errorText(error)));
+        }
+      });
+      return { button, status };
+    }
+
+    function renderCatchUp(report, merge) {
       const tones = { current: ["good", "UP TO DATE"], lagging: ["bad", "LAGGING"], blocked: ["bad", "BLOCKED"], unknown: ["bad", "NO DATA"] };
       const nodes = [
         pairs([
@@ -624,7 +688,9 @@
       const table = el("table", {}, el("thead", {}, el("tr", {}, ...heads)), el("tbody", {}, ...report.chains.map(row)));
       const download = el("button", { type: "button", class: "quiet" }, "Download JSON report");
       download.addEventListener("click", () => saveJson(report, `glaux-catch-up-${report.account}.json`));
-      nodes.push(el("div", { class: "scroll" }, table), el("div", { class: "actions" }, download));
+      const merged = report.stopped ? {} : mergedDownload(merge);
+      nodes.push(el("div", { class: "scroll" }, table), el("div", { class: "actions" }, download, merged.button));
+      if (merged.status) nodes.push(merged.status);
       if (report.chains.some((chain) => chain.transactions.length)) {
         nodes.push(note("info", "The dry run uses the network and RPC of panel 1. Choose the chain there first."));
       }
@@ -639,9 +705,11 @@
 
     $("catch-up-form").addEventListener("submit", (event) => {
       event.preventDefault();
-      run("catch-up", $("catch-up"), $("catch-up-output"), async () =>
-        renderCatchUp(G.planCatchUp($("catch-up-data").value, { absent: $("absent-chains").value })),
-      );
+      run("catch-up", $("catch-up"), $("catch-up-output"), async () => {
+        const text = $("catch-up-data").value;
+        const options = { absent: $("absent-chains").value };
+        return renderCatchUp(G.planCatchUp(text, options), () => G.mergeDescriptor(text, options));
+      });
     });
     for (const id of ["catch-up-data", "absent-chains"]) $(id).addEventListener("input", catchUpChanged);
     $("catch-up-files").addEventListener("change", async () => {
@@ -657,6 +725,7 @@
     });
 
     chainChanged();
+    showBackupFields(G.isEncryptedBackup($("package").value));
     $("loading").hidden = true;
     for (const control of document.querySelectorAll("fieldset[data-app]")) control.disabled = false;
   }

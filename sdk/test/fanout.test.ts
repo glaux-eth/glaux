@@ -3,12 +3,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  type DeploymentManifest, type Hex, type MultichainCopyStatus, type MultichainFanoutActionKind, type OnChainState,
-  type PqCertificate, type RecoveryDescriptor, type Upgrade,
+  type DeploymentManifest, type Hex, type MultichainCopyStatus, type MultichainFanoutAction,
+  type MultichainFanoutActionKind, type OnChainState,
+  type PqCertificate, type RecoveryDescriptor, type UpdateRecord, type Upgrade,
   CodecError, CommitmentError, DEFAULT_PROTOCOL_VERSION, DESCRIPTOR_SCHEMA, EMPTY_CODE_HASH,
-  InMemorySlhCounterStore, LocalSlhSigner, OP_INIT_RESERVE, OP_SET_MODULE, PQ_SCHEME_SLOT, SEL_MIGRA, TESTNET_CANDIDATE_MANIFESTS,
+  InMemorySlhCounterStore, LocalSlhSigner, OP_INIT_RESERVE, OP_REPLACE, OP_SET_MODULE, PQ_SCHEME_SLOT, SEL_MIGRA,
+  Secp256k1RawSigner, TESTNET_CANDIDATE_MANIFESTS,
   ZERO_ADDRESS, ZERO_WORD, birthpqDigest, bytesToHex, checkModuleCode, commitC, commitX,
-  computePqBirthCommitment, copyStatusFromOnChainState, create2Address, decodeGlauxEntryCalldata,
+  computePqBirthCommitment, configBallot, configStructHash, copyStatusFromOnChainState, create2Address,
+  decodeConfigCalldata, decodeGlauxEntryCalldata,
   decodeMigraCalldata, decodePqCertCalldata, deploymentInitHash, encodeMigraCalldata, encodePqBirthSegment,
   encodePqCertificate, encodePqOpening, encodePqPair, encodeUpdateBlock, encodeUpgradeCalldata, migraDigest,
   moduleConfigBallot, planMultichainFanout,
@@ -45,23 +48,49 @@ async function signedReserve(deployment: RecoveryDescriptor["deployment"]) {
     a: await keys[0]!.signPqLeg(0, digest), b: await keys[1]!.signPqLeg(1, digest),
   });
   const salt = checkModuleCode("0x6001");
-  const ballot = reserveConfigBallot(account, 1, ZERO_WORD, 1, keyIds, salt);
-  const block = encodeUpdateBlock({
-    op: OP_INIT_RESERVE, index: 0, pqRoot: ZERO_WORD, oldSalt: ZERO_WORD, newSalt: salt,
-    opening: { n: 3, slotHashes, i0: 0, i1: 1, x: commitX(ZERO_WORD, ZERO_WORD),
-      key0: curveProofs[0]!.key, key1: curveProofs[1]!.key },
-    sig0: await signers[0]!.signVote(ballot, 0, slotHashes[0]!),
-    sig1: await signers[1]!.signVote(ballot, 1, slotHashes[1]!),
-    oldPqOpening: { pqEpoch: 0, keyIds: [ZERO_WORD, ZERO_WORD, ZERO_WORD, ZERO_WORD] }, newKeyIds: keyIds,
-    reserveProofs: await Promise.all(keys.map((key, i) =>
-      key.signPqLeg(i, pqreservekeyDigest(account, ballot.digest, ZERO_WORD, root(1), i, key.keyId)))),
-  });
-  return { account, commitment, birthSegment, signers, slotHashes, curveProofs, keys, keyIds, root, pair, salt, block };
+  /** INIT_RESERVE at `updateNonce`, voted by slots 0 and 1 of the given configuration. */
+  const initReserve = async (updateNonce: number, slots: readonly Hex[], oldSalt: Hex, newSalt: Hex) => {
+    const ballot = reserveConfigBallot(account, updateNonce, ZERO_WORD, 1, keyIds, newSalt);
+    return encodeUpdateBlock({
+      op: OP_INIT_RESERVE, index: 0, pqRoot: ZERO_WORD, oldSalt, newSalt,
+      opening: { n: 3, slotHashes: slots, i0: 0, i1: 1, x: commitX(ZERO_WORD, oldSalt),
+        key0: curveProofs[0]!.key, key1: curveProofs[1]!.key },
+      sig0: await signers[0]!.signVote(ballot, 0, slots[0]!),
+      sig1: await signers[1]!.signVote(ballot, 1, slots[1]!),
+      oldPqOpening: { pqEpoch: 0, keyIds: [ZERO_WORD, ZERO_WORD, ZERO_WORD, ZERO_WORD] }, newKeyIds: keyIds,
+      reserveProofs: await Promise.all(keys.map((key, i) =>
+        key.signPqLeg(i, pqreservekeyDigest(account, ballot.digest, ZERO_WORD, root(1), i, key.keyId)))),
+    });
+  };
+  /** REPLACE of slot 2 at `updateNonce`, voted by slots 0 and 1. Returns the update record and the new slots. */
+  const replace = async (
+    updateNonce: number, slots: readonly Hex[], oldRoot: Hex, oldSalt: Hex, newSalt: Hex, keyTag: number,
+  ) => {
+    const candidate = new Secp256k1RawSigner(new Uint8Array(32).fill(keyTag));
+    const change = [updateNonce, OP_REPLACE, 2, candidate.slotHash, newSalt] as const;
+    const ballot = configBallot(account, ...change);
+    const replaceBlock = encodeUpdateBlock({
+      op: OP_REPLACE, index: 2, pqRoot: oldRoot, oldSalt, newSalt,
+      opening: { n: 3, slotHashes: slots, i0: 0, i1: 1, x: commitX(oldRoot, oldSalt),
+        key0: curveProofs[0]!.key, key1: curveProofs[1]!.key },
+      sig0: await signers[0]!.signVote(ballot, 0, slots[0]!),
+      sig1: await signers[1]!.signVote(ballot, 1, slots[1]!),
+      newKey: { kind: candidate.kind, key: candidate.key },
+      newSig: await candidate.signProof(account, configStructHash(...change)),
+    });
+    const record: UpdateRecord = {
+      update_nonce: updateNonce, op: "REPLACE", block_bytes: bytesToHex(replaceBlock), published_on: [],
+    };
+    return { record, slots: [slots[0]!, slots[1]!, candidate.slotHash] };
+  };
+  const block = await initReserve(1, slotHashes, ZERO_WORD, salt);
+  return { account, commitment, birthSegment, signers, slotHashes, curveProofs, keys, keyIds, root, pair, salt, block,
+    initReserve, replace };
 }
 
 async function signedHistory() {
-  const { account, commitment, birthSegment, signers, slotHashes, curveProofs, keys, keyIds, root, pair, salt, block } =
-    await signedReserve(deployment);
+  const { account, commitment, birthSegment, signers, slotHashes, curveProofs, keys, keyIds, root, pair, salt, block,
+    initReserve, replace } = await signedReserve(deployment);
   const certs: PqCertificate[] = [];
   for (let pqEpoch = 1; pqEpoch < 5; pqEpoch++) {
     certs.push({ opening: { pqEpoch, keyIds }, newKeyIds: keyIds, proofs: [],
@@ -102,8 +131,14 @@ async function signedHistory() {
       { update_nonce: 2, op: "SET_MODULE", block_bytes: bytesToHex(laterBlock), published_on: [] }],
     pq_changes: descriptor.pq_changes.map(c => c.pq_epoch === 5 ? { ...c, after_update_nonce: 2 } : c),
   };
-  return { descriptor, withLaterConfig, keys, keyIds, migration, migra, copy, pair, root, upgrade,
-    first: await upgrade(1, 3), second: await upgrade(2, 5) };
+  // A REPLACE after INIT_RESERVE, with every certificate recorded after the REPLACE.
+  const replaced = await replace(2, slotHashes, root(1), salt, checkModuleCode("0x6003"), 4);
+  const withReplace: RecoveryDescriptor = {
+    ...descriptor, migra, updates: [...descriptor.updates, replaced.record],
+    pq_changes: descriptor.pq_changes.map(c => ({ ...c, after_update_nonce: 2 })),
+  };
+  return { descriptor, withLaterConfig, withReplace, keys, keyIds, migration, migra, copy, pair, root, upgrade,
+    slotHashes, salt, initReserve, replace, first: await upgrade(1, 3), second: await upgrade(2, 5) };
 }
 
 // Reuse the same signed operations across independent copies and authorization failures.
@@ -144,6 +179,98 @@ test("eager migration slices signed certificates and switches subsequent opening
   assert.deepEqual(targets[3]!.actions.map(a => a.kind), ["pq_cert"]);
   assert.equal(targets[4]!.status, "diverged");
   assert.deepEqual(targets[4]!.actions, []);
+});
+
+/** The operation of each classical update in a plan, in order. */
+const configOps = (actions: readonly MultichainFanoutAction[]) =>
+  actions.filter(a => a.kind === "config").map(a => decodeConfigCalldata(a.calldata).block.op);
+
+test("eager migration drops a REPLACE recorded before the certificate that MIGRA needs", async () => {
+  const { withReplace, migra, migration, copy, slotHashes, salt, keyIds } = await fixture;
+  // This MIGRA starts at epoch 2, and the certificate that installs epoch 2 is recorded after the REPLACE.
+  const { targets } = planMultichainFanout(withReplace, [fresh, copy(1), copy(2), copy(3)], { eagerMigra: true });
+  assert.deepEqual(targets.map(t => t.actions.map(a => a.kind)), [
+    ["initialize", "config", "pq_cert", "migra", "pq_cert"],
+    ["pq_cert", "migra", "pq_cert"],
+    ["migra", "pq_cert"],
+    ["migra", "pq_cert"],
+  ]);
+  assert.deepEqual(configOps(targets[0]!.actions), [OP_INIT_RESERVE]);
+  for (const actions of [targets[0]!.actions.slice(2), targets[1]!.actions]) {
+    // The certificate opens the configuration the copy holds, not the one the skipped REPLACE would have left.
+    const { certificates } = decodePqCertCalldata(actions[0]!.calldata, false);
+    assert.equal(certificates.length, 1);
+    assert.deepEqual(certificates[0]!.opening, { n: 3, slotHashes, pqEpoch: 1, keyIds, salt });
+    assert.equal(actions[1]!.calldata, migra);
+    const later = decodePqCertCalldata(actions[2]!.calldata, true).certificates;
+    assert.deepEqual(later.map(c => c.opening.pqEpoch), [4]);
+  }
+  assert.equal(targets[2]!.actions[0]!.calldata, migra);
+  assert.equal(targets[3]!.actions[0]!.calldata,
+    bytesToHex(encodeMigraCalldata({ ...migration, certificates: migration.certificates.slice(1) })));
+
+  // Without a requested migration the REPLACE is still delivered, even though the descriptor holds a signed MIGRA.
+  for (const options of [undefined, { eagerMigra: false }]) {
+    const classical = planMultichainFanout(withReplace, [fresh, copy(1)], options).targets;
+    assert.deepEqual(classical.map(t => t.actions.map(a => a.kind)), [
+      ["initialize", "config", "config", "pq_cert"], ["config", "pq_cert"],
+    ]);
+    assert.deepEqual(classical.map(t => configOps(t.actions)), [[OP_INIT_RESERVE, OP_REPLACE], [OP_REPLACE]]);
+  }
+});
+
+test("eager migration follows INIT_RESERVE immediately and drops the REPLACE after it", async () => {
+  const { withReplace, descriptor, migration, keyIds, pair, root } = await fixture;
+  const migraCalldata = bytesToHex(encodeMigraCalldata({
+    ...migration, opening: { pqEpoch: 1, keyIds }, certificates: [],
+    pair: await pair(migraDigest(descriptor.account, root(1), ZERO_ADDRESS, ZERO_WORD, ZERO_WORD)),
+  }));
+  const { targets } = planMultichainFanout(withReplace, [fresh, { ...fresh, anchored: true }], { migraCalldata });
+  assert.deepEqual(targets.map(t => t.actions.map(a => a.kind)), [
+    ["initialize", "config", "migra", "pq_cert"], ["config", "migra", "pq_cert"],
+  ]);
+  for (const { actions } of targets) {
+    assert.deepEqual(configOps(actions), [OP_INIT_RESERVE]);
+    assert.equal(actions.at(-2)!.calldata, migraCalldata);
+    // All certificates were recorded after the dropped REPLACE. They follow MIGRA in the PQ mode form.
+    const { certificates } = decodePqCertCalldata(actions.at(-1)!.calldata, true);
+    assert.deepEqual(certificates.map(c => c.opening.pqEpoch), [1, 2, 3, 4]);
+  }
+});
+
+test("eager migration keeps the classical updates that INIT_RESERVE builds on", async () => {
+  const { descriptor, migra, slotHashes, keyIds, root, initReserve, replace } = await fixture;
+  const [salt1, salt2, salt3] = [checkModuleCode("0x6004"), checkModuleCode("0x6005"), checkModuleCode("0x6006")];
+  const before = await replace(1, slotHashes, ZERO_WORD, ZERO_WORD, salt1, 4);
+  const reserve = bytesToHex(await initReserve(2, before.slots, salt1, salt2));
+  const after = await replace(3, before.slots, root(1), salt2, salt3, 5);
+  const history: RecoveryDescriptor = {
+    ...descriptor, migra,
+    updates: [before.record, { update_nonce: 2, op: "INIT_RESERVE", block_bytes: reserve, published_on: [] }, after.record],
+    pq_changes: descriptor.pq_changes.map(c => ({ ...c, after_update_nonce: 3 })),
+  };
+  const { actions } = planMultichainFanout(history, [fresh], { eagerMigra: true }).targets[0]!;
+  assert.deepEqual(actions.map(a => a.kind), ["initialize", "config", "config", "pq_cert", "migra", "pq_cert"]);
+  assert.deepEqual(configOps(actions), [OP_REPLACE, OP_INIT_RESERVE]);
+  assert.deepEqual(decodePqCertCalldata(actions[3]!.calldata, false).certificates[0]!.opening,
+    { n: 3, slotHashes: before.slots, pqEpoch: 1, keyIds, salt: salt2 });
+  assert.equal(actions[4]!.calldata, migra);
+});
+
+test("a PQ mode copy with a lower update nonce skips closed updates and takes the pending certificate", async () => {
+  const { withReplace, copy } = await fixture;
+  // MIGRA ran at epoch 4 before the REPLACE arrived, so the copy stays at update nonce 1 with that prefix.
+  const migrated = { ...copy(4), modePq: true };
+  const current = { ...copy(5), modePq: true, commitmentHigh: copy(4).commitmentHigh! };
+  assert.ok(migrated.updateNonce < withReplace.updates.length);
+  for (const options of [undefined, { eagerMigra: true }]) {
+    const { targets } = planMultichainFanout(withReplace, [migrated, current], options);
+    assert.deepEqual(targets.map(t => t.status), ["catch_up", "synced"]);
+    const { actions } = targets[0]!;
+    assert.deepEqual(actions.map(a => a.kind), ["pq_cert"]);
+    const { certificates } = decodePqCertCalldata(actions[0]!.calldata, true);
+    assert.deepEqual(certificates.map(c => c.opening.pqEpoch), [4]);
+  }
 });
 
 test("explicit migration checks the final pair, bundled signatures and reserve chain even without targets", async () => {
