@@ -8,7 +8,7 @@ A seed phrase creates a single point of failure: restoring it never revokes a st
 
 ## Status
 
-**`v0.13.0` · Testnets only · Unaudited (external audit pending) · Physical devices untested · Do not hold real funds.** Reference candidate (`canonical: false`). [Security policy](SECURITY.md) · [Evidence](docs/evidence.md) · [Testnet deployments](#testnet-deployments)
+**`v0.14.0` · Testnets only · Unaudited (external audit pending) · Physical devices untested · Do not hold real funds.** Reference candidate (`canonical: false`). [Security policy](SECURITY.md) · [Evidence](docs/evidence.md) · [Testnet deployments](#testnet-deployments)
 
 [![ci](https://github.com/glaux-eth/glaux/actions/workflows/ci.yml/badge.svg)](https://github.com/glaux-eth/glaux/actions/workflows/ci.yml)
 [![Licence: MIT](https://img.shields.io/badge/Licence-MIT-blue.svg)](docs/licences.md)
@@ -70,7 +70,7 @@ npm install @glaux-eth/sdk
 npm install @glaux-eth/slh-dsa-verifier
 ```
 
-`@glaux-eth/slh-dsa-verifier` (`0.2.0`) is a separate Solidity package. `@glaux-eth/sdk` (`0.13.0` in this release; npm currently serves `0.12.0` under `latest` and `alpha` until `0.13.0` is published; runtime dependencies `@noble/curves` and `@noble/hashes` only) ships with:
+`@glaux-eth/slh-dsa-verifier` (`0.2.0`) is a separate Solidity package. `@glaux-eth/sdk` (`0.14.0` in this release; npm currently serves `0.12.0` under `latest` and `alpha` until `0.14.0` is published; runtime dependencies `@noble/curves` and `@noble/hashes` only) ships with:
 
 - **Offline pre-deposit checks:** verify counterfactual addresses and every classical and `SLH-DSA` birth proof (`glaux-sdk verify-address`), screen destinations for lookalikes and EIP-7702 delegates (`preflightGuards`), and catch shared passkey relying-party IDs (`auditPasskeyRpIds`).
 - **Server-free recovery:** rebuild account state from chain history, export AES-256-GCM recovery descriptors (`glaux.encrypted-backup.v1`), decode calldata risks before signing via the [independent intent verifier](sdk/src/intent/verifier.ts), and support EIP-5792 and EntryPoint v0.7 (v0.8/v0.9 operation hashes are for off-chain tooling only; the account accepts v0.7).
@@ -114,7 +114,7 @@ See [BUILDING.md](BUILDING.md), [docs/assurance-status.md](docs/assurance-status
 - [slh-dsa-verifier](https://github.com/glaux-eth/slh-dsa-verifier) — standalone Solidity verifier package (`v0.2.0`; core `GlauxSlhVerifier.sol` unchanged from `v0.1.0`).
 - [leansphincs-verifier](https://github.com/glaux-eth/leansphincs-verifier) — standalone Keccak-256 `leanSPHINCS-160` Solidity and Yul verifier (`v0.1.0`; about 93.1k execution gas, unaudited, testnets and local tests only, not a FIPS 205 parameter set).
 - [fips205-evm-bench](https://github.com/glaux-eth/fips205-evm-bench) — FIPS 205 verification benchmarks on the EVM.
-- [pq-stark-prover](https://github.com/glaux-eth/pq-stark-prover) (`v0.9.0`, preserving the frozen `v0.3.1` Mainnet batch verifier and the cubic quorum program ID from `v0.5.1`) — batched signature verification, quartic Goldilocks (`Fp4`) recursive verifiers (`Fp4Compact128` and two-contract single-statement L2 with `ERC-8569` / `ERC-1271` adapters), streaming Merkle commitments in `quorum-zk`, blinded Zero-DKG STARK threshold quorums (`ERC-8569` `0xcf61b5e4`), hardened Merge Tree L2 Solidity verifier (`C16`–`C16384`), and six-scheme post-quantum direct and STARK L2 Solidity verifiers (`SLH-DSA-SHA2-128s`, `leanSPHINCS-160`, `Falcon-512`, `ML-DSA-65`, experimental `Calendar-SHRINCS`, and stateful `leanXMSS`).
+- [pq-stark-prover](https://github.com/glaux-eth/pq-stark-prover) (`v1.0.0`, preserving the frozen `v0.3.1` Mainnet batch verifier and the cubic quorum program ID from `v0.5.1`) — batched signature verification, quartic Goldilocks (`Fp4`) recursive verifiers (`Fp4Compact128 V2` verified on Ethereum Sepolia, and two-contract single-statement L2 with `ERC-8569` / `ERC-1271` adapters), streaming Merkle commitments in `quorum-zk`, blinded Zero-DKG STARK threshold quorums (`ERC-8569` `0xcf61b5e4`), hardened Merge Tree L2 Solidity verifier (`C16`–`C16384`), and six-scheme post-quantum direct and STARK L2 Solidity verifiers (`SLH-DSA-SHA2-128s`, `leanSPHINCS-160`, `Falcon-512`, `ML-DSA-65`, experimental `Calendar-SHRINCS`, and stateful `leanXMSS`). The six direct verifier suites have live receipts on Ethereum, Base, OP, and Arbitrum Sepolia. [Testnet receipts](https://github.com/glaux-eth/pq-stark-prover/blob/v1.0.0/quorum/reports/v1-testnet/README.md)
 - [glaux-eth/.github](https://github.com/glaux-eth/.github) — organization profile and repository index.
 
 ## Operational limits
