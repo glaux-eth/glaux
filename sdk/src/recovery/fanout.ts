@@ -67,7 +67,10 @@ export interface MultichainFanoutPlan {
 export interface MultichainFanoutOptions {
   readonly trustedManifest?: DeploymentManifest;
   readonly allowNonCanonical?: boolean;
-  /** Fan out the descriptor's signed migration to unmigrated copies. */
+  /**
+   * Fan out the descriptor's signed migration to unmigrated copies as early as possible. Classical updates that the
+   * migration does not need are left out, since PQ mode closes them.
+   */
   readonly eagerMigra?: boolean;
   /** Explicit signed migration. Implies eagerMigra and takes precedence over descriptor.migra. */
   readonly migraCalldata?: Hex;
@@ -194,6 +197,8 @@ interface MigrationPlan {
   readonly migra: Migra;
   readonly explicit: boolean;
   readonly startEpoch: number;
+  /** Nonce of the last INIT_RESERVE needed to reach startEpoch, or zero. Later classical updates are left out. */
+  readonly lastUpdateNonce: number;
   readonly state: DerivedHistoryState;
 }
 
@@ -208,7 +213,11 @@ function prepareMigration({ descriptor, timeline }: History, explicit?: Hex): Mi
   const migra = decodeDescriptorMigration(descriptor, payload);
   const epoch = migra.opening.pqEpoch;
   const state = timeline.find(item => item.state.pqEpoch === epoch)!.state;
-  return { migra, explicit: explicit !== undefined, startEpoch: epoch - migra.certificates.length, state };
+  const startEpoch = epoch - migra.certificates.length;
+  const lastUpdateNonce = timeline.reduce((last, item) =>
+    item.record && "op" in item.record && item.record.op === "INIT_RESERVE" && item.state.pqEpoch <= startEpoch ?
+      item.state.updateNonce : last, 0);
+  return { migra, explicit: explicit !== undefined, startEpoch, lastUpdateNonce, state };
 }
 
 function validRuntimeHash(hash: Hex32 | undefined): boolean {
@@ -385,6 +394,10 @@ function planCopy(
     if (record === null) continue;
     if ("block_bytes" in record) {
       if (effectiveModePq || record.update_nonce <= classical.updateNonce) continue;
+      // Only INIT_RESERVE and the updates it builds on lead to MIGRA. Any other update would delay it and keep the
+      // classical keys in charge for longer. `classical` stays at the copy's own configuration, so certificates
+      // recorded after a skipped update still open the commitment the copy holds.
+      if (migration && record.update_nonce > migration.lastUpdateNonce) continue;
       if (coreEpoch !== 0) {
         return diverged("Cannot emit classical config updates on an upgraded core");
       }
@@ -413,6 +426,7 @@ function planCopy(
 
 /**
  * Plan calls from each reported state to the descriptor head, without RPC or signing.
+ * Classical updates closed by PQ mode, or by a requested migration, are left out.
  * Unanchored copies initialize through GlauxEntry, which deploys the clone if needed. Confirm non-empty
  * GlauxEntry code on each target network first. Before advancing, verify Configured, KeyChanged or PqChanged
  * logs as applicable (or read state() and pqRoot()). A receipt with status 1 alone cannot prove execution.
