@@ -1439,20 +1439,34 @@ def _check_migrations(
                 _verify_certificate_signatures(descriptor.account, old.pq_root, new.pq_root, cert, "MIGRA")
             epoch += 1
         state = reserves.get(epoch)
-        if state is None or migration.opening.key_ids != state.key_ids:
+        if state is None:
             raise DescriptorError("MIGRA opens an unknown reserve")
-        if not crypto.valid_module_pair(migration.module, migration.module_code_hash):
-            raise DescriptorError("MIGRA module and code hash disagree")
-        if migration.pair.a.index >= migration.pair.b.index:
-            raise DescriptorError("MIGRA requires two ordered reserve keys")
-        digest = crypto.migra_digest(
-            descriptor.account, state.pq_root, migration.module, migration.module_code_hash, migration.init_policy_hash
-        )
-        for leg in (migration.pair.a, migration.pair.b):
-            if crypto.key_id(leg.pk) != state.key_ids[leg.index]:
-                raise DescriptorError("MIGRA key is outside the reserve")
-            if verify_signatures:
-                _require_slh_sig(leg.pk, digest, leg.sig, "MIGRA signature")
+        check_migra_tail(state, migration, verify_signatures=verify_signatures)
+
+
+def check_migra_tail(
+    state: DerivedAccountState, migration: codec.MigraPayload, *, verify_signatures: bool = True
+) -> None:
+    """Check the part of `migration` behind its certificates against `state`, the state those certificates leave.
+
+    The tail must open the reserve of `state`, and two ordered keys of that reserve must sign its root together with
+    the module, the module code hash and the initial policy (Specification §7.8).
+    """
+    opening = migration.opening
+    if (opening.pq_epoch, opening.key_ids, opening.pq_root) != (state.pq_epoch, state.key_ids, state.pq_root):
+        raise DescriptorError("MIGRA opens an unknown reserve")
+    if not crypto.valid_module_pair(migration.module, migration.module_code_hash):
+        raise DescriptorError("MIGRA module and code hash disagree")
+    if migration.pair.a.index >= migration.pair.b.index:
+        raise DescriptorError("MIGRA requires two ordered reserve keys")
+    digest = crypto.migra_digest(
+        state.account, state.pq_root, migration.module, migration.module_code_hash, migration.init_policy_hash
+    )
+    for leg in (migration.pair.a, migration.pair.b):
+        if crypto.key_id(leg.pk) != state.key_ids[leg.index]:
+            raise DescriptorError("MIGRA key is outside the reserve")
+        if verify_signatures:
+            _require_slh_sig(leg.pk, digest, leg.sig, "MIGRA signature")
 
 
 def validate_descriptor(descriptor: RecoveryDescriptor, *, verify_signatures: bool = True) -> DerivedAccountState:

@@ -133,7 +133,7 @@
         <form id="plan-form">
           <fieldset data-app disabled>
             <label class="field"
-              ><span>Recovery descriptor, exported bundle, birth segment, or signed blocks</span
+              ><span>Recovery descriptor, encrypted backup, exported bundle, birth segment, or signed blocks</span
               ><textarea
                 id="package"
                 class="code"
@@ -144,6 +144,25 @@
               ></textarea>
             </label>
             <label class="field"><span>Or load a JSON file</span><input id="package-file" type="file" accept=".json,application/json" /></label>
+            <div id="backup" hidden>
+              <p class="note info">
+                This is an encrypted backup. It is decrypted here, in this page. Neither the file nor the passphrase is
+                sent or stored.
+              </p>
+              <label class="field"
+                ><span>Backup passphrase</span
+                ><input
+                  id="backup-passphrase"
+                  type="password"
+                  autocomplete="off"
+                  autocapitalize="off"
+                  spellcheck="false"
+                  aria-describedby="backup-hint"
+              /></label>
+              <p id="backup-hint" class="muted">
+                Only the passphrase chosen when this file was made. Never type a wallet seed phrase or a private key here.
+              </p>
+            </div>
             <label class="field"
               ><span>Signed spend for this network, optional (<code>glaux.spend</code> calldata)</span
               ><textarea id="spend" class="code" rows="3" autocomplete="off" spellcheck="false" placeholder="0xd8e7e184…"></textarea>
@@ -177,7 +196,8 @@
         <h2><span class="number">5</span> Catch up all chains</h2>
         <p>
           Compares exported data of one account from several chains, finds the chains that lag behind, and builds the
-          transactions each one still needs. This works offline. Gaps and conflicting changes stop the plan.
+          transactions each one still needs. This works offline. Gaps and conflicting changes stop the plan. When the
+          history is whole, it can be saved as one merged recovery descriptor.
         </p>
         <form id="catch-up-form">
           <fieldset data-app disabled>
