@@ -77,6 +77,7 @@ export {
 } from "./chain.js";
 
 export * from "./backup.js";
+export * from "./capsule.js";
 export * from "./fanout.js";
 export { type CheckModuleCodeOptions, assertModuleCodeStable } from "../commitment.js";
 export * from "../guards/rpId.js";
