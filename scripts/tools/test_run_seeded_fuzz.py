@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import subprocess
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -15,6 +16,9 @@ COMMIT = "abcd" * 10
 SEED = "0x" + "0aBc" * 16
 SUITE = "test/Example.t.sol:ExampleTest"
 BUILD_OK = subprocess.CompletedProcess(["forge", "build"], 0)
+GIT_OK = subprocess.CompletedProcess(["git"], 0, stdout=COMMIT + "\n")
+FUZZ_DIR = "FOUNDRY_FUZZ_FAILURE_PERSIST_DIR"
+INVARIANT_DIR = "FOUNDRY_INVARIANT_FAILURE_PERSIST_DIR"
 
 
 def forge_result(*statuses, returncode=0, runs=8, duration="1ms"):
@@ -27,16 +31,26 @@ def forge_result(*statuses, returncode=0, runs=8, duration="1ms"):
     )
 
 
+def invariant_result(*statuses, returncode=0, runs=32, calls=1024, **extra):
+    kind = {"Invariant": {"runs": runs, "calls": calls, "reverts": 0, **extra}}
+    results = {f"invariant_case{index}()": {"status": status, "kind": kind} for index, status in enumerate(statuses)}
+    return subprocess.CompletedProcess(["forge"], returncode, stdout=json.dumps({SUITE: {"test_results": results}}))
+
+
+def campaign_args(report, *extra):
+    return ["--json-out", str(report), "--fuzz-runs", "8", "--fuzz-seed", SEED, *extra]
+
+
 @pytest.fixture
 def campaign(monkeypatch, tmp_path):
     monkeypatch.setattr(fuzz, "REPO_ROOT", tmp_path)
-    git = subprocess.CompletedProcess(["git"], 0, stdout=COMMIT + "\n")
+    monkeypatch.setattr(fuzz, "monotonic", Mock(return_value=0.0))
     command = Mock()
     monkeypatch.setattr(fuzz.subprocess, "run", command)
     report = tmp_path / "report.json"
-    args = ["--json-out", str(report), "--fuzz-runs", "8", "--fuzz-seed", SEED]
+    args = campaign_args(report)
 
-    def run(*responses, arguments=args, git_response=git):
+    def run(*responses, arguments=args, git_response=GIT_OK):
         command.reset_mock()
         command.side_effect = [git_response, *responses]
         return fuzz.main(arguments)
@@ -125,13 +139,15 @@ def test_report_is_deterministic_and_preserves_inline_runs(campaign):
         "commit": COMMIT,
         "seed": SEED,
         "runs": 8,
+        "profile_selection": "both",
         "profiles": {
             "prague": {
                 "passed": 1, "failed": 0, "skipped": 0, "returncode": 0, "status": "passed", "run_overrides": {},
+                "duration_seconds": 0.0,
             },
             "osaka": {
                 "passed": 1, "failed": 0, "skipped": 1, "returncode": 0, "status": "passed",
-                "run_overrides": {f"{SUITE} testFuzz_case0(uint256)": 4096},
+                "run_overrides": {f"{SUITE} testFuzz_case0(uint256)": 4096}, "duration_seconds": 0.0,
             },
         },
     }
@@ -145,6 +161,7 @@ def test_nonzero_forge_exit_fails_even_with_a_pass(campaign, statuses, returncod
     profiles = json.loads(report.read_bytes())["profiles"]
     assert profiles["prague"] == {
         "failed": failed, "passed": 1, "returncode": returncode, "skipped": 0, "status": "failed", "run_overrides": {},
+        "duration_seconds": 0.0,
     }
     assert profiles["osaka"]["status"] == "passed"
 
@@ -164,6 +181,7 @@ def test_all_skipped_profile_is_an_error(campaign):
     profiles = json.loads(report.read_bytes())["profiles"]
     assert profiles["prague"] == {
         "status": "error", "returncode": 0, "passed": 0, "failed": 0, "skipped": 2, "run_overrides": {},
+        "duration_seconds": 0.0,
     }
     assert profiles["osaka"]["status"] == "passed"
 
@@ -236,3 +254,259 @@ def test_git_failure_exits_two(campaign):
 def test_report_write_error_exits_two(campaign, tmp_path):
     run, _, _ = campaign
     assert run(arguments=["--dry-run", "--json-out", str(tmp_path)]) == 2
+
+
+def test_summary_write_error_exits_two(campaign, tmp_path):
+    run, _, report = campaign
+    assert run(arguments=["--dry-run", "--json-out", str(report), "--out-summary", str(tmp_path)]) == 2
+
+
+@pytest.mark.parametrize("use_symlink", [False, True])
+def test_json_and_summary_cannot_share_a_path(campaign, tmp_path, use_symlink):
+    run, command, report = campaign
+    original = '{"existing": true}\n'
+    report.write_text(original, encoding="utf-8")
+    summary = report
+    if use_symlink:
+        summary = tmp_path / "summary.md"
+        summary.symlink_to(report)
+    arguments = ["--dry-run", "--out-json", str(report), "--out-summary", str(summary)]
+    with pytest.raises(SystemExit) as exc:
+        run(arguments=arguments)
+    assert exc.value.code == 2
+    command.assert_not_called()
+    assert report.read_text(encoding="utf-8") == original
+
+
+def test_run_limit_is_one_hundred_thousand():
+    assert fuzz.DEFAULT_RUNS == 1024
+    assert fuzz.parse_runs("100000") == fuzz.MAX_RUNS == 100_000
+    for value in ("100001", "999999"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            fuzz.parse_runs(value)
+
+
+@pytest.mark.parametrize(
+    "selection, configs",
+    [
+        ("prague", ["foundry.toml"]),
+        ("osaka", ["foundry.osaka.toml"]),
+        ("both", ["foundry.toml", "foundry.osaka.toml"]),
+    ],
+)
+def test_profile_selection(campaign, selection, configs):
+    run, command, report = campaign
+    responses = [BUILD_OK, forge_result("Success")] * len(configs)
+    assert run(*responses, arguments=campaign_args(report, "--profile", selection)) == 0
+    calls = command.call_args_list[1:]
+    assert [call.args[0][1] for call in calls] == ["build", "test"] * len(configs)
+    assert [call.kwargs["env"]["FOUNDRY_CONFIG"] for call in calls[1::2]] == configs
+    payload = json.loads(report.read_bytes())
+    assert payload["profile_selection"] == selection
+    assert len(payload["profiles"]) == len(configs)
+
+
+def test_unknown_profile_exits_two(campaign):
+    run, command, report = campaign
+    with pytest.raises(SystemExit) as exc:
+        run(arguments=campaign_args(report, "--profile", "cancun"))
+    assert exc.value.code == 2
+    command.assert_not_called()
+
+
+@pytest.mark.parametrize("extra", [[], ["--no-invariants"]])
+def test_invariants_are_opt_in(campaign, extra):
+    run, command, report = campaign
+    success = forge_result("Success")
+    assert run(BUILD_OK, success, BUILD_OK, success, arguments=campaign_args(report, *extra)) == 0
+    assert command.call_count == 5
+    for result in json.loads(report.read_bytes())["profiles"].values():
+        assert "invariants" not in result
+
+
+def test_invariant_commands(campaign):
+    run, command, report = campaign
+    fuzzed, invariants = forge_result("Success"), invariant_result("Success")
+    responses = [BUILD_OK, fuzzed, invariants] * 2
+    assert run(*responses, arguments=campaign_args(report, "--include-invariants")) == 0
+
+    calls = command.call_args_list
+    assert [call.args[0][1] for call in calls[1:]] == ["build", "test", "test"] * 2
+    for fuzz_call, call, profile, out, cache in (
+        (calls[2], calls[3], "prague", "out", "cache"),
+        (calls[5], calls[6], "osaka", "out-osaka", "cache/osaka"),
+    ):
+        args = call.args[0]
+        assert args[:3] == ["forge", "test", "--offline"]
+        assert "--json" in args
+        assert "--fuzz-runs" not in args
+        for flag, value in (
+            ("--fuzz-seed", SEED), ("--threads", "1"), ("--out", out), ("--cache-path", cache),
+            ("--match-test", "^invariant_"), ("--no-match-path", "test/pqb-*"),
+        ):
+            assert args[args.index(flag) + 1] == value
+        assert ("--code-size-limit" in args) == (profile == "osaka")
+        env = call.kwargs["env"]
+        assert env["FOUNDRY_CONFIG"] == fuzz_call.kwargs["env"]["FOUNDRY_CONFIG"]
+        assert env[FUZZ_DIR] == env[INVARIANT_DIR]
+        assert Path(env[FUZZ_DIR]).parts[-2:] == (profile, "invariant")
+        assert Path(fuzz_call.kwargs["env"][FUZZ_DIR]).parts[-2:] == (profile, "fuzz")
+    osaka = calls[6].args[0]
+    assert osaka[osaka.index("--code-size-limit") + 1] == "300000"
+
+
+def test_invariant_report_and_summary(campaign, monkeypatch, tmp_path):
+    monkeypatch.setattr(fuzz, "monotonic", Mock(side_effect=[10.0, 12.5, 20.0, 21.25]))
+    run, _, _ = campaign
+    report = tmp_path / "out.json"
+    summary = tmp_path / "summary.md"
+    summary.write_text("earlier\n", encoding="utf-8")
+    arguments = [
+        "--out-json", str(report), "--out-summary", str(summary), "--fuzz-runs", "8", "--fuzz-seed", SEED,
+        "--profile", "prague", "--include-invariants",
+    ]
+    # Forge 1.7.1 emits aggregate counters, per-handler metrics, and no depth.
+    invariants = invariant_result(
+        "Success", reverts=3, metrics={"test/Handler.sol:Handler.act": {"calls": 1024, "reverts": 3, "discards": 0}},
+        failed_corpus_replays=0, optimization_best_value=None,
+    )
+    assert run(BUILD_OK, forge_result("Success"), invariants, arguments=arguments) == 0
+
+    result = json.loads(report.read_bytes())["profiles"]["prague"]
+    assert result["duration_seconds"] == 2.5
+    name = f"{SUITE} invariant_case0()"
+    assert result["invariants"] == {
+        "status": "passed", "returncode": 0, "count": 1, "passed": 1, "failed": 0, "skipped": 0,
+        "duration_seconds": 1.25, "tests": {name: {"status": "passed", "runs": 32, "calls": 1024, "reverts": 3}},
+    }
+    text = summary.read_text(encoding="utf-8")
+    assert text.startswith("earlier\n### Seeded fuzz assurance\n")
+    assert f"- Seed: `{SEED}`" in text
+    assert "- Profile selection: `prague`" in text
+    assert "| prague | fuzz | passed | 1 | 0 | 0 | 2.5 |" in text
+    assert "| prague | invariant | passed | 1 | 0 | 0 | 1.25 |" in text
+    assert f"| prague | `{name}` | passed | 32 | - | 1024 | 3 |" in text
+
+
+def test_invariant_depth_is_recorded_when_forge_reports_it(campaign):
+    run, _, report = campaign
+    arguments = campaign_args(report, "--profile", "prague", "--include-invariants")
+    assert run(BUILD_OK, forge_result("Success"), invariant_result("Success", depth=32), arguments=arguments) == 0
+    tests = json.loads(report.read_bytes())["profiles"]["prague"]["invariants"]["tests"]
+    assert tests[f"{SUITE} invariant_case0()"]["depth"] == 32
+
+
+@pytest.mark.parametrize(
+    "response, status, count",
+    [
+        pytest.param(subprocess.CompletedProcess(["forge"], 0, stdout="{}"), "error", 0, id="no-match"),
+        pytest.param(subprocess.CompletedProcess(["forge"], 0, stdout="No tests"), "error", 0, id="not-json"),
+        pytest.param(invariant_result("Skipped"), "error", 1, id="all-skipped"),
+        pytest.param(invariant_result("Success", runs=0), "error", 0, id="zero-runs"),
+        pytest.param(invariant_result("Success", calls=None), "error", 0, id="invalid-calls"),
+        pytest.param(invariant_result("Success", reverts=-1), "error", 0, id="invalid-reverts"),
+        pytest.param(forge_result("Success"), "error", 0, id="not-invariant"),
+        pytest.param(invariant_result("Success", "Failure", returncode=1), "failed", 2, id="failure"),
+        pytest.param(invariant_result("Success", returncode=7), "failed", 1, id="forge-exit"),
+        pytest.param(FileNotFoundError("forge"), "error", 0, id="missing-forge"),
+    ],
+)
+def test_invariant_problems_fail_closed(campaign, response, status, count):
+    run, _, report = campaign
+    arguments = campaign_args(report, "--profile", "prague", "--include-invariants")
+    assert run(BUILD_OK, forge_result("Success"), response, arguments=arguments) == 1
+    result = json.loads(report.read_bytes())["profiles"]["prague"]
+    assert result["status"] == "passed"
+    assert result["invariants"]["status"] == status
+    assert result["invariants"]["count"] == count
+
+
+def test_invariant_setup_failure_is_not_counted_as_a_campaign(campaign, capsys):
+    run, _, report = campaign
+    response = subprocess.CompletedProcess(["forge"], 1, stdout=json.dumps({
+        SUITE: {"test_results": {"setUp()": {
+            "status": "Failure", "reason": "vm.getCode: no matching artifact found", "kind": {"Unit": {"gas": 0}},
+        }}},
+    }))
+    arguments = campaign_args(report, "--profile", "prague", "--include-invariants")
+    assert run(BUILD_OK, forge_result("Success"), response, arguments=arguments) == 1
+    phase = json.loads(report.read_bytes())["profiles"]["prague"]["invariants"]
+    assert (phase["status"], phase["returncode"], phase["count"], phase["failed"], phase["tests"]) == (
+        "failed", 1, 0, 0, {},
+    )
+    assert "setUp() failed: 'vm.getCode: no matching artifact found'" in capsys.readouterr().err
+
+
+def test_fuzz_failure_still_runs_invariants(campaign):
+    run, command, report = campaign
+    arguments = campaign_args(report, "--include-invariants")
+    assert run(
+        BUILD_OK, forge_result("Failure", returncode=1), invariant_result("Success"),
+        BUILD_OK, forge_result("Success"), invariant_result("Success"), arguments=arguments,
+    ) == 1
+    assert command.call_count == 7
+    profiles = json.loads(report.read_bytes())["profiles"]
+    assert profiles["prague"]["status"] == "failed"
+    assert profiles["prague"]["invariants"]["status"] == "passed"
+    assert profiles["osaka"]["status"] == "passed"
+    assert profiles["osaka"]["invariants"]["status"] == "passed"
+
+
+def test_build_failure_marks_invariants_as_error(campaign):
+    run, command, report = campaign
+    build_failed = subprocess.CompletedProcess(["forge", "build"], 3)
+    arguments = campaign_args(report, "--profile", "osaka", "--include-invariants")
+    assert run(build_failed, arguments=arguments) == 1
+    assert command.call_count == 2
+    assert json.loads(report.read_bytes())["profiles"]["osaka"]["invariants"]["status"] == "error"
+
+
+def test_dry_run_with_invariants(campaign, capsys):
+    run, command, report = campaign
+    arguments = campaign_args(report, "--dry-run", "--profile", "osaka", "--include-invariants")
+    assert run(arguments=arguments) == 0
+    command.assert_called_once()
+    assert "--match-test '^invariant_'" in capsys.readouterr().out
+    profiles = json.loads(report.read_bytes())["profiles"]
+    assert list(profiles) == ["osaka"]
+    assert profiles["osaka"]["invariants"]["status"] == "dry-run"
+
+
+def saving_forge(directories):
+    """Stand in for Forge and save one file in each counterexample directory."""
+
+    def run(args, **kwargs):
+        if args[0] == "git":
+            return GIT_OK
+        if args[1] == "build":
+            return BUILD_OK
+        directory = Path(kwargs["env"][FUZZ_DIR])
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "counterexample").write_text("saved", encoding="utf-8")
+        directories.append(directory)
+        return invariant_result("Success") if "^invariant_" in args else forge_result("Success")
+
+    return run
+
+
+def test_persisted_failures_are_kept_apart(campaign, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    _, command, report = campaign
+    directories = []
+    command.side_effect = saving_forge(directories)
+    arguments = campaign_args(report, "--include-invariants", "--persist-failures-dir", "failures/nested")
+    assert fuzz.main(arguments) == 0
+    root = tmp_path.resolve() / "failures/nested"
+    assert directories == [
+        root / profile / phase for profile in ("prague", "osaka") for phase in ("fuzz", "invariant")
+    ]
+    assert all((directory / "counterexample").is_file() for directory in directories)
+
+
+def test_default_failure_directory_is_removed(campaign):
+    _, command, report = campaign
+    directories = []
+    command.side_effect = saving_forge(directories)
+    assert fuzz.main(campaign_args(report, "--include-invariants")) == 0
+    assert len(set(directories)) == 4
+    assert not any(directory.exists() for directory in directories)
