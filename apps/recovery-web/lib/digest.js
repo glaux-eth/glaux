@@ -144,6 +144,11 @@
     for (const { name, type } of fields) {
       values[name] = type === "bytes32" ? bytes32(message[name], name) : typedUint(message[name], Number(type.slice(4)), name);
     }
+    if (primaryType === "GlauxConfig" || primaryType === "GlauxConfigVote") {
+      const { REPLACE, ADD, REMOVE } = G.OP;
+      const allowed = primaryType === "GlauxConfig" ? [REPLACE, ADD] : [REPLACE, ADD, REMOVE];
+      if (!allowed.includes(Number(values.op))) fail("bad-encoding", `${primaryType}: unsupported operation`);
+    }
     return {
       domain: { name: "Glaux", version: "1", verifyingContract: parseHex(account, { label: "account", bytes: 20 }) },
       types: { EIP712Domain: fieldsOf(TYPE_STRINGS.EIP712Domain), [primaryType]: fields },
@@ -174,15 +179,18 @@
   }
 
   function encodeCalls(calls) {
-    const items = calls.map(({ to, value, minCallGas, data }) => {
-      const target = parseHex(to, { label: "call target", bytes: 20 });
+    const items = Array.from(G.readArray(calls, "calls", 255), (call) => {
+      if (!G.isObject(call)) fail("bad-encoding", "call: expected an object");
+      const { to, value, minCallGas, data } = call;
+      const target = G.parseAddress(to, "call target");
       const payload = parseHex(data, { label: "call data" });
-      const wei = BigInt(value);
-      if (wei < 0n || wei >= 1n << 256n) fail("out-of-range", "call value does not fit in uint256");
+      const wei = BigInt(typedUint(value, 256, "call value"));
+      const gas = typedUint(minCallGas, 32, "call minimum gas");
+      if (gas === "0") fail("out-of-range", "call minimum gas must be positive");
       let digits = wei.toString(16);
       if (digits.length % 2) digits = "0" + digits;
       const amount = wei === 0n ? "0x" : "0x" + digits;
-      return concatHex(target, uintHex(hexLength(amount), 1), amount, uintHex(minCallGas, 4), uintHex(hexLength(payload), 3), payload);
+      return concatHex(target, uintHex(hexLength(amount), 1), amount, uintHex(gas, 4), uintHex(hexLength(payload), 3), payload);
     });
     return concatHex(uintHex(calls.length, 1), ...items);
   }

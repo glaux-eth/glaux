@@ -182,7 +182,8 @@ two of them to sign.
 - **Signing journal.** Before it asks for a signature, the page records the change in `localStorage`, by account and
   update nonce, or by account, chain and spend nonce. It then signs that content again if asked, but nothing else at
   the same place, even if the first attempt was declined or the spend has expired. To repeat a `REPLACE`, use the same
-  salt. The journal belongs to one browser and one origin: it cannot see what was signed elsewhere.
+  salt. The journal uses Web Locks to coordinate tabs on the same origin. Signing requires a browser with Web Locks
+  and access to local storage. The journal can only track what was signed in that browser on that origin.
 - Passkeys and WebCrypto need `https` or `localhost`. Signing is refused on a page opened from disk. A passkey signs
   only for the domain it was enrolled on, or a parent of the host that the page runs on.
 - The page does not read the chain before signing. Check in panel 1 that the data is current, and dry-run the result.

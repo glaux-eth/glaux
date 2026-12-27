@@ -698,6 +698,17 @@ describe("PQ reserve changes and MIGRA", () => {
   const MIGRA_3_FULL =
     SELECTORS["glaux.migra"] + "02" + CERTS[2].slice(2) + CERTS[3].slice(2) + migraTail(3, [[0, "44"], [1, "33"]]);
 
+  test("a migration held only in a snapshot closes classical signing", () => {
+    const pack = glaux.parsePackage(JSON.stringify(signedHistory((data) => {
+      data.snapshots = [{
+        chain_id: 421614, block_number: 1, block_hash: word(1), update_nonce: 2, pq_epoch: 3,
+        commitment: commitment(2, 3), pq_root: root(3), mode_pq: false, migra: MIGRA_3,
+      }];
+    })));
+    assert.equal(pack.migra, undefined);
+    assert.throws(() => glaux.signingState(pack), code("wrong-state"));
+  });
+
   /** History: birth, change to epoch 2, update 1, change to epoch 3, update 2. */
   const descriptor = (edit) => {
     const value = {
@@ -2684,6 +2695,7 @@ describe("static page", () => {
   });
 
   test("a page opened from disk loads the same files in the same order", () => {
+    assert.deepEqual(library.slice(library.indexOf("codec"), library.indexOf("planner") + 1), ["codec", "digest", "signing", "planner"]);
     const loaded = [];
     const listeners = new Map();
     const element = () => ({ addEventListener(type, handler) {
@@ -2811,7 +2823,34 @@ function memoryStorage() {
   return { items, getItem: (name) => (items.has(name) ? items.get(name) : null), setItem: (name, value) => items.set(name, value) };
 }
 
-const SECURE = { isSecureContext: true, location: { protocol: "https:", hostname: "localhost" } };
+function memoryLocks() {
+  const pending = new Map();
+  const held = new Set();
+  return {
+    held,
+    async request(name, _options, work) {
+      const previous = pending.get(name);
+      let release;
+      const turn = new Promise((resolve) => { release = resolve; });
+      pending.set(name, turn);
+      await previous;
+      held.add(name);
+      try {
+        return await work();
+      } finally {
+        held.delete(name);
+        if (pending.get(name) === turn) pending.delete(name);
+        release();
+      }
+    },
+  };
+}
+
+const SECURE = {
+  isSecureContext: true,
+  location: { protocol: "https:", hostname: "localhost" },
+  navigator: { locks: memoryLocks() },
+};
 
 /** A birth segment for `keys`. Its signatures are filler: the app does not check them. */
 function birthOf(keys) {
@@ -2895,13 +2934,18 @@ describe("signing digests", () => {
       const message = {
         updateNonce: pre.updateNonce, op: pre.op, index: pre.index, subject: pre.subject, newSalt: pre.newSalt,
       };
-      const typed = glaux.buildEip712TypedData(pre.account, {
-        primaryType: "GlauxConfigVote",
-        message: { ...message, voterIndex: seat, voterSlotHash: seatSlot(pre.account) },
-      });
-      assert.equal(glaux.voterSigningHash(ballot, 4, seat, seatSlot(pre.account)), walletDigest(typed), id);
-      const proof = glaux.buildEip712TypedData(pre.account, { primaryType: "GlauxConfig", message });
-      assert.equal(glaux.proofSigningHash(pre.account, 4, expected.structHash), walletDigest(proof), id);
+      const { REPLACE, ADD, REMOVE } = glaux.OP;
+      if ([REPLACE, ADD, REMOVE].includes(pre.op)) {
+        const typed = glaux.buildEip712TypedData(pre.account, {
+          primaryType: "GlauxConfigVote",
+          message: { ...message, voterIndex: seat, voterSlotHash: seatSlot(pre.account) },
+        });
+        assert.equal(glaux.voterSigningHash(ballot, 4, seat, seatSlot(pre.account)), walletDigest(typed), id);
+      }
+      if ([REPLACE, ADD].includes(pre.op)) {
+        const proof = glaux.buildEip712TypedData(pre.account, { primaryType: "GlauxConfig", message });
+        assert.equal(glaux.proofSigningHash(pre.account, 4, expected.structHash), walletDigest(proof), id);
+      }
       assert.equal(glaux.proofSigningHash(pre.account, 2, expected.structHash), expected.value, id);
     }
   });
@@ -2975,6 +3019,13 @@ describe("wallet signatures (kind 4)", () => {
       assert.throws(() => glaux.parseEthSignatureToCompact(signatureHex(good, v)), code("bad-signature"));
     }
     assert.throws(() => glaux.parseEthSignatureToCompact(signatureHex(good).slice(0, -2)), code("bad-length"));
+  });
+
+  test("a valid digest above the curve order is accepted like on chain", () => {
+    const key = walletKey("wallet digest above the order");
+    const digest = word(K1_N + 1n);
+    const { r, s, yParity } = glaux.parseEthSignatureToCompact(signatureHex(key.sign(digest)));
+    assert.equal(glaux.ecrecover(digest, r, s, yParity), key.address);
   });
 
   test("a signature from another key is refused", async () => {
@@ -3123,6 +3174,81 @@ describe("two-survivor signing", () => {
     await glaux.signDraft(spendDraft(birth, { chainId: 84532, validUntil: "2000000001" }), base);
   });
 
+  test("concurrent drafts for one nonce reserve under one lock before either signing prompt", async () => {
+    const { wallet, phone, birth } = survivors();
+    const locks = memoryLocks();
+    const context = { ...SECURE, navigator: { locks } };
+    const store = memoryStorage();
+    const storage = {
+      getItem(name) {
+        assert.ok(locks.held.has(name), "the journal read must be under the slot lock");
+        return store.getItem(name);
+      },
+      setItem(name, value) {
+        assert.ok(locks.held.has(name), "the journal write must be under the slot lock");
+        store.setItem(name, value);
+      },
+    };
+    const attempts = ["2000000000", "2000000001"].map((validUntil) => {
+      const draft = spendDraft(birth, { validUntil });
+      const env = environment(wallet, phone, { context, storage });
+      const provider = env.provider;
+      env.provider = {
+        request(request) {
+          if (request.method === "eth_signTypedData_v4") {
+            const [entry] = store.items.values();
+            assert.equal(JSON.parse(entry).digest, draft.journal.entry.digest);
+          }
+          return provider.request(request);
+        },
+      };
+      return { result: glaux.signDraft(draft, env), provider, credentials: env.credentials };
+    });
+    const results = await Promise.allSettled(attempts.map(({ result }) => result));
+    const loserIndex = results.findIndex(({ status }) => status === "rejected");
+    assert.ok(loserIndex >= 0);
+    const loser = results[loserIndex];
+    code("journal-conflict")(loser.reason);
+    assert.equal(results[1 - loserIndex].status, "fulfilled", results[1 - loserIndex].reason);
+    assert.equal(store.items.size, 1);
+    const other = attempts[loserIndex];
+    assert.deepEqual([signRequests(other.provider).length, other.credentials.requests.length], [0, 0]);
+  });
+
+  test("a spend that expires during wallet pre-flight leaves the journal free", async (t) => {
+    const { wallet, phone, birth } = survivors();
+    const draft = spendDraft(birth);
+    let time = draft.validUntil;
+    t.mock.method(Date, "now", () => time * 1000);
+    const env = environment(wallet, phone);
+    const provider = env.provider;
+    env.provider = {
+      async request(request) {
+        if (request.method === "eth_requestAccounts") time += 1;
+        return provider.request(request);
+      },
+    };
+    await assert.rejects(glaux.signDraft(draft, env), code("expired"));
+    assert.equal(env.storage.items.size, 0);
+    assert.deepEqual([signRequests(provider).length, env.credentials.requests.length], [0, 0]);
+  });
+
+  test("a changed input stops signing while the wallet chain check is pending", async () => {
+    const { wallet, phone, birth } = survivors();
+    const controller = new AbortController();
+    const env = environment(wallet, phone, { signal: controller.signal });
+    const provider = env.provider;
+    let chainChecks = 0;
+    env.provider = {
+      async request(request) {
+        if (request.method === "eth_chainId" && ++chainChecks === 2) controller.abort();
+        return provider.request(request);
+      },
+    };
+    await assert.rejects(glaux.signDraft(spendDraft(birth), env), code("aborted"));
+    assert.deepEqual([signRequests(provider).length, env.credentials.requests.length], [0, 0]);
+  });
+
   test("nothing is signed without a journal, a secure context or the right chain", async () => {
     const { wallet, phone, birth } = survivors();
     const refused = async (more, expected) => {
@@ -3132,6 +3258,7 @@ describe("two-survivor signing", () => {
       return env;
     };
     await refused({ storage: undefined }, "no-journal");
+    await refused({ context: { ...SECURE, navigator: {} } }, "no-journal");
     const full = { getItem: () => null, setItem: () => { throw new Error("quota"); } };
     await refused({ storage: full }, "no-journal");
     const elsewhere = await refused({ provider: mockWallet([wallet], { chainId: 1 }) }, "chain-mismatch");
@@ -3157,6 +3284,8 @@ describe("two-survivor signing", () => {
     // NONCE_MAX (2^40 - 1) always reverts with Overflow() in GlauxState.bumpNonce; 2^40 - 2 is the max signable nonce.
     assert.throws(() => spendDraft(birth, { nonce: String(0xffffffffff) }), code("out-of-range"));
     assert.equal(spendDraft(birth, { nonce: String(0xfffffffffe) }).nonce, 0xfffffffffe);
+    assert.equal(spendDraft(birth, { validUntil: String(0xffffffffff) }).validUntil, 0xffffffffff);
+    assert.throws(() => spendDraft(birth, { validUntil: String(0x10000000000) }), code("out-of-range"));
     // Descriptor snapshots showing PQ mode, upgrade, or newer update nonces must stop classical signing.
     const baseSnapshot = {
       chain_id: 11155111, block_number: 1, block_hash: word(1), update_nonce: 0, pq_epoch: 0,
@@ -3178,6 +3307,9 @@ describe("two-survivor signing", () => {
       },
     })), code("wrong-state"));
     assert.throws(() => glaux.signingState(withSnapshot({ ...baseSnapshot, update_nonce: 1 })), code("history-behind"));
+    assert.equal(glaux.signingState(withSnapshot(baseSnapshot)).updateNonce, 0);
+    assert.throws(() => glaux.signingState(withSnapshot({ ...baseSnapshot, pq_epoch: 1, pq_root: word(1) })), code("state-mismatch"));
+    assert.throws(() => glaux.signingState(withSnapshot({ ...baseSnapshot, commitment: word(2) })), code("state-mismatch"));
   });
 
   test("pre-flight refuses bad credential IDs, bad typed data, bad contexts and checksummed wallet signer works", async () => {
@@ -3188,6 +3320,8 @@ describe("two-survivor signing", () => {
       glaux.signDraft(spendDraft(birth), { ...env, credentialIds: [undefined, "not-hex"] }),
       code("not-hex"),
     );
+    await assert.rejects(glaux.signDraft(spendDraft(birth), { ...env, credentialIds: null }), code("bad-encoding"));
+    await assert.rejects(glaux.signDraft(spendDraft(birth), { ...env, credentialIds: [undefined, false] }), code("not-hex"));
     assert.equal(env.storage.items.size, 0);
     assert.equal(signRequests(env.provider).length, 0);
 
@@ -3211,6 +3345,7 @@ describe("two-survivor signing", () => {
     // Context allowlist allows https and loopback http only.
     glaux.requireSigningContext({ isSecureContext: true, location: { protocol: "http:", hostname: "localhost" } });
     glaux.requireSigningContext({ isSecureContext: true, location: { protocol: "http:", hostname: "127.0.0.1" } });
+    glaux.requireSigningContext({ isSecureContext: true, location: { protocol: "http:", hostname: "[::1]" } });
     for (const bad of [
       { isSecureContext: true, location: { protocol: "http:", hostname: "example.com" } },
       { isSecureContext: true, location: { protocol: "about:", hostname: "" } },
@@ -3237,6 +3372,14 @@ describe("two-survivor signing", () => {
       code("bad-length"),
     );
     assert.equal(prompted, false);
+    await assert.rejects(
+      glaux.signWithPasskey({
+        credentials: { get: async () => { prompted = true; } }, crypto: webcrypto, publicKey: phone.key,
+        digest: glaux.keccakText("x"), signal: controller.signal,
+      }),
+      code("aborted"),
+    );
+    assert.equal(prompted, false);
 
     // buildEip712TypedData and encodeCalls reject invalid/out-of-range inputs.
     const baseMsg = { updateNonce: 1, op: 1, index: 0, subject: word(1), newSalt: word(2) };
@@ -3245,8 +3388,16 @@ describe("two-survivor signing", () => {
     assert.throws(() => glaux.buildEip712TypedData(ACCOUNT, { primaryType: "GlauxConfig", message: { ...baseMsg, updateNonce: 65536 } }), code("out-of-range"));
     assert.throws(() => glaux.buildEip712TypedData(ACCOUNT, { primaryType: "GlauxConfig", message: { ...baseMsg, op: -1 } }), code("out-of-range"));
     assert.throws(() => glaux.buildEip712TypedData(ACCOUNT, { primaryType: "GlauxConfig", message: { ...baseMsg, op: "-1" } }), code("bad-number"));
+    assert.throws(() => glaux.buildEip712TypedData(ACCOUNT, { primaryType: "GlauxConfig", message: { ...baseMsg, op: 3 } }), code("bad-encoding"));
+    assert.throws(() => glaux.buildEip712TypedData(ACCOUNT, {
+      primaryType: "GlauxConfigVote", message: { ...baseMsg, op: 4, voterIndex: 1, voterSlotHash: word(3) },
+    }), code("bad-encoding"));
     assert.throws(() => glaux.encodeCalls([{ to: ACCOUNT, value: -1n, minCallGas: 1, data: "0x" }]), code("out-of-range"));
     assert.throws(() => glaux.encodeCalls([{ to: ACCOUNT, value: 1n << 256n, minCallGas: 1, data: "0x" }]), code("out-of-range"));
+    assert.throws(() => glaux.encodeCalls([{ to: ACCOUNT, value: 0n, minCallGas: 0, data: "0x" }]), code("out-of-range"));
+    assert.throws(() => glaux.encodeCalls([{ to: ACCOUNT, value: false, minCallGas: 1, data: "0x" }]), code("bad-number"));
+    assert.throws(() => glaux.encodeCalls([{ to: ACCOUNT, value: Number.MAX_SAFE_INTEGER + 2, minCallGas: 1, data: "0x" }]), code("bad-number"));
+    assert.throws(() => glaux.encodeCalls(Array(256)), code("too-long"));
   });
 
   test("signed updates are added to recovery data in its own form", () => {
@@ -3263,7 +3414,7 @@ describe("two-survivor signing", () => {
     const { wallet, phone, birth } = survivors();
     const window = {
       ...SECURE, crypto: webcrypto, ethereum: mockWallet([wallet]), localStorage: memoryStorage(),
-      navigator: { credentials: mockPasskeys([phone]) },
+      navigator: { ...SECURE.navigator, credentials: mockPasskeys([phone]) },
     };
     const get = mockPage(window);
     get("chain").value = "arbitrum-sepolia";

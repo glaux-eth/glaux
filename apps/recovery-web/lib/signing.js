@@ -55,7 +55,7 @@
     return result;
   }
 
-  /** The address that made a signature over `digest`, as ecrecover computes it. */
+  /** The address that made a signature over `digest`, with the account's zero-mod-order digest check. */
   function ecrecover(digest, r, s, yParity) {
     const bad = () => fail("bad-signature", "the secp256k1 signature does not recover to a key");
     if (r <= 0n || r >= K1_N || s <= 0n || s >= K1_N || (yParity !== 0 && yParity !== 1)) bad();
@@ -94,6 +94,15 @@
 
   /** The account accepts both forms. The low one is the form that signedIdentity compares (codec.js). */
   const normalizeP256LowS = (s) => (s > P256_N / 2n ? P256_N - s : s);
+
+  function credentialBytes(value) {
+    if (value === undefined || value === "") return undefined;
+    return hexToBytes(value, { label: "credential ID", minBytes: 1, maxBytes: 1023 });
+  }
+
+  function requireActive(signal) {
+    if (signal?.aborted) fail("aborted", "the input changed, so signing stopped");
+  }
 
   /** Strict DER: SEQUENCE { INTEGER r, INTEGER s }, short lengths, minimal positive integers, nothing behind. */
   function parseDerEcdsaSignature(bytes) {
@@ -146,11 +155,10 @@
   async function signWithPasskey({ credentials, crypto, publicKey, digest, credentialId, rpId, signal }) {
     const key = await importP256(crypto.subtle, publicKey);
     const options = { challenge: hexToBytes(digest, { label: "digest", bytes: 32 }), userVerification: "required" };
-    if (credentialId) {
-      const id = hexToBytes(credentialId, { label: "credential ID", minBytes: 1, maxBytes: 1023 });
-      options.allowCredentials = [{ type: "public-key", id }];
-    }
+    const id = credentialBytes(credentialId);
+    if (id) options.allowCredentials = [{ type: "public-key", id }];
     if (rpId) options.rpId = rpId;
+    requireActive(signal);
     let authenticatorData, clientDataJSON, der;
     try {
       const { response } = await credentials.get({ publicKey: options, signal });
@@ -158,9 +166,10 @@
       clientDataJSON = new Uint8Array(response.clientDataJSON);
       der = new Uint8Array(response.signature);
     } catch {
-      if (signal?.aborted) fail("aborted", "the input changed, so signing stopped");
+      requireActive(signal);
       fail("authenticator", "the passkey did not sign: it was declined, timed out, or has no credential for this domain");
     }
+    requireActive(signal);
     const length = authenticatorData.length;
     if (length < G.AD_LEN_MIN || length > G.AD_LEN_MAX) fail("bad-signature", "passkey: unexpected authenticator data length");
     if ((authenticatorData[32] & 0x05) !== 0x05) {
@@ -177,6 +186,7 @@
     if (!(await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, signature, message))) {
       fail("wrong-signer", "passkey: the signature is not from the public key of this seat");
     }
+    requireActive(signal);
     return concatHex(
       uintHex(length, 1), bytesToHex(authenticatorData), uintHex(hexLength(fields), 2), fields,
       uintHex(r, 32), uintHex(lowS, 32),
@@ -219,6 +229,15 @@
     }
     if (pack.snapshots?.some((s) => s.updateNonce > pack.blocks.length)) {
       fail("history-behind", "a snapshot in this data is at a newer update nonce than the signed updates; scan first");
+    }
+    if (pack.snapshots?.length) {
+      G.checkSnapshotHistory(pack, pack.snapshots.map((snapshot) => ({
+        update_nonce: snapshot.updateNonce,
+        pq_epoch: snapshot.pqEpoch,
+        pq_root: snapshot.pqRoot,
+        commitment: snapshot.commitment,
+        mode_pq: snapshot.modePq,
+      })));
     }
     const keys = pack.birth.curveKeys.slice();
     for (const block of pack.blocks) {
@@ -352,6 +371,10 @@
     });
   }
 
+  function requireUnexpired(validUntil, now) {
+    if (validUntil < now) fail("expired", "valid until: this time has already passed");
+  }
+
   /** A spend for one chain and one spend nonce. */
   function draftSpend(pack, { voters, chainId, nonce, validUntil, calls, now, expectedAccount }) {
     const state = signingState(pack);
@@ -361,7 +384,7 @@
     const spendNonce = parseDecimal(nonce, "spend nonce", { max: 0xfffffffffe });
     const expiry = parseDecimal(validUntil, "valid until", { min: 1, max: 0xffffffffff });
     // Signing it would use up this nonce in the journal for a spend that can only revert.
-    if (now !== undefined && expiry < now) fail("expired", "valid until: this time has already passed");
+    if (now !== undefined) requireUnexpired(expiry, now);
     const list = parseCalls(calls);
     // Leave room for the opening, two passkey signatures and the updates that may travel with the spend.
     if (hexLength(G.encodeCalls(list)) > G.MAX_CALLDATA_BYTES - 16384) fail("too-long", "the calls are too large");
@@ -390,6 +413,7 @@
   // ---------------------------------------------------------------- the journal
 
   const JOURNAL_PREFIX = "glaux.recovery-web.signing.v1:";
+  const noJournal = () => fail("no-journal", "this browser cannot safely keep the signing journal");
 
   /** The storage of the page, or undefined where the browser refuses it. */
   function signingStorage(window) {
@@ -404,22 +428,20 @@
    * Write before sign. One update per account and update nonce, one spend per account, chain and spend nonce. The
    * same content may be signed again; anything else at that place is refused. Without storage nothing is signed.
    */
-  function reserveSlot(storage, { slot, entry }) {
-    const unusable = () => fail("no-journal", "this browser does not keep the signing journal, so nothing is signed");
-    const name = JOURNAL_PREFIX + slot;
+  function reserveSlot(storage, name, entry) {
     const text = JSON.stringify(entry);
     let stored;
     try {
       stored = storage.getItem(name);
     } catch {
-      unusable();
+      noJournal();
     }
     if (stored !== null) {
       let earlier;
       try {
         earlier = JSON.parse(stored);
       } catch {
-        unusable();
+        noJournal();
       }
       if (earlier?.digest === entry.digest) return;
       const what =
@@ -430,10 +452,11 @@
     }
     try {
       storage.setItem(name, text);
-      if (storage.getItem(name) !== text) unusable();
+      if (storage.getItem(name) === text) return;
     } catch {
-      unusable();
+      noJournal();
     }
+    noJournal();
   }
 
   // ---------------------------------------------------------------- signing
@@ -461,10 +484,13 @@
   async function signDraft(draft, env) {
     const { context, provider, credentials, crypto, storage, credentialIds = [], rpId, signal } = env;
     requireSigningContext(context);
+    const locks = context.navigator?.locks;
+    if (!storage || typeof locks?.request !== "function") noJournal();
     const usesWallet = draft.signers.some(({ kind }) => kind === G.KIND.SECP256K1_EIP712);
-    const passkeys = draft.signers.filter(({ kind }) => kind === G.KIND.P256_WEBAUTHN);
-    const stopIfChanged = () => {
-      if (signal?.aborted) fail("aborted", "the input changed, so signing stopped");
+    const usesPasskey = draft.signers.some(({ kind }) => kind === G.KIND.P256_WEBAUTHN);
+    const checkReady = () => {
+      requireActive(signal);
+      if (draft.type === "spend") requireUnexpired(draft.validUntil, Math.floor(Date.now() / 1000));
     };
     const requireWalletChain = async () => {
       if (draft.type !== "spend") return;
@@ -473,29 +499,44 @@
     };
 
     // Everything that can be refused without a signature is refused before the journal takes the slot.
+    checkReady();
+    if (usesPasskey) {
+      if (typeof credentials?.get !== "function" || !crypto?.subtle) {
+        fail("no-webauthn", "this browser offers no passkey support here");
+      }
+      if (!Array.isArray(credentialIds)) fail("bad-encoding", "credential IDs: expected a list");
+      for (const [i, { kind, key }] of draft.signers.entries()) {
+        if (kind !== G.KIND.P256_WEBAUTHN) continue;
+        credentialBytes(credentialIds[i]);
+        await importP256(crypto.subtle, key);
+      }
+    }
     if (usesWallet) {
+      checkReady();
       if (typeof provider?.request !== "function") fail("no-wallet", "no browser wallet was found");
       await provider.request({ method: "eth_requestAccounts", params: [] });
       await requireWalletChain();
     }
-    if (passkeys.length) {
-      if (typeof credentials?.get !== "function" || !crypto?.subtle) {
-        fail("no-webauthn", "this browser offers no passkey support here");
-      }
-      for (const [i, { kind, key }] of draft.signers.entries()) {
-        if (kind !== G.KIND.P256_WEBAUTHN) continue;
-        await importP256(crypto.subtle, key);
-        if (credentialIds[i]) hexToBytes(credentialIds[i], { label: "credential ID", minBytes: 1, maxBytes: 1023 });
-      }
+    checkReady();
+    const name = JOURNAL_PREFIX + draft.journal.slot;
+    try {
+      // The lock protects the read and write as a single operation across tabs.
+      await locks.request(name, { signal }, () => {
+        checkReady();
+        reserveSlot(storage, name, draft.journal.entry);
+      });
+    } catch (error) {
+      requireActive(signal);
+      if (error instanceof G.InputError) throw error;
+      noJournal();
     }
-    stopIfChanged();
-    reserveSlot(storage, draft.journal);
 
     const signatures = [];
     for (const [i, { kind, key, digest, typedData }] of draft.signers.entries()) {
-      stopIfChanged();
+      checkReady();
       if (kind === G.KIND.SECP256K1_EIP712) {
         await requireWalletChain();
+        checkReady();
         signatures.push(await signWithWalletKey({ provider, signer: key, typedData, digest }));
       } else {
         const credentialId = credentialIds[i];
@@ -504,7 +545,7 @@
         );
       }
     }
-    stopIfChanged();
+    checkReady();
 
     const { opening } = draft;
     if (draft.type === "spend") {
