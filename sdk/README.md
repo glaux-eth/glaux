@@ -108,10 +108,11 @@ node --import tsx examples/multi-testnet-demo.ts
 | Migration from an EOA | `planEoaSweep` plans ERC-20, ERC-721, ERC-1155 and native transfers to a Glaux clone and flags an existing EIP-7702 delegation on the source EOA. |
 | Safety rails | Per-call gas budgets (`estimateSignedCallGas`, and `callGasThreshold(minCallGas, { newAccount })`, which takes `CALL_OVERHEAD_NEW_ACCOUNT` in place of `CALL_OVERHEAD` for a value transfer to an account with no balance and no code) and a write-before-sign anti-equivocation journal (`guardBeforeSign`). |
 | Recovery | Recovery Descriptors (`parseRecoveryDescriptor`, `serializeRecoveryDescriptor`, `validateRecoveryDescriptor`, `mergeRecoveryDescriptors`) whose reserve changes (`PqChangeRecord`) carry their signed `certificate`, checked on replay (`parseChangeCertificate`, `encodePqCertificate`, `decodePqCertificate`), strict account event decoders, history reconstruction from the chain at one pinned block (`reconstructChainState`, `reconstructWithDescriptor`), and authenticated account discovery (`discoverAccountsByTopic0`, `discoverAccountsBySlotHash`, `discoverAccount`). |
+| Recovery capsules (`recovery/capsule`) | A `GLXC` binary frame with a Recovery Descriptor and a hash chain over its history. `buildRecoveryCapsule`, `verifyRecoveryCapsuleOffline` and `verifyRecoveryCapsuleLive` build and check it. `RecoveryCapsuleGuard` refuses a capsule that does not extend the accepted history, with `StaleCapsuleError` or, for a conflicting one, `EquivocationError`. See [durable recovery capsule heads](#durable-recovery-capsule-heads). |
 | Encrypted recovery | `verifyEip4444Completeness` checks signed history offline. `encryptRecoveryBackup` and `decryptRecoveryBackup` protect a descriptor with AES-256-GCM using a raw key or passphrase. |
 | Multichain catch-up | `planMultichainFanout` derives ordered initialization, configuration, certificate, migration and upgrade calldata for each reported copy. Supply `eagerMigra`, `migraCalldata`, `upgradeCalldata` and `now` as described in [multichain catch-up](https://github.com/glaux-eth/glaux/blob/v0.14.0/docs/sdk.md#multichain-catch-up). Supply `MultichainCopyStatus.commitmentHigh` to detect different classical histories even when counters and `currentRoot` match. Divergent copies receive a reason and an empty action list. |
 | Passkey independence | `auditPasskeyRpIds` groups slots sharing a relying-party hash from a hostname or WebAuthn authenticator data. `assertNoCorrelatedRpIds` enforces the result. |
-| WebAuthn credential codecs (`webauthnPqcCose`) | `parseAttestationObject` and `parseAuthenticatorData` extract RFC 9964 ML-DSA-44/65/87 and ES256 public keys with strict CBOR, COSE and backup flag checks. `encodeSpkiDerMlDsa` wraps ML-DSA keys for RFC 9881 verification tools. `es256DerToRaw` produces EIP-7951 `r\|\|s` bytes, normalizes high `s` by default, and accepts `{ rejectHighS: true }` for a strict low-`s` policy. |
+| WebAuthn credential codecs (`webauthnPqcCose`) | `parseAttestationObject` and `parseAuthenticatorData` extract RFC 9964 ML-DSA-44/65/87 and ES256 public keys with strict CBOR, COSE and backup flag checks. `encodeSpkiDerMlDsa` wraps ML-DSA keys for RFC 9881 verification tools. `es256DerToRaw` produces EIP-7951 `r\|\|s` bytes, normalizes high `s` by default, and accepts `{ rejectHighS: true }` for a strict low-`s` policy. Failures throw `CborError` or `WebAuthnError`, both outside `GlauxError`. `parseAttestationObject` and `parseAuthenticatorData` take `{ requireAttestedCredential?: boolean }`, `true` by default. |
 | Independent clear signing | `inspectAccountCalldata` displays operation details, amounts, spenders and risks. `verifyClearSigningIntent` compares the selector and digest against independent expectations using the signing context supplied by the caller. |
 | Post-quantum daily modules | `encodeDailyAuthorization` encodes the EIP-712 struct and `hashDailyAuthorization` computes the digest used by `GlauxPqDailyModule`. `buildDailyAuthorization` takes the packed gas fields and returns both, along with `gasHash` and execution calldata. `hashDailyCalls`, `hashDailyAssetLimits` and `hashDailySignerSet` produce its commitments, and `evaluateFeeCap` applies the wallet fee ceiling. The CLI command is `glaux-sdk daily-auth`. The `pqPolicy` module builds `GlauxPqPolicyModule` inputs, and the `starkBatch` module reproduces `StarkBatchAggregator` commitments and signature framing. The daily and policy modules, `Glaux8151VouchModule` and `Glaux7579Adapter` occupy the account's `MODULE_SLOT` one at a time. `FalconSessionValidator` is an ERC-7579 validator inside the adapter, and `StarkBatchAggregator` is an external ERC-7766 aggregator. `compute7579BootstrapPolicyHash` and `checkModuleCode` supply the adapter policy hash and module code hash that a module triple commits. |
 | Classical policy (`classicalPolicy`) | `buildClassicalPolicyOperation` builds a pre-MIGRA `GlauxClassicalPolicyModule` operation, and `checkClassicalPolicyOperation` replays the module's `validateUserOp` checks off chain. Use the signing role's cancellation ring for emergency fees. A freeze bypasses all rolling fee rings. |
@@ -122,11 +123,12 @@ node --import tsx examples/multi-testnet-demo.ts
 | Preflight guards (`preflightGuards`) | `checkAddressPoisoning` flags lookalike destinations, `checkSafeDestination` refuses destinations that cannot spend what they receive, `verifyEip7702DelegatePin` pins the code hash of an EIP-7702 delegate, and `verifyPostSweepState` checks the state after a sweep. |
 | Sponsored sweep (`sponsoredSweep`) | `planSponsoredVaultSweep` plans a sponsored ERC-4337 sweep from a source account into a Glaux account without signing or contacting a provider, and `verifySponsoredSweepReceipt` checks its receipt. |
 | Custody and policy linter (`coaLint`) | `analyzePhysicalCustody`, `comparePhysicalCustody`, `lintPolicyRotation`, `parsePhysicalCustodyJson`, and `parseGovernancePolicyJson` audit physical failure domains, rotations, and weighted policy changes offline. |
+| Policy gate (`coaGate`) | `encodeCoaPolicy`, `checkSmallPolicy` and `checkSmallPolicyExact` compare small monotone policies over failure domains offline, and `encodeCheckSmallPolicyCalldata` builds the verifier calldata. This repository includes no contract that implements those calls. |
 | Succession escrow (`stagioni`) | `stagioniCommitment` and `encodeStagioni*Calldata` helpers build commitments and calls for the opt-in `GlauxStagioniEscrow` ETH and ERC-20 inheritance escrow. |
 | Capability fragments (`capabilityFragments`) | `buildCapabilityFragmentProof`, `encodeCapabilityFragmentExecute`, fast/fallback signature encoders, `encodeRotateClassRoot`, and `rotationDigest` support the experimental opt-in `GlauxCapabilityFragmentAccount`. Fast signers must durably reserve each leaf before signing. |
 | DeFi sessions (`defiSession`) | `buildDefiSessionModuleInits` prepares the validator and hook for bootstrap. The `encodeDefi*Calldata` helpers prepare installation, session administration and read calls. `validateDefiSessionConfig` checks session configuration offline. |
 | Deterministic PQ seeds (`pqSeed`) | `deriveMasterPrk` turns the 256-bit entropy of a 24-word BIP-39 or 33-word SLIP-0039 backup into a master key. `deriveSlhDsa128sSeed`, `deriveMlDsa65Seed` and `deriveLeansphincs60bSeed` derive key generation seeds from it, and `scanAccountGap` lists public seeds for recovery. See [seeds from a steel backup](#seeds-from-a-steel-backup). |
-| Post-quantum ENS discovery (`ensipPqDiscovery`) | `parseEnsip5Records` validates the ENSIP-5 `pq.scheme`, `pq.root`, `pq.recovery` and `pq.ccip_blob` text records. It refuses classical schemes and guardian lists. `sealCcipSingleBlob` and `verifyCcipReadResponse` handle one encrypted CCIP-Read blob bound to the chain, account, PQ root and ENS node. Responses must supply `blobCount: 1`. |
+| Post-quantum ENS discovery (`ensipPqDiscovery`) | `parseEnsip5Records` validates the ENSIP-5 `pq.scheme`, `pq.root`, `pq.recovery` and `pq.ccip_blob` text records. It refuses classical schemes and guardian lists. `sealCcipSingleBlob` and `verifyCcipReadResponse` handle one encrypted CCIP-Read blob bound to the chain, account, PQ root and ENS node. Responses must supply `blobCount: 1`. Refusals throw `EnsipPqDiscoveryError` or its subclasses `EnsipPqGuardianTopologyLeakError`, `EnsipPqEnvelopeAuthError` and `EnsipPqOnChainMismatchError`. |
 
 For session signing, read `validatorContext(validator)` through the account and
 use `defiInstallationSlot` and `decodeDefiInstallationWord` to read the
@@ -304,6 +306,31 @@ for (const { bundle, status: last } of bundleStore.list()) console.log(bundle.id
 
 Create a private directory first, on a local filesystem that supports atomic rename and directory sync. Each write replaces the file, with mode `0600`, under a `.lock` file. The store refuses a corrupt file and a busy lock. After a crash, stop all writers before removing a stale lock. Pass `{ requireExisting: true }` when reopening a store so that a missing file is an error.
 
+## Durable recovery capsule heads
+
+`RecoveryCapsuleGuard` remembers the longest capsule history accepted for each account. Give it a `FileCapsuleStore` to keep that protection after a restart.
+
+```ts
+import { RecoveryCapsuleGuard, buildRecoveryCapsule, encodeRecoveryCapsule } from "@glaux-eth/sdk";
+import { FileCapsuleStore } from "@glaux-eth/sdk/node";
+
+// The candidate manifest is not canonical, so it needs the explicit opt-in.
+const pins = { trustedManifest: manifest, allowNonCanonical: true };
+const frame = encodeRecoveryCapsule(buildRecoveryCapsule(descriptor, pins));
+
+// Add { requireExisting: true } when reopening an established store.
+const guard = new RecoveryCapsuleGuard(new FileCapsuleStore("./private/capsule-heads.json"));
+const { freshness } = await guard.acceptLive(frame, {
+  ...pins,
+  expectedGenesisCommitment, // recorded independently of the capsule
+  provider,
+});
+```
+
+A capsule that does not extend the stored history is refused, including a second copy of the accepted one. To recheck freshness without updating the store, call `verifyRecoveryCapsuleLive`. A `chain_lagging` or `unanchored_counterfactual` verdict is accepted and stored, so check `freshness.status` before relying on the chain state.
+
+Create a private directory first, on a local filesystem that supports atomic rename and directory `fsync`. The file has schema `glaux-capsule-store/v1` and a SHA-256 checksum. Each write takes a `<path>.lock` file, replaces the store atomically with mode `0600` and syncs the directory. The store refuses a corrupt file and a busy lock. After a crash, stop all writers before removing a stale lock. Deleting the file or restoring an older copy removes the protection against older capsules. See the [capsule reference](https://github.com/glaux-eth/glaux/blob/main/docs/sdk.md#recovery-capsules).
+
 ## Post-quantum reserve custody
 
 A wallet can encrypt each 48-byte SLH-DSA seed on the client and persist the returned JSON envelope. Supply a 32-byte wrapping key from the device, encrypted cloud service or recovery factor, or supply a passphrase. The wallet controls factor access and when to run a health check.
@@ -344,6 +371,9 @@ const envelope = await ephemeralPqSeedBuffer(prk, () =>
 - Seeds from one backup are compromised together. Use a separate backup for each reserve key that must fail independently.
 - A wallet salt is empty or at least 16 bytes. `validateBackupPassphrase` requires 12 code points after trimming surrounding separators and 6 distinct visible characters. It rejects numeric-only PINs. Backup passphrases and BIP-39 passphrases use the Unicode 15.0 repertoire for consistent validation and normalization.
 - `ephemeralPqSeedBuffer` clears the caller's buffer after the callback completes, including after an asynchronous callback settles. `zeroizePqSeedBuffer` clears it immediately. The JavaScript engine can keep other copies.
+- Invalid input throws `TypeError` (wrong type) or `RangeError` (wrong value), outside `GlauxError`.
+- The lower-level helpers are `pqSeedHkdfExtract`, `pqSeedHkdfExpand`, `deriveArgon2Salt`, `deriveSlhDsa128sPkSeed`, `deriveLeansphincsPkSeed`, `deriveLeansphincsKeygenSeeds` and `deriveLeansphincsSeed`.
+- The `isActive` predicate of `scanAccountGap` must be synchronous and return a boolean. A returned promise throws `TypeError`. For a network lookup, scan the window first and query its entries.
 
 ## Security and status
 
