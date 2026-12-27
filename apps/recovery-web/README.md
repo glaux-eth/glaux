@@ -3,7 +3,7 @@
 > Unaudited research software — testnets only; do not use with real funds.
 
 A static page to inspect a glaux v0.6.0 account and to bring it to another chain from public data. There is no
-server, no build step and no dependency. The only network traffic goes to the RPC URL in the page.
+server, no build step and no dependency. The only network traffic goes to the RPC URLs entered in the page.
 
 ## Run it
 
@@ -34,6 +34,8 @@ pages opened that way.
    works offline.
 6. **Sign with two keys.** Signs a `REPLACE` of one key, or a spend for one chain, with two keys the account still has.
    See [Sign with two keys](#sign-with-two-keys).
+7. **Recovery capsule.** Checks a `glaux.recovery-capsule.v1` file offline and compares it with the chain, through one
+   RPC or two. See [Recovery capsules](#recovery-capsules).
 
 ### Other EVM chains
 
@@ -42,8 +44,10 @@ chain ID. Enter the block that deployed the v0.6.0 contracts as the first block 
 
 An account can only be recovered where the six v0.6.0 contracts exist at their pinned addresses. Account inspection,
 history scans, planning from live state and dry runs check all six before reading account state on a custom chain.
-An offline plan carries a deployment warning. The page builds calldata and a cast command for these chains. Wallet
-sending is available on the four recorded testnets.
+An offline plan carries a deployment warning. The page builds calldata and a cast command for these chains. It offers
+a send button there only after panel 4 has matched all six contracts, and checks them again through the wallet before
+it sends. If the wallet does not know the chain, the page adds it (EIP-3085) from the optional wallet details in panel
+1, or stops.
 
 An RPC URL must use `https`, or `http` on `localhost` and `127.0.0.1`. A URL with a username or password is refused.
 The app masks the URL field, drops fragments before sending requests, and redacts paths, queries and host labels
@@ -203,6 +207,28 @@ two of them to sign.
 The handoff transfer and verification work offline. The page checks the first signature and opening against the
 recovery data and refuses a different handoff for the same nonce during the current page session.
 
+### Recovery capsules
+
+A capsule is `GLXC`, a big-endian 32-bit length and canonical ASCII JSON, at most 2 MiB. It holds a recovery descriptor
+and a chain of checkpoint digests, one for the birth and one for each of at most 256 updates and PQ reserve changes.
+The page replays the descriptor and requires the same checkpoints and digests. It does not check any signature
+(`signatures_checked: false`), and a digest does not say who made the file.
+
+| Status | Meaning |
+| --- | --- |
+| `offline_unverified_freshness` | Checked offline only. |
+| `live_fresh` | The chain is at the last step of the capsule, at the block read. |
+| `chain_lagging` | The chain is at an earlier step. |
+| `unanchored_counterfactual` | The account is not initialised on the chain. |
+| `stale_against_chain` | The chain has more updates than the capsule. |
+| `diverged_from_chain` | No step matches, or the mode or upgraded core differs from the descriptor's snapshots. |
+| `mismatch` | With two RPCs, their answers differ. No freshness is reported. |
+
+The read is pinned to one `finalized`, `safe` or `latest` block and uses `eth_getStorageAt`. With a second URL, both
+RPCs must report the same chain ID, block, code and storage words. The page refuses two URLs with the same origin and
+path, but it cannot tell whether two endpoints are independent. A PQ certificate newer than the capsule shows as
+`diverged_from_chain`, because the chain holds no PQ epoch to tell it apart.
+
 ### Send the transactions
 
 To use a generated command, set `PAYER` to a cast keystore account and `RPC_URL` to an RPC of the target chain. The
@@ -225,8 +251,8 @@ payer only pays gas.
   with the SDK or `scripts/recovery`. Upgraded accounts are only inspected.
 - **Panel 5 is as good as its data.** It cannot see changes that happened after an export, or logs that an RPC left
   out at the end. Dry-run each transaction. The dry run uses the network and RPC of panel 1.
-- **Sending is limited to the four recorded testnets:** Ethereum, Arbitrum, Base and OP Sepolia. The v0.6.0
-  deployment there is a candidate and may be replaced.
+- **Sending is meant for testnets.** The four recorded ones are Ethereum, Arbitrum, Base and OP Sepolia. Another chain
+  needs the six pinned contracts. The v0.6.0 deployment is a candidate and may be replaced.
 
 ## Test
 

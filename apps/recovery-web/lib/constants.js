@@ -100,6 +100,12 @@
     return recorded ? recorded.id : G.parseDecimal(typed, "chain ID", { min: 1 });
   }
 
+  // Storage slots of an account, as in src/lib/GlauxConstants.sol. Each is keccak-256 of its name, minus one.
+  const STATE_SLOT = "0x3550438b409726a1b544ab7c4b3cea9bb069be6d895c0315fa8c17f793549052";
+  const PQ_ROOT_SLOT = "0x990adddccb028b885bf2ceddbae5dccd5734778017110bafa2e908185cadb6fb";
+  const PQ_SCHEME_SLOT = "0xa33f715dc7c09ae306c61b3dd5dc504e413e310b6d43262de88670896d3ed54b";
+  const PQ_SCHEME_HASH_SLOT = "0x202cacd4d720c80d77a869b215289cbf300bb2ed329536c30bfd8a2799221d2b";
+
   // The first four bytes of account calldata. Each is keccak-256 of the ASCII name on the left.
   const SELECTORS = {
     "glaux.initialize": "0x3da5981f",
@@ -166,6 +172,10 @@
     chainById,
     chainName,
     resolveChainId,
+    STATE_SLOT,
+    PQ_ROOT_SLOT,
+    PQ_SCHEME_SLOT,
+    PQ_SCHEME_HASH_SLOT,
     SELECTORS: Object.freeze(SELECTORS),
     VIEWS: Object.freeze(VIEWS),
     ERRORS: Object.freeze(ERRORS),

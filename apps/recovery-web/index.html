@@ -50,6 +50,7 @@
       <a href="#panel-deployment">4. Deployment</a>
       <a href="#panel-catch-up">5. All chains</a>
       <a href="#panel-sign">6. Sign</a>
+      <a href="#panel-capsule">7. Capsule</a>
     </nav>
 
     <main>
@@ -71,6 +72,26 @@
               ><span>Chain ID (the RPC must report the same one)</span
               ><input id="chain-id" type="text" inputmode="numeric" maxlength="16" autocomplete="off" placeholder="17000"
             /></label>
+            <details id="wallet-chain" class="handoff" hidden>
+              <summary>Wallet details for this chain, optional</summary>
+              <p class="muted">
+                Used only to add the chain to a browser wallet that does not know it. The wallet stores the URL, so do not
+                enter one that holds an access key.
+              </p>
+              <div class="grid three">
+                <label class="field"
+                  ><span>Chain name</span><input id="wallet-chain-name" type="text" maxlength="100" autocomplete="off"
+                /></label>
+                <label class="field"
+                  ><span>Native coin symbol (18 decimals)</span
+                  ><input id="wallet-chain-symbol" type="text" maxlength="11" autocomplete="off"
+                /></label>
+                <label class="field"
+                  ><span>RPC URL for the wallet</span
+                  ><input id="wallet-chain-rpc" type="text" inputmode="url" autocomplete="off" spellcheck="false"
+                /></label>
+              </div>
+            </details>
             <label class="field"
               ><span>Account address</span
               ><input
@@ -371,6 +392,43 @@
           </form>
           <div id="handoff-output" class="output" aria-live="polite"></div>
         </details>
+      </section>
+
+      <section id="panel-capsule" class="panel">
+        <h2><span class="number">7</span> Recovery capsule and live check</h2>
+        <p>
+          Checks a <code>glaux.recovery-capsule.v1</code> file offline: its framing, hashes and commitments, not its
+          signatures. Then compares it with the account on the network in panel 1. Only a read of the chain can say how
+          current a capsule is.
+        </p>
+        <form id="capsule-form">
+          <fieldset data-app disabled>
+            <label class="field"
+              ><span>Recovery capsule file (.glxc or .bin)</span><input id="capsule-file" type="file" accept=".glxc,.bin"
+            /></label>
+            <div class="grid two">
+              <label class="field"
+                ><span>Second independent RPC URL, optional</span
+                ><input id="capsule-rpc-b" type="password" inputmode="url" autocomplete="off" spellcheck="false"
+              /></label>
+              <label class="field"
+                ><span>Block to read</span
+                ><select id="capsule-tag">
+                  <option value="finalized" selected>finalized</option>
+                  <option value="safe">safe</option>
+                  <option value="latest">latest</option>
+                </select>
+              </label>
+            </div>
+            <p class="muted">
+              With a second URL, both RPCs must give the same answers at the same block. Use two providers: the page cannot
+              tell whether two URLs are run by the same one. A finalized block can be some minutes old.
+            </p>
+            <div class="actions"><button id="capsule-check" type="submit">Read the chain and compare</button></div>
+          </fieldset>
+        </form>
+        <div id="capsule-output" class="output" aria-live="polite"></div>
+        <div id="capsule-live-output" class="output" aria-live="polite"></div>
       </section>
     </main>
 

@@ -3,12 +3,14 @@
 // so that a page opened from disk can load the very same files as classic scripts. See lib/start.js.
 import "./lib/keccak.js";
 import "./lib/hex.js";
+import "./lib/sha256.js";
 import "./lib/constants.js";
 import "./lib/codec.js";
 import "./lib/digest.js";
 import "./lib/signing.js";
 import "./lib/planner.js";
 import "./lib/descriptor.js";
+import "./lib/capsule.js";
 import "./lib/backup.js";
 import "./lib/handoff.js";
 import "./lib/qr.js";

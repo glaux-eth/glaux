@@ -132,6 +132,7 @@
 
     // A result never outlives the inputs it was made from.
     function connectionChanged() {
+      verifiedDeployments.clear();
       reset("verify", $("verify"), $("verify-output"));
       accountChanged();
     }
@@ -140,7 +141,14 @@
       stopScan();
       planChanged();
       signChanged();
+      liveChanged();
     }
+    const liveChanged = () => reset("capsule-live", $("capsule-check"), $("capsule-live-output"));
+    /** Chains outside the recorded testnets on which panel 4 matched all six contracts. */
+    const verifiedDeployments = new Set();
+    const canSend = (chainId) => G.chainById(chainId) !== undefined || verifiedDeployments.has(chainId);
+    /** The last spend signed in panel 6 and taken to panel 3, with the chain it was signed for. */
+    let signedSpend;
     /** The signature being collected, if any. Changed input stops it and removes what was reviewed. */
     let signing;
     function signChanged() {
@@ -176,13 +184,31 @@
     function chainChanged() {
       const chain = presetChain();
       $("custom-chain").hidden = chain !== undefined;
+      $("wallet-chain").hidden = chain !== undefined;
       $("chain-id").required = chain === undefined;
+      clearWalletChain();
       $("rpc-url").value = chain?.rpc ?? "";
       $("from-block").value = chain?.firstBlock ?? 0;
       connectionChanged();
     }
+    // Details typed for one chain ID must not describe the next one.
+    function clearWalletChain() {
+      for (const id of ["wallet-chain-name", "wallet-chain-symbol", "wallet-chain-rpc"]) $(id).value = "";
+    }
+
+    function walletChainConfig(chainId) {
+      const [chainName, symbol, url] = ["wallet-chain-name", "wallet-chain-symbol", "wallet-chain-rpc"].map((id) =>
+        ($(id).value ?? "").trim(),
+      );
+      if (!chainName && !symbol && !url) return undefined;
+      // The details belong to the chain chosen in panel 1, and to no other.
+      if (presetChain() || chainId !== chosenChainId()) return undefined;
+      return { chainName, nativeCurrency: { name: symbol, symbol, decimals: 18 }, rpcUrls: [url] };
+    }
+
     chainSelect.addEventListener("change", chainChanged);
     for (const id of ["chain-id", "rpc-url"]) $(id).addEventListener("input", connectionChanged);
+    $("chain-id").addEventListener("input", clearWalletChain);
     $("account").addEventListener("input", accountChanged);
     for (const id of ["from-block", "to-block", "chunk-size"]) $(id).addEventListener("input", stopScan);
 
@@ -436,7 +462,7 @@
       });
       const actions = el("div", { class: "actions" }, dryRun);
       let send;
-      if (window.ethereum && G.chainById(step.chainId)) {
+      if (window.ethereum && canSend(step.chainId)) {
         send = el("button", { type: "button", disabled: !sendable }, "Send with wallet");
         actions.append(send);
       }
@@ -452,6 +478,8 @@
           let sent;
           try {
             const result = await G.sendWithWallet(window.ethereum, step, {
+              allowCustomChain: verifiedDeployments.has(step.chainId),
+              chainConfig: G.chainById(step.chainId) ? undefined : walletChainConfig(step.chainId),
               onSent: (hash) => {
                 sent = hash;
                 status.replaceChildren(note("info", "Sent. Waiting for the receipt of ", mono(hash)));
@@ -475,7 +503,9 @@
     }
 
     function noSendButton(chainId) {
-      if (!G.chainById(chainId)) return "This page sends to the recorded testnets only. Use the cast command for this chain.";
+      if (!canSend(chainId)) {
+        return "This page sends to the recorded testnets only, until panel 4 has matched all six contracts on another chain. Use the cast command, or run that check and build again.";
+      }
       if (!window.ethereum) return "No browser wallet was found, so there is no send button. The cast command does the same.";
       return undefined;
     }
@@ -538,6 +568,7 @@
         const pack = G.parsePackage($("package").value);
         const spendText = $("spend").value.trim();
         const spend = spendText ? G.parseSpend(spendText) : undefined;
+        if (spend && spend.hex === signedSpend?.hex) spend.chainId = signedSpend.chainId;
         const expectedChainId = chosenChainId();
         const target = await readTarget(pack, spend, signal);
         const plan = G.planTransactions(pack, target, { spend, now: Math.floor(Date.now() / 1000), expectedChainId });
@@ -612,7 +643,9 @@
     $("verify").addEventListener("click", () => {
       run("verify", $("verify"), $("verify-output"), async (signal) => {
         const { rpc, expectedChainId } = connection();
-        return renderDeployment(await G.verifyDeployment(rpc, { expectedChainId, signal }));
+        const result = await G.verifyDeployment(rpc, { expectedChainId, signal });
+        if (result.ok && !result.recorded && !signal.aborted) verifiedDeployments.add(result.chainId);
+        return renderDeployment(result);
       });
     });
 
@@ -978,7 +1011,11 @@
         { class: "actions" },
         action("Use in panel 3", () => {
           $("package").value = next();
-          if (spend) $("spend").value = path === "glaux.updateAndSpend" ? G.decodeAccountCalldata(calldata).spend.hex : calldata;
+          if (spend) {
+            const hex = path === "glaux.updateAndSpend" ? G.decodeAccountCalldata(calldata).spend.hex : calldata;
+            $("spend").value = hex;
+            signedSpend = { hex, chainId: draft.chainId };
+          }
           packageChanged();
           $("panel-build").scrollIntoView();
         }),
@@ -1055,6 +1092,120 @@
       $("sign-data").value = $("package").value;
       signChanged();
     });
+
+    // -------------------------------------------------------------- panel 7: recovery capsule
+
+    /** The capsule that passed the offline check, if any. */
+    let capsule;
+
+    const FRESHNESS = {
+      live_fresh: ["good", "The chain is exactly where the capsule ends, at the block read."],
+      chain_lagging: ["warn", "The chain is at an earlier step of the capsule."],
+      unanchored_counterfactual: ["warn", "The account is not initialised on this chain."],
+      offline_unverified_freshness: ["warn", "Checked offline only. The capsule may be out of date."],
+      stale_against_chain: ["bad", "The chain has more updates than the capsule. Get a newer capsule."],
+      diverged_from_chain: ["bad", "The chain does not match any step of the capsule."],
+      mismatch: ["bad", "The two RPCs disagree. No freshness is reported."],
+    };
+    const freshness = (status) => {
+      const [tone, text] = FRESHNESS[status];
+      return el("p", {}, badge(tone, status), " ", text);
+    };
+    const signatureNote = () =>
+      note("info", "signatures_checked: false. Framing, hashes and commitments were checked here, signatures were not.");
+
+    function renderCapsule(verified) {
+      const use = el("button", { type: "button", class: "quiet" }, "Use in panel 3");
+      use.addEventListener("click", () => {
+        $("package").value = JSON.stringify(verified.descriptor, null, 2);
+        packageChanged();
+        $("panel-build").scrollIntoView();
+      });
+      return [
+        freshness(verified.status),
+        pairs([
+          ["Account", mono(G.checksumAddress(verified.account))],
+          ["Capsule digest", mono(verified.capsule_digest)],
+          ["Head digest", mono(verified.head_digest)],
+          ["Steps after the birth", String(verified.lineage.length - 1)],
+          ["Newest update", String(verified.head.update_nonce)],
+          ["Newest PQ epoch", String(verified.head.pq_epoch)],
+        ]),
+        signatureNote(),
+        el("div", { class: "actions" }, use),
+      ];
+    }
+
+    function renderLive(verified, anchor) {
+      const rows = [
+        ["Chain", `${G.chainName(anchor.chainId)} (${anchor.chainId})`],
+        ["Block", String(anchor.block.number)],
+        ["Block hash", mono(anchor.block.hash)],
+        ["Account", mono(G.checksumAddress(anchor.account))],
+        ["Status", anchor.anchored ? "initialised" : "not initialised"],
+        ...(anchor.anchored
+          ? [
+              ["Update nonce", String(anchor.state.updateNonce)],
+              ["Mode", anchor.state.modePq ? "post-quantum" : "classical"],
+              ["PQ key root", mono(anchor.pqRoot)],
+            ]
+          : []),
+      ];
+      if (!verified) return [pairs(rows), note("info", "No capsule is loaded, so freshness is not judged.")];
+      const verdict = G.judgeCapsuleAgainstAnchor(verified, anchor);
+      return [freshness(verdict.status), pairs([...rows, ["Reason", verdict.reason]]), signatureNote()];
+    }
+
+    function renderMismatch({ diffs, rpcs }) {
+      return [
+        freshness("mismatch"),
+        pairs([["RPC A", rpcs[0]], ["RPC B", rpcs[1]]]),
+        list(diffs.map(({ field, a, b }) => `${field}: ${a ?? "none"} on A, ${b ?? "none"} on B`)),
+      ];
+    }
+
+    $("capsule-file").addEventListener("change", () => {
+      const input = $("capsule-file");
+      const file = input.files[0];
+      if (!file) return;
+      input.value = "";
+      capsule = undefined;
+      liveChanged();
+      run("capsule", input, $("capsule-output"), async (signal) => {
+        if (file.size > G.MAX_CAPSULE_FRAME_BYTES) return [note("bad", "The file is too large for a capsule.")];
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (signal.aborted) return [];
+        capsule = G.verifyCapsuleOffline(bytes);
+        return renderCapsule(capsule);
+      });
+    });
+
+    $("capsule-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      run("capsule-live", $("capsule-check"), $("capsule-live-output"), async (signal) => {
+        const verified = capsule;
+        const { rpc, expectedChainId } = connection();
+        const options = {
+          account: verified?.account ?? $("account").value.trim(),
+          expectedChainId,
+          blockTag: $("capsule-tag").value || "finalized",
+          signal,
+        };
+        const second = ($("capsule-rpc-b").value ?? "").trim();
+        if (!second) {
+          const anchor = await G.readAnchor(rpc, options);
+          return [...renderLive(verified, anchor), note("warn", "One RPC answered, and an RPC can lie.")];
+        }
+        const dual = await G.verifyDualRpc(rpc, G.createRpc(second), options);
+        if (!dual.ok) return renderMismatch(dual);
+        return [
+          note("good", `Both RPCs gave the same answers: ${dual.rpcs.join(" and ")}.`),
+          ...renderLive(verified, dual.anchor),
+        ];
+      });
+    });
+    $("capsule-rpc-b").addEventListener("input", liveChanged);
+    $("capsule-tag").addEventListener("change", liveChanged);
 
     signOpChanged();
     chainChanged();

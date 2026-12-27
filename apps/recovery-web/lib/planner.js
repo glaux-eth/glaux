@@ -451,6 +451,8 @@
     } else if (!recorded) {
       fail("wrong-chain", `chain ${target.chainId} is not one of the recorded v${G.PROTOCOL_VERSION} testnets`);
     }
+    // Calldata names no chain, but a spend that was signed in this page is known to be for one.
+    if (spend?.chainId !== undefined) requireChain(spend.chainId, target.chainId, "the account state");
     if (spend && pack.accountCalldata) fail("ambiguous", "use either a signed spend or account calldata, not both");
     if (spend && pack.migra) {
       fail("wrong-state", "this data migrates the account to post-quantum mode; a classical spend cannot go with it");
@@ -502,6 +504,8 @@
         data: G.encodeEntryCalldata(pack.commitment, birth, accountCalldata),
         updates: [],
         ...details,
+        // The sender refuses a spend step whose spend is not marked for the chain of the step.
+        ...(details.spend ? { spend: { ...details.spend, chainId: target.chainId } } : {}),
       });
     };
     const deploy = () => {

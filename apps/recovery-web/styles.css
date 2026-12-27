@@ -277,7 +277,8 @@ button:disabled {
   color: var(--good);
 }
 
-.note.warn {
+.note.warn,
+.badge.warn {
   color: var(--warn);
 }
 
