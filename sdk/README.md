@@ -2,11 +2,11 @@
 
 # `@glaux-eth/sdk`
 
-> **Project status:** see [glaux `v0.13.0` Status](https://github.com/glaux-eth/glaux#status). The embedded `TESTNET_CANDIDATE_K1_MANIFEST` records four Sepolia deployments of the Glaux `v0.6.0` frozen core (`canonical: false`). Pass `{ allowNonCanonical: true }` to `loadDeploymentManifest`.
+> **Project status:** see [glaux `v0.14.0` Status](https://github.com/glaux-eth/glaux#status). The embedded `TESTNET_CANDIDATE_K1_MANIFEST` records four Sepolia deployments of the Glaux `v0.6.0` frozen core (`canonical: false`). Pass `{ allowNonCanonical: true }` to `loadDeploymentManifest`.
 
 TypeScript client SDK for [glaux](https://github.com/glaux-eth/glaux), an EVM smart account with two account models: a hybrid 2-of-3 / 2-of-4 classical account with a dormant post-quantum reserve until MIGRA, and a native post-quantum account (`n = 0`) controlled only by two to four SLH-DSA reserve keys from birth. The SDK computes everything a wallet needs off chain: the account address, the signing digests, the compact calldata and the ERC-4337, ERC-1271, ERC-6492 and EIP-5792 wire formats. It holds no keys of its own and sends nothing without a provider and a sender.
 
-The full technical reference is in [docs/sdk.md](https://github.com/glaux-eth/glaux/blob/v0.13.0/docs/sdk.md).
+The full technical reference is in [docs/sdk.md](https://github.com/glaux-eth/glaux/blob/v0.14.0/docs/sdk.md).
 
 ## Installation
 
@@ -14,7 +14,7 @@ The full technical reference is in [docs/sdk.md](https://github.com/glaux-eth/gl
 npm install @glaux-eth/sdk
 ```
 
-This MIT-licensed package is version `0.13.0`. Pin an exact version in production builds. The standalone Solidity SLH-DSA verifier is a separate package:
+This MIT-licensed package is version `0.14.0`. Pin an exact version in production builds. The standalone Solidity SLH-DSA verifier is a separate package:
 
 ```bash
 npm install @glaux-eth/slh-dsa-verifier
@@ -26,9 +26,9 @@ Node.js 20 or later. The package is dual ESM + CommonJS with TypeScript declarat
 | --- | --- |
 | `@glaux-eth/sdk` | Everything listed under [Capabilities](#capabilities), with no filesystem import. |
 | `@glaux-eth/sdk/viem` | A viem-compatible smart account and a `fetch` bundler client. viem is not a dependency. |
-| `@glaux-eth/sdk/node` | `FileJournalStore` and `FileEip5792Store`, two durable stores for Node.js. |
+| `@glaux-eth/sdk/node` | `FileJournalStore`, `FileEip5792Store`, and `FileCapsuleStore`, three durable stores for Node.js. |
 
-The `v0.13.0` tag includes `@glaux-eth/sdk/viem`, `FileEip5792Store`, EIP-8141 helpers, `coaLint`, `stagioni`, and `capabilityFragments`. This checkout adds `defiSession`, `pqSeed` and `ensipPqDiscovery` after that tag. To build from source, see [Development](#development).
+The `v0.14.0` tag includes `@glaux-eth/sdk/viem`, `FileEip5792Store`, `FileCapsuleStore`, EIP-8141 helpers, `coaLint`, `coaGate`, `stagioni`, `capabilityFragments`, `defiSession`, `pqSeed`, `webauthnPqcCose`, `ensipPqDiscovery`, log-free recovery capsules, and the offline `pq-recovery` CLI. To build from source, see [Development](#development).
 
 ## Quickstart
 
@@ -109,13 +109,13 @@ node --import tsx examples/multi-testnet-demo.ts
 | Safety rails | Per-call gas budgets (`estimateSignedCallGas`, and `callGasThreshold(minCallGas, { newAccount })`, which takes `CALL_OVERHEAD_NEW_ACCOUNT` in place of `CALL_OVERHEAD` for a value transfer to an account with no balance and no code) and a write-before-sign anti-equivocation journal (`guardBeforeSign`). |
 | Recovery | Recovery Descriptors (`parseRecoveryDescriptor`, `serializeRecoveryDescriptor`, `validateRecoveryDescriptor`, `mergeRecoveryDescriptors`) whose reserve changes (`PqChangeRecord`) carry their signed `certificate`, checked on replay (`parseChangeCertificate`, `encodePqCertificate`, `decodePqCertificate`), strict account event decoders, history reconstruction from the chain at one pinned block (`reconstructChainState`, `reconstructWithDescriptor`), and authenticated account discovery (`discoverAccountsByTopic0`, `discoverAccountsBySlotHash`, `discoverAccount`). |
 | Encrypted recovery | `verifyEip4444Completeness` checks signed history offline. `encryptRecoveryBackup` and `decryptRecoveryBackup` protect a descriptor with AES-256-GCM using a raw key or passphrase. |
-| Multichain catch-up | `planMultichainFanout` derives ordered initialization, configuration, certificate, migration and upgrade calldata for each reported copy. Supply `eagerMigra`, `migraCalldata`, `upgradeCalldata` and `now` as described in [multichain catch-up](https://github.com/glaux-eth/glaux/blob/v0.13.0/docs/sdk.md#multichain-catch-up). Supply `MultichainCopyStatus.commitmentHigh` to detect different classical histories even when counters and `currentRoot` match. Divergent copies receive a reason and an empty action list. |
+| Multichain catch-up | `planMultichainFanout` derives ordered initialization, configuration, certificate, migration and upgrade calldata for each reported copy. Supply `eagerMigra`, `migraCalldata`, `upgradeCalldata` and `now` as described in [multichain catch-up](https://github.com/glaux-eth/glaux/blob/v0.14.0/docs/sdk.md#multichain-catch-up). Supply `MultichainCopyStatus.commitmentHigh` to detect different classical histories even when counters and `currentRoot` match. Divergent copies receive a reason and an empty action list. |
 | Passkey independence | `auditPasskeyRpIds` groups slots sharing a relying-party hash from a hostname or WebAuthn authenticator data. `assertNoCorrelatedRpIds` enforces the result. |
 | WebAuthn credential codecs (`webauthnPqcCose`) | `parseAttestationObject` and `parseAuthenticatorData` extract RFC 9964 ML-DSA-44/65/87 and ES256 public keys with strict CBOR, COSE and backup flag checks. `encodeSpkiDerMlDsa` wraps ML-DSA keys for RFC 9881 verification tools. `es256DerToRaw` produces EIP-7951 `r\|\|s` bytes, normalizes high `s` by default, and accepts `{ rejectHighS: true }` for a strict low-`s` policy. |
 | Independent clear signing | `inspectAccountCalldata` displays operation details, amounts, spenders and risks. `verifyClearSigningIntent` compares the selector and digest against independent expectations using the signing context supplied by the caller. |
 | Post-quantum daily modules | `encodeDailyAuthorization` encodes the EIP-712 struct and `hashDailyAuthorization` computes the digest used by `GlauxPqDailyModule`. `buildDailyAuthorization` takes the packed gas fields and returns both, along with `gasHash` and execution calldata. `hashDailyCalls`, `hashDailyAssetLimits` and `hashDailySignerSet` produce its commitments, and `evaluateFeeCap` applies the wallet fee ceiling. The CLI command is `glaux-sdk daily-auth`. The `pqPolicy` module builds `GlauxPqPolicyModule` inputs, and the `starkBatch` module reproduces `StarkBatchAggregator` commitments and signature framing. The daily and policy modules, `Glaux8151VouchModule` and `Glaux7579Adapter` occupy the account's `MODULE_SLOT` one at a time. `FalconSessionValidator` is an ERC-7579 validator inside the adapter, and `StarkBatchAggregator` is an external ERC-7766 aggregator. `compute7579BootstrapPolicyHash` and `checkModuleCode` supply the adapter policy hash and module code hash that a module triple commits. |
 | Classical policy (`classicalPolicy`) | `buildClassicalPolicyOperation` builds a pre-MIGRA `GlauxClassicalPolicyModule` operation, and `checkClassicalPolicyOperation` replays the module's `validateUserOp` checks off chain. Use the signing role's cancellation ring for emergency fees. A freeze bypasses all rolling fee rings. |
-| L1 and L2 keystore (`l1L2Keystore`) | `encodeKeystoreEnrollCalldata` and `encodeKeystorePublishCheckpointCalldata` build `GlauxKeystoreAnchor` calls. `verifyL1KeystoreProof` checks account and storage inclusion against a supplied root before `encodeKeystoreApplyL1CheckpointProofCalldata` prepares the `GlauxL2KeystoreAdapter` call. The toolkit also decodes L1 headers with `decodeL1ExecutionHeader`, checks header-based proofs with `verifyL1KeystoreProofWithHeader` and encodes oracle calls with `encodeCacheL1OriginCalldata`, `encodeCacheL1HeaderCalldata`, `encodeReceiveL1BlockHashCalldata` and `encodePushL1BlockHashCalldata`. Wait for [destination L2 finality](https://github.com/glaux-eth/glaux/blob/v0.13.0/docs/l1-l2-keystore-proofs.md#5-what-proves-ethereum-finality) before relying on an import. |
+| L1 and L2 keystore (`l1L2Keystore`) | `encodeKeystoreEnrollCalldata` and `encodeKeystorePublishCheckpointCalldata` build `GlauxKeystoreAnchor` calls. `verifyL1KeystoreProof` checks account and storage inclusion against a supplied root before `encodeKeystoreApplyL1CheckpointProofCalldata` prepares the `GlauxL2KeystoreAdapter` call. The toolkit also decodes L1 headers with `decodeL1ExecutionHeader`, checks header-based proofs with `verifyL1KeystoreProofWithHeader` and encodes oracle calls with `encodeCacheL1OriginCalldata`, `encodeCacheL1HeaderCalldata`, `encodeReceiveL1BlockHashCalldata` and `encodePushL1BlockHashCalldata`. Wait for [destination L2 finality](https://github.com/glaux-eth/glaux/blob/v0.14.0/docs/l1-l2-keystore-proofs.md#5-what-proves-ethereum-finality) before relying on an import. |
 | Stealth receive (`stealth`) | `parseStealthMetaAddress`, ERC-6538 registration and ERC-5564 announcement builders, ERC-8441-compatible `planStealthReceiveSweep`, and `buildClearStealthMetaAddressCall` to retire a registration. Scheme 3 parsing and registration validate the encoded ML-KEM-768 coefficients. |
 | STARK daily validator (`starkDailyValidator`) | Builds the `GlauxStarkDailyValidator` signer configuration and wraps a per-operation proof with `buildStarkDailyUserOpSignature` for the adapter and `StarkBatchAggregator`. |
 | PQ account facts (`pqAccountFacts`) | Encodes `GlauxPqAccountFactsLens` queries, decodes replies from the lens, shim or adapter, and classifies core state with `classifyPqAccountFacts`. |

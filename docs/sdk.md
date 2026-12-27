@@ -4,9 +4,9 @@ This page is the technical reference for `@glaux-eth/sdk`, the TypeScript client
 
 ## Package
 
-The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.13.0`. It targets the frozen `v0.6.0` core and supports the opt-in `src/modules/` suite, including `@glaux-eth/sdk/viem`, `FileEip5792Store`, EIP-8141 helpers, `coaLint`, `stagioni`, `capabilityFragments`, and `defiSession`. The [specification](spec/README.md) defines the core wire formats.
+The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.14.0`. It targets the frozen `v0.6.0` core and supports the opt-in `src/modules/` suite, including `@glaux-eth/sdk/viem`, `FileEip5792Store`, `FileCapsuleStore`, EIP-8141 helpers, `coaLint`, `coaGate`, `stagioni`, `capabilityFragments`, `defiSession`, `pqSeed`, `webauthnPqcCose`, `ensipPqDiscovery`, log-free recovery capsules, and the offline `pq-recovery` CLI. The [specification](spec/README.md) defines the core wire formats.
 
-The initial npm package `@glaux-eth/sdk` `0.1.0-alpha.0` shipped with repository release `v0.4.0`. Version `0.12.0` shipped on npm under both `latest` and `alpha` dist-tags (initially published under `alpha` on 2026-12-21 and promoted to `latest` on 2026-12-22; install with `npm install @glaux-eth/sdk`, or pin `npm install @glaux-eth/sdk@0.12.0`); publication of `0.13.0` to npm remains pending. To build `0.13.0` from this checkout, use the commands below.
+The initial npm package `@glaux-eth/sdk` `0.1.0-alpha.0` shipped with repository release `v0.4.0`. Version `0.12.0` shipped on npm under both `latest` and `alpha` dist-tags (initially published under `alpha` on 2026-12-21 and promoted to `latest` on 2026-12-22; install with `npm install @glaux-eth/sdk`, or pin `npm install @glaux-eth/sdk@0.12.0`); publication of `0.14.0` to npm remains pending. To build `0.14.0` from this checkout, use the commands below.
 
 ```bash
 npm --prefix sdk ci --ignore-scripts
@@ -15,7 +15,7 @@ npm --prefix sdk run build
 
 | Property | Value |
 | --- | --- |
-| Name and version | `@glaux-eth/sdk` `0.13.0` (MIT) |
+| Name and version | `@glaux-eth/sdk` `0.14.0` (MIT) |
 | Runtime | Node.js 20 or later, or any modern bundler. ESM (`dist/esm`), CommonJS (`dist/cjs`), and declarations (`dist/types`). `sideEffects: false`. |
 | Runtime dependencies | `@noble/hashes` and `@noble/curves` only |
 | Compiler settings | `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `verbatimModuleSyntax`, target ES2022, `NodeNext` modules |
@@ -468,7 +468,7 @@ Weights are exact up to `2^64 - 1`. Pass a `bigint` above `Number.MAX_SAFE_INTEG
 
 Use `encodeErc6538RegisterKeysCall` for registration, `encodeErc5564AnnounceCall` for announcements and `buildClearStealthMetaAddressCall` to retire a scheme with an empty registration. [Stealth key checks](#receiving-and-verifying-results)
 
-The `0.13.0` package exports these helpers from `@glaux-eth/sdk`. The associated contracts are off by default and outside the frozen core manifest.
+The `0.14.0` package exports these helpers from `@glaux-eth/sdk`. The associated contracts are off by default and outside the frozen core manifest.
 
 | Contract | Client workflow |
 |---|---|
@@ -481,7 +481,7 @@ The `0.13.0` package exports these helpers from `@glaux-eth/sdk`. The associated
 | `TransparentFriBatchVerifier` | `starkBatch` computes the public-input hash. The [reference prover](../scripts/stark/fri_batch_prover.py) runs in Python. Its FRI proof alone cannot verify SLH-DSA signatures. |
 | `GlauxPqAccountFactsLens` | [`pqAccountFacts`](../sdk/src/pqAccountFacts.ts) encodes lens queries, decodes responses from the lens, shim or adapter and classifies core state with `classifyPqAccountFacts`. |
 
-This checkout exports helpers for three additional opt-in contracts. The `v0.13.0` tag includes the escrow and capability-fragment helpers. Build from this checkout for the post-tag DeFi session helpers.
+The `v0.14.0` release exports helpers for all three additional opt-in contracts (escrow, capability fragments, and DeFi sessions).
 
 | Contract | Client workflow |
 |---|---|
