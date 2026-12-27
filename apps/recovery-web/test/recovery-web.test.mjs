@@ -93,6 +93,8 @@ const ORIGIN_TXS = Object.fromEntries(
 );
 const FIRST = 0xbcf376;
 const LAST = 0xbcf37e;
+/** The time in every block header of the mocked chain, in seconds. */
+const NODE_TIME = 0x6b292400;
 
 /** A small in-memory chain. */
 function mockNode({
@@ -112,7 +114,7 @@ function mockNode({
         return glaux.quantity(chainId);
       case "eth_getBlockByNumber": {
         const number = params[0] === "latest" ? head : Number(params[0]);
-        return { number: glaux.quantity(number), hash: blockHash(number), timestamp: "0x6b292400" };
+        return { number: glaux.quantity(number), hash: blockHash(number), timestamp: glaux.quantity(NODE_TIME) };
       }
       case "eth_getLogs": {
         const [{ address, fromBlock, toBlock, topics }] = params;
@@ -4228,12 +4230,13 @@ describe("recovery capsule", () => {
 /** A node that also answers eth_getStorageAt and the named block tags. */
 function anchorNode({
   chainId = 11155111, account = ACCOUNT, runtime = glaux.cloneRuntime(IMPLEMENTATION), state, root = ZERO32,
-  moduleWord = ZERO32, moduleHash = ZERO32, policyHash = ZERO32, codes = {}, blockHash, timestamp,
+  moduleWord = ZERO32, moduleHash = ZERO32, policyHash = ZERO32, codes = {}, blockHash, timestamp, head,
 } = {}) {
   const node = mockNode({
     chainId,
     codes: { [account]: runtime, ...codes },
     ...(blockHash ? { blockHash } : {}),
+    ...(head === undefined ? {} : { head }),
   });
   const storage = {
     [glaux.STATE_SLOT]: state ?? stateWord({ commitment: FINAL_C, updateNonce: 2 }),
@@ -4258,6 +4261,51 @@ const upgradedNode = (more = {}) => ({
   state: stateWord({ commitment: FINAL_C, updateNonce: 2, upgraded: true }),
   moduleWord: moduleWordFor(CORE.target, 1), moduleHash: CORE.codeHash, codes: { [CORE.target]: CORE_RUNTIME },
   ...more,
+});
+
+/**
+ * A page on Ethereum Sepolia. `first` answers for the RPC of panel 1 and `second`, if any, for a second RPC in panel 7.
+ * The clock of the page stands `age()` seconds after the time of the mocked blocks.
+ */
+function livePage(t, { first = anchorNode(), second, age = () => 60, account, requests } = {}) {
+  const [a, b] = [first, second ?? first].map((handler) => mockFetch(handler, requests));
+  t.mock.method(globalThis, "fetch", (url, init) => (url.startsWith("https://b.example/") ? b : a)(url, init));
+  t.mock.method(Date, "now", () => (NODE_TIME + age()) * 1000);
+  const get = mockPage();
+  get("chain").value = "ethereum-sepolia";
+  get("chain").dispatchEvent(new Event("change"));
+  get("chain-id").value = "";
+  if (account !== undefined) get("account").value = account;
+  if (second) get("capsule-rpc-b").value = "https://b.example/";
+  return get;
+}
+/** Loads a capsule file into panel 7 and returns the text of the offline result. */
+function loadCapsule(get, descriptor = recorded()) {
+  const frame = glaux.encodeCapsule(glaux.buildCapsule(descriptor));
+  get("capsule-file").files = [{ size: frame.length, arrayBuffer: async () => frame.buffer }];
+  get("capsule-file").dispatchEvent(new Event("change"));
+  return settled(get("capsule-output"));
+}
+/** Runs the live check of panel 7 and returns its output element. */
+async function liveCheck(get) {
+  get("capsule-form").dispatchEvent(new Event("submit"));
+  await settled(get("capsule-live-output"));
+  return get("capsule-live-output");
+}
+/** The class and the text of the verdict badge. */
+const badgeOf = (output) => {
+  const badge = findElement(output, (node) => node.className?.startsWith("badge "));
+  return [badge?.className, badge?.children[0]];
+};
+/** The text of everything shown in green. */
+const greens = (node) => typeof node === "string" ? [] :
+  [...(/\bgood\b/.test(node.className ?? "") ? [textOf(node)] : []), ...node.children.flatMap((child) => greens(child))];
+/** The recorded history under a deployment of somebody else's choosing. */
+const CUSTOM_IMPLEMENTATION = "0x" + "91".repeat(20);
+const customDeployment = () => recorded((d) => {
+  d.deployment.implementation = CUSTOM_IMPLEMENTATION;
+  d.deployment.init_hash = glaux.cloneInitHash(CUSTOM_IMPLEMENTATION);
+  d.account = glaux.create2Address(d.birth.commitment, d.deployment.init_hash);
 });
 
 describe("anchors and freshness", () => {
@@ -4433,6 +4481,8 @@ describe("anchors and freshness", () => {
     const frame = glaux.encodeCapsule(glaux.buildCapsule(recorded()));
     const requests = [];
     t.mock.method(globalThis, "fetch", mockFetch(anchorNode(), requests));
+    // The verdict depends on the age of the block, so the clock stands one minute after the mocked block.
+    t.mock.method(Date, "now", () => (NODE_TIME + 60) * 1000);
     const get = mockPage();
     get("chain").value = "ethereum-sepolia";
     get("chain").dispatchEvent(new Event("change"));
@@ -4447,6 +4497,180 @@ describe("anchors and freshness", () => {
     assert.match(await settled(get("capsule-live-output")), /live_fresh/);
     get("rpc-url").dispatchEvent(new Event("input"));
     assert.deepEqual(get("capsule-live-output").children, []);
+  });
+
+  test("the age of a block is judged for each tag against the clock", (t) => {
+    const block = { number: 1, hash: word(1), timestamp: NODE_TIME };
+    const time = new Date(NODE_TIME * 1000).toISOString();
+    // The clock counts whole seconds: 999 milliseconds more do not make a block one second older.
+    const at = (tag, seconds) => glaux.blockAge(block, tag, (NODE_TIME + seconds) * 1000 + 999);
+    assert.deepEqual({ ...glaux.MAX_BLOCK_AGE_SECONDS }, { latest: 600, safe: 1800, finalized: 3600 });
+    assert.equal(glaux.MAX_BLOCK_FUTURE_SECONDS, 300);
+    for (const [tag, limit] of [["latest", 600], ["safe", 1800], ["finalized", 3600]]) {
+      assert.deepEqual(at(tag, 0), { status: "current", current: true, seconds: 0, limitSeconds: limit, blockTag: tag, time });
+      assert.deepEqual([at(tag, limit).status, at(tag, limit).current], ["current", true], tag);
+      assert.deepEqual([at(tag, limit + 1).status, at(tag, limit + 1).current], ["stale", false], tag);
+      assert.deepEqual([at(tag, -300).status, at(tag, -300).seconds], ["current", -300], tag);
+      assert.deepEqual([at(tag, -301).status, at(tag, -301).current], ["future", false], tag);
+    }
+    // One age, three tags: only the tag decides.
+    assert.deepEqual(["latest", "safe", "finalized"].map((tag) => at(tag, 601).status), ["stale", "current", "current"]);
+    assert.deepEqual(["latest", "safe", "finalized"].map((tag) => at(tag, 1801).status), ["stale", "stale", "current"]);
+    assert.deepEqual(["latest", "safe", "finalized"].map((tag) => at(tag, 3601).status), ["stale", "stale", "stale"]);
+    assert.throws(() => glaux.blockAge(block, "pending", NODE_TIME * 1000), code("bad-range"));
+    assert.throws(() => glaux.blockAge(block, "latest", Number.NaN), code("bad-clock"));
+    const far = glaux.blockAge({ ...block, timestamp: 1n << 62n }, "latest", NODE_TIME * 1000);
+    assert.deepEqual([far.status, far.time], ["future", undefined]);
+    // Without arguments the tag is finalized and the clock is the one of the device.
+    t.mock.method(Date, "now", () => (NODE_TIME + 3601) * 1000);
+    assert.deepEqual([glaux.blockAge(block).status, glaux.blockAge(block).blockTag], ["stale", "finalized"]);
+    assert.equal(glaux.blockAge(block, "finalized", (NODE_TIME + 3600) * 1000).status, "current");
+  });
+
+  test("a duration is written in its two largest units", () => {
+    for (const [seconds, text] of [
+      [0, "0 seconds"], [1, "1 second"], [59.9, "59 seconds"], [60, "1 minute"], [61, "1 minute 1 second"],
+      [3600, "1 hour"], [3725, "1 hour 2 minutes"], [86400, "1 day"], [90061, "1 day 1 hour"], [525605, "6 days 2 hours"],
+    ]) assert.equal(glaux.formatDuration(seconds), text);
+  });
+
+  test("the page shows the time of the block and never shows an old block as fresh", async (t) => {
+    let age = 60;
+    const get = livePage(t, { age: () => age, account: ACCOUNT });
+    await loadCapsule(get);
+    const time = new Date(NODE_TIME * 1000).toISOString();
+    let output = await liveCheck(get);
+    assert.deepEqual(badgeOf(output), ["badge good", "live_fresh"]);
+    assert.ok(textOf(output).includes(`${time} (1 minute ago)`), textOf(output));
+    for (const [tag, limit] of [["latest", 600], ["safe", 1800], ["finalized", 3600]]) {
+      get("capsule-tag").value = tag;
+      age = limit;
+      assert.deepEqual(badgeOf(await liveCheck(get)), ["badge good", "live_fresh"], tag);
+      age = limit + 1;
+      output = await liveCheck(get);
+      assert.deepEqual(badgeOf(output), ["badge warn", "live_unconfirmed"], tag);
+      assert.deepEqual(greens(output), [], tag);
+      assert.doesNotMatch(textOf(output), /live_fresh/, tag);
+      assert.match(textOf(output), new RegExp(`A ${tag} block is expected to be at most ${glaux.formatDuration(limit)} old`), tag);
+      assert.ok(textOf(output).includes(`${time} (${glaux.formatDuration(limit + 1)} ago)`), tag);
+    }
+    age = -301;
+    output = await liveCheck(get);
+    assert.deepEqual(badgeOf(output), ["badge warn", "live_unconfirmed"]);
+    assert.deepEqual(greens(output), []);
+    assert.match(textOf(output), /dated 5 minutes 1 second ahead of the clock of this device/);
+  });
+
+  test("an old block keeps a worse verdict and is reported without a capsule too", async (t) => {
+    let age = 3601;
+    const ahead = anchorNode({ state: stateWord({ commitment: FINAL_C, updateNonce: 3 }) });
+    const get = livePage(t, { first: ahead, age: () => age, account: ACCOUNT });
+    let output = await liveCheck(get);
+    assert.match(textOf(output), /No capsule is loaded/);
+    assert.match(textOf(output), /A finalized block is expected to be at most 1 hour old/);
+    assert.deepEqual(greens(output), []);
+    age = 60;
+    assert.doesNotMatch(textOf(await liveCheck(get)), /expected to be at most/);
+    await loadCapsule(get);
+    age = 3601;
+    output = await liveCheck(get);
+    assert.deepEqual(badgeOf(output), ["badge bad", "stale_against_chain"]);
+    assert.match(textOf(output), /A finalized block is expected to be at most 1 hour old/);
+  });
+
+  test("only the exact deployment of this release counts as pinned", async () => {
+    assert.deepEqual(Object.keys(glaux.DEPLOYMENT).sort(),
+      ["checks", "cold", "deployer", "entry", "implementation", "init_hash", "p256_soft", "slh_verifier"]);
+    assert.equal(glaux.isPinnedDeployment({ ...glaux.DEPLOYMENT }), true);
+    assert.equal(glaux.isPinnedDeployment(recorded().deployment), true);
+    for (const [field, value] of Object.entries(glaux.DEPLOYMENT)) {
+      const without = Object.fromEntries(Object.entries(glaux.DEPLOYMENT).filter(([key]) => key !== field));
+      const changed = value.slice(0, -1) + (value.endsWith("0") ? "1" : "0");
+      assert.equal(glaux.isPinnedDeployment(without), false, field);
+      assert.equal(glaux.isPinnedDeployment({ ...without, [field]: changed }), false, field);
+    }
+    assert.equal(glaux.isPinnedDeployment({ ...glaux.DEPLOYMENT, extra: ZERO32 }), false);
+    assert.equal(glaux.isPinnedDeployment(customDeployment().deployment), false);
+    for (const value of [undefined, null, [], "0x"]) assert.equal(glaux.isPinnedDeployment(value), false);
+    assert.equal((await read()).implementation, IMPLEMENTATION);
+  });
+
+  test("a capsule of a custom deployment is never shown as fresh", async (t) => {
+    const custom = customDeployment();
+    const verified = verify(custom);
+    const state = stateWord({ commitment: verified.head.commitment, updateNonce: 2 });
+    const clone = anchorNode({ account: verified.account, runtime: glaux.cloneRuntime(CUSTOM_IMPLEMENTATION), state });
+    // The comparison itself still succeeds: the clone holds exactly what the capsule says.
+    const anchor = await glaux.readAnchor(rpcFor(clone), { account: verified.account, implementation: CUSTOM_IMPLEMENTATION });
+    assert.equal(anchor.implementation, CUSTOM_IMPLEMENTATION);
+    assert.equal(glaux.judgeCapsuleAgainstAnchor(verified, anchor).status, "live_fresh");
+
+    let node = clone;
+    const get = livePage(t, { first: (method, params) => node(method, params), account: verified.account });
+    const offline = await loadCapsule(get, custom);
+    assert.match(offline, /custom, not pinned/);
+    assert.match(offline, /custom deployment, not the pinned v0\.6\.0 deployment/);
+    let output = await liveCheck(get);
+    assert.deepEqual(badgeOf(output), ["badge warn", "live_unconfirmed"]);
+    assert.deepEqual(greens(output), []);
+    assert.doesNotMatch(textOf(output), /live_fresh/);
+    assert.match(textOf(output), /custom deployment, not the pinned v0\.6\.0 deployment/);
+
+    // The pinned implementation with any other contract replaced is not the pinned deployment either.
+    node = anchorNode();
+    get("account").value = ACCOUNT;
+    const other = await loadCapsule(get, recorded((d) => (d.deployment.entry = "0x" + "92".repeat(20))));
+    assert.match(other, /custom, not pinned/);
+    output = await liveCheck(get);
+    assert.deepEqual(badgeOf(output), ["badge warn", "live_unconfirmed"]);
+    assert.deepEqual(greens(output), []);
+
+    // The pinned deployment itself reads fresh on the same page.
+    assert.match(await loadCapsule(get), /pinned v0\.6\.0/);
+    assert.deepEqual(badgeOf(await liveCheck(get)), ["badge good", "live_fresh"]);
+  });
+
+  test("a capsule is held against the account in panel 1", async (t) => {
+    const requests = [];
+    const get = livePage(t, { account: IMPLEMENTATION, requests });
+    const refused = /made for another account than the one in panel 1, so it is refused/;
+    const unbound = /No account is entered in panel 1/;
+
+    // Another account in panel 1: the file is not loaded, and nothing is read for it.
+    const offline = await loadCapsule(get);
+    assert.match(offline, refused);
+    assert.doesNotMatch(offline, /offline_unverified_freshness/);
+    assert.deepEqual(requests, []);
+
+    // The account of the capsule in panel 1: no warning.
+    get("account").value = glaux.checksumAddress(ACCOUNT);
+    assert.doesNotMatch(await loadCapsule(get), /panel 1/);
+    let output = await liveCheck(get);
+    assert.deepEqual(badgeOf(output), ["badge good", "live_fresh"]);
+    assert.doesNotMatch(textOf(output), /panel 1/);
+
+    // The account changes after the file was loaded: the check is made again before anything is sent.
+    for (const account of [IMPLEMENTATION, "0x12", "not an address"]) {
+      const sent = requests.length;
+      get("account").value = account;
+      output = await liveCheck(get);
+      assert.match(textOf(output), refused, account);
+      assert.deepEqual([badgeOf(output), greens(output)], [[undefined, undefined], []], account);
+      assert.equal(requests.length, sent, account);
+    }
+    get("account").dispatchEvent(new Event("input"));
+    assert.match(textOf(get("capsule-output")), refused);
+    assert.deepEqual(get("capsule-live-output").children, []);
+
+    // No account in panel 1: the capsule names its own account, and the page says so in both results.
+    get("account").value = "";
+    get("account").dispatchEvent(new Event("input"));
+    assert.match(textOf(get("capsule-output")), unbound);
+    assert.doesNotMatch(textOf(get("capsule-output")), refused);
+    output = await liveCheck(get);
+    assert.deepEqual(badgeOf(output), ["badge good", "live_fresh"]);
+    assert.match(textOf(output), unbound);
+    assert.match(await loadCapsule(get), unbound);
   });
 
   test("loading a capsule invalidates a concurrent account-only result", async (t) => {
@@ -4506,15 +4730,116 @@ describe("dual-RPC verification", () => {
     assert.equal(glaux.judgeCapsuleAgainstAnchor(verified, result.anchor).status, "live_fresh");
   });
 
-  test("the second RPC is asked for the block the first one pinned", async () => {
+  const blocksAsked = (requests) =>
+    requests.filter(({ method }) => method === "eth_getBlockByNumber").map(({ params }) => params[0]);
+
+  test("the second RPC resolves the tag itself instead of taking the block of the first", async () => {
     const requests = [];
     await glaux.verifyDualRpc(
       client("https://a.example/", anchorNode()),
       client("https://b.example/", anchorNode(), requests),
       { account: ACCOUNT },
     );
-    const tags = requests.filter(({ method }) => method === "eth_getBlockByNumber").map(({ params }) => params[0]);
-    assert.deepEqual(tags, [glaux.quantity(LAST), glaux.quantity(LAST)]);
+    assert.deepEqual(blocksAsked(requests), ["finalized", glaux.quantity(LAST)]);
+  });
+
+  test("each RPC resolves the tag by itself, and both are read at the lower block", async () => {
+    for (const tag of ["finalized", "safe", "latest"]) {
+      for (const heads of [[LAST, LAST - 2], [LAST - 2, LAST], [LAST, LAST]]) {
+        const requests = [[], []];
+        const [first, second] = heads.map((head, i) => client(`https://${"ab"[i]}.example/`, anchorNode({ head }), requests[i]));
+        const result = await glaux.verifyDualRpc(first, second, { account: ACCOUNT, blockTag: tag });
+        const pinned = Math.min(...heads);
+        const label = `${tag} ${heads}`;
+        assert.equal(result.ok, true, label);
+        assert.deepEqual([result.block.number, result.anchor.block.number], [pinned, pinned], label);
+        const selector = { blockHash: result.block.hash, requireCanonical: true };
+        heads.forEach((head, i) => {
+          // The tag, then the lower block if this RPC is ahead of it, then the same block again after the reads.
+          const again = Array(head === pinned ? 1 : 2).fill(glaux.quantity(pinned));
+          assert.deepEqual(blocksAsked(requests[i]), [tag, ...again], label);
+          const reads = requests[i].filter(({ method }) => ["eth_getStorageAt", "eth_getCode"].includes(method));
+          assert.ok(reads.length >= 3, label);
+          for (const { params } of reads) assert.deepEqual(params.at(-1), selector, label);
+        });
+      }
+    }
+  });
+
+  test("an RPC far behind the other is refused, whichever of the two it is", async () => {
+    const drift = glaux.MAX_DUAL_RPC_BLOCK_DRIFT;
+    assert.equal(drift, 64);
+    for (const tag of ["finalized", "safe", "latest"]) {
+      for (const heads of [[LAST - 500, LAST], [LAST, LAST - 500], [LAST - drift - 1, LAST], [LAST, LAST - drift - 1]]) {
+        const requests = [];
+        const [first, second] = heads.map((head, i) => client(`https://${"ab"[i]}.example/`, anchorNode({ head }), requests));
+        const result = await glaux.verifyDualRpc(first, second, { account: ACCOUNT, blockTag: tag });
+        const label = `${tag} ${heads}`;
+        assert.deepEqual(fields(result), ["block.number"], label);
+        assert.deepEqual([result.reason, result.diffs[0].a, result.diffs[0].b, result.block], ["block-drift", ...heads, undefined], label);
+        // Each RPC was asked for the tag, and nothing about the account was read from either.
+        assert.deepEqual(blocksAsked(requests), [tag, tag], label);
+        assert.deepEqual(requests.filter(({ method }) => !["eth_chainId", "eth_getBlockByNumber"].includes(method)), [], label);
+      }
+      // At the limit the lower block is still compared.
+      for (const heads of [[LAST - drift, LAST], [LAST, LAST - drift]]) {
+        const result = await compare({ head: heads[0] }, { head: heads[1] }, { blockTag: tag });
+        assert.deepEqual([result.ok, result.block.number], [true, LAST - drift], `${tag} ${heads}`);
+      }
+    }
+  });
+
+  test("a stale first RPC cannot have an honest second RPC confirm an old block", async () => {
+    // The capsule ends at the first update. The account has since moved on to the second.
+    const outdated = glaux.verifyCapsuleOffline(glaux.encodeCapsule(glaux.buildCapsule(recorded((d) => d.updates.pop()))));
+    const past = { head: LAST - 500, state: stateWord({ commitment: outdated.head.commitment, updateNonce: 1 }) };
+    const [stale, earlier, present] = [anchorNode(past), anchorNode(past), anchorNode()];
+    // An honest node with history: the present state at its own head, and the earlier state at the earlier block.
+    const pastHash = (await glaux.readBlock(rpcFor(stale), "latest")).hash;
+    const honest = (method, params) => (params.at(-1)?.blockHash === pastHash ? earlier : present)(method, params);
+    const rpcs = () => [client("https://a.example/", stale), client("https://b.example/", honest)];
+
+    // Alone, the stale RPC shows the old capsule as fresh, and the honest one shows it as out of date.
+    const alone = await Promise.all(rpcs().map((rpc) => glaux.readAnchor(rpc, { account: ACCOUNT })));
+    assert.deepEqual(alone.map((anchor) => glaux.judgeCapsuleAgainstAnchor(outdated, anchor).status),
+      ["live_fresh", "stale_against_chain"]);
+    // At the stale block the honest RPC confirms every answer of the stale one. Behind a tag it is never asked to.
+    const confirmed = await glaux.verifyDualRpc(...rpcs(), { account: ACCOUNT, toBlock: LAST - 500 });
+    assert.equal(glaux.judgeCapsuleAgainstAnchor(outdated, confirmed.anchor).status, "live_fresh");
+    for (const sides of [rpcs(), rpcs().reverse()]) {
+      for (const blockTag of ["finalized", "safe", "latest"]) {
+        const result = await glaux.verifyDualRpc(...sides, { account: ACCOUNT, blockTag });
+        assert.deepEqual(fields(result), ["block.number"], blockTag);
+      }
+    }
+  });
+
+  test("the page refuses a stale first RPC and shows nothing as fresh", async (t) => {
+    const get = livePage(t, { first: anchorNode({ head: LAST - 500 }), second: anchorNode(), account: ACCOUNT });
+    await loadCapsule(get);
+    const output = await liveCheck(get);
+    assert.deepEqual(badgeOf(output), ["badge bad", "mismatch"]);
+    assert.deepEqual(greens(output), []);
+    assert.doesNotMatch(textOf(output), /live_fresh|Both RPCs gave the same answers/);
+    assert.ok(textOf(output).includes(`block.number: ${LAST - 500} on A, ${LAST} on B`), textOf(output));
+    assert.match(textOf(output), /more than 64 blocks apart/);
+  });
+
+  test("the page accepts two RPCs a few blocks apart, and shows their agreement in green only on a current block", async (t) => {
+    let age = 60;
+    const get = livePage(t, { first: anchorNode({ head: LAST - 2 }), second: anchorNode(), age: () => age, account: ACCOUNT });
+    await loadCapsule(get);
+    let output = await liveCheck(get);
+    assert.deepEqual(badgeOf(output), ["badge good", "live_fresh"]);
+    assert.equal(greens(output).length, 2);
+    assert.match(textOf(output), /Both RPCs gave the same answers/);
+    assert.ok(textOf(output).includes(`Block ${LAST - 2} `), textOf(output));
+    // Two RPCs that agree on an old block prove nothing about the present.
+    age = 3601;
+    output = await liveCheck(get);
+    assert.deepEqual(badgeOf(output), ["badge warn", "live_unconfirmed"]);
+    assert.deepEqual(greens(output), []);
+    assert.match(textOf(output), /Both RPCs gave the same answers/);
   });
 
   test("any difference is a mismatch", async () => {

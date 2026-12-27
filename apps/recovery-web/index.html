@@ -401,6 +401,11 @@
           signatures. Then compares it with the account on the network in panel 1. Only a read of the chain can say how
           current a capsule is.
         </p>
+        <p class="muted">
+          Enter your account in panel 1 first: a capsule made for any other account is then refused. Without an account
+          there, the capsule itself names the account that is read. A capsule that uses another deployment than the pinned
+          v0.6.0 one is never reported as fresh.
+        </p>
         <form id="capsule-form">
           <fieldset data-app disabled>
             <label class="field"
@@ -421,8 +426,11 @@
               </label>
             </div>
             <p class="muted">
-              With a second URL, both RPCs must give the same answers at the same block. Use two providers: the page cannot
-              tell whether two URLs are run by the same one. A finalized block can be some minutes old.
+              With a second URL, each RPC chooses the block by itself. The two choices must lie within 64 blocks of each
+              other, and both RPCs must give the same answers at the lower of them. Use two providers: the page cannot
+              tell whether two URLs are run by the same one. A finalized block can be some minutes old. The page shows the
+              time of the block, and reports nothing as fresh when a latest block is older than 10 minutes, a safe block
+              older than 30 minutes or a finalized block older than 60 minutes by the clock of this device.
             </p>
             <div class="actions"><button id="capsule-check" type="submit">Read the chain and compare</button></div>
           </fieldset>

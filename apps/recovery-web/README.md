@@ -221,6 +221,7 @@ envelope digest covers the descriptor and lineage. Panel 7 checks framing, diges
 | --- | --- |
 | `offline_unverified_freshness` | Checked offline only. |
 | `live_fresh` | The observed state agrees with the capsule head at the block read. |
+| `live_unconfirmed` | The observed state agrees with the capsule head, but the block read is too old or dated in the future, or the capsule uses a deployment other than the pinned v0.6.0 one. The page shows this in place of `live_fresh`, with the reason. |
 | `chain_lagging` | The observed state is reachable but still behind the capsule. The result gives the last complete checkpoint and remaining update and PQ epoch counts. |
 | `unanchored_counterfactual` | The account is not initialised on the chain. |
 | `stale_against_chain` | The chain has a newer update or core upgrade, or a migration absent from the capsule. |
@@ -231,6 +232,19 @@ The RPC must support canonical block-hash references (EIP-1898) for storage and 
 `finalized`, `safe` or `latest` block and checks its header again after the reads. It compares the state word, PQ
 root, signed classical policy and active core where applicable. With two RPCs the chain ID, header, code and relevant
 storage must agree. Equivalent endpoint URLs are refused. Endpoint independence depends on the operators.
+
+With two RPCs, each one resolves the block tag by itself. If the two blocks are more than 64 blocks apart the result
+is `mismatch` and nothing is compared. Otherwise both RPCs are read at the lower of the two blocks, so one RPC alone
+cannot choose an old block for the other to confirm.
+
+The result shows the time of the block read and its age by the clock of the device. A `latest` block older than 10
+minutes, a `safe` block older than 30 minutes, a `finalized` block older than 60 minutes, or a block dated more than 5
+minutes in the future is reported with a warning, and `live_fresh` is replaced by `live_unconfirmed`.
+
+When panel 1 holds an account, a capsule made for another account is refused, both when the file is loaded and when
+the chain is read. With no account in panel 1 the page warns that the capsule itself names the account. A capsule
+whose deployment block differs from the pinned v0.6.0 deployment can be inspected, but its contracts are not checked
+and it is shown as `live_unconfirmed` at best.
 
 ### Send the transactions
 

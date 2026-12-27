@@ -11,6 +11,21 @@
     return digits.slice(0, -18) + (fraction ? "." + fraction : "");
   }
 
+  const DURATION_UNITS = [["day", 86400], ["hour", 3600], ["minute", 60], ["second", 1]];
+
+  /** A number of seconds in its two largest units, rounded down: "1 hour 2 minutes". */
+  function formatDuration(seconds) {
+    const total = Math.floor(seconds);
+    const first = DURATION_UNITS.findIndex(([, size]) => total >= size);
+    if (first < 0) return "0 seconds";
+    const rest = total % DURATION_UNITS[first][1];
+    return DURATION_UNITS.slice(first, first + 2)
+      .map(([unit, size], i) => [Math.floor((i ? rest : total) / size), unit])
+      .filter(([count]) => count > 0)
+      .map(([count, unit]) => `${count} ${unit}${count === 1 ? "" : "s"}`)
+      .join(" ");
+  }
+
   /** One plain sentence for each result of classifyCode. */
   function describeCode(code) {
     const at = code.implementation ? G.checksumAddress(code.implementation) : "";
@@ -1100,6 +1115,9 @@
 
     const FRESHNESS = {
       live_fresh: ["good", "The chain is exactly where the capsule ends, at the block read."],
+      // Never returned by the comparison. The page shows it in place of live_fresh when the read itself is in doubt.
+      live_unconfirmed: ["warn", "The account stands where the capsule ends at the block read, but that read does not " +
+        "show the capsule to be current. The warnings below say why."],
       chain_lagging: ["warn", "The chain is at an earlier step of the capsule."],
       unanchored_counterfactual: ["warn", "The account is not initialised on this chain."],
       offline_unverified_freshness: ["warn", "Checked offline only. The capsule may be out of date."],
@@ -1114,6 +1132,33 @@
     const signatureNote = () =>
       note("info", "signatures_checked: false. Framing, hashes and commitments were checked here, signatures were not.");
 
+    // A capsule names its own account and deployment, and whoever made the file chose both. The account is therefore
+    // held against panel 1, and only the pinned deployment can be reported as fresh.
+    const panelAccount = () => ($("account").value ?? "").trim();
+    const OTHER_ACCOUNT = "This capsule was made for another account than the one in panel 1, so it is refused. " +
+      "Correct the account in panel 1, or clear it, to check this capsule.";
+    const NO_PANEL_ACCOUNT = "No account is entered in panel 1, so nothing ties this capsule to your account: the " +
+      "capsule itself names the account shown here. Enter your account in panel 1 to refuse a capsule made for another one.";
+    const CUSTOM_DEPLOYMENT = `This capsule uses a custom deployment, not the pinned v${G.PROTOCOL_VERSION} deployment. ` +
+      `The page cannot check those contracts, so nothing here shows a glaux v${G.PROTOCOL_VERSION} account and the ` +
+      "capsule is never reported as fresh.";
+
+    /** "bound" when panel 1 holds the account of the capsule, "unbound" when it holds none, "other" in every other case. */
+    function capsuleBinding(verified) {
+      const entered = panelAccount();
+      if (!entered) return "unbound";
+      try {
+        return G.parseAddress(entered, "account address") === verified.account ? "bound" : "other";
+      } catch {
+        return "other";
+      }
+    }
+    const bindingNotes = (verified) => {
+      const binding = capsuleBinding(verified);
+      return binding === "bound" ? [] : [binding === "other" ? note("bad", OTHER_ACCOUNT) : note("warn", NO_PANEL_ACCOUNT)];
+    };
+    const pinnedDeployment = (verified) => G.isPinnedDeployment(verified.descriptor.deployment);
+
     function renderCapsule(verified) {
       const use = el("button", { type: "button", class: "quiet" }, "Use in panel 3");
       use.addEventListener("click", () => {
@@ -1121,26 +1166,63 @@
         packageChanged();
         $("panel-build").scrollIntoView();
       });
+      const pinned = pinnedDeployment(verified);
       return [
         freshness(verified.status),
         pairs([
           ["Account", mono(G.checksumAddress(verified.account))],
+          ["Deployment", pinned ? `pinned v${G.PROTOCOL_VERSION}` : "custom, not pinned"],
           ["Capsule digest", mono(verified.capsule_digest)],
           ["Head digest", mono(verified.head_digest)],
           ["Steps after the birth", String(verified.lineage.length - 1)],
           ["Newest update", String(verified.head.update_nonce)],
           ["Newest PQ epoch", String(verified.head.pq_epoch)],
         ]),
+        ...bindingNotes(verified),
+        ...(pinned ? [] : [note("warn", CUSTOM_DEPLOYMENT)]),
         signatureNote(),
         el("div", { class: "actions" }, use),
       ];
     }
 
-    function renderLive(verified, anchor) {
+    function blockTime(age) {
+      const time = age.time ?? "not a calendar date";
+      return age.seconds < 0
+        ? `${time} (${G.formatDuration(-age.seconds)} ahead of the clock of this device)`
+        : `${time} (${G.formatDuration(age.seconds)} ago)`;
+    }
+
+    /** Why a read is no evidence of the present state of a glaux account. With any of these, nothing is shown as fresh. */
+    function liveCautions(verified, anchor, age) {
+      const cautions = [];
+      if (age.status === "stale") {
+        cautions.push(`The block read is ${G.formatDuration(age.seconds)} old. A ${age.blockTag} block is expected to be ` +
+          `at most ${G.formatDuration(age.limitSeconds)} old, so the RPC may be stuck or behind and its answer is not ` +
+          "taken as current. Check the clock of this device as well.");
+      }
+      if (age.status === "future") {
+        cautions.push(`The block read is dated ${G.formatDuration(-age.seconds)} ahead of the clock of this device. ` +
+          "The clock or the RPC is wrong, so the answer is not taken as current.");
+      }
+      if (verified && (!pinnedDeployment(verified) || anchor.implementation !== G.IMPLEMENTATION)) {
+        cautions.push(CUSTOM_DEPLOYMENT);
+      }
+      return cautions;
+    }
+
+    /** `rpcs` names the two RPCs that agreed on the anchor. Without it, one RPC answered. */
+    function renderLive(verified, anchor, { blockTag, rpcs }) {
+      const age = G.blockAge(anchor.block, blockTag, Date.now());
+      const cautions = liveCautions(verified, anchor, age);
+      const warnings = cautions.map((text) => note("warn", text));
+      // Two RPCs can agree on an old block or on unchecked contracts. That is not shown in green either.
+      const lead = rpcs ? [note(cautions.length ? "info" : "good", `Both RPCs gave the same answers: ${rpcs.join(" and ")}.`)] : [];
+      const trail = rpcs ? [] : [note("warn", "One RPC answered, and an RPC can lie.")];
       const rows = [
         ["Chain", `${G.chainName(anchor.chainId)} (${anchor.chainId})`],
         ["Block", String(anchor.block.number)],
         ["Block hash", mono(anchor.block.hash)],
+        ["Block time", blockTime(age)],
         ["Account", mono(G.checksumAddress(anchor.account))],
         ["Status", anchor.anchored ? "initialised" : "not initialised"],
         ...(anchor.anchored
@@ -1151,23 +1233,36 @@
             ]
           : []),
       ];
-      if (!verified) return [pairs(rows), note("info", "No capsule is loaded, so freshness is not judged.")];
+      if (!verified) {
+        return [...lead, pairs(rows), ...warnings, note("info", "No capsule is loaded, so freshness is not judged."), ...trail];
+      }
       const verdict = G.judgeCapsuleAgainstAnchor(verified, anchor);
       if (verdict.reason) rows.push(["Reason", verdict.reason]);
       if (verdict.status === "chain_lagging") {
         rows.push(["Last applied checkpoint", String(verdict.matchedLineageIndex)],
           ["Pending updates", String(verdict.aheadByUpdates)], ["Pending PQ epochs", String(verdict.aheadByPqEpochs)]);
       }
-      return [freshness(verdict.status), pairs(rows), signatureNote()];
+      const status = verdict.status === "live_fresh" && cautions.length ? "live_unconfirmed" : verdict.status;
+      return [...lead, freshness(status), pairs(rows), ...warnings, ...bindingNotes(verified), signatureNote(), ...trail];
     }
 
-    function renderMismatch({ diffs, rpcs }) {
+    function renderMismatch({ diffs, rpcs, reason }) {
+      const drift = reason === "block-drift"
+        ? [note("bad", `The two RPCs resolved the block more than ${G.MAX_DUAL_RPC_BLOCK_DRIFT} blocks apart. One of them ` +
+            "is out of date or does not tell the truth, so nothing was compared. If the block was just moving, try again.")]
+        : [];
       return [
         freshness("mismatch"),
         pairs([["RPC A", rpcs[0]], ["RPC B", rpcs[1]]]),
         list(diffs.map(({ field, a, b }) => `${field}: ${a ?? "none"} on A, ${b ?? "none"} on B`)),
+        ...drift,
       ];
     }
+
+    // The offline result names the account it was held against, so it follows the account in panel 1.
+    $("account").addEventListener("input", () => {
+      if (capsule) $("capsule-output").replaceChildren(...renderCapsule(capsule));
+    });
 
     $("capsule-file").addEventListener("change", () => {
       const input = $("capsule-file");
@@ -1180,7 +1275,11 @@
         if (file.size > G.MAX_CAPSULE_FRAME_BYTES) return [note("bad", "The file is too large for a capsule.")];
         const bytes = new Uint8Array(await file.arrayBuffer());
         if (signal.aborted) return [];
-        capsule = G.verifyCapsuleOffline(bytes);
+        try {
+          capsule = G.verifyCapsuleOffline(bytes, { expectedAccount: panelAccount() || undefined });
+        } catch (error) {
+          throw error?.code === "other-account" ? new G.InputError("other-account", OTHER_ACCOUNT) : error;
+        }
         liveChanged();
         return renderCapsule(capsule);
       });
@@ -1190,26 +1289,23 @@
       event.preventDefault();
       run("capsule-live", $("capsule-check"), $("capsule-live-output"), async (signal) => {
         const verified = capsule;
+        // The account in panel 1 may have changed since the file was checked.
+        if (verified && capsuleBinding(verified) === "other") G.fail("other-account", OTHER_ACCOUNT);
         const { rpc, expectedChainId } = connection();
+        const blockTag = $("capsule-tag").value || "finalized";
         const options = {
-          account: verified?.account ?? $("account").value.trim(),
+          account: verified?.account ?? panelAccount(),
           implementation: verified?.descriptor.deployment.implementation,
           policyThrough: verified?.head.update_nonce,
           expectedChainId,
-          blockTag: $("capsule-tag").value || "finalized",
+          blockTag,
           signal,
         };
         const second = ($("capsule-rpc-b").value ?? "").trim();
-        if (!second) {
-          const anchor = await G.readAnchor(rpc, options);
-          return [...renderLive(verified, anchor), note("warn", "One RPC answered, and an RPC can lie.")];
-        }
+        if (!second) return renderLive(verified, await G.readAnchor(rpc, options), { blockTag });
         const dual = await G.verifyDualRpc(rpc, G.createRpc(second), options);
         if (!dual.ok) return renderMismatch(dual);
-        return [
-          note("good", `Both RPCs gave the same answers: ${dual.rpcs.join(" and ")}.`),
-          ...renderLive(verified, dual.anchor),
-        ];
+        return renderLive(verified, dual.anchor, { blockTag, rpcs: dual.rpcs });
       });
     });
     $("capsule-rpc-b").addEventListener("input", liveChanged);
@@ -1222,5 +1318,5 @@
     for (const control of document.querySelectorAll("fieldset[data-app]")) control.disabled = false;
   }
 
-  Object.assign(G, { formatEther, describeCode, startUi });
+  Object.assign(G, { formatEther, formatDuration, describeCode, startUi });
 })(globalThis);

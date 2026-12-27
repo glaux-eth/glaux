@@ -155,6 +155,32 @@
     };
   }
 
+  /**
+   * The oldest block, in seconds, that still counts as a current answer to each tag. Finality takes about a quarter
+   * of an hour on Ethereum and longer on a rollup that waits for it. Past these limits a node is more likely stuck or
+   * behind than waiting.
+   */
+  const MAX_BLOCK_AGE_SECONDS = Object.freeze({ latest: 10 * 60, safe: 30 * 60, finalized: 60 * 60 });
+  /** A block dated further ahead of this device than this means that the clock or the node is wrong. */
+  const MAX_BLOCK_FUTURE_SECONDS = 5 * 60;
+
+  /**
+   * Compares the time in a block header with the clock of this device. Only the status "current" supports a claim
+   * about the present state: "stale" is a block older than the limit of its tag, "future" one dated ahead of the clock.
+   * `seconds` is the age, negative for a block ahead of the clock. `time` is the header time as ISO 8601 UTC.
+   */
+  function blockAge(block, blockTag = "finalized", nowMs = Date.now()) {
+    if (!NAMED_BLOCK_TAGS.has(blockTag)) fail("bad-range", "block tag: expected finalized, safe or latest");
+    if (!Number.isFinite(nowMs)) fail("bad-clock", "the clock of this device cannot be read");
+    const timestamp = BigInt(block.timestamp);
+    const age = BigInt(Math.floor(nowMs / 1000)) - timestamp;
+    const limitSeconds = MAX_BLOCK_AGE_SECONDS[blockTag];
+    const status = age > BigInt(limitSeconds) ? "stale" : age < -BigInt(MAX_BLOCK_FUTURE_SECONDS) ? "future" : "current";
+    const date = new Date(Number(timestamp) * 1000);
+    const time = Number.isNaN(date.getTime()) ? undefined : date.toISOString();
+    return { status, current: status === "current", seconds: Number(age), limitSeconds, blockTag, time };
+  }
+
   const readCode = async (rpc, address, tag, options) =>
     parseHex(await rpc.call("eth_getCode", [address, tag], options), { label: "code" });
 
@@ -382,7 +408,8 @@
       throw new RpcError("shape", "the RPC reports account storage at an address without code");
     }
     const state = G.decodeState(stateWord);
-    const anchor = { chainId, block, account, code, stateWord, pqRoot, deployed, anchored: state.anchored, state };
+    // The anchor names the implementation it was read for, so that a custom one is never taken for the pinned one.
+    const anchor = { chainId, block, account, implementation, code, stateWord, pqRoot, deployed, anchored: state.anchored, state };
     if (record.moduleWord === undefined) return anchor;
     const epoch = BigInt(record.moduleWord) >> 160n;
     if (epoch >> 32n) throw new RpcError("shape", "module slot: epoch out of range");
@@ -395,7 +422,18 @@
     return { ...anchor, module: routing };
   }
 
-  /** Reads what a capsule is compared with. Custom chains need all six pinned contracts first. */
+  /** True only for the deployment block of this release: every field, and no other field. */
+  function isPinnedDeployment(deployment) {
+    const pinned = Object.entries(G.DEPLOYMENT);
+    return G.isObject(deployment) && Object.keys(deployment).length === pinned.length &&
+      pinned.every(([field, value]) => Object.hasOwn(deployment, field) && deployment[field] === value);
+  }
+
+  /**
+   * Reads what a capsule is compared with. Custom chains need all six pinned contracts first. Another implementation
+   * than the pinned one has no pins to be checked against: such an anchor says what the address holds and nothing
+   * about a glaux account of this release. Compare `anchor.implementation` with the pin before trusting it as one.
+   */
   async function readAnchor(rpc, {
     account, toBlock, blockTag, expectedBlockHash, expectedChainId, signal,
     implementation = G.IMPLEMENTATION, policyThrough = 0xffff,
@@ -430,8 +468,17 @@
   }
 
   /**
-   * Reads one anchor from two RPCs at one block and returns it only if every answer is the same. It cannot tell
-   * whether the two endpoints are run independently of each other.
+   * How far apart two RPCs may resolve one named tag, in blocks. Honest nodes seldom agree exactly: one hears of a
+   * block before the other, and "finalized" moves a whole epoch of 32 blocks at a time. Beyond this distance one of the
+   * two is out of date or lying, and nothing is compared. A try again settles a difference at the moment a tag moves.
+   */
+  const MAX_DUAL_RPC_BLOCK_DRIFT = 64;
+
+  /**
+   * Reads one anchor from two RPCs at one block and returns it only if every answer is the same. Each RPC resolves a
+   * named tag by itself. The two blocks must lie within MAX_DUAL_RPC_BLOCK_DRIFT of each other, and the lower one is
+   * compared because both RPCs have it. One RPC alone can therefore move the block back by that distance at most, and
+   * never to a block of its own choosing. It cannot tell whether the two endpoints are run independently of each other.
    */
   async function verifyDualRpc(rpcA, rpcB, {
     account, toBlock, blockTag, expectedBlockHash, expectedChainId, signal,
@@ -451,9 +498,24 @@
     const chainId = await readAnchorChain(rpcA, expectedChainId, options);
     const otherChainId = await readAnchorChain(rpcB, undefined, options);
     if (otherChainId !== chainId) return mismatch(differences([["chainId", chainId, otherChainId]]), { chainId });
-    const block = await pinBlock(rpcA, { toBlock, blockTag, expectedBlockHash, signal });
-    const tag = quantity(block.number);
-    const second = await readBlock(rpcB, tag, options);
+    const expected = expectedBlockHash === undefined ? undefined : parseHex(expectedBlockHash, { label: "expected block hash", bytes: 32 });
+    // A block number is the choice of the caller. The block behind a tag is the choice of each node, so both are asked.
+    const heads = await Promise.all(
+      (toBlock === undefined ? sides : [rpcA]).map((rpc) => pinBlock(rpc, { toBlock, blockTag, signal })),
+    );
+    const numbers = heads.map((head) => BigInt(head.number));
+    const lowest = numbers.reduce((a, b) => (b < a ? b : a));
+    const highest = numbers.reduce((a, b) => (b > a ? b : a));
+    if (highest - lowest > BigInt(MAX_DUAL_RPC_BLOCK_DRIFT)) {
+      return mismatch(differences([["block.number", heads[0].number, heads[1].number]]), { chainId, reason: "block-drift" });
+    }
+    const tag = quantity(lowest);
+    const [block, second] = await Promise.all(
+      sides.map((rpc, i) => (numbers[i] === lowest ? heads[i] : readBlock(rpc, tag, options))),
+    );
+    if (expected !== undefined && block.hash !== expected) {
+      throw new RpcError("shape", "the block does not have the expected hash");
+    }
     const blockDiffs = differences([["block.hash", block.hash, second.hash], ["block.timestamp", block.timestamp, second.timestamp]]);
     if (blockDiffs.length) return mismatch(blockDiffs, { chainId, block });
     const selector = blockSelector(block);
@@ -494,9 +556,14 @@
     quantity,
     readChainId,
     readBlock,
+    MAX_BLOCK_AGE_SECONDS,
+    MAX_BLOCK_FUTURE_SECONDS,
+    blockAge,
     readStorageAt,
     pinBlock,
+    isPinnedDeployment,
     readAnchor,
+    MAX_DUAL_RPC_BLOCK_DRIFT,
     verifyDualRpc,
     confirmBlock,
     readState,
