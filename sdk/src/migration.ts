@@ -81,11 +81,10 @@ const DELEGATION_PREFIX_BYTES = hexToBytes(EIP7702_DELEGATION_PREFIX);
 const DELEGATION_REFUSED = "EIP-7702 delegation target refused";
 
 /**
- * True when runtime code is an EIP-7702 delegation designator, as the account recognizes one.
+ * True when the first three bytes, zero-padded on the right, match the EIP-7702 prefix `0xef0100`.
  *
- * The account copies the three leading code bytes, zero-padded for shorter code, and compares them with `0xef0100`.
- * This function does the same: it answers `true` for the 23-byte designator, for any longer code with that prefix
- * and for the two-byte code `0xef01`, and `false` for empty code. Runtime-code pins use the broader `0xef01` guard.
+ * This includes a 23-byte designator, longer code with that prefix, and the two-byte code `0xef01`.
+ * The current core and SDK runtime-code pins use the broader `0xef01` guard.
  */
 export function isEip7702DelegationCode(code: BytesLike): boolean {
   const runtime = toBytes(code, "code");

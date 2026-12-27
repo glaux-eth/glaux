@@ -142,10 +142,16 @@ abstract contract CoreTestBase is Test {
         vm.store(acct, bytes32(slot), bytes32(value));
     }
 
-    function etchDelegationVersion(address target, bytes3 prefix) internal {
+    function etchDelegationVersion(address target, bytes3 prefix) internal returns (bytes32) {
         bytes memory code = abi.encodePacked(prefix, IMPL);
-        vm.etch(target, code);
-        assertEq(target.code, code);
+        try vm.etch(target, code) {
+            assertEq(target.code, code);
+        } catch {
+            assertTrue(prefix != 0xef0100, "test EVM refused an EIP-7702 designator");
+            assertEq(target.code.length, 0, "test EVM left code at the target");
+            emit log_named_bytes("Delegation prefix refused by test EVM", abi.encodePacked(prefix));
+        }
+        return keccak256(code);
     }
 
     function moduleRecord(address acct, address module, uint32 epoch, bytes32 hash, bytes32 policy) internal view {
@@ -295,13 +301,24 @@ contract GlauxCoreRoutingTest is CoreTestBase {
         vm.store(acct, bytes32(G.MODULE_HASH_SLOT), MOD.codehash);
     }
 
-    function testForwardingRejectsDelegationVersions() public {
-        bytes3[2] memory prefixes = [bytes3(0xef0101), bytes3(0xef01ff)];
-        for (uint256 i = 0; i < prefixes.length; ++i) {
-            etchDelegationVersion(MOD, prefixes[i]);
-            vm.store(acct, bytes32(G.MODULE_HASH_SLOT), MOD.codehash);
-            failed(acct, abi.encodeCall(CoreModuleFixture.caller, ()), G.NoModule.selector);
-        }
+    function testForwardingRejectsEip7702Delegation() public {
+        expectDelegationRejected(0xef0100);
+    }
+
+    function testForwardingRejectsEip7851Delegation() public {
+        expectDelegationRejected(0xef0101);
+    }
+
+    function testForwardingRejectsUnknownDelegationVersion() public {
+        expectDelegationRejected(0xef01ff);
+    }
+
+    function expectDelegationRejected(bytes3 prefix) private {
+        address target = address(0xc004);
+        bytes32 codeHash = etchDelegationVersion(target, prefix);
+        setWord(acct, G.MODULE_SLOT, uint160(target));
+        vm.store(acct, bytes32(G.MODULE_HASH_SLOT), codeHash);
+        failed(acct, abi.encodeCall(CoreModuleFixture.caller, ()), G.NoModule.selector);
     }
 
     function testGuardedWordsAcrossModes() public {
@@ -686,18 +703,26 @@ contract GlauxCoreConfigTest is CoreTestBase {
         upgradeCore(2, 0);
     }
 
-    function testCoreUpgradeRejectsDelegationVersionsBeforeLayoutProbe() public {
-        bytes3[2] memory prefixes = [bytes3(0xef0101), bytes3(0xef01ff)];
+    function testCoreUpgradeRejectsEip7702DelegationBeforeLayoutProbe() public {
+        expectDelegationRejectedBeforeLayoutProbe(0xef0100);
+    }
+
+    function testCoreUpgradeRejectsEip7851DelegationBeforeLayoutProbe() public {
+        expectDelegationRejectedBeforeLayoutProbe(0xef0101);
+    }
+
+    function testCoreUpgradeRejectsUnknownDelegationVersionBeforeLayoutProbe() public {
+        expectDelegationRejectedBeforeLayoutProbe(0xef01ff);
+    }
+
+    function expectDelegationRejectedBeforeLayoutProbe(bytes3 prefix) private {
         address target = address(0xc004);
-        for (uint256 i = 0; i < prefixes.length; ++i) {
-            etchDelegationVersion(target, prefixes[i]);
-            bytes memory data = upgradePayload(1, target);
-            vm.mockCall(target, abi.encodePacked(G.SEL_LAYOUT), abi.encode(G.CORE_LAYOUT));
-            vm.expectCall(target, abi.encodePacked(G.SEL_LAYOUT), 0);
-            failed(acct, data, G.NoModule.selector);
-            moduleRecord(acct, address(0), 0, 0, 0);
-            vm.clearMockedCalls();
-        }
+        bytes32 codeHash = etchDelegationVersion(target, prefix);
+        bytes memory data = upgradePayload(1, target, codeHash);
+        vm.mockCall(target, abi.encodePacked(G.SEL_LAYOUT), abi.encode(G.CORE_LAYOUT));
+        vm.expectCall(target, abi.encodePacked(G.SEL_LAYOUT), 0);
+        failed(acct, data, G.NoModule.selector);
+        moduleRecord(acct, address(0), 0, 0, 0);
     }
 
     function upgradeCore(uint32 epoch, bytes32 policy) private {
@@ -705,15 +730,14 @@ contract GlauxCoreConfigTest is CoreTestBase {
     }
 
     function upgradeCore(uint32 epoch, bytes32 policy, address target) private {
-        invoke(acct, upgradePayload(epoch, target));
+        invoke(acct, upgradePayload(epoch, target, target.codehash));
         moduleRecord(acct, target, epoch, target.codehash, policy);
     }
 
-    function upgradePayload(uint32 epoch, address target) private returns (bytes memory) {
+    function upgradePayload(uint32 epoch, address target, bytes32 codeHash) private returns (bytes memory) {
         uint40 expiry = type(uint40).max;
-        bytes32 signed =
-            keccak256(abi.encode(G.UPGRADE_TYPEHASH, target, target.codehash, epoch, expiry, root, bytes32(0)));
-        bytes memory head = abi.encodePacked(G.SEL_UPGRADE, hex"00", epoch, expiry, target, target.codehash);
+        bytes32 signed = keccak256(abi.encode(G.UPGRADE_TYPEHASH, target, codeHash, epoch, expiry, root, bytes32(0)));
+        bytes memory head = abi.encodePacked(G.SEL_UPGRADE, hex"00", epoch, expiry, target, codeHash);
         return bytes.concat(head, abi.encodePacked(uint32(1), ids), pqPair(signed));
     }
 

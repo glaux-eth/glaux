@@ -34,7 +34,7 @@ EIP-7702 attaches smart-contract code to an existing externally owned account (E
 - **Single-key policy bypass.** Whoever obtains the EOA private key can unilaterally sign a new EIP-7702 authorization tuple to strip or replace the delegated smart-account code, bypassing any multisig threshold, spending limit, timelock, or module policy installed on the account.
 - **Permanent quantum vulnerability.** Even if a delegated contract adds post-quantum validation, the underlying EOA `secp256k1` key remains a valid root signing authority at the protocol layer. Draft EIP-7851 and EIP-8151 would let an EOA disable that key on each chain where it migrates. The opt-in [same-address EOA migration](eip7851-migration.md) contracts implement that path and are tested only in a local simulation.
 
-glaux therefore uses deterministic 52-byte `CREATE2` EIP-1167 clones with **zero single-ECDSA root key**, and explicitly rejects any module target whose bytecode begins with the EIP-7702 delegation designator prefix `0xef0100` ([Specification §5.1](spec/spec-part-02.md#51-components-and-addresses), [§5.10](spec/spec-part-02.md#510-dispatch-and-standard-interfaces)).
+glaux therefore uses deterministic 52-byte `CREATE2` EIP-1167 clones with **zero single-ECDSA root key**. The `k2` candidate rejects module targets whose bytecode begins with the delegation prefix `0xef01` ([Specification §5.1](spec/spec-part-02.md#51-components-and-addresses), [§5.10](spec/spec-part-02.md#510-dispatch-and-standard-interfaces)).
 
 **Architectural differentiators across the reviewed set.** Across the public projects reviewed as of 2026-11-24 and listed in this document:
 

@@ -211,15 +211,16 @@ def test_consistent_entry_forgery(repo, field, record_field, size):
     failure(repo, MANIFEST, f"E {field} differs from release pin")
 
 
+@pytest.mark.parametrize("filename", [MANIFEST, ACTIVE_MANIFEST])
 @pytest.mark.parametrize("index,role", list(enumerate("FVCRIE")))
-def test_one_byte_calldata_change(repo, index, role):
-    manifest = read(repo / MANIFEST)
+def test_one_byte_calldata_change(repo, filename, index, role):
+    manifest = read(repo / filename)
     step = manifest["steps"][index]
     data = bytearray.fromhex(step["calldata"][2:])
     data[-1] ^= 1
     step["calldata"] = "0x" + data.hex()
-    write(repo / MANIFEST, manifest)
-    failure(repo, MANIFEST, f"{role} calldata differs from release pin")
+    write(repo / filename, manifest)
+    failure(repo, filename, f"{role} calldata differs from release pin")
 
 
 @pytest.mark.parametrize(
@@ -325,7 +326,7 @@ def test_corrupt_manifest(repo, keys, value, error):
     [
         (("canonical",), True, "expected pre-canonical deployment"),
         (("nick_dag", "nodes", 3, "salt"), "0x" + "12" * 32, "R salt differs from release pin"),
-        (("steps", 4, "calldata"), "0x" + "12" * 64, "I calldata does not start with its salt"),
+        (("steps", 4, "calldata"), "0x" + "12" * 64, "I calldata differs from release pin"),
         (("steps", 5, "calldata"), "0xabc", "invalid calldata for E"),
         (("steps", 2, "calldata"), "0x" + "12" * 64, "C calldata differs from release pin"),
         (("checks_hash",), None, "expected checks_hash object"),

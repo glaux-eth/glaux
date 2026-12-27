@@ -107,26 +107,28 @@ RELEASE_PIN = {
         "calldata_sha256": "d9a23f4ae1d72d699923eba1281fd9ba05dbec880d3c07d60e398d50db448278",
     },
 }
-# Current v0.15.0 candidate. F, V and C are unchanged. R, I and E have no calldata digest here:
-# check_checks_hash.py --manifest verifies their creation code against the build.
+# Current v0.15.0 candidate. F, V and C are unchanged.
 ACTIVE_PIN = RELEASE_PIN | {
     "R": {
         "address": "0x751d12235d348543E8e1E565653D6A9Af6487909",
         "runtime_codehash": "0x7b694b0b144a6b8bbc080f81fae2a5e00ee4f4e611aa87e96a3c75e8c85e51b0",
         "initcode_keccak": "0xa9d625bce0d376058bd2268c4bc8286908f94a6ae71a4f7b75466664c3f966ae",
         "salt": RELEASE_PIN["R"]["salt"],
+        "calldata_sha256": "313d47cdc7082884da99c9f774d4156721b2058a5147c617e3e1c880b2a5edfd",
     },
     "I": {
         "address": "0x515cb09D86E877D03A4eFd7cABA6de408d3b5C62",
         "runtime_codehash": "0x676707f5bd1776d4b4d671d11a84265636dd73c042f5de0b6612fa93a4961304",
         "initcode_keccak": "0x613b17bc26f45723db5fa6f8f1bc7e51497f2704220c9b822c0ce1be1078e907",
         "salt": RELEASE_PIN["I"]["salt"],
+        "calldata_sha256": "3c1db13f6b77a0bad291361facf8e853fcb6053dca384fab7fb0386e08c354f3",
     },
     "E": {
         "address": "0x4F0608B99569C1691E25a3837E2e8acC91fd3230",
         "runtime_codehash": "0xf11a3688c8ce5166c7a6cc53705824b96f67d1a6f9ee03a927c1e4f43a4be74c",
         "initcode_keccak": "0xdc6b0420a0870c78755749532aee36c83dae9c92bba52f7a35d472ec7aeef3ff",
         "salt": RELEASE_PIN["E"]["salt"],
+        "calldata_sha256": "3fd68e8e9af490817a8e503945c90f294063a0d71e701abb9dca1e3f33b15440",
     },
 }
 REQUIRED = (
@@ -366,11 +368,8 @@ def check_deployment(role, node, step, nodes, pin):
         isinstance(calldata, str) and len(calldata) % 2 == 0 and re.fullmatch("0x[0-9a-fA-F]+", calldata),
         f"invalid calldata for {role}",
     )
-    if "calldata_sha256" in pin:
-        digest = hashlib.sha256(bytes.fromhex(calldata[2:])).hexdigest()
-        require(digest == pin["calldata_sha256"], f"{role} calldata differs from release pin")
-    else:
-        require(calldata[:66].lower() == pin["salt"], f"{role} calldata does not start with its salt")
+    digest = hashlib.sha256(bytes.fromhex(calldata[2:])).hexdigest()
+    require(digest == pin["calldata_sha256"], f"{role} calldata differs from release pin")
 
 
 def check_candidate(manifest, pins):
