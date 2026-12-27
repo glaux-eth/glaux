@@ -17,6 +17,8 @@ P256_N: Final = signatures.P256_N
 SECP256K1_N: Final = signatures.SECP256K1_N
 WEBAUTHN_REQUIRED_FLAGS: Final = signatures.WEBAUTHN_REQUIRED_FLAGS
 DEFAULT_WEBAUTHN_FIELDS: Final = b'"origin":"https://glaux.local","crossOrigin":false'
+# Nodes commonly refuse a larger transaction. Certificates leave a MIGRA that would exceed it.
+MAX_TX_CALLDATA: Final = 131_072
 
 # The verifier lives in `signatures`, below `descriptor`, so that a descriptor is checked without any signer.
 verify_curve_sig = signatures.verify_curve_sig
@@ -734,7 +736,8 @@ def _require_operations_chain(
 
     The first step opens the state of `_start_state`, every later step the post-state of the step before it, and
     the spend the state the last step leaves. An operation that opens any other state reverts with `BadConfig()`
-    on delivery, so the plan is refused instead. Returns the state each step meets, in order.
+    on delivery, so the plan is refused instead. Returns the state each step meets, in order, then the state the
+    last step leaves.
     """
     classical = spend is not None or any(step.block is not None for step in steps)
     state = _start_state(view, deployment, birth_seg, classical=classical)
@@ -761,7 +764,7 @@ def _require_operations_chain(
         if not steps:
             raise SignerError("first operation opening does not open the live commitment")
         raise SignerError(f"spend does not open the state left by {previous}: it would revert (BadConfig)")
-    return met
+    return [*met, state]
 
 
 def _pq_cert_calldata(
@@ -803,7 +806,8 @@ def pending_pq_changes(
     The certificates a view reconciled with `desc` lists are a prefix of those of `desc`, each at the place this copy
     ran it (`chain.reconstruct_with_descriptor`), so the two are compared without `after_update_nonce`; any other view
     raises `SignerError`. A certificate the copy has not run is placed at or after its live update nonce: a copy that
-    ran an update before a certificate recorded ahead of it receives that certificate next.
+    ran an update before a certificate recorded ahead of it receives that certificate next. Under MODE_PQ the update
+    nonce never moves again, so every pending certificate is placed at the live one.
     """
     applied = view.pq_changes
 
@@ -813,10 +817,135 @@ def pending_pq_changes(
     if unplaced(desc.pq_changes[: len(applied)]) != unplaced(applied):
         raise SignerError("the certificates the view applied are not a prefix of those of the descriptor")
     live_nonce = 0 if view.needs_birth or view.state is None else view.state.update_nonce
+    closed = view.state is not None and view.state.mode_pq
     return tuple(
-        replace(change, after_update_nonce=max(change.after_update_nonce, live_nonce))
+        replace(change, after_update_nonce=live_nonce if closed else max(change.after_update_nonce, live_nonce))
         for change in desc.pq_changes[len(applied) :]
     )
+
+
+def descriptor_migra(desc: descriptor.RecoveryDescriptor) -> bytes:
+    """Return the signed `glaux.migra` calldata that a validated `desc` holds, at its top level or in a snapshot.
+
+    MIGRA signs no chain id, so the payload recorded for one chain runs on every other. Payloads that sign the same
+    migration can differ in the certificates in front of it: the one with the most fits the most copies. No payload,
+    or payloads that sign different migrations, raise `SignerError`: MIGRA is permanent, so none is picked silently.
+    """
+    payloads = {raw for raw in (desc.migra, *(snap.migra for snap in desc.snapshots)) if raw is not None}
+    if not payloads:
+        raise SignerError("the descriptor holds no signed glaux.migra to include")
+    parsed = [(raw, codec.parse_migra_calldata(raw, legacy=None)) for raw in sorted(payloads)]
+    signed = {(item.opening, item.module, item.module_code_hash, item.init_policy_hash) for _, item in parsed}
+    if len(signed) != 1:
+        raise SignerError("the descriptor holds conflicting glaux.migra payloads: they sign different migrations")
+    return max(parsed, key=lambda item: len(item[1].certificates))[0]
+
+
+def _parse_migra(calldata: bytes) -> codec.MigraPayload:
+    try:
+        migra = codec.parse_migra_calldata(calldata, legacy=None)
+    except (codec.CodecError, ValueError, TypeError) as exc:
+        raise SignerError(f"invalid glaux.migra calldata: {exc}") from exc
+    if migra.init_policy_hash is None:
+        raise SignerError("cannot plan a glaux.migra of a legacy protocol: it carries no initial policy")
+    return migra
+
+
+def updates_before_migra(updates: Sequence[codec.UpdateBlock]) -> int:
+    """Return how many of the pending `updates` must run before MIGRA: those up to the last `INIT_RESERVE`.
+
+    MIGRA and the certificates in front of it need a reserve of two keys, which only a birth or an `INIT_RESERVE`
+    builds. A reserve that has two keys accepts no further `INIT_RESERVE`, so every pending one is still needed, and
+    so are the updates it builds on. MIGRA closes all the updates behind the last one.
+    """
+    return max((count for count, block in enumerate(updates, start=1) if block.op == crypto.OP_INIT_RESERVE), default=0)
+
+
+def _split_migra_steps(
+    start_nonce: int, steps: Sequence[_Step], migra: codec.MigraPayload
+) -> tuple[list[_Step], list[_Step], list[_Step]]:
+    """Split `steps` into those sent before MIGRA, the certificates MIGRA carries, and those sent after it.
+
+    MIGRA goes out as early as its reserve allows: a classical update in front of it leaves the classical keys in
+    charge for longer. Only the updates of `updates_before_migra` stay, the others are left out. Certificates commute
+    with updates (Specification §6.3), so one recorded after an update left out runs after the last one kept. The
+    certificates MIGRA holds travel inside it: there each opens the reserve alone, so no classical update can land in
+    between and stale it. MIGRA is signed for one reserve, so later certificates follow it.
+    """
+    epochs = [step.change.pq_epoch for step in steps if step.change is not None]
+    if any(current <= previous for previous, current in zip(epochs, epochs[1:])):
+        raise SignerError("pending certificate epochs must be strictly increasing")
+    end = migra.opening.pq_epoch
+    start = end - len(migra.certificates)
+    last_nonce = start_nonce + updates_before_migra([step.block for step in steps if step.block is not None])
+    before: list[_Step] = []
+    carried: list[_Step] = []
+    after: list[_Step] = []
+    nonce = start_nonce
+    for step in steps:
+        change = step.change
+        if change is None:
+            nonce += 1
+            if nonce <= last_nonce:
+                before.append(step)
+            continue
+        placed = replace(change, after_update_nonce=min(change.after_update_nonce, last_nonce))
+        group = before if change.pq_epoch <= start else carried if change.pq_epoch <= end else after
+        group.append(replace(step, change=placed))
+    return before, carried, after
+
+
+def _prepare_migra(
+    state: descriptor.DerivedAccountState, migra: codec.MigraPayload, carried: Sequence[_Step], *, birth_len: int
+) -> tuple[
+    list[tuple[descriptor.DerivedAccountState, descriptor.PqChangeRecord]], bytes, descriptor.DerivedAccountState
+]:
+    """Return the certificates that must go first, MIGRA calldata, and the final reserve state.
+
+    Certificates the copy already ran are left out: nothing signs their number. The others and the tail are verified
+    with their signatures, and `carried` (the pending records sent inside MIGRA) must install the same reserves.
+    If the resulting transaction is too large, move the first certificates to standalone calls until it fits.
+    """
+    end = migra.opening.pq_epoch
+    start = end - len(migra.certificates)
+    if state.legacy_protocol:
+        raise SignerError("cannot plan glaux.migra on a legacy protocol")
+    if state.pq_epoch > end:
+        raise SignerError(f"migra is signed for pq_epoch={end}, but it meets pq_epoch={state.pq_epoch}")
+    if state.pq_epoch < start:
+        raise SignerError(
+            f"migra needs the reserve of pq_epoch={start}, but it meets pq_epoch={state.pq_epoch}: "
+            "the certificates in between are missing"
+        )
+    kept = migra.certificates[state.pq_epoch - start :]
+    installed: dict[int, tuple[bytes, ...]] = {}
+    verified: list[tuple[descriptor.DerivedAccountState, descriptor.PqChangeRecord]] = []
+    try:
+        for cert in kept:
+            change = descriptor.PqChangeRecord(
+                after_update_nonce=state.update_nonce,
+                pq_epoch=cert.opening.pq_epoch + 1,
+                key_ids=cert.new_key_ids,
+                certificate=codec.encode_pq_certificate(cert),
+            )
+            verified.append((state, change))
+            state = descriptor.apply_pq_change(state, change, verify_signatures=True)
+            installed[state.pq_epoch] = state.key_ids
+        descriptor.check_migra_tail(state, migra, verify_signatures=True)
+        calldata = codec.encode_migra_calldata(replace(migra, certificates=kept))
+    except (descriptor.DescriptorError, codec.CodecError, ValueError, TypeError) as exc:
+        raise SignerError(f"migra cannot run on the state it meets: {exc}") from exc
+    for step in carried:
+        if step.change is not None and installed.get(step.change.pq_epoch) != step.change.key_ids:
+            raise SignerError(f"migra installs another reserve than {step.label}")
+    split = 0
+    while len(calldata) + birth_len > MAX_TX_CALLDATA:
+        if split == len(kept):
+            raise SignerError("glaux.migra does not fit within the transaction calldata limit")
+        split += 1
+        birth_len = 0  # The first standalone certificate now carries the birth, if needed.
+        calldata = codec.encode_migra_calldata(replace(migra, certificates=kept[split:]))
+    return verified[:split], calldata, state
 
 
 def build_catchup_transactions(
@@ -827,6 +956,7 @@ def build_catchup_transactions(
     spend: codec.SpendPayload | None = None,
     chunk_size: int = 14,
     pq_changes: Sequence[descriptor.PqChangeRecord] = (),
+    migra: bytes | None = None,
 ) -> tuple[PreparedTx, ...]:
     """Assemble minimal `(to, calldata)` transactions to initialize, catch up, and optionally spend.
 
@@ -834,9 +964,16 @@ def build_catchup_transactions(
     `pq_changes` are the pending certificates (`pending_pq_changes`): each is sent as its own `glaux.pqCert` right
     after the update it is recorded after, with the opening the copy reads at that point (`_pq_cert_calldata`).
     Every operation must open the state the one before it leaves (`_require_operations_chain`), so no planned
-    transaction reverts with `BadConfig()`; a certificate without its signed bytes raises `SignerError`. A descriptor
-    can hold a signed `glaux.migra` (`migra`), but no plan built here includes it: its certificates alone are
-    replayed, and the copy is not moved to a module. `plan-exit` reports that as `pending_migra`.
+    transaction reverts with `BadConfig()`; a certificate without its signed bytes raises `SignerError`.
+
+    `migra` is signed `glaux.migra` calldata (`descriptor_migra`). By default none is planned, and `plan-exit` reports
+    one the descriptor holds as `pending_migra`. When given, it goes out as soon as the copy holds the reserve it
+    starts from (`_split_migra_steps`): only the updates up to the last pending `INIT_RESERVE` and the certificates of
+    earlier reserves precede it, it carries the certificates it holds, and later ones follow it in MODE_PQ. The other
+    `updates` are left out, since MODE_PQ closes them for good (`updates_before_migra` counts those kept). With
+    nothing before it, the birth of an untouched copy and MIGRA share one `GlauxEntry` transaction. A MIGRA signed for
+    another reserve than the one the plan reaches raises `SignerError`, and so does a `spend` next to it: MODE_PQ
+    closes classical spends. A copy already in MODE_PQ gets no MIGRA, and `updates` given for it raise `SignerError`.
 
     With a spend, the updates after the last certificate travel in one `updateAndSpend` (the excess beyond
     `chunk_size` first, through `glaux.config`); everything before goes out one transaction per operation.
@@ -844,6 +981,9 @@ def build_catchup_transactions(
     descriptor.validate_deployment(deployment)
     if type(chunk_size) is not int or not (1 <= chunk_size <= 255):
         raise SignerError(f"chunk_size must be an integer in [1, 255], got {chunk_size}")
+    if migra is not None and spend is not None:
+        raise SignerError("migra cannot be combined with a classical spend: MODE_PQ closes classical spends")
+    migration = None if migra is None else _parse_migra(migra)
 
     birth_seg: codec.BirthSegment | None = None
     birth_c: bytes = crypto.ZERO_WORD
@@ -857,8 +997,14 @@ def build_catchup_transactions(
 
     start_nonce = 0 if birth_seg is not None or view.state is None else view.state.update_nonce
     steps = _interleave_steps(start_nonce, tuple(updates), tuple(pq_changes))
-    met = _require_operations_chain(view, deployment, birth_seg, steps, spend)
     mode_pq = birth_seg.opening.n == 0 if birth_seg is not None else view.state is not None and view.state.mode_pq
+    carried: list[_Step] = []
+    after_migra: list[_Step] = []
+    if mode_pq:
+        migration = None
+    if migration is not None:
+        steps, carried, after_migra = _split_migra_steps(start_nonce, steps, migration)
+    met = _require_operations_chain(view, deployment, birth_seg, steps, spend)
     txs: list[PreparedTx] = []
     needs_birth = view.needs_birth
 
@@ -906,12 +1052,22 @@ def build_catchup_transactions(
                 f"updateAndSpend({len(tail_blocks)})",
             )
     else:
-        if not steps:
-            if needs_birth:
-                _emit_entry_or_direct(b"", "birth-only")
-        else:
-            for position in range(len(steps)):
-                _emit_step(position)
+        for position in range(len(steps)):
+            _emit_step(position)
+        if migration is not None:
+            # The entry payload puts the commitment (32 bytes) and the birth length (2 bytes) in front of the birth.
+            birth_len = 34 + len(view.birth.segment_bytes) if needs_birth and view.birth is not None else 0
+            separate, calldata, state = _prepare_migra(met[-1], migration, carried, birth_len=birth_len)
+            for opening_state, change in separate:
+                cert_calldata = _pq_cert_calldata(opening_state, change, mode_pq=False)
+                _emit_entry_or_direct(cert_calldata, f"pqCert[pq_epoch={change.pq_epoch}]")
+            _emit_entry_or_direct(calldata, f"migra[pq_epoch={state.pq_epoch}]")
+            for step in after_migra:
+                if step.change is not None:
+                    _emit_entry_or_direct(_pq_cert_calldata(state, step.change, mode_pq=True), step.label)
+                state = _step_update_state(state, step)
+        elif not steps and needs_birth:
+            _emit_entry_or_direct(b"", "birth-only")
 
     return tuple(txs)
 
