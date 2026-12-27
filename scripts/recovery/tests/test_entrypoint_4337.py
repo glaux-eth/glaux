@@ -8,6 +8,7 @@ from typing import Any
 
 import eth_abi
 import pytest
+from eth_abi.exceptions import DecodingError
 
 from scripts.recovery import chain, codec, crypto, descriptor
 from scripts.recovery.tests.test_chain import (
@@ -37,6 +38,26 @@ def _user_op(
 
 def _handle_ops(*ops: tuple[object, ...]) -> bytes:
     return crypto.SEL_HANDLE_OPS + eth_abi.encode(crypto.HANDLE_OPS_ABI, [list(ops), BENEFICIARY])
+
+
+def _with_dirty_padding(bundle: bytes, member: bytes) -> bytes:
+    """Return `bundle` with a non-zero byte in the ABI padding that follows byte string `member`.
+
+    The EVM never reads that padding, so the EntryPoint runs the bundle all the same. A strict ABI decoder refuses
+    it.
+    """
+    assert len(member) % crypto.WORD_LEN != 0 and bundle.count(member) == 1
+    end = bundle.index(member) + len(member)
+    assert bundle[end] == 0
+    return bundle[:end] + b"\xff" + bundle[end + 1 :]
+
+
+def _with_length_word(bundle: bytes, member: bytes, length: int) -> bytes:
+    """Return `bundle` with `length` as the declared length of byte string `member`."""
+    assert bundle.count(member) == 1
+    start = bundle.index(member)
+    assert bundle[start - crypto.WORD_LEN : start] == len(member).to_bytes(crypto.WORD_LEN, "big")
+    return bundle[: start - crypto.WORD_LEN] + length.to_bytes(crypto.WORD_LEN, "big") + bundle[start:]
 
 
 def _init_code(fx: dict[str, Any]) -> bytes:
@@ -231,10 +252,23 @@ def test_reconstruct_entrypoint_v07_rejects_malformed_calldata_and_tampered_sign
     state0 = fx["derived"][0]
     b1 = fx["blocks"][0]
 
-    # A bundle selector over an undecodable body fails closed instead of reading as a transaction without artifacts.
-    rpc_malformed = _seeded_rpc(fx, crypto.SEL_HANDLE_OPS + b"\x01\x02")
-    with pytest.raises(chain.ChainError, match="malformed EntryPoint calldata"):
-        chain.reconstruct_chain_state(rpc_malformed, account, dep)
+    # A bundle selector over a body the EntryPoint cannot walk names no operation of any sender. It is read as a
+    # call that carries nothing, never as a verdict on the account, and the read still fails closed: the birth log
+    # of that transaction meets no calldata.
+    unreadable = crypto.SEL_HANDLE_OPS + b"\x01\x02"
+    unreadable_tx = chain.RpcTx(tx_hash=TX_HASH, to=crypto.ENTRYPOINT, input_data=unreadable, block_number=BLOCK)
+    assert chain.extract_tx_artifacts(unreadable_tx, account, dep) == (None, (), False)
+    with pytest.raises(chain.PrunedHistoryError, match="lacks birth calldata") as unreadable_error:
+        chain.reconstruct_chain_state(_seeded_rpc(fx, unreadable), account, dep)
+    assert type(unreadable_error.value) is chain.IndirectDeliveryError
+
+    # An operation of the account itself whose `callData` runs past the end of the calldata is a verdict on that
+    # account: it raises the dedicated error.
+    own_call = _execute4337(state0, codec.encode_config_calldata(b1))
+    own_bundle = _handle_ops(_user_op(account, init_code=_init_code(fx), call_data=own_call))
+    overlong = _with_length_word(own_bundle, own_call, len(own_bundle))
+    with pytest.raises(chain.MalformedCalldataError, match="malformed EntryPoint calldata"):
+        chain.reconstruct_chain_state(_seeded_rpc(fx, overlong, (b1,)), account, dep)
 
     def bundle_rpc(block: codec.UpdateBlock) -> FakeRpcClient:
         call_data = _execute4337(state0, codec.encode_config_calldata(block))
@@ -403,3 +437,106 @@ def test_reconstruct_entrypoint_v07_ignores_sel_init_inside_execute4337() -> Non
         chain.reconstruct_chain_state(_seeded_rpc(fx, input_data), account, dep)
     assert type(excinfo.value) is chain.IndirectDeliveryError
     assert "pruned" not in str(excinfo.value)
+
+
+def test_reconstruct_entrypoint_v07_third_party_bundle_with_dirty_padding_leaves_the_account_readable() -> None:
+    fx = _build_three_step_account()
+    account, dep = fx["account"], fx["deployment"]
+    state0 = fx["derived"][0]
+
+    # The account is born through a bundle of its own.
+    birth_bundle = _handle_ops(_user_op(account, init_code=_init_code(fx), call_data=_execute4337(state0)))
+    rpc = _seeded_rpc(fx, birth_bundle)
+    baseline = chain.reconstruct_chain_state(rpc, account, dep)
+    assert baseline.birth is not None
+    assert baseline.published_configs == ()
+
+    # Anyone can then send a bundle whose operation makes another contract call `publishConfig` on the account:
+    # the call is permissionless, so the account emits a `Configured` log in a transaction whose calldata a third
+    # party chose. Non-zero bytes in the ABI padding of that operation change nothing for the EVM, which never
+    # reads them, and a strict ABI decoder refuses the bundle.
+    foreign_call, foreign_signature = b"\xa7" * 37, b"\x51" * 65
+    canonical = _handle_ops(_user_op(FOREIGN_SENDER, call_data=foreign_call, signature=foreign_signature))
+    dirty = _with_dirty_padding(_with_dirty_padding(canonical, foreign_call), foreign_signature)
+    eth_abi.decode(crypto.HANDLE_OPS_ABI, canonical[crypto.SELECTOR_LEN :])
+    with pytest.raises(DecodingError):
+        eth_abi.decode(crypto.HANDLE_OPS_ABI, dirty[crypto.SELECTOR_LEN :])
+
+    other_hash = bytes.fromhex("e8" * 32)
+    other_block = BLOCK + 1
+    dirty_tx = chain.RpcTx(tx_hash=other_hash, to=crypto.ENTRYPOINT, input_data=dirty, block_number=other_block)
+    assert chain.extract_tx_artifacts(dirty_tx, account, dep) == (None, (), False)
+    rpc.txs[other_hash] = dirty_tx
+    publication = _configured_log(account, fx["opening0"], block_number=other_block, tx_hash=other_hash, log_index=0)
+    foreign_event = _user_op_event_log(
+        FOREIGN_SENDER, block_number=other_block, tx_hash=other_hash, log_index=1, user_op_hash=b"\x0f" * 32
+    )
+    rpc.logs.extend((publication, foreign_event))
+
+    # The bundle holds no operation of the account, so it is no verdict on it: the read does not raise
+    # `MalformedCalldataError`, the history is intact and the log is a publication authenticated by its content.
+    view = chain.reconstruct_chain_state(rpc, account, dep)
+    assert view.needs_birth is False
+    assert view.birth == baseline.birth
+    assert view.state is not None and view.state.update_nonce == 0
+    assert view.updates == ()
+    published = [(evt.tx_hash, evt.log_index, evt.salt) for evt in view.published_configs]
+    assert published == [(other_hash, 0, state0.salt)]
+    assert view.indirect_publications == 1
+
+    # The byte strings of another sender are never decoded, whatever length they declare.
+    absurd = _with_length_word(canonical, foreign_call, (1 << 256) - 1)
+    absurd_tx = chain.RpcTx(tx_hash=other_hash, to=crypto.ENTRYPOINT, input_data=absurd, block_number=other_block)
+    assert chain.extract_tx_artifacts(absurd_tx, account, dep) == (None, (), False)
+
+
+def test_reconstruct_entrypoint_v07_reads_bundler_chosen_layouts_of_an_operation_of_the_account() -> None:
+    fx = _build_three_step_account()
+    account, dep = fx["account"], fx["deployment"]
+    state0 = fx["derived"][0]
+    b1 = fx["blocks"][0]
+
+    # The account signs the fields of its operation, not their ABI encoding: the bundler that relays it chooses the
+    # layout. A v0.7 `PackedUserOperation` with nonce 0, a paymaster and no signature bytes.
+    paymaster_and_data = b"\x9a" * 53
+    call_data = _execute4337(state0, codec.encode_config_calldata(b1))
+    gas_limits, gas_fees = b"\x11" * 32, b"\x22" * 32
+    op = ("0x" + account.hex(), 0, _init_code(fx), call_data, gas_limits, 21_000, gas_fees, paymaster_and_data, b"")
+    canonical = _handle_ops(op)
+
+    def tx_of(input_data: bytes) -> chain.RpcTx:
+        return chain.RpcTx(tx_hash=TX_HASH, to=crypto.ENTRYPOINT, input_data=input_data, block_number=BLOCK)
+
+    reference = chain.extract_tx_artifacts(tx_of(canonical), account, dep)
+    assert reference[0] is not None and reference[0][0] == fx["birth_bytes"]
+    assert [item[0] for item in reference[1]] == [codec.encode_update_block(b1)]
+
+    # Non-zero ABI padding after `paymasterAndData`.
+    dirty = _with_dirty_padding(canonical, paymaster_and_data)
+    # The tail pointer of the empty `signature` aimed at the nonce word of the head, which reads as a length of 0:
+    # Solidity follows a calldata pointer anywhere inside the calldata.
+    op_start = crypto.SELECTOR_LEN + 4 * crypto.WORD_LEN
+    assert canonical[op_start : op_start + crypto.WORD_LEN] == bytes(12) + account
+    signature_pointer = op_start + 8 * crypto.WORD_LEN
+    nonce_offset = crypto.WORD_LEN.to_bytes(crypto.WORD_LEN, "big")
+    repointed = canonical[:signature_pointer] + nonce_offset + canonical[signature_pointer + crypto.WORD_LEN :]
+    # Both at once, with bytes after the last argument, which the EVM ignores.
+    combined = dirty[:signature_pointer] + nonce_offset + dirty[signature_pointer + crypto.WORD_LEN :] + b"\xff" * 5
+    for layout in (dirty, repointed, combined):
+        assert chain.extract_tx_artifacts(tx_of(layout), account, dep) == reference
+
+    # `handleAggregatedOps` with non-zero padding after the signature of the group and inside the operation.
+    group_signature = b"\xa9" * 65
+    aggregated = crypto.SEL_HANDLE_AGGREGATED_OPS + eth_abi.encode(
+        crypto.HANDLE_AGGREGATED_OPS_ABI, [[([op], AGGREGATOR, group_signature)], BENEFICIARY]
+    )
+    dirty_aggregated = _with_dirty_padding(_with_dirty_padding(aggregated, group_signature), paymaster_and_data)
+    for layout in (aggregated, dirty_aggregated):
+        assert chain.extract_tx_artifacts(tx_of(layout), account, dep) == reference
+
+    # The whole read: the birth and the update of the account come out of the non-canonical bundle.
+    view = chain.reconstruct_chain_state(_seeded_rpc(fx, combined, (b1,)), account, dep)
+    assert view.birth is not None
+    assert view.birth.segment_bytes == fx["birth_bytes"]
+    assert [(u.update_nonce, u.block_bytes) for u in view.updates] == [(1, codec.encode_update_block(b1))]
+    assert view.published_configs == ()
