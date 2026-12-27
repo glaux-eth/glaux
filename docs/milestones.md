@@ -12,7 +12,7 @@ Release `v0.14.0` (2026-12-27) keeps the six core contracts frozen at `v0.6.0` w
 
 - [ ] Accept physical device reports ([#26](https://github.com/glaux-eth/glaux/issues/26)). Every configuration is still `untested`.
 - [ ] Record per-network costs ([#3](https://github.com/glaux-eth/glaux/issues/3)) and live bundler submission, admission and inclusion ([#4](https://github.com/glaux-eth/glaux/issues/4)).
-- [x] Add the `v0.14.0` changelog entry and release tag.
+- [x] Add the `v0.14.0` changelog entry.
 - [x] Separate local assurance, the external audit and post-v1 scope ([#6](https://github.com/glaux-eth/glaux/issues/6)). [Assurance status](assurance-status.md)
 - [x] Publish the [device probe](device-probe/README.md) and [device testing protocol](device-testing.md).
 - [x] Publish the [`hegota-devnet-1` runbook](hegota-devnet1-runbook.md) and its [offline preparation tool](../scripts/testnet/hegota_devnet1_prep.py). The runbook is a pre-launch snapshot and claims no devnet results.
