@@ -12,13 +12,23 @@
   const FRAME_HEADER_LENGTH = 8;
   const MAX_CAPSULE_FRAME_BYTES = 2 * 1024 * 1024;
   const MAX_CAPSULE_LINEAGE_STEPS = 256;
-  const MAX_DEPTH = 64;
+  const MAX_DEPTH = 8;
   const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
   const DOMAINS = new Set(["checkpoint", "capsule"]);
   const CAPSULE_KEYS = ["schema", "account", "genesis_commitment", "head_digest", "lineage", "descriptor", "capsule_digest"];
+  const LINEAGE_KEYS = ["sequence", "kind", "update_nonce", "pq_epoch", "commitment", "pq_root", "module_epoch",
+    "prev_digest", "checkpoint_digest"];
   const DERIVED = ["account", "genesis_commitment", "lineage", "head_digest", "capsule_digest"];
 
   const bad = (message) => fail("bad-capsule", `capsule: ${message}`);
+  const replayed = new WeakMap();
+  function freeze(value) {
+    if (value && typeof value === "object" && !Object.isFrozen(value)) {
+      Object.values(value).forEach(freeze);
+      Object.freeze(value);
+    }
+    return value;
+  }
 
   // ---------------------------------------------------------------- canonical ASCII JSON
 
@@ -51,7 +61,6 @@
 
   const canonicalJson = (value) => encodeValue(value, 0);
 
-  const STRING_TOKEN = /"[^"\\]*(?:\\.[^"\\]*)*"/y;
   const NUMBER_TOKEN = /0|[1-9][0-9]{0,77}/y;
   const WORDS = [["true", true], ["false", false], ["null", null]];
 
@@ -73,18 +82,25 @@
       if (!eat(character)) bad(`not canonical JSON at byte ${at}`);
     };
     const string = () => {
-      const found = token(STRING_TOKEN);
-      if (found === undefined) bad(`not canonical JSON at byte ${at}`);
-      try {
-        return JSON.parse(found);
-      } catch {
-        return bad("a string is not valid");
+      const start = at;
+      expect('"');
+      while (at < text.length) {
+        const char = text[at++];
+        if (char === "\\") at++;
+        if (char === '"') {
+          try {
+            return JSON.parse(text.slice(start, at));
+          } catch {
+            bad("a string is not valid");
+          }
+        }
       }
+      bad("unterminated string");
     };
     function value(depth) {
+      if (depth >= MAX_DEPTH) bad("nested too deeply");
       if (text[at] === '"') return string();
       if (text[at] === "{" || text[at] === "[") {
-        if (depth >= MAX_DEPTH) bad("nested too deeply");
         return text[at] === "{" ? object(depth + 1) : array(depth + 1);
       }
       for (const [word, result] of WORDS) {
@@ -126,11 +142,119 @@
     return result;
   }
 
+  // The SDK reads typed descriptors before writing or checking a frame. In particular, omitted pq_changes is [].
+  const uint = (value, bits, min = 0n) => {
+    if (typeof value !== "bigint" && !Number.isSafeInteger(value)) bad("expected an unsigned integer");
+    const n = BigInt(value);
+    if (n < min || n >> BigInt(bits) !== 0n) bad(`integer is outside uint${bits}`);
+    return value;
+  };
+  const small = (value, bits, min) => Number(uint(value, bits, min));
+  const hex = (value, label, bytes) => {
+    if (typeof value !== "string" || !value.startsWith("0x") || value.length <= 2 || /[A-F]/.test(value)) {
+      bad(`${label}: expected lowercase hex`);
+    }
+    return G.parseHex(value, { label, bytes, minBytes: 1, maxBytes: MAX_CAPSULE_FRAME_BYTES });
+  };
+  const address = (value, label) => hex(value, label, 20);
+  const word = (value, label) => hex(value, label, 32);
+  function list(value, label, read) {
+    if (!Array.isArray(value)) bad(`${label}: expected a list`);
+    return Array.from(value, read);
+  }
+  function checkAnchor(anchor) {
+    if (anchor === null) return null;
+    checkKeys(anchor, "anchor", ["chain_id", "block_number", "tx_hash"]);
+    return { chain_id: BigInt(uint(anchor.chain_id, 256, 1n)), block_number: BigInt(uint(anchor.block_number, 64)),
+      tx_hash: word(anchor.tx_hash, "anchor.tx_hash") };
+  }
+
+  function readCapsuleDescriptor(source) {
+    checkKeys(source, "descriptor", ["schema", "protocol_version", "account", "deployment", "birth", "updates", "snapshots"],
+      ["pq_changes", "migra"]);
+    if (source.schema !== G.DESCRIPTOR_SCHEMA) fail("unknown-schema", "capsule: the descriptor has an unknown schema");
+    if (typeof source.protocol_version !== "string") bad("descriptor.protocol_version: expected text");
+    address(source.account, "descriptor.account");
+    checkKeys(source.deployment, "deployment", Object.keys(G.DEPLOYMENT));
+    for (const [field, value] of Object.entries(source.deployment)) {
+      (field === "init_hash" ? word : address)(value, field);
+    }
+    const { birth } = source;
+    checkKeys(birth, "birth", ["commitment", "segment_bytes", "anchor"]);
+    word(birth.commitment, "birth.commitment");
+    hex(birth.segment_bytes, "birth.segment_bytes");
+    const anchor = checkAnchor(birth.anchor);
+    const updates = list(source.updates, "updates", (update) => {
+      checkKeys(update, "update", ["update_nonce", "op", "block_bytes", "published_on"]);
+      if (!["REPLACE", "ADD", "REMOVE", "INIT_RESERVE", "SET_MODULE"].includes(update.op)) bad("unknown update operation");
+      hex(update.block_bytes, "update.block_bytes");
+      const published_on = list(update.published_on, "published_on", (publication) => {
+        if (publication === null) bad("published_on: expected an anchor");
+        return checkAnchor(publication);
+      });
+      return { ...update, published_on, update_nonce: small(update.update_nonce, 16, 1n) };
+    });
+    const pq_changes = list(source.pq_changes === undefined ? [] : source.pq_changes, "pq_changes", (change) => {
+      checkKeys(change, "PQ change", ["after_update_nonce", "pq_epoch", "key_ids"], ["certificate"]);
+      if (list(change.key_ids, "key_ids", (key) => word(key, "key ID")).length !== 4) bad("expected four key IDs");
+      const { certificate, ...fields } = change;
+      return { ...fields, after_update_nonce: small(change.after_update_nonce, 16), pq_epoch: small(change.pq_epoch, 32, 1n),
+        ...(certificate === undefined ? {} : { certificate: hex(certificate, "certificate") }) };
+    });
+    const snapshots = list(source.snapshots, "snapshots", (snapshot) => {
+      checkKeys(snapshot, "snapshot", ["chain_id", "block_number", "block_hash", "update_nonce", "pq_epoch", "commitment",
+        "pq_root", "mode_pq"], ["upgrade", "migra"]);
+      const chain_id = BigInt(uint(snapshot.chain_id, 256, 1n));
+      const block_number = BigInt(uint(snapshot.block_number, 64));
+      for (const field of ["block_hash", "commitment", "pq_root"]) word(snapshot[field], field);
+      if (typeof snapshot.mode_pq !== "boolean") bad("snapshot.mode_pq: expected a boolean");
+      const { upgrade, migra, ...fields } = snapshot;
+      if (upgrade !== undefined && upgrade !== null) {
+        checkKeys(upgrade, "upgrade", ["epoch", "target", "code_hash", "scheme", "scheme_epoch", "scheme_code_hash", "publication_key"]);
+        address(upgrade.target, "upgrade.target");
+        address(upgrade.scheme, "upgrade.scheme");
+        for (const field of ["code_hash", "scheme_code_hash", "publication_key"]) word(upgrade[field], field);
+      small(upgrade.epoch, 32, 1n);
+      if (upgrade.target === G.ZERO_ADDRESS ||
+            [G.ZERO32, G.EMPTY_CODE_HASH].includes(upgrade.code_hash) || upgrade.scheme_code_hash === G.EMPTY_CODE_HASH ||
+            (upgrade.scheme === G.ZERO_ADDRESS) !== (upgrade.scheme_code_hash === G.ZERO32)) bad("invalid snapshot upgrade record");
+      }
+      return {
+        ...fields, chain_id, block_number,
+        update_nonce: small(snapshot.update_nonce, 16),
+        pq_epoch: small(snapshot.pq_epoch, 32),
+        ...(upgrade === undefined ? {} : { upgrade: upgrade &&
+          { ...upgrade, epoch: small(upgrade.epoch, 32), scheme_epoch: small(upgrade.scheme_epoch, 32) } }),
+        ...(migra === undefined ? {} : { migra: hex(migra, "snapshot.migra") }),
+      };
+    });
+    const { migra, ...fields } = source;
+    return { ...fields, birth: { ...birth, anchor }, updates, pq_changes, snapshots,
+      ...(migra === undefined ? {} : { migra: hex(migra, "migra") }) };
+  }
+
+  function readCapsule(value) {
+    checkKeys(value, "capsule", CAPSULE_KEYS);
+    if (value.schema !== CAPSULE_SCHEMA) fail("unknown-schema", "capsule: unknown schema");
+    address(value.account, "account");
+    for (const field of ["genesis_commitment", "head_digest", "capsule_digest"]) word(value[field], field);
+    if (!Array.isArray(value.lineage) || !value.lineage.length) bad("the lineage is empty");
+    if (value.lineage.length > MAX_CAPSULE_LINEAGE_STEPS + 1) fail("too-long", "capsule: too many lineage entries");
+    const lineage = list(value.lineage, "lineage", (step) => {
+      checkKeys(step, "lineage entry", LINEAGE_KEYS);
+      if (!["birth", "update", "pq_change"].includes(step.kind)) bad("unknown lineage kind");
+      for (const field of ["commitment", "pq_root", "prev_digest", "checkpoint_digest"]) word(step[field], field);
+      return { ...step, sequence: small(step.sequence, 16), update_nonce: small(step.update_nonce, 16),
+        pq_epoch: small(step.pq_epoch, 32), module_epoch: small(step.module_epoch, 32) };
+    });
+    return { ...value, lineage, descriptor: readCapsuleDescriptor(value.descriptor) };
+  }
+
   // ---------------------------------------------------------------- frame
 
   /** "GLXC", the body length as a big-endian uint32, then the canonical JSON of the capsule. */
   function encodeCapsule(capsule) {
-    const body = G.utf8(canonicalJson(capsule));
+    const body = G.utf8(canonicalJson(readCapsule(capsule)));
     if (FRAME_HEADER_LENGTH + body.length > MAX_CAPSULE_FRAME_BYTES) fail("too-long", "capsule: larger than 2 MiB");
     const frame = new Uint8Array(FRAME_HEADER_LENGTH + body.length);
     frame.set(CAPSULE_MAGIC);
@@ -139,9 +263,9 @@
     return frame;
   }
 
-  /** The capsule inside a frame. Only the one canonical encoding of it is accepted. */
-  function decodeCapsule(frame) {
-    if (Object.prototype.toString.call(frame) !== "[object Uint8Array]") bad("expected bytes");
+  /** Reads the canonical capsule shape before doing any history replay. */
+  function readFrame(frame) {
+    if (!ArrayBuffer.isView(frame) || Object.prototype.toString.call(frame) !== "[object Uint8Array]") bad("expected bytes");
     if (frame.length > MAX_CAPSULE_FRAME_BYTES) fail("too-long", "capsule: larger than 2 MiB");
     if (frame.length < FRAME_HEADER_LENGTH || CAPSULE_MAGIC.some((byte, i) => frame[i] !== byte)) {
       bad("this is not a GLXC frame");
@@ -151,7 +275,7 @@
     const body = frame.subarray(FRAME_HEADER_LENGTH);
     if (body.some((byte) => byte > 0x7f)) bad("the body is not ASCII");
     const text = new TextDecoder().decode(body);
-    const capsule = parseText(text);
+    const capsule = readCapsule(parseText(text));
     if (canonicalJson(capsule) !== text) bad("the body is not in canonical form");
     return capsule;
   }
@@ -165,28 +289,20 @@
 
   /** Replays a descriptor into one checkpoint for the birth, for each signed update and for each PQ reserve change. */
   function replayLineage(descriptor) {
-    if (!G.isObject(descriptor) || descriptor.schema !== G.DESCRIPTOR_SCHEMA) {
-      fail("unknown-schema", "capsule: the descriptor has an unknown schema");
-    }
-    const count = (value) => (Array.isArray(value) ? value.length : 0);
-    if (count(descriptor.updates) + count(descriptor.pq_changes) > MAX_CAPSULE_LINEAGE_STEPS) {
+    if (descriptor.updates.length + descriptor.pq_changes.length > MAX_CAPSULE_LINEAGE_STEPS) {
       fail("too-long", `capsule: more than ${MAX_CAPSULE_LINEAGE_STEPS} lineage steps`);
     }
-    let text;
-    try {
-      text = JSON.stringify(descriptor);
-    } catch {
-      bad("the descriptor holds a number that is too large");
-    }
-    const pack = G.parsePackage(text);
+    const pack = G.readDescriptor(descriptor, { capsule: true });
     const { birth } = pack;
     let moduleEpoch = birth.form === "native-pq" && birth.module.module !== G.ZERO_ADDRESS ? 1 : 0;
-    let { pqEpoch, pqRoot } = birth;
+    let { pqEpoch, pqRoot, keyIds } = birth;
+    let module = birth.form === "native-pq" ? birth.module : undefined;
     let nonce = 0;
     let next = 0;
     let previous = G.ZERO32;
     const lineage = [];
-    const push = (kind) => {
+    const states = [];
+    const push = (kind, moduleChanged = false) => {
       const { n, slotHashes, salt } = pack.configs[nonce];
       const commitment = n ? G.commitC(n, slotHashes, G.commitX(pqRoot, salt)) : pack.commitment;
       const step = {
@@ -201,15 +317,17 @@
       // The entry calls it "commitment"; the preimage of the checkpoint digest calls it "state_commitment".
       previous = capsuleDigestOf("checkpoint", {
         ...step,
-        account: pack.account,
-        init_hash: G.INIT_HASH,
+        account: descriptor.account,
+        init_hash: descriptor.deployment.init_hash,
+        ...(moduleChanged ? { module: module.module, module_code_hash: module.codeHash, init_policy_hash: module.initPolicyHash } : {}),
         state_commitment: commitment,
       });
       lineage.push({ ...step, commitment, checkpoint_digest: previous });
+      states.push({ n, slotHashes, salt, nonce, pqEpoch, pqRoot, keyIds, moduleEpoch, module });
     };
     const certificates = () => {
       while (pack.pqChanges[next]?.afterUpdateNonce === nonce) {
-        ({ pqEpoch, pqRoot } = pack.pqChanges[next++]);
+        ({ pqEpoch, pqRoot, keyIds } = pack.pqChanges[next++]);
         push("pq_change");
       }
     };
@@ -217,21 +335,28 @@
     certificates();
     for (const block of pack.blocks) {
       nonce = block.updateNonce;
-      if (block.op === G.OP.SET_MODULE) moduleEpoch += 1;
-      if (block.op === G.OP.INIT_RESERVE) ({ pqEpoch, pqRoot } = block.after);
-      push("update");
+      const moduleChanged = block.op === G.OP.SET_MODULE;
+      if (moduleChanged) {
+        moduleEpoch += 1;
+        module = block.module;
+      }
+      if (block.op === G.OP.INIT_RESERVE) {
+        ({ pqEpoch, pqRoot } = block.after);
+        keyIds = block.reserve.newKeyIds;
+      }
+      push("update", moduleChanged);
       certificates();
     }
     return {
       account: pack.account,
       genesis_commitment: pack.commitment,
       lineage,
-      native: birth.form === "native-pq",
+      states,
     };
   }
 
   function assemble(descriptor) {
-    const { account, genesis_commitment, lineage, native } = replayLineage(descriptor);
+    const { account, genesis_commitment, lineage, states } = replayLineage(descriptor);
     const body = {
       schema: CAPSULE_SCHEMA,
       account,
@@ -240,113 +365,159 @@
       lineage,
       descriptor,
     };
-    return { capsule: { ...body, capsule_digest: capsuleDigestOf("capsule", body) }, native };
+    return { capsule: { ...body, capsule_digest: capsuleDigestOf("capsule", body) }, states };
   }
 
-  const buildCapsule = (descriptor) => assemble(descriptor).capsule;
+  const buildCapsule = (descriptor) => assemble(readCapsuleDescriptor(descriptor)).capsule;
+
+  function openCapsule(frame) {
+    const claimed = readFrame(frame);
+    const { capsule_digest, ...body } = claimed;
+    if (capsuleDigestOf("capsule", body) !== capsule_digest) {
+      fail("capsule-mismatch", "capsule: the capsule digest does not match");
+    }
+    const derived = assemble(claimed.descriptor);
+    for (const field of DERIVED) {
+      if (canonicalJson(derived.capsule[field]) !== canonicalJson(claimed[field])) {
+        fail("capsule-mismatch", `capsule: "${field}" does not follow from the descriptor`);
+      }
+    }
+    return derived;
+  }
+
+  const decodeCapsule = (frame) => freeze(openCapsule(frame).capsule);
 
   /**
    * Checks a frame against the replay of its own descriptor. The result never counts as fresh, and no signature in it
    * has been checked.
    */
-  function verifyCapsuleOffline(frame, { expectedAccount } = {}) {
-    const capsule = decodeCapsule(frame);
-    checkKeys(capsule, "capsule", CAPSULE_KEYS);
-    if (capsule.schema !== CAPSULE_SCHEMA) fail("unknown-schema", "capsule: unknown schema");
-    const { lineage } = capsule;
-    if (!Array.isArray(lineage) || lineage.length === 0) bad("the lineage is empty");
-    if (lineage.length > MAX_CAPSULE_LINEAGE_STEPS + 1) {
-      fail("too-long", `capsule: more than ${MAX_CAPSULE_LINEAGE_STEPS} lineage steps`);
-    }
-    const { capsule: derived, native } = assemble(capsule.descriptor);
-    for (const field of DERIVED) {
-      if (canonicalJson(derived[field]) !== canonicalJson(capsule[field])) {
-        fail("capsule-mismatch", `capsule: "${field}" does not follow from the descriptor`);
-      }
-    }
-    if (expectedAccount && G.parseAddress(expectedAccount, "account address") !== derived.account) {
+  function verifyCapsuleOffline(frame, { expectedAccount, expectedGenesisCommitment } = {}) {
+    const { capsule, states } = openCapsule(frame);
+    if ((expectedAccount !== undefined && G.parseAddress(expectedAccount, "account address") !== capsule.account) ||
+        (expectedGenesisCommitment !== undefined && word(expectedGenesisCommitment, "expected genesis commitment") !== capsule.genesis_commitment)) {
       fail("other-account", "capsule: made for another account");
     }
-    return {
+    const result = freeze({
       status: "offline_unverified_freshness",
       fresh: false,
       reason: "no_live_state_read",
       signatures_checked: false,
-      account: derived.account,
-      genesis_commitment: derived.genesis_commitment,
-      head_digest: derived.head_digest,
-      capsule_digest: derived.capsule_digest,
-      lineage: derived.lineage,
-      head: derived.lineage.at(-1),
-      native,
+      account: capsule.account,
+      genesis_commitment: capsule.genesis_commitment,
+      head_digest: capsule.head_digest,
+      capsule_digest: capsule.capsule_digest,
+      lineage: capsule.lineage,
+      head: capsule.lineage.at(-1),
+      native: states[0].n === 0,
       descriptor: capsule.descriptor,
-    };
+    });
+    replayed.set(result, states);
+    return result;
   }
 
   // ---------------------------------------------------------------- comparison with the chain
 
-  /** What the newest snapshots of one chain in the descriptor say about the mode and the upgraded core. */
-  function coreRecord(verified, chainId) {
-    const snapshots = verified.descriptor.snapshots
-      .filter((snapshot) => Number(snapshot.chain_id) === chainId)
-      .sort((a, b) => Number(a.block_number) - Number(b.block_number));
-    return {
-      modePq: verified.native || (snapshots.at(-1)?.mode_pq ?? false),
-      // A snapshot without the field says nothing about an upgrade; null says there was none.
-      upgrade: snapshots.filter((snapshot) => snapshot.upgrade !== undefined).at(-1)?.upgrade ?? null,
-    };
+  function holdsCommitment(word, state, root) {
+    return state.n === 0 ? BigInt(word.commitmentHigh) === 0n :
+      G.commitmentMatches(G.commitC(state.n, state.slotHashes, G.commitX(root, state.salt)), word);
   }
 
-  /** The live module and scheme words of an upgraded account against the record of the upgrade. */
-  function sameUpgrade(upgrade, { module, pqScheme, pqSchemeHash }) {
-    if (!module || pqScheme === undefined) return false;
-    const scheme = BigInt(upgrade.scheme) | (BigInt(upgrade.scheme_epoch) << 160n);
-    return (
-      module.address === upgrade.target.toLowerCase() &&
-      module.epoch === Number(upgrade.epoch) &&
-      module.codeHash === upgrade.code_hash.toLowerCase() &&
-      BigInt(pqScheme) === scheme &&
-      pqSchemeHash === upgrade.scheme_code_hash.toLowerCase()
-    );
-  }
-
-  /**
-   * Places the live state of one chain (from readAnchor or verifyDualRpc) in the lineage of a verified capsule.
-   * Only "live_fresh" counts as fresh.
-   */
-  function judgeCapsuleAgainstAnchor(verified, anchor) {
-    if (!G.isObject(verified) || !Array.isArray(verified.lineage)) bad("verify the capsule first");
-    const verdict = (status, reason) => ({
-      ...verified,
-      status,
-      fresh: status === "live_fresh",
-      reason,
-      signatures_checked: false,
-      ...(anchor ? { chain_id: anchor.chainId, block_number: anchor.block.number, block_hash: anchor.block.hash } : {}),
-    });
-    if (!anchor) return verdict("offline_unverified_freshness", "no_live_state_read");
-    if (anchor.account !== verified.account) fail("other-account", "capsule: the chain was read for another account");
-    if (!anchor.anchored) return verdict("unanchored_counterfactual", "account_not_initialised");
-
-    const { state } = anchor;
-    const record = coreRecord(verified, anchor.chainId);
-    if (state.modePq !== record.modePq) return verdict("diverged_from_chain", "mode_pq_mismatch");
-    if (state.upgraded !== Boolean(record.upgrade) || (state.upgraded && !sameUpgrade(record.upgrade, anchor))) {
-      return verdict("diverged_from_chain", "upgraded_core_mismatch");
+  /** Updates and certificates commute, except INIT_RESERVE which advances both counters. */
+  function findReserve(states, live, root) {
+    const reserve = states.find((state) => state.pqRoot === root);
+    const config = states.find((state) => state.nonce === live.updateNonce);
+    if (!reserve || !config) return undefined;
+    for (let i = 1; i < states.length; i++) {
+      const before = states[i - 1];
+      const after = states[i];
+      if (after.nonce !== before.nonce && after.pqEpoch !== before.pqEpoch &&
+          (live.updateNonce >= after.nonce) !== (reserve.pqEpoch >= after.pqEpoch)) return undefined;
     }
+    if (!live.modePq || config.n === 0) return holdsCommitment(live, config, root) ? reserve : undefined;
+    // MIGRA freezes the classical commitment before any certificates bundled in the migration.
+    return states.some((state) => state.pqEpoch > 0 && state.pqEpoch <= reserve.pqEpoch &&
+      state.keyIds.filter((id) => id !== G.ZERO32).length >= 2 && holdsCommitment(live, config, state.pqRoot))
+      ? reserve : undefined;
+  }
 
-    const head = verified.lineage.at(-1);
-    if (state.updateNonce > head.update_nonce) return verdict("stale_against_chain", "chain_has_more_updates");
-    const atNonce = verified.lineage.filter((step) => step.update_nonce === state.updateNonce);
-    const committed = (step) => G.commitmentMatches(step.commitment, state);
-    // A native post-quantum birth stores no commitment. Migration freezes the classical one.
-    const commitmentHolds = verified.native ? !state.rotated : state.rotated && atNonce.some(committed);
-    if (!commitmentHolds) return verdict("diverged_from_chain", "commitment_mismatch");
-    const matches = atNonce.filter((step) => step.pq_root === anchor.pqRoot && (state.modePq || committed(step)));
-    if (!matches.length) return verdict("diverged_from_chain", "pq_root_not_in_capsule");
-    return matches.some((step) => step.sequence === head.sequence)
-      ? verdict("live_fresh", "chain_matches_head")
-      : verdict("chain_lagging", "chain_is_at_an_earlier_step");
+  function judgeCapsuleAgainstAnchor(verified, anchor) {
+    const states = replayed.get(verified);
+    if (!states) bad("verify the capsule first");
+    if (!anchor) return verified;
+    if (anchor.account !== verified.account) fail("other-account", "capsule: the chain was read for another account");
+    const verdict = (status, details = {}) => freeze({ ...verified, status, fresh: status === "live_fresh", reason: undefined,
+      chain_id: anchor.chainId, block_number: anchor.block.number, block_hash: anchor.block.hash, ...details });
+    const stale = (reason) => verdict("stale_against_chain", { reason });
+    const diverged = (reason) => verdict("diverged_from_chain", { reason });
+    const { state: live, pqRoot: root } = anchor;
+    const { snapshots, migra } = verified.descriptor;
+    const head = states.at(-1);
+    if (live.lock || live.reserved !== 0 || (!live.anchored && live.nonce !== 0)) {
+      fail("wrong-state", "the account has an invalid state word at the pinned block");
+    }
+    if (!live.anchored) {
+      if (live.updateNonce || root !== G.ZERO32 || live.rotated || live.modePq || live.upgraded || BigInt(live.commitmentHigh)) {
+        fail("wrong-state", "the account is not anchored, yet its state shows a history");
+      }
+      return verdict("unanchored_counterfactual");
+    }
+    if (live.updateNonce > head.nonce) return stale("on-chain updateNonce is ahead of capsule head");
+    if (head.n === 0 && (!live.modePq || live.rotated || BigInt(live.commitmentHigh))) {
+      return diverged("the live state word is incompatible with a native PQ birth");
+    }
+    if (head.n !== 0 && !live.rotated) return diverged("the live state word is missing the classical commitment flag");
+
+    const chainSnapshots = snapshots.filter((snapshot) => BigInt(snapshot.chain_id) === BigInt(anchor.chainId));
+    for (const snapshot of chainSnapshots) {
+      if (BigInt(snapshot.block_number) !== BigInt(anchor.block.number)) continue;
+      if (snapshot.block_hash !== anchor.block.hash) return diverged("the capsule and provider disagree on the pinned block hash");
+      if (snapshot.mode_pq !== live.modePq || snapshot.update_nonce !== live.updateNonce || snapshot.pq_root !== root ||
+          (snapshot.upgrade !== undefined && Boolean(snapshot.upgrade) !== live.upgraded)) {
+        return diverged("the capsule and provider disagree on the state at the pinned block");
+      }
+    }
+    const configuration = states.find((state) => state.nonce === live.updateNonce);
+    if (anchor.policy && configuration && live.updateNonce > 0) {
+      const { module, moduleEpoch } = configuration;
+      const { address, epoch, codeHash, initPolicyHash } = anchor.policy;
+      if (epoch !== moduleEpoch || address !== (module?.module ?? G.ZERO_ADDRESS) ||
+          codeHash !== (module?.codeHash ?? G.ZERO32) || initPolicyHash !== (module?.initPolicyHash ?? G.ZERO32)) {
+        return diverged("the on-chain policy module differs from the signed configuration");
+      }
+    }
+    let copyIsBehind = chainSnapshots.some((snapshot) =>
+      (snapshot.mode_pq && !live.modePq) || (snapshot.upgrade?.epoch ?? 0) > (anchor.module?.epoch ?? 0));
+    if (live.upgraded) {
+      const { epoch, address, codeHash } = anchor.module;
+      const upgrades = snapshots.flatMap((snapshot) => snapshot.upgrade ? [snapshot.upgrade] : []);
+      if (upgrades.every((upgrade) => epoch > upgrade.epoch)) {
+        return stale("the on-chain core upgrade is ahead of every upgrade the capsule records");
+      }
+      const recorded = upgrades.filter((upgrade) => upgrade.epoch === epoch);
+      if (recorded.some((upgrade) => upgrade.target !== address || upgrade.code_hash !== codeHash)) {
+        return diverged("the on-chain core differs from the one the capsule records at the same upgrade epoch");
+      }
+      copyIsBehind ||= recorded.length === 0;
+    }
+    const atHead = live.updateNonce === head.nonce;
+    const reserve = findReserve(states, live, root);
+    if (!reserve) {
+      const unknownRoot = root !== G.ZERO32 && !states.some((state) => state.pqRoot === root);
+      return atHead && unknownRoot && (live.modePq || holdsCommitment(live, head, root))
+        ? diverged("the chain holds a PQ root that the capsule does not know at its head updateNonce")
+        : diverged("the chain holds a state that the signed history of the capsule does not reach");
+    }
+    if (live.modePq && !atHead) return diverged("the account migrated before the classical updates at the capsule head");
+    if (live.modePq && head.n !== 0 && migra === undefined &&
+        !snapshots.some((snapshot) => snapshot.mode_pq || snapshot.migra !== undefined)) {
+      return stale("the account migrated to PQ mode on-chain and the capsule records no migration");
+    }
+    if (atHead && root === head.pqRoot && !copyIsBehind) return verdict("live_fresh");
+    return verdict("chain_lagging", {
+      matchedLineageIndex: states.filter((state) => state.nonce <= live.updateNonce && state.pqEpoch <= reserve.pqEpoch).length - 1,
+      aheadByUpdates: head.nonce - live.updateNonce,
+      aheadByPqEpochs: head.pqEpoch - reserve.pqEpoch,
+    });
   }
 
   Object.assign(G, {

@@ -44,10 +44,11 @@ chain ID. Enter the block that deployed the v0.6.0 contracts as the first block 
 
 An account can only be recovered where the six v0.6.0 contracts exist at their pinned addresses. Account inspection,
 history scans, planning from live state and dry runs check all six before reading account state on a custom chain.
-An offline plan carries a deployment warning. The page builds calldata and a cast command for these chains. It offers
-a send button there only after panel 4 has matched all six contracts, and checks them again through the wallet before
-it sends. If the wallet does not know the chain, the page adds it (EIP-3085) from the optional wallet details in panel
-1, or stops.
+The page builds calldata and a cast command for these chains. Wallet sending becomes available after panel 4 matches
+all six contracts. Before sending, the page checks the wallet's active chain and reads all six runtimes through the
+wallet. For an unknown chain (wallet error 4902), the optional wallet details in panel 1 supply the chain name,
+currency and RPC URL for EIP-3085. The wallet may reject those details, including a loopback HTTP URL. The wallet
+stores the URL, so this field is intended for public endpoints.
 
 An RPC URL must use `https`, or `http` on `localhost` and `127.0.0.1`. A URL with a username or password is refused.
 The app masks the URL field, drops fragments before sending requests, and redacts paths, queries and host labels
@@ -209,30 +210,33 @@ recovery data and refuses a different handoff for the same nonce during the curr
 
 ### Recovery capsules
 
-A capsule is `GLXC`, a big-endian 32-bit length and canonical ASCII JSON, at most 2 MiB. It holds a recovery descriptor
-and a chain of checkpoint digests, one for the birth and one for each of at most 256 updates and PQ reserve changes.
-The page replays the descriptor and requires the same checkpoints and digests. It does not check any signature
-(`signatures_checked: false`), and a digest does not say who made the file.
+A `glaux.recovery-capsule.v1` file starts with the four bytes `GLXC`, followed by the JSON body length as an unsigned
+32-bit big-endian integer. The entire frame can occupy up to 2 MiB. The body is ASCII JSON with sorted keys, decimal
+integers and no whitespace between tokens. It contains a recovery descriptor and one SHA-256 checkpoint for the birth
+and for each of up to 256 additional updates or PQ reserve changes. Each checkpoint binds the previous one, and the
+envelope digest covers the descriptor and lineage. Panel 7 checks framing, digests and structural replay, and reports
+`signatures_checked: false`. Use the SDK to authenticate imported signatures and pin a trusted deployment.
 
 | Status | Meaning |
 | --- | --- |
 | `offline_unverified_freshness` | Checked offline only. |
-| `live_fresh` | The chain is at the last step of the capsule, at the block read. |
-| `chain_lagging` | The chain is at an earlier step. |
+| `live_fresh` | The observed state agrees with the capsule head at the block read. |
+| `chain_lagging` | The observed state is reachable but still behind the capsule. The result gives the last complete checkpoint and remaining update and PQ epoch counts. |
 | `unanchored_counterfactual` | The account is not initialised on the chain. |
-| `stale_against_chain` | The chain has more updates than the capsule. |
-| `diverged_from_chain` | No step matches, or the mode or upgraded core differs from the descriptor's snapshots. |
+| `stale_against_chain` | The chain has a newer update or core upgrade, or a migration absent from the capsule. |
+| `diverged_from_chain` | The chain disagrees with the capsule's reachable history, signed policy or snapshots. An unknown PQ root can produce this status. |
 | `mismatch` | With two RPCs, their answers differ. No freshness is reported. |
 
-The read is pinned to one `finalized`, `safe` or `latest` block and uses `eth_getStorageAt`. With a second URL, both
-RPCs must report the same chain ID, block, code and storage words. The page refuses two URLs with the same origin and
-path, but it cannot tell whether two endpoints are independent. A PQ certificate newer than the capsule shows as
-`diverged_from_chain`, because the chain holds no PQ epoch to tell it apart.
+The RPC must support canonical block-hash references (EIP-1898) for storage and code. The page resolves one
+`finalized`, `safe` or `latest` block and checks its header again after the reads. It compares the state word, PQ
+root, signed classical policy and active core where applicable. With two RPCs the chain ID, header, code and relevant
+storage must agree. Equivalent endpoint URLs are refused. Endpoint independence depends on the operators.
 
 ### Send the transactions
 
 To use a generated command, set `PAYER` to a cast keystore account and `RPC_URL` to an RPC of the target chain. The
-payer only pays gas.
+payer only pays gas. Before sending a spend, the browser wallet's RPC simulates the exact transaction on the selected
+chain. Spends signed in the current page session also retain their signing chain when copied back into the planner.
 
 ## Limits
 

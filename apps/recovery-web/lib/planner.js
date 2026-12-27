@@ -121,9 +121,9 @@
   }
 
   /** Checks signed MIGRA calldata against the reserves of the history (the rules of scripts/recovery). */
-  function readMigration(value, birth, reserves) {
+  function readMigration(value, birth, reserves, legacy = false) {
     if (birth.form === "native-pq") fail("migra-mismatch", "migra: a post-quantum account cannot migrate");
-    const migra = G.decodeMigraCalldata(value);
+    const migra = G.decodeMigraCalldata(value, { legacy });
     const atEpoch = (epoch) => reserves.find((reserve) => reserve.pqEpoch === epoch);
     const startEpoch = migra.opening.pqEpoch - migra.certificates.length;
     let epoch = startEpoch;
@@ -144,13 +144,16 @@
     return { epoch, startEpoch, certificates: migra.certificates, tail: migra.tail, module: migra.module.module };
   }
 
-  function makePackage({ source, commitment, birthHex, blockHexes = [], pqChanges = [], migraHex, accountCalldata }) {
+  function makePackage({
+    source, commitment, birthHex, blockHexes = [], pqChanges = [], migraHex, accountCalldata,
+    initHash = G.INIT_HASH, legacy = false,
+  }) {
     const birth = birthHex === undefined ? undefined : G.decodeBirth(birthHex);
     if (!birth && commitment === undefined) fail("missing-field", 'without "birth", the account "commitment" is needed');
     const c = commitment === undefined ? birth.commitment : parseHex(commitment, { label: "commitment", bytes: 32 });
     if (birth && birth.commitment !== c) fail("commitment-mismatch", "the birth segment has a different commitment");
-    if (birth?.form === "native-pq" && blockHexes.length) {
-      fail("broken-history", "a post-quantum birth cannot be followed by classical update blocks");
+    if (birth?.form === "native-pq" && (legacy || blockHexes.length)) {
+      fail("broken-history", "a post-quantum birth requires a supporting deployment and cannot carry classical updates");
     }
     const raw = accountCalldata === undefined ? undefined : G.decodeAccountCalldata(accountCalldata);
     if (raw && NOT_THROUGH_ENTRY.has(raw.path)) {
@@ -161,13 +164,16 @@
       raw.opaque = false;
     }
     const history = replay(c, birth, blockHexes, pqChanges);
+    if (legacy && history.blocks.some((block) => block.op === G.OP.SET_MODULE)) {
+      fail("broken-history", "SET_MODULE is not supported on this deployment");
+    }
     return {
       source,
       commitment: c,
-      account: G.create2Address(c),
+      account: G.create2Address(c, initHash),
       birth,
       ...history,
-      migra: migraHex === undefined ? undefined : readMigration(lowerHexOnly(migraHex, "migra"), birth, history.reserves),
+      migra: migraHex === undefined ? undefined : readMigration(lowerHexOnly(migraHex, "migra"), birth, history.reserves, legacy),
       accountCalldata: raw,
     };
   }
@@ -208,14 +214,14 @@
     });
   }
 
-  function readAnchor(value) {
+  function readAnchor(value, capsule) {
     checkKeys(value, "anchor", ["chain_id", "block_number", "tx_hash"]);
-    G.parseDecimal(value.block_number, "anchor.block_number");
+    if (!capsule) G.parseDecimal(value.block_number, "anchor.block_number");
     parseHex(value.tx_hash, { label: "anchor.tx_hash", bytes: 32 });
-    return G.parseDecimal(value.chain_id, "anchor.chain_id", { min: 1 });
+    return capsule ? BigInt(value.chain_id) : G.parseDecimal(value.chain_id, "anchor.chain_id", { min: 1 });
   }
 
-  function readSnapshot(value) {
+  function readSnapshot(value, capsule = false, legacy = false) {
     const required = ["chain_id", "block_number", "block_hash", "update_nonce", "pq_epoch", "commitment", "pq_root", "mode_pq"];
     checkKeys(value, "snapshot", required, ["upgrade", "migra"]);
     if (typeof value.mode_pq !== "boolean") fail("bad-json", "snapshot.mode_pq: expected true or false");
@@ -235,8 +241,8 @@
       }
     }
     return {
-      chainId: G.parseDecimal(value.chain_id, "snapshot.chain_id", { min: 1 }),
-      blockNumber: G.parseDecimal(value.block_number, "snapshot.block_number"),
+      chainId: capsule ? BigInt(value.chain_id) : G.parseDecimal(value.chain_id, "snapshot.chain_id", { min: 1 }),
+      blockNumber: capsule ? BigInt(value.block_number) : G.parseDecimal(value.block_number, "snapshot.block_number"),
       blockHash: parseHex(value.block_hash, { label: "snapshot.block_hash", bytes: 32 }),
       updateNonce: G.parseDecimal(value.update_nonce, "snapshot.update_nonce", { max: 0xffff }),
       pqEpoch: G.parseDecimal(value.pq_epoch, "snapshot.pq_epoch", { max: 0xffffffff }),
@@ -244,11 +250,21 @@
       commitment: parseHex(value.commitment, { label: "snapshot.commitment", bytes: 32 }),
       modePq: value.mode_pq,
       upgraded: upgrade === undefined ? undefined : Boolean(upgrade),
-      migra: value.migra === undefined ? undefined : G.decodeMigraCalldata(lowerHexOnly(value.migra, "snapshot.migra")),
+      migra: value.migra === undefined ? undefined : G.decodeMigraCalldata(lowerHexOnly(value.migra, "snapshot.migra"), { legacy }),
     };
   }
 
-  function readDescriptor(source) {
+  const LEGACY_INIT_HASH = "0x8447dabf3bee9808548b9786b3c393767b54c849979d11fe8a23300f36d0efe9";
+  const KNOWN_PROTOCOLS = new Map([
+    ["0xe69d9c52a1a0b2399091e19a04441cd563c78e1dba278dd28cebdb5b5e428952", "0.4.0"],
+    ["0xe7aa4c93f7865c4eabfa5d1c7c58b2daea3024f58bb060142f3e83c6b274bd7a", "0.5.0"],
+    [G.INIT_HASH, G.PROTOCOL_VERSION],
+    ["0x1d5c6df05a9a8e4d1cc106e752f92a7f1b0a1289804033a861ee312b9c440da3", G.PROTOCOL_VERSION],
+  ]);
+  const legacyVersion = (version) => ["0.3.0", "0.4.0", "0.5.0"].includes(version);
+
+  /** Capsule inspection can replay a self-consistent deployment. Transaction planning stays pinned. */
+  function readDescriptor(source, { capsule = false } = {}) {
     checkKeys(
       source,
       "descriptor",
@@ -256,24 +272,37 @@
       ["pq_changes", "migra"],
     );
     if (source.schema !== DESCRIPTOR_SCHEMA) fail("unknown-schema", "recovery data: unknown descriptor schema");
-    if (source.protocol_version !== G.PROTOCOL_VERSION) {
+    const { deployment, protocol_version: version } = source;
+    if (!capsule && version !== G.PROTOCOL_VERSION) {
       fail("wrong-version", `descriptor: made for another protocol version; this app handles ${G.PROTOCOL_VERSION} only`);
     }
     checkKeys(source.deployment, "deployment", Object.keys(DEPLOYMENT));
-    for (const [key, expected] of Object.entries(DEPLOYMENT)) {
-      if (source.deployment[key] !== expected) {
-        fail("wrong-deployment", `deployment.${key}: not the v${G.PROTOCOL_VERSION} testnet deployment`);
+    const legacy = capsule && (deployment.init_hash === LEGACY_INIT_HASH || legacyVersion(version));
+    if (capsule) {
+      const { deployer, init_hash: initHash, ...contracts } = deployment;
+      const addresses = Object.values(contracts);
+      if (deployer !== G.NICK || initHash !== G.cloneInitHash(deployment.implementation) ||
+          new Set(addresses).size !== addresses.length || addresses.some((address) => address === G.NICK || address === G.ZERO_ADDRESS)) {
+        fail("wrong-deployment", "the descriptor deployment is inconsistent");
+      }
+      const pinnedVersion = KNOWN_PROTOCOLS.get(initHash);
+      if (pinnedVersion !== undefined && pinnedVersion !== version) fail("wrong-version", "the descriptor version disagrees with its deployment");
+    } else {
+      for (const [key, expected] of Object.entries(DEPLOYMENT)) {
+        if (deployment[key] !== expected) {
+          fail("wrong-deployment", `deployment.${key}: not the v${G.PROTOCOL_VERSION} testnet deployment`);
+        }
       }
     }
     checkKeys(source.birth, "birth", ["commitment", "segment_bytes", "anchor"]);
-    const birthChain = source.birth.anchor === null ? undefined : readAnchor(source.birth.anchor);
-    const snapshots = readArray(source.snapshots, "snapshots").map(readSnapshot);
+    const birthChain = source.birth.anchor === null ? undefined : readAnchor(source.birth.anchor, capsule);
+    const snapshots = readArray(source.snapshots, "snapshots").map((snapshot) => readSnapshot(snapshot, capsule, legacy));
     const publishedChains = [];
     const blockHexes = readArray(source.updates, "updates").map((update, i) => {
       const label = `updates[${i}]`;
       checkKeys(update, label, ["update_nonce", "op", "block_bytes", "published_on"]);
       if (update.update_nonce !== i + 1) fail("broken-history", `${label}: expected update_nonce ${i + 1}`);
-      const chains = readArray(update.published_on, `${label}.published_on`).map(readAnchor);
+      const chains = readArray(update.published_on, `${label}.published_on`).map((anchor) => readAnchor(anchor, capsule));
       if (new Set(chains).size !== chains.length) fail("ambiguous", `${label}: duplicate publication chain`);
       publishedChains.push(chains);
       return update.block_bytes;
@@ -285,6 +314,8 @@
       blockHexes,
       pqChanges: source.pq_changes === undefined ? [] : readPqChanges(source.pq_changes, blockHexes.length),
       migraHex: source.migra,
+      initHash: deployment.init_hash,
+      legacy,
     });
     result.blocks.forEach((block, i) => {
       if (source.updates[i].op !== block.opName) {
@@ -293,6 +324,10 @@
     });
     if (parseAddress(source.account, "account") !== result.account) {
       fail("commitment-mismatch", "descriptor: the birth segment belongs to a different account address");
+    }
+    if (capsule) {
+      G.checkSnapshotOrder(source.snapshots);
+      G.checkSnapshotHistory(result, source.snapshots, legacy);
     }
     return { ...result, birthChain, snapshots, publishedChains };
   }
@@ -452,7 +487,8 @@
       fail("wrong-chain", `chain ${target.chainId} is not one of the recorded v${G.PROTOCOL_VERSION} testnets`);
     }
     // Calldata names no chain, but a spend that was signed in this page is known to be for one.
-    if (spend?.chainId !== undefined) requireChain(spend.chainId, target.chainId, "the account state");
+    const spendChain = (spend ?? pack.accountCalldata?.spend)?.chainId;
+    if (spendChain !== undefined) requireChain(spendChain, target.chainId, "the account state");
     if (spend && pack.accountCalldata) fail("ambiguous", "use either a signed spend or account calldata, not both");
     if (spend && pack.migra) {
       fail("wrong-state", "this data migrates the account to post-quantum mode; a classical spend cannot go with it");

@@ -147,8 +147,8 @@
     /** Chains outside the recorded testnets on which panel 4 matched all six contracts. */
     const verifiedDeployments = new Set();
     const canSend = (chainId) => G.chainById(chainId) !== undefined || verifiedDeployments.has(chainId);
-    /** The last spend signed in panel 6 and taken to panel 3, with the chain it was signed for. */
-    let signedSpend;
+    /** The chain of every finalized spend signed in this page, including copies pasted back into the planner. */
+    const signedSpends = new Map();
     /** The signature being collected, if any. Changed input stops it and removes what was reviewed. */
     let signing;
     function signChanged() {
@@ -568,7 +568,8 @@
         const pack = G.parsePackage($("package").value);
         const spendText = $("spend").value.trim();
         const spend = spendText ? G.parseSpend(spendText) : undefined;
-        if (spend && spend.hex === signedSpend?.hex) spend.chainId = signedSpend.chainId;
+        const signed = spend ?? pack.accountCalldata?.spend;
+        if (signed && signedSpends.has(signed.hex)) signed.chainId = signedSpends.get(signed.hex);
         const expectedChainId = chosenChainId();
         const target = await readTarget(pack, spend, signal);
         const plan = G.planTransactions(pack, target, { spend, now: Math.floor(Date.now() / 1000), expectedChainId });
@@ -643,6 +644,7 @@
     $("verify").addEventListener("click", () => {
       run("verify", $("verify"), $("verify-output"), async (signal) => {
         const { rpc, expectedChainId } = connection();
+        if (verifiedDeployments.delete(expectedChainId)) planChanged();
         const result = await G.verifyDeployment(rpc, { expectedChainId, signal });
         if (result.ok && !result.recorded && !signal.aborted) verifiedDeployments.add(result.chainId);
         return renderDeployment(result);
@@ -993,6 +995,8 @@
 
     function renderSigned(data, draft, { calldata, block, path }) {
       const spend = draft.type === "spend";
+      const spendHex = spend ? G.decodeAccountCalldata(calldata).spend.hex : undefined;
+      if (spendHex) signedSpends.set(spendHex, draft.chainId);
       const output = readOnly(calldata, `${path ?? (spend ? "glaux.spend" : "glaux.config")} calldata`, 6);
       const next = () => (spend ? data : G.appendBlock(data, block));
       const action = (label, work) => {
@@ -1011,11 +1015,7 @@
         { class: "actions" },
         action("Use in panel 3", () => {
           $("package").value = next();
-          if (spend) {
-            const hex = path === "glaux.updateAndSpend" ? G.decodeAccountCalldata(calldata).spend.hex : calldata;
-            $("spend").value = hex;
-            signedSpend = { hex, chainId: draft.chainId };
-          }
+          if (spend) $("spend").value = spendHex;
           packageChanged();
           $("panel-build").scrollIntoView();
         }),
@@ -1103,8 +1103,8 @@
       chain_lagging: ["warn", "The chain is at an earlier step of the capsule."],
       unanchored_counterfactual: ["warn", "The account is not initialised on this chain."],
       offline_unverified_freshness: ["warn", "Checked offline only. The capsule may be out of date."],
-      stale_against_chain: ["bad", "The chain has more updates than the capsule. Get a newer capsule."],
-      diverged_from_chain: ["bad", "The chain does not match any step of the capsule."],
+      stale_against_chain: ["bad", "The chain is ahead of the history in the capsule."],
+      diverged_from_chain: ["bad", "The chain disagrees with the history or snapshots in the capsule."],
       mismatch: ["bad", "The two RPCs disagree. No freshness is reported."],
     };
     const freshness = (status) => {
@@ -1117,7 +1117,7 @@
     function renderCapsule(verified) {
       const use = el("button", { type: "button", class: "quiet" }, "Use in panel 3");
       use.addEventListener("click", () => {
-        $("package").value = JSON.stringify(verified.descriptor, null, 2);
+        $("package").value = G.canonicalJson(verified.descriptor);
         packageChanged();
         $("panel-build").scrollIntoView();
       });
@@ -1153,7 +1153,12 @@
       ];
       if (!verified) return [pairs(rows), note("info", "No capsule is loaded, so freshness is not judged.")];
       const verdict = G.judgeCapsuleAgainstAnchor(verified, anchor);
-      return [freshness(verdict.status), pairs([...rows, ["Reason", verdict.reason]]), signatureNote()];
+      if (verdict.reason) rows.push(["Reason", verdict.reason]);
+      if (verdict.status === "chain_lagging") {
+        rows.push(["Last applied checkpoint", String(verdict.matchedLineageIndex)],
+          ["Pending updates", String(verdict.aheadByUpdates)], ["Pending PQ epochs", String(verdict.aheadByPqEpochs)]);
+      }
+      return [freshness(verdict.status), pairs(rows), signatureNote()];
     }
 
     function renderMismatch({ diffs, rpcs }) {
@@ -1176,6 +1181,7 @@
         const bytes = new Uint8Array(await file.arrayBuffer());
         if (signal.aborted) return [];
         capsule = G.verifyCapsuleOffline(bytes);
+        liveChanged();
         return renderCapsule(capsule);
       });
     });
@@ -1187,6 +1193,8 @@
         const { rpc, expectedChainId } = connection();
         const options = {
           account: verified?.account ?? $("account").value.trim(),
+          implementation: verified?.descriptor.deployment.implementation,
+          policyThrough: verified?.head.update_nonce,
           expectedChainId,
           blockTag: $("capsule-tag").value || "finalized",
           signal,

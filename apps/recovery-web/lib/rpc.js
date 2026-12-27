@@ -135,17 +135,23 @@
   // The node chooses the number behind a named tag. Any other tag is a number that the answer has to repeat.
   const NAMED_BLOCK_TAGS = new Set(["finalized", "safe", "latest"]);
 
-  async function readBlock(rpc, tag, options) {
-    const block = await rpc.call("eth_getBlockByNumber", [tag, false], options);
+  const safeOrBig = (value) => value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value;
+
+  async function readBlock(rpc, tag, { signal, wide = false } = {}) {
+    if (!NAMED_BLOCK_TAGS.has(tag) && (typeof tag !== "string" || !/^0x(?:0|[1-9a-f][0-9a-f]{0,15})$/.test(tag))) {
+      throw new RpcError("shape", "expected a named or numbered block");
+    }
+    const block = await rpc.call("eth_getBlockByNumber", [tag, false], { signal });
     if (!G.isObject(block)) throw new RpcError("shape", `block ${tag} was not found`);
-    const number = parseSafeQuantity(block.number, "block number");
+    const number = wide ? safeOrBig(parseQuantity(block.number, "block number")) : parseSafeQuantity(block.number, "block number");
+    if (BigInt(number) >> 64n) throw new RpcError("shape", "block number: too large");
     if (!NAMED_BLOCK_TAGS.has(tag) && quantity(number) !== tag) {
       throw new RpcError("shape", `the RPC returned another block than ${tag}`);
     }
     return {
       number,
       hash: parseHex(block.hash, { label: "block hash", bytes: 32 }),
-      timestamp: parseSafeQuantity(block.timestamp, "block timestamp"),
+      timestamp: wide ? safeOrBig(parseQuantity(block.timestamp, "block timestamp")) : parseSafeQuantity(block.timestamp, "block timestamp"),
     };
   }
 
@@ -235,11 +241,12 @@
 
   async function confirmBlock(rpc, block, options) {
     const recheck = await readBlock(rpc, quantity(block.number), options);
-    if (recheck.hash !== block.hash) throw new RpcError("shape", "the block changed during the reads; try again");
+    if (recheck.hash !== block.hash || (block.timestamp !== undefined && recheck.timestamp !== block.timestamp)) {
+      throw new RpcError("shape", "the block changed during the reads; try again");
+    }
   }
 
-  async function deploymentAt(rpc, chainId, block, options) {
-    const tag = quantity(block.number);
+  async function deploymentAt(rpc, chainId, block, options, tag = quantity(block.number)) {
     const rows = await Promise.all(
       G.CONTRACTS.map(async (item) => {
         const code = await readCode(rpc, item.address.toLowerCase(), tag, options);
@@ -273,8 +280,8 @@
     return result;
   }
 
-  async function requireDeploymentAt(rpc, chainId, block, options) {
-    return checkDeployment(await deploymentAt(rpc, chainId, block, options));
+  async function requireDeploymentAt(rpc, chainId, block, options, tag) {
+    return checkDeployment(await deploymentAt(rpc, chainId, block, options, tag));
   }
 
   function requireEntryCode(value) {
@@ -314,71 +321,111 @@
     return parseHex(result, { label: "storage word", bytes: 32 });
   }
 
-  /** Reads one block, by number when `toBlock` is given. Later reads use its number and check its hash again. */
-  async function pinBlock(rpc, { toBlock, blockTag = "finalized", expectedBlockHash, signal } = {}) {
-    const numbered = toBlock !== undefined && toBlock !== "";
-    if (!numbered && !NAMED_BLOCK_TAGS.has(blockTag)) fail("bad-range", "block tag: expected finalized, safe or latest");
-    const tag = numbered ? quantity(G.parseDecimal(toBlock, "to block")) : blockTag;
-    const block = await readBlock(rpc, tag, { signal });
-    if (expectedBlockHash !== undefined &&
-        block.hash !== parseHex(expectedBlockHash, { label: "expected block hash", bytes: 32 })) {
+  /** Resolves a block once. Live reads use its hash and then confirm its header by number. */
+  async function pinBlock(rpc, { toBlock, blockTag, expectedBlockHash, signal } = {}) {
+    if (toBlock !== undefined && blockTag !== undefined) fail("bad-range", "choose a block number or a tag");
+    if (blockTag !== undefined && !NAMED_BLOCK_TAGS.has(blockTag)) fail("bad-range", "block tag: expected finalized, safe or latest");
+    const number = typeof toBlock === "bigint" ? toBlock :
+      toBlock === undefined ? undefined : BigInt(G.parseDecimal(toBlock, "to block"));
+    if (number !== undefined && (number < 0n || number >> 64n)) fail("bad-range", "block number: outside uint64");
+    const expected = expectedBlockHash === undefined ? undefined : parseHex(expectedBlockHash, { label: "expected block hash", bytes: 32 });
+    const block = await readBlock(rpc, number === undefined ? blockTag ?? "finalized" : quantity(number), { signal, wide: true });
+    if (expected !== undefined && block.hash !== expected) {
       throw new RpcError("shape", "the block does not have the expected hash");
     }
     return block;
   }
 
+  const blockSelector = ({ hash }) => Object.freeze({ blockHash: hash, requireCanonical: true });
+
+  async function readAnchorChain(rpc, expected, options) {
+    const chainId = safeOrBig(parseQuantity(await rpc.call("eth_chainId", [], options), "eth_chainId"));
+    if (!chainId) throw new RpcError("shape", "eth_chainId: expected a positive chain ID");
+    if (expected !== undefined) G.requireChain(safeOrBig(BigInt(expected)), chainId);
+    return chainId;
+  }
+
   /** The raw answers about one account. Nothing is judged here, so that two RPCs can be compared first. */
-  async function readRecord(rpc, account, tag, options) {
+  async function readRecord(rpc, account, implementation, tag, options, policyThrough) {
     const [code, stateWord, pqRoot] = await Promise.all([
       readCode(rpc, account, tag, options),
       readStorageAt(rpc, account, G.STATE_SLOT, tag, options),
       readStorageAt(rpc, account, G.PQ_ROOT_SLOT, tag, options),
     ]);
     const record = { code, stateWord, pqRoot };
-    if (code !== G.cloneRuntime(G.IMPLEMENTATION) || !G.decodeState(stateWord).upgraded) return record;
-    const [moduleData, pqScheme, pqSchemeHash] = await Promise.all([
-      readView(rpc, account, "module()", 96, tag, options),
-      readStorageAt(rpc, account, G.PQ_SCHEME_SLOT, tag, options),
-      readStorageAt(rpc, account, G.PQ_SCHEME_HASH_SLOT, tag, options),
+    if (code !== G.cloneRuntime(implementation)) return record;
+    const state = G.decodeState(stateWord);
+    const policy = state.anchored && !state.modePq && state.updateNonce > 0 && state.updateNonce <= policyThrough;
+    if (!state.upgraded && !policy) return record;
+    const moduleWord = await readStorageAt(rpc, account, G.MODULE_SLOT, tag, options);
+    const configPresent = moduleWord !== G.ZERO32;
+    const [moduleHash, policyHash] = await Promise.all([
+      state.upgraded || configPresent ? readStorageAt(rpc, account, G.MODULE_HASH_SLOT, tag, options) : G.ZERO32,
+      !state.upgraded && configPresent ? readStorageAt(rpc, account, G.INIT_POLICY_SLOT, tag, options) : G.ZERO32,
     ]);
-    return { ...record, module: decodeModule(moduleData), pqScheme, pqSchemeHash };
+    const moduleAddress = "0x" + moduleWord.slice(-40);
+    const coreCode = state.upgraded ? await readCode(rpc, moduleAddress, tag, options) : undefined;
+    return { ...record, moduleWord, moduleHash, policyHash, coreCode };
   }
 
   /** An anchor exists only for an address that is empty or holds the pinned clone. */
-  function anchorFrom({ chainId, block, account }, record) {
+  function anchorFrom({ chainId, block, account, implementation }, record) {
     const { code, stateWord, pqRoot } = record;
     if (code.startsWith("0xef01")) {
       fail("wrong-state", "the account address holds an EIP-7702 delegation, not a glaux account");
     }
     const deployed = code !== "0x";
-    if (deployed && code !== G.cloneRuntime(G.IMPLEMENTATION)) {
-      fail("wrong-state", "the account address holds other code than the pinned v0.6.0 clone");
+    if (deployed && code !== G.cloneRuntime(implementation)) {
+      fail("wrong-state", "the account code does not match the deployment clone");
     }
     if (!deployed && (stateWord !== G.ZERO32 || pqRoot !== G.ZERO32)) {
       throw new RpcError("shape", "the RPC reports account storage at an address without code");
     }
     const state = G.decodeState(stateWord);
-    return { chainId, block, account, ...record, deployed, anchored: state.anchored, state };
+    const anchor = { chainId, block, account, code, stateWord, pqRoot, deployed, anchored: state.anchored, state };
+    if (record.moduleWord === undefined) return anchor;
+    const epoch = BigInt(record.moduleWord) >> 160n;
+    if (epoch >> 32n) throw new RpcError("shape", "module slot: epoch out of range");
+    const routing = { address: "0x" + record.moduleWord.slice(-40), epoch: Number(epoch), codeHash: record.moduleHash };
+    if (!state.upgraded) return { ...anchor, policy: { ...routing, initPolicyHash: record.policyHash } };
+    if (routing.address === G.ZERO_ADDRESS || !routing.epoch || record.coreCode === "0x" ||
+        record.coreCode.startsWith("0xef01") || G.keccakHex(record.coreCode) !== routing.codeHash) {
+      fail("wrong-state", "the active core runtime does not match its stored record");
+    }
+    return { ...anchor, module: routing };
   }
 
   /** Reads what a capsule is compared with. Custom chains need all six pinned contracts first. */
-  async function readAnchor(rpc, { account, toBlock, blockTag = "finalized", expectedBlockHash, expectedChainId, signal } = {}) {
+  async function readAnchor(rpc, {
+    account, toBlock, blockTag, expectedBlockHash, expectedChainId, signal,
+    implementation = G.IMPLEMENTATION, policyThrough = 0xffff,
+  } = {}) {
     const address = parseAddress(account, "account address");
-    const options = { signal };
-    const chainId = await readChainId(rpc, expectedChainId, options);
+    implementation = parseAddress(implementation, "implementation");
+    const options = { signal, wide: true };
+    const chainId = await readAnchorChain(rpc, expectedChainId, options);
     const block = await pinBlock(rpc, { toBlock, blockTag, expectedBlockHash, signal });
-    if (!G.chainById(chainId)) await requireDeploymentAt(rpc, chainId, block, options);
-    const record = await readRecord(rpc, address, quantity(block.number), options);
-    await confirmBlock(rpc, block, options);
-    await readChainId(rpc, chainId, options);
-    return anchorFrom({ chainId, block, account: address }, record);
+    const selector = blockSelector(block);
+    try {
+      if (implementation === G.IMPLEMENTATION && !G.chainById(chainId)) {
+        await requireDeploymentAt(rpc, chainId, block, options, selector);
+      }
+      const record = await readRecord(rpc, address, implementation, selector, options, policyThrough);
+      return anchorFrom({ chainId, block, account: address, implementation }, record);
+    } finally {
+      await confirmBlock(rpc, block, options);
+      await readAnchorChain(rpc, chainId, options);
+    }
   }
 
   /** Origin and path of an RPC URL, so that one endpoint written in two ways still counts as one. */
   function endpointOf(value) {
     const url = new URL(G.parseRpcUrl(value));
     const host = url.hostname.replace(/\.$/, "");
-    const path = url.pathname.replace(/\/+$/, "");
+    const path = url.pathname.replace(/%[\da-f]{2}/gi, (escaped) => {
+      const char = String.fromCharCode(Number.parseInt(escaped.slice(1), 16));
+      return /^[\w.~\-]$/.test(char) ? char : escaped.toUpperCase();
+    }).replace(/\/+$/, "");
     return `${url.protocol}//${host === "localhost" ? "127.0.0.1" : host}:${url.port}${path}`;
   }
 
@@ -387,48 +434,56 @@
    * whether the two endpoints are run independently of each other.
    */
   async function verifyDualRpc(rpcA, rpcB, {
-    account, toBlock, blockTag = "finalized", expectedBlockHash, expectedChainId, signal,
+    account, toBlock, blockTag, expectedBlockHash, expectedChainId, signal,
+    implementation = G.IMPLEMENTATION, policyThrough = 0xffff,
   } = {}) {
     if (endpointOf(rpcA.url) === endpointOf(rpcB.url)) {
       fail("same-rpc", "the two RPC URLs name the same endpoint; a comparison with itself proves nothing");
     }
     const address = parseAddress(account, "account address");
-    const options = { signal };
+    implementation = parseAddress(implementation, "implementation");
+    const options = { signal, wide: true };
     const sides = [rpcA, rpcB];
     const rpcs = sides.map((rpc) => G.redactRpcUrl(rpc.url));
     const differences = (fields) => fields.filter(([, a, b]) => a !== b).map(([field, a, b]) => ({ field, a, b }));
     const mismatch = (diffs, where) => ({ ok: false, status: "mismatch", diffs, rpcs, account: address, ...where });
 
-    const chainId = await readChainId(rpcA, expectedChainId, options);
-    const otherChainId = await readChainId(rpcB, undefined, options);
+    const chainId = await readAnchorChain(rpcA, expectedChainId, options);
+    const otherChainId = await readAnchorChain(rpcB, undefined, options);
     if (otherChainId !== chainId) return mismatch(differences([["chainId", chainId, otherChainId]]), { chainId });
     const block = await pinBlock(rpcA, { toBlock, blockTag, expectedBlockHash, signal });
     const tag = quantity(block.number);
     const second = await readBlock(rpcB, tag, options);
-    const blockDiffs = differences([["block.number", block.number, second.number], ["block.hash", block.hash, second.hash]]);
+    const blockDiffs = differences([["block.hash", block.hash, second.hash], ["block.timestamp", block.timestamp, second.timestamp]]);
     if (blockDiffs.length) return mismatch(blockDiffs, { chainId, block });
-    if (!G.chainById(chainId)) {
-      await Promise.all(sides.map((rpc) => requireDeploymentAt(rpc, chainId, block, options)));
+    const selector = blockSelector(block);
+    if (implementation === G.IMPLEMENTATION && !G.chainById(chainId)) {
+      await Promise.all(sides.map((rpc) => requireDeploymentAt(rpc, chainId, block, options, selector)));
     }
-    const [a, b] = await Promise.all(sides.map((rpc) => readRecord(rpc, address, tag, options)));
+    const [a, b] = await Promise.all(sides.map((rpc) => readRecord(rpc, address, implementation, selector, options, policyThrough)));
     const after = await Promise.all(
-      sides.map(async (rpc) => [await readBlock(rpc, tag, options), await readChainId(rpc, undefined, options)]),
+      sides.map(async (rpc) => [await readBlock(rpc, tag, options), await readAnchorChain(rpc, undefined, options)]),
     );
-    const moduleText = ({ module }) => module && `${module.address} ${module.epoch} ${module.codeHash}`;
+    const modules = a.moduleWord === undefined || b.moduleWord === undefined ? [] : [
+      ["MODULE_SLOT", a.moduleWord, b.moduleWord],
+      ["MODULE_HASH_SLOT", a.moduleHash, b.moduleHash],
+      ["INIT_POLICY_SLOT", a.policyHash, b.policyHash],
+      ["core runtime", a.coreCode === undefined ? undefined : G.keccakHex(a.coreCode),
+        b.coreCode === undefined ? undefined : G.keccakHex(b.coreCode)],
+    ];
     const diffs = differences([
       ["code", G.keccakHex(a.code), G.keccakHex(b.code)],
       ["STATE_SLOT", a.stateWord, b.stateWord],
       ["PQ_ROOT_SLOT", a.pqRoot, b.pqRoot],
-      ["module()", moduleText(a), moduleText(b)],
-      ["PQ_SCHEME_SLOT", a.pqScheme, b.pqScheme],
-      ["PQ_SCHEME_HASH_SLOT", a.pqSchemeHash, b.pqSchemeHash],
+      ...modules,
       ...after.flatMap(([again, id], i) => [
         [`block.hash of RPC ${"AB"[i]} after the reads`, block.hash, again.hash],
+        [`block.timestamp of RPC ${"AB"[i]} after the reads`, block.timestamp, again.timestamp],
         [`chainId of RPC ${"AB"[i]} after the reads`, chainId, id],
       ]),
     ]);
     if (diffs.length) return mismatch(diffs, { chainId, block });
-    const anchor = anchorFrom({ chainId, block, account: address }, a);
+    const anchor = anchorFrom({ chainId, block, account: address, implementation }, a);
     return { ok: true, status: "agree", diffs, rpcs, account: address, chainId, block, anchor };
   }
 

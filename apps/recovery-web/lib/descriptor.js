@@ -42,7 +42,8 @@
     };
   }
 
-  const compareSnapshots = (a, b) => a.chain_id - b.chain_id || a.block_number - b.block_number;
+  const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+  const compareSnapshots = (a, b) => compare(a.chain_id, b.chain_id) || compare(a.block_number, b.block_number);
 
   /** The window of reserve epochs the replay visits at each update nonce. */
   function epochsByNonce(pack) {
@@ -93,7 +94,7 @@
     }
   }
 
-  function checkSnapshotHistory(pack, snapshots) {
+  function checkSnapshotHistory(pack, snapshots, legacy = false) {
     if (!snapshots.length) return;
     const epochs = epochsByNonce(pack);
     const reserves = new Map(pack.reserves.map((reserve) => [reserve.pqEpoch, reserve]));
@@ -105,7 +106,7 @@
           (!pq && (pack.birth.form === "native-pq" || G.commitmentAt(pack, nonce, reserve) !== commitment))) {
         fail("state-mismatch", "the snapshot does not match the descriptor history");
       }
-      if (snapshot.migra !== undefined) G.readMigration(snapshot.migra, pack.birth, pack.reserves);
+      if (snapshot.migra !== undefined) G.readMigration(snapshot.migra, pack.birth, pack.reserves, legacy);
     }
   }
 

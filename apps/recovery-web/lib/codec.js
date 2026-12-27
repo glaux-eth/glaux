@@ -283,7 +283,7 @@
   }
 
   /** The MIGRA body after its selector. `tailAt` is where the part behind the certificates starts. */
-  function readMigra(r) {
+  function readMigra(r, legacy) {
     const count = r.uint(1, "certificate count");
     if (count > 4) bad(`migra: at most four certificates, not ${count}`);
     const certificates = [];
@@ -294,7 +294,9 @@
     }
     const tailAt = r.p;
     const opening = readPqVector(r);
-    const module = readModule(r);
+    const module = legacy
+      ? { module: r.hex(20, "module"), codeHash: r.hex(32, "module code hash"), initPolicyHash: ZERO32 }
+      : readModule(r);
     const pair = readPqPair(r);
     requireModule(module);
     return { certificates, tailAt, opening, module, pair };
@@ -310,13 +312,13 @@
   }
 
   /** Decodes complete glaux.migra calldata. `tail` is everything behind the certificates. */
-  function decodeMigraCalldata(value) {
+  function decodeMigraCalldata(value, { legacy = false } = {}) {
     const bytes = G.hexToBytes(value, { label: "migra", minBytes: 4, maxBytes: MAX_MIGRA_BYTES });
     if (bytesToHex(bytes.subarray(0, 4)) !== G.SELECTORS["glaux.migra"]) {
       fail("wrong-selector", "migra: not glaux.migra calldata");
     }
     const r = new Reader(bytes, 4);
-    const { tailAt, ...migra } = readMigra(r);
+    const { tailAt, ...migra } = readMigra(r, legacy);
     r.finish("migra");
     return { ...migra, hex: bytesToHex(bytes), tail: r.slice(tailAt) };
   }

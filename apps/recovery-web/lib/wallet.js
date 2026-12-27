@@ -8,7 +8,8 @@
 
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-  const isText = (value, max) => typeof value === "string" && value.trim() !== "" && value.length <= max;
+  const isText = (value, max) => typeof value === "string" && value.trim() !== "" &&
+    value.length <= max && !/[\p{Cc}\p{Cf}]/u.test(value);
 
   /** The wallet_addEthereumChain parameter of EIP-3085, built only from fields that were checked. */
   function walletChainEntry(chainId, config) {
@@ -23,9 +24,14 @@
     if (!Array.isArray(rpcUrls) || rpcUrls.length === 0 || rpcUrls.length > 8) bad("one to eight RPC URLs are needed");
     return {
       chainId: G.quantity(chainId),
-      chainName,
-      nativeCurrency: { name, symbol, decimals },
-      rpcUrls: rpcUrls.map((url) => G.parseRpcUrl(url)),
+      chainName: chainName.trim(),
+      nativeCurrency: { name: name.trim(), symbol: symbol.trim(), decimals },
+      rpcUrls: Array.from(rpcUrls, (url) => {
+        if (typeof url !== "string" || !/^https?:\/\/[^/\\]/i.test(url) || /[\p{Cc}\\#]/u.test(url)) {
+          fail("bad-url", "wallet RPC URL: expected an absolute HTTPS or loopback HTTP URL");
+        }
+        return G.parseRpcUrl(url);
+      }),
     };
   }
 
@@ -37,7 +43,11 @@
     if (!request && typeof provider?.request !== "function") fail("no-wallet", "no browser wallet was found");
     const ask = request ?? ((method, params = []) => provider.request({ method, params }));
     const wanted = G.parseDecimal(chainId, "chain ID", { min: 1 });
-    const current = async () => parseSafeQuantity(await ask("eth_chainId"), "wallet chain ID");
+    const current = async () => {
+      const id = parseSafeQuantity(await ask("eth_chainId"), "wallet chain ID");
+      if (id === 0) fail("bad-quantity", "wallet chain ID: expected a positive chain ID");
+      return id;
+    };
     const declined = () => fail("wallet-declined", "the request was declined in the wallet");
     const switchChain = () => ask("wallet_switchEthereumChain", [{ chainId: G.quantity(wanted) }]);
     const attempt = async (work) => {
@@ -81,6 +91,19 @@
     }
   }
 
+  /** Check the actual calldata, since copied spends carry no separate chain ID or nonce field. */
+  async function checkWalletSpend(request, { chainId, ...transaction }) {
+    const { accountCalldata } = G.decodeEntryCalldata(transaction.data);
+    const selector = accountCalldata.slice(0, 10);
+    if (![G.SELECTORS["glaux.spend"], G.SELECTORS["glaux.updateAndSpend"], G.SELECTORS["glaux.pqSpend"]].includes(selector)) return;
+    try {
+      parseHex(await request("eth_call", [transaction, "latest"]), { label: "spend simulation" });
+    } catch (error) {
+      if (error?.code === 4001) fail("wallet-declined", "the request was declined in the wallet");
+      fail("spend-preflight", "the wallet RPC could not simulate this spend on the selected chain");
+    }
+  }
+
   /**
    * Puts the wallet on the chain of the step, checks the GlauxEntry code it sees, asks it to send, then waits for the
    * receipt. A chain outside the recorded testnets needs `allowCustomChain` and all six pinned contracts.
@@ -91,7 +114,7 @@
   } = {}) {
     if (typeof provider?.request !== "function") fail("no-wallet", "no browser wallet was found");
     const recorded = G.chainById(step.chainId) !== undefined;
-    if (!recorded && !allowCustomChain) fail("wrong-chain", `chain ${step.chainId} is not one of the recorded testnets`);
+    if (!recorded && allowCustomChain !== true) fail("wrong-chain", `chain ${step.chainId} is not one of the recorded testnets`);
     if (step.spend && step.spend.chainId !== step.chainId) {
       fail("chain-mismatch", "the spend in this transaction is not marked for this chain; build the plan again");
     }
@@ -99,13 +122,15 @@
 
     const accounts = await request("eth_requestAccounts");
     if (!Array.isArray(accounts) || accounts.length === 0) fail("no-wallet", "the wallet did not share an account");
+    const transaction = G.walletTransaction(step, accounts[0]);
     await ensureWalletChain(provider, step.chainId, { chainConfig, request });
     if (!recorded) await requireWalletDeployment(request);
-    G.requireEntryCode(await request("eth_getCode", [G.ENTRY, "latest"]));
+    else G.requireEntryCode(await request("eth_getCode", [G.ENTRY, "latest"]));
+    await checkWalletSpend(request, transaction);
     // The reads above take a while, and a person can change the chain of the wallet in the meantime.
     G.requireChain(step.chainId, parseSafeQuantity(await request("eth_chainId"), "wallet chain ID"), "the wallet");
 
-    const sent = await request("eth_sendTransaction", [G.walletTransaction(step, accounts[0])]);
+    const sent = await request("eth_sendTransaction", [transaction]);
     const hash = parseHex(sent, { label: "transaction hash", bytes: 32 });
     onSent?.(hash);
     for (let i = 0; i < attempts; i++) {
