@@ -22,9 +22,13 @@ SCRIPT = Path(tool.__file__).resolve()
 REPO_ROOT = SCRIPT.parents[2]
 
 FILES = {
+    "LICENSE": "MIT License\n",
     "README.md": "# app\n\nSee <https://docs.example/>.\n",
     "app.mjs": 'import "./lib/hex.js";\n',
-    "index.html": '<!doctype html><link rel="stylesheet" href="./styles.css"><a href="https://docs.example/">d</a>\n',
+    "index.html": (
+        '<!doctype html><link rel="stylesheet" href="./styles.css"><script src="./lib/start.js"></script>'
+        '<a href="https://docs.example/">d</a>\n'
+    ),
     "lib/hex.js": "globalThis.hex = 1;\n",
     "lib/start.js": "// start\n",
     "styles.css": "body { margin: 0; }\n",
@@ -39,7 +43,7 @@ def _run(*args: object) -> subprocess.CompletedProcess[str]:
 def _write_tree(root: Path) -> Path:
     app = root / "apps" / "recovery-web"
     for path, text in FILES.items():
-        target = app / path
+        target = (root if path == "LICENSE" else app) / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(text.encode("utf-8"))
     return app
@@ -103,6 +107,7 @@ class BuildTest(_TempCase):
         self.assertEqual(manifest["archive_bytes"], len(data))
         self.assertEqual([entry["path"] for entry in manifest["files"]], sorted(FILES))
         self.assertEqual(data[4:8], b"\0\0\0\0")
+        self.assertEqual(data[9], 255)
         with tarfile.open(archive, mode="r:gz") as tar:
             members = tar.getmembers()
         self.assertEqual([member.name for member in members], [tool.PREFIX + path for path in sorted(FILES)])
@@ -137,6 +142,20 @@ class BuildTest(_TempCase):
         (self.app / "styles.css").unlink()
         self.assert_refused("MISSING_FILE")
 
+    def test_refuses_missing_asset(self) -> None:
+        (self.app / "lib" / "hex.js").unlink()
+        self.assert_refused("MISSING_ASSET")
+
+    def test_discovers_added_library_modules(self) -> None:
+        for name in ("backup", "descriptor"):
+            (self.app / "lib" / f"{name}.js").write_text(f"export const {name} = 1;\n", encoding="utf-8")
+        (self.app / "app.mjs").write_text('import "./lib/backup.js";\n', encoding="utf-8")
+        archive, manifest = self.build(self.root, "out")
+        paths = {entry["path"] for entry in json.loads(manifest.read_text(encoding="utf-8"))["files"]}
+        self.assertLessEqual({"lib/backup.js", "lib/descriptor.js"}, paths)
+        verified = _run("verify", "--archive", archive, "--manifest", manifest)
+        self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+
     def test_refuses_external_resources(self) -> None:
         cases = {
             "index.html": (
@@ -144,12 +163,24 @@ class BuildTest(_TempCase):
                 '<link rel="stylesheet" href="http://cdn.example/a.css">',
                 '<script src="//cdn.example/a.js"></script>',
                 '<style>@import "https://cdn.example/a.css";</style>',
+                '<script type="module">import "https://cdn.example/a.js";</script>',
+                '<link rel="preload" as="image" imagesrcset="data:image/png;base64,abc 1x, //cdn.example/a.png 2x">',
+                '<iframe srcdoc="&lt;img src=&quot;https://cdn.example/a.png&quot;&gt;"></iframe>',
             ),
             "styles.css": (
                 '@import "https://cdn.example/a.css";',
                 "@import url(//cdn.example/a.css);",
                 "body { background: url('HTTPS://cdn.example/a.png'); }",
+                r"""body { background: u\72l(\68 ttps://cdn.example/a.png); }""",
+                r"""@\69mport/**/ 'https://cdn.example/a.css';""",
+                'body { background: image-set(url("data:,") 1x, "https://cdn.example/a.png" 2x); }',
             ),
+            "app.mjs": (
+                'import "./lib/hex.js";\nexport { item } from "https://cdn.example/a.js";',
+                'import /* asset */ ("//cdn.example/a.js");',
+                r'import "\x68ttps://cdn.example/a.js";',
+            ),
+            "lib/start.js": ('load("https://cdn.example/a.js");', 'script.src = "https://cdn.example/a.js";'),
         }
         for path, texts in cases.items():
             for text in texts:
@@ -157,6 +188,24 @@ class BuildTest(_TempCase):
                     (self.app / path).write_text(text, encoding="utf-8")
                     self.assert_refused("EXTERNAL_URL")
                     (self.app / path).write_text(FILES[path], encoding="utf-8")
+
+    def test_non_loading_text_is_allowed(self) -> None:
+        (self.app / "app.mjs").write_text(
+            """// import "https://cdn.example/a.js";
+const endpoint = "https://rpc.example/";
+const example = 'import "https://cdn.example/a.js";';
+const quote = /["']/;
+import "./lib/hex.js";
+""",
+            encoding="utf-8",
+        )
+        (self.app / "styles.css").write_text(
+            """/* url(https://cdn.example/a.png) */
+body::before { content: 'url(https://cdn.example/a.png)'; }
+""",
+            encoding="utf-8",
+        )
+        self.build(self.root, "out")
 
 
 class VerifyTest(_TempCase):
@@ -179,7 +228,9 @@ class VerifyTest(_TempCase):
 
     def replace_tar(self, raw: bytes) -> None:
         """Replace the archive and pin its new hash, so that the member checks are reached."""
-        data = gzip.compress(raw, mtime=0)
+        self.replace_archive(gzip.compress(raw, mtime=0))
+
+    def replace_archive(self, data: bytes) -> None:
         self.archive.write_bytes(data)
         self.edit_manifest(archive_sha256=hashlib.sha256(data).hexdigest(), archive_bytes=len(data))
 
@@ -222,11 +273,13 @@ class VerifyTest(_TempCase):
 
     def test_symlink_member(self) -> None:
         members = self.members()
-        link, _ = _member(members[0][0].name)
-        link.type = tarfile.SYMTYPE
-        link.linkname = "app.mjs"
-        self.replace_tar(_tar([(link, b""), *members[1:]]))
-        self.assert_findings("NOT_REGULAR")
+        for member_type in (tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE, tarfile.CHRTYPE):
+            with self.subTest(member_type=member_type):
+                entry, _ = _member(members[0][0].name)
+                entry.type = member_type
+                entry.linkname = "app.mjs"
+                self.replace_tar(_tar([(entry, b""), *members[1:]]))
+                self.assert_findings("NOT_REGULAR")
 
     def test_path_traversal_and_absolute_members(self) -> None:
         extra = [_member(tool.PREFIX + "../evil.js", b"x"), _member("/etc/evil.js", b"x")]
@@ -248,15 +301,78 @@ class VerifyTest(_TempCase):
         self.replace_tar(_tar(self.members()) + _tar([_member(tool.PREFIX + "lib/hidden.js", b"x")]))
         self.assert_findings("TRAILING_DATA")
 
-    def assert_malformed(self, text: str) -> None:
-        self.manifest.write_text(text, encoding="utf-8")
+    def test_out_of_order_members(self) -> None:
+        self.replace_tar(_tar(list(reversed(self.members()))))
+        self.assert_findings("MEMBER_ORDER")
+
+    def test_gzip_requires_exactly_one_complete_stream(self) -> None:
+        data = self.archive.read_bytes()
+        for archive in (data + b"\x00", data + b"extra", data + gzip.compress(b""), data[:-1]):
+            with self.subTest(bytes=len(archive)):
+                self.replace_archive(archive)
+                self.assert_input_error("BAD_ARCHIVE")
+
+    def test_tar_requires_two_complete_end_blocks(self) -> None:
+        members = self.members()
+        raw = _tar(members)
+        end = sum(512 + (info.size + 511) // 512 * 512 for info, _ in members)
+        for suffix in (0, 512, 1025):
+            with self.subTest(suffix=suffix):
+                self.replace_tar(raw[: end + suffix])
+                self.assert_input_error("BAD_ARCHIVE")
+
+    def test_tar_rejects_extension_records(self) -> None:
+        extension, data = _member("extension", b"optional metadata")
+        extension.type = tarfile.XGLTYPE
+        self.replace_tar(_tar([(extension, data), *self.members()]))
+        self.assert_findings("NOT_REGULAR")
+
+    def test_tar_rejects_member_larger_than_the_stream(self) -> None:
+        info, _ = self.members()[0]
+        info.size = tool.MAX_TAR_BYTES
+        self.replace_tar(info.tobuf(format=tarfile.USTAR_FORMAT) + bytes(1024))
+        self.assert_input_error("BAD_ARCHIVE")
+
+    def test_oversized_unpacked_archive(self) -> None:
+        self.replace_tar(bytes(tool.MAX_TAR_BYTES + 1))
+        self.assert_input_error("TOO_LARGE")
+
+    def test_verify_checks_asset_references(self) -> None:
+        path = "app.mjs"
+        data = b'import "https://cdn.example/a.js";'
+        members = []
+        for info, content in self.members():
+            if info.name == tool.PREFIX + path:
+                info.size, content = len(data), data
+            members.append((info, content))
+        files = json.loads(self.manifest.read_text(encoding="utf-8"))["files"]
+        entry = next(entry for entry in files if entry["path"] == path)
+        entry.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+        self.edit_manifest(files=files)
+        self.replace_tar(_tar(members))
+        self.assert_findings("EXTERNAL_URL")
+
+    def test_earlier_manifest_without_license_still_verifies(self) -> None:
+        files = json.loads(self.manifest.read_text(encoding="utf-8"))["files"]
+        self.edit_manifest(files=[entry for entry in files if entry["path"] != "LICENSE"])
+        self.replace_tar(_tar([(info, data) for info, data in self.members() if info.name != tool.PREFIX + "LICENSE"]))
+        returncode, report = self.verify()
+        self.assertEqual(returncode, 0, report)
+
+    def assert_input_error(self, code: str) -> None:
         returncode, report = self.verify()
         self.assertEqual(returncode, 2, report)
         self.assertEqual(report["status"], "ERROR")
+        self.assertTrue(report["error"].startswith(code), report)
+
+    def assert_malformed(self, text: str) -> None:
+        self.manifest.write_text(text, encoding="utf-8")
+        self.assert_input_error("MANIFEST")
 
     def test_duplicate_manifest_key(self) -> None:
         text = self.manifest.read_text(encoding="utf-8")
         self.assert_malformed(text.replace("{", '{\n  "schema": "glaux.recovery-web-bundle.v1",', 1))
+        self.assert_malformed(text.replace('"path":', '"path": "LICENSE", "path":', 1))
 
     def test_malformed_manifests(self) -> None:
         good = json.loads(self.manifest.read_text(encoding="utf-8"))
@@ -265,9 +381,14 @@ class VerifyTest(_TempCase):
             "extra field": {**good, "extra": 1},
             "missing field": {key: value for key, value in good.items() if key != "version"},
             "short hash": {**good, "archive_sha256": "ab"},
+            "uppercase hash": {**good, "archive_sha256": "A" * 64},
             "float size": {**good, "archive_bytes": float(good["archive_bytes"])},
+            "negative size": {**good, "archive_bytes": -1},
+            "wrong filename": {**good, "archive_filename": "../" + tool.ARCHIVE_NAME},
+            "invalid version": {**good, "version": "release/v1"},
             "boolean file size": {**good, "files": [{**first, "bytes": True}, *rest]},
             "bad file hash": {**good, "files": [{**first, "sha256": "Z" * 64}, *rest]},
+            "extra file field": {**good, "files": [{**first, "additional": 1}, *rest]},
             "traversal path": {**good, "files": [{**first, "path": "../x"}, *rest]},
             "duplicate entry": {**good, "files": [first, *good["files"]]},
         }
@@ -291,9 +412,12 @@ class RepositoryTest(unittest.TestCase):
             verified = _run("verify", "--archive", out / tool.ARCHIVE_NAME, "--manifest", manifest)
             self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
             paths = {entry["path"] for entry in json.loads(manifest.read_text(encoding="utf-8"))["files"]}
+            with tarfile.open(out / tool.ARCHIVE_NAME, mode="r:gz") as tar:
+                self.assertEqual(tar.extractfile(tool.PREFIX + "LICENSE").read(), (REPO_ROOT / "LICENSE").read_bytes())
 
-        self.assertLessEqual({"index.html", "styles.css", "app.mjs", "README.md", "lib/start.js"}, paths)
-        self.assertFalse([path for path in paths if path.startswith("test/")])
+        library = REPO_ROOT / "apps" / "recovery-web" / "lib"
+        top_level = {"LICENSE", "index.html", "styles.css", "app.mjs", "README.md"}
+        self.assertEqual(top_level | {f"lib/{p.name}" for p in library.glob("*.js")}, paths)
         # Every library file that the page loads from disk is in the bundle.
         start = (REPO_ROOT / "apps" / "recovery-web" / "lib" / "start.js").read_text(encoding="utf-8")
         names = re.findall(r'"(\w+)"', re.search(r"const LIBRARY = \[(.*?)\]", start).group(1))

@@ -13,13 +13,18 @@ needs neither git nor a network, so this one file is enough to verify a bundle.
 A successful `verify` shows that the archive matches the manifest. It does not
 show who made either of them: compare `archive_sha256` with a value from a
 source you trust, or rebuild the bundle from source you have reviewed.
+
+Builds ship the repository's MIT LICENSE. Verification also accepts older
+v1 manifests without LICENSE. The reference checks cover static assets and
+literal JavaScript resource loads. JavaScript can compute URLs at runtime,
+including the RPC endpoints the app uses when the user requests chain data.
 """
 
 import argparse
-import gzip
 import hashlib
 import io
 import json
+import posixpath
 import re
 import stat
 import struct
@@ -28,6 +33,7 @@ import tarfile
 import zlib
 from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import unquote
 
 TOOL = "package_recovery_web"
 SCHEMA = "glaux.recovery-web-bundle.v1"
@@ -38,6 +44,7 @@ DEFAULT_VERSION = "unversioned"
 
 TOP_FILES = frozenset({"index.html", "styles.css", "app.mjs", "README.md"})
 REQUIRED_FILES = TOP_FILES | {"lib/start.js"}
+LICENSE_FILE = "LICENSE"
 LIB_FILE = re.compile(r"lib/[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\.js")
 TEMP_SUFFIXES = ("~", ".swp", ".swo", ".swx", ".tmp", ".bak", ".orig", ".pyc")
 
@@ -45,17 +52,44 @@ TEMP_SUFFIXES = ("~", ".swp", ".swo", ".swx", ".tmp", ".bak", ".orig", ".pyc")
 MAX_TAR_BYTES = 16 * 1024 * 1024
 MAX_ARCHIVE_BYTES = MAX_TAR_BYTES + 64 * 1024
 MAX_MANIFEST_BYTES = 1024 * 1024
+TAR_BLOCK = tarfile.BLOCKSIZE
+TAR_END = bytes(2 * TAR_BLOCK)
 
 MANIFEST_KEYS = frozenset({"schema", "version", "archive_filename", "archive_sha256", "archive_bytes", "files"})
 FILE_KEYS = frozenset({"path", "bytes", "sha256"})
 VERSION_TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}")
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
-FETCHING_ATTRIBUTES = frozenset({"src", "srcset", "poster", "data", "background"})
-FETCHING_HREF_TAGS = frozenset({"link", "base", "use", "image"})
-CSS_REFERENCE = re.compile(
-    r"""(?:@import\s*(?:url\(\s*)?|url\(\s*)(?:"([^"]*)"|'([^']*)'|([^\s"');]+))""", re.IGNORECASE
+FETCHING_ATTRIBUTES = frozenset({"src", "poster", "background"})
+FETCHING_HREF_TAGS = frozenset({"link", "use", "image", "feimage", "script", "mpath", "textpath"})
+SVG_CSS_ATTRIBUTES = frozenset(
+    {"fill", "stroke", "filter", "mask", "clip-path", "marker-start", "marker-mid", "marker-end"}
 )
+URL_SCHEME = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*:")
+ASCII_CONTROLS = "".join(map(chr, range(33)))
+SRCSET_URL = re.compile(r"[\t\n\f\r ,]*([^\t\n\f\r ]+)")
+SRCSET_DESCRIPTOR = re.compile(r"(?:\([^)]*\)|[^,(])*[,]?")
+
+# CSS hex escapes consume up to six digits and one optional whitespace character.
+CSS_ESCAPE = r"\\(?:[0-9a-fA-F]{1,6}(?:(?<=\\[0-9a-fA-F]{6})|(?![0-9a-fA-F]))(?:\r\n|[\t\n\f\r ])?|\r\n|[^0-9a-fA-F])"
+CSS_STRING = r"""(?:"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')"""
+CSS_WORD = rf"(?:{CSS_ESCAPE}|[\w@-])+"
+CSS_TOKENS = re.compile(rf"/\*[\s\S]*?\*/|{CSS_STRING}|{CSS_WORD}|[^\s]")
+CSS_URL = re.compile(rf"""\s*({CSS_STRING}|(?:{CSS_ESCAPE}|[^\s"'()\\])+)\s*\)""")
+CSS_UNESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[\t\n\f\r ])?|(\r\n|[\s\S]))")
+
+JS_TOKENS = re.compile(
+    r"""//[^\r\n\u2028\u2029]*|/\*[\s\S]*?\*/|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'"""
+    r"""|\x60(?:\\[\s\S]|[^\\\x60])*\x60|[\w$]+|[^\s]"""
+)
+JS_REGEX = re.compile(r"/(?:\\.|\[(?:\\.|[^\]\\\r\n])*\]|[^/\\[\r\n])+/[a-z]*")
+JS_UNESCAPE = re.compile(
+    r"\\(?:x([0-9a-fA-F]{2})|u(?:\{([0-9a-fA-F]{1,6})\}|([0-9a-fA-F]{4}))|(\r\n|[\s\S]))"
+)
+JS_ESCAPED_CHARS = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
+JS_REGEX_CONTEXT = frozenset({"", "(", "[", ",", "=", "!", ":", "?", ";", "{", "return", "throw", ">"})
+JS_LOADERS = frozenset({"import", "importScripts", "load", "fetch", "Worker", "SharedWorker", "URL"})
+JS_CALL_ARGUMENT_END = re.compile(r"(?:\s|//[^\r\n\u2028\u2029]*|/\*[\s\S]*?\*/)*[,)]")
 
 
 class InputError(Exception):
@@ -70,63 +104,200 @@ def _is_runtime_path(path: str) -> bool:
     return path in TOP_FILES or LIB_FILE.fullmatch(path) is not None
 
 
-def _is_external(url: str) -> bool:
-    """True if a browser would load `url` from another host."""
-    # Browsers drop tabs and line breaks, trim spaces and controls, and read "\" as "/".
-    cleaned = re.sub(r"[\t\r\n]", "", url).strip("".join(map(chr, range(33))))
-    return cleaned.replace("\\", "/").lower().startswith(("http:", "https:", "//"))
+def _css_unescape(text: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        hex_digits, literal = match.groups()
+        if hex_digits is None:
+            return "" if literal in ("\r\n", "\r", "\n", "\f") else literal
+        code = int(hex_digits, 16)
+        return chr(code) if 0 < code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF else "\ufffd"
+
+    return CSS_UNESCAPE.sub(replace, text)
 
 
-def _external_css(css: str) -> list[str]:
-    css = re.sub(r"/\*.*?\*/", " ", css, flags=re.DOTALL)
-    return [url for groups in CSS_REFERENCE.findall(css) for url in groups if url and _is_external(url)]
+def _css_references(css: str) -> list[str]:
+    references: list[str] = []
+    functions: list[str] = []
+    previous = ""
+    previous_end = 0
+    skip = 0
+    for match in CSS_TOKENS.finditer(css):
+        token = match[0]
+        if match.start() < skip or token.startswith("/*"):
+            continue
+        if token.startswith(("'", '"')):
+            if previous == "@import" or (
+                previous in ("(", ",") and functions and functions[-1] in ("image-set", "-webkit-image-set")
+            ):
+                references.append(_css_unescape(token[1:-1]))
+        elif token == "(":
+            argument = CSS_URL.match(css, match.end()) if previous == "url" and previous_end == match.start() else None
+            if argument is None:
+                functions.append(previous)
+            else:
+                value = argument[1]
+                references.append(_css_unescape(value[1:-1] if value.startswith(("'", '"')) else value))
+                skip = argument.end()
+        elif token == ")" and functions:
+            functions.pop()
+        previous = _css_unescape(token).lower()
+        previous_end = match.end()
+    return references
 
 
-class _ExternalReferences(HTMLParser):
-    """Collect the external resources that an HTML page would load. Plain links are allowed."""
+def _js_unescape(text: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        hex_byte, code_point, hex_unit, literal = match.groups()
+        if literal is not None:
+            return "" if literal in ("\r\n", "\r", "\n", "\u2028", "\u2029") else JS_ESCAPED_CHARS.get(literal, literal)
+        code = int(hex_byte or code_point or hex_unit, 16)
+        return chr(code) if code <= 0x10FFFF else "\ufffd"
+
+    return JS_UNESCAPE.sub(replace, text)
+
+
+def _js_references(source: str) -> list[tuple[str, bool, bool]]:
+    """Return literal loads with flags for module resolution and complete local paths."""
+    references: list[tuple[str, bool, bool]] = []
+    previous = before_previous = ""
+    skip = 0
+    for match in JS_TOKENS.finditer(source):
+        token = match[0]
+        if match.start() < skip or token.startswith(("//", "/*")):
+            continue
+        if token == "/" and previous in JS_REGEX_CONTEXT:
+            regex = JS_REGEX.match(source, match.start())
+            if regex is not None:
+                skip = regex.end()
+                token = "<regex>"
+        in_call = previous == "(" and before_previous in JS_LOADERS
+        is_module = previous in ("import", "from") or (in_call and before_previous == "import")
+        is_assignment = previous == "=" and before_previous in ("src", "href")
+        if (is_module or in_call or is_assignment) and token[0] in ("'", '"', "\x60"):
+            value = token[1:-1]
+            complete = not in_call or JS_CALL_ARGUMENT_END.match(source, match.end()) is not None
+            if token[0] == "\x60":
+                value, *substitution = re.split(r"(?<!\\)\$\{", value, maxsplit=1)
+                complete = complete and not substitution
+            references.append((_js_unescape(value), is_module, complete and (is_module or before_previous == "load")))
+        before_previous, previous = previous, token
+    return references
+
+
+def _srcset_urls(value: str) -> list[str]:
+    urls: list[str] = []
+    offset = 0
+    while candidate := SRCSET_URL.match(value, offset):
+        url = candidate[1]
+        urls.append(url.rstrip(","))
+        offset = candidate.end()
+        if not url.endswith(","):
+            offset = SRCSET_DESCRIPTOR.match(value, offset).end()
+    return urls
+
+
+class _PageReferences(HTMLParser):
+    """Collect asset references. Links a user can choose to follow are allowed."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.found: list[str] = []
-        self._in_style = False
+        self.assets: list[str] = []
+        self.scripts: list[tuple[str, bool, bool]] = []
+        self.documents: list[str] = []
+        self._raw_tag = ""
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        self._in_style = tag == "style"
+        attributes = dict(attrs)
+        if tag in ("style", "script"):
+            self._raw_tag = tag
+        if tag == "script" and (attributes.get("type") or "").strip().lower() == "importmap":
+            raise InputError("UNSUPPORTED_REFERENCE: import maps change module resolution")
         for name, value in attrs:
             value = value or ""
-            if name in FETCHING_ATTRIBUTES or (name in ("href", "xlink:href") and tag in FETCHING_HREF_TAGS):
-                candidates = value.split(",") if name == "srcset" else [value]
-                self.found += [url for url in candidates if _is_external(url)]
-            elif name == "style":
-                self.found += _external_css(value)
+            if (
+                name in FETCHING_ATTRIBUTES
+                or (name == "data" and tag == "object")
+                or (name in ("href", "xlink:href") and tag in FETCHING_HREF_TAGS)
+            ):
+                self.assets.append(value)
+            elif name == "href" and value and tag == "base":
+                raise InputError("UNSUPPORTED_REFERENCE: a base element changes asset resolution")
+            elif name in ("srcset", "imagesrcset"):
+                self.assets.extend(_srcset_urls(value))
+            elif name == "style" or name in SVG_CSS_ATTRIBUTES:
+                self.assets.extend(_css_references(value))
+            elif name.startswith("on"):
+                self.scripts.extend(_js_references(value))
+            elif name == "srcdoc" and tag == "iframe":
+                self.documents.append(value)
+        if tag == "meta" and (attributes.get("http-equiv") or "").strip().lower() == "refresh":
+            refresh = re.split(r"[;,]", attributes.get("content") or "", maxsplit=1)
+            if len(refresh) == 2:
+                target = re.sub(r"^\s*url\s*=\s*", "", refresh[1], flags=re.IGNORECASE)
+                self.assets.append(target.strip(" \t'\""))
 
     def handle_endtag(self, tag: str) -> None:
-        if tag == "style":
-            self._in_style = False
+        if tag == self._raw_tag:
+            self._raw_tag = ""
 
     def handle_data(self, data: str) -> None:
-        if self._in_style:
-            self.found += _external_css(data)
+        if self._raw_tag == "style":
+            self.assets.extend(_css_references(data))
+        elif self._raw_tag == "script":
+            self.scripts.extend(_js_references(data))
 
 
-def _check_content(path: str, data: bytes) -> None:
-    """Refuse binary content and external resources in HTML or CSS."""
+def _check_reference(
+    path: str, url: str, files: dict[str, bytes], *, module: bool = False, local: bool = True
+) -> None:
+    cleaned = re.sub(r"[\t\r\n]", "", url).strip(ASCII_CONTROLS).replace("\\", "/")
+    scheme = URL_SCHEME.match(cleaned)
+    if scheme is not None and scheme[0].lower() in ("data:", "blob:"):
+        return
+    if scheme is not None or cleaned.startswith("//"):
+        raise InputError(f"EXTERNAL_URL: {path!r} loads {url!r}")
+    if not local or not cleaned or cleaned.startswith(("#", "?")):
+        return
+    if module and not cleaned.startswith(("./", "../", "/")):
+        raise InputError(f"MISSING_ASSET: {path!r} imports {url!r}")
+    relative = unquote(re.split(r"[?#]", cleaned, maxsplit=1)[0])
+    base = posixpath.dirname(path) if module or path.endswith(".css") else ""
+    target = posixpath.normpath(posixpath.join(base, relative))
+    if target not in files:
+        raise InputError(f"MISSING_ASSET: {path!r} loads {url!r}")
+
+
+def _check_content(path: str, data: bytes, files: dict[str, bytes]) -> None:
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise InputError(f"BINARY: {path!r} is not UTF-8 text") from exc
     if "\0" in text:
         raise InputError(f"BINARY: {path!r} holds a NUL byte")
-    found: list[str] = []
+    assets: list[str] = []
+    scripts: list[tuple[str, bool, bool]] = []
     if path.endswith(".html"):
-        parser = _ExternalReferences()
-        parser.feed(text)
-        parser.close()
-        found = parser.found
+        documents = [text]
+        while documents:
+            parser = _PageReferences()
+            parser.feed(documents.pop())
+            parser.close()
+            assets.extend(parser.assets)
+            scripts.extend(parser.scripts)
+            documents.extend(parser.documents)
     elif path.endswith(".css"):
-        found = _external_css(text)
-    if found:
-        raise InputError(f"EXTERNAL_URL: {path!r} loads {found[0]!r}")
+        assets = _css_references(text)
+    elif path.endswith((".js", ".mjs")):
+        scripts = _js_references(text)
+    for url in assets:
+        _check_reference(path, url, files)
+    for url, module, local in scripts:
+        _check_reference(path, url, files, module=module, local=local)
+
+
+def _check_contents(contents: dict[str, bytes]) -> None:
+    for path, data in contents.items():
+        _check_content(path, data, contents)
 
 
 def collect(root: Path) -> dict[str, bytes]:
@@ -143,6 +314,7 @@ def collect(root: Path) -> dict[str, bytes]:
         raise InputError(f"NO_APP: {str(app)!r} is not a directory")
 
     contents: dict[str, bytes] = {}
+    remaining = MAX_TAR_BYTES // tarfile.RECORDSIZE * tarfile.RECORDSIZE - len(TAR_END)
     pending = [app]
     while pending:
         for entry in sorted(pending.pop().iterdir()):
@@ -159,13 +331,18 @@ def collect(root: Path) -> dict[str, bytes]:
                 continue
             if not stat.S_ISREG(mode) or not _is_runtime_path(path):
                 raise InputError(f"UNEXPECTED_FILE: {path!r}")
-            data = entry.read_bytes()
-            _check_content(path, data)
+            data = _read_limited(entry, remaining - TAR_BLOCK)
+            remaining -= TAR_BLOCK + _padded_size(len(data))
             contents[path] = data
 
     missing = sorted(REQUIRED_FILES - contents.keys())
     if missing:
         raise InputError(f"MISSING_FILE: {', '.join(missing)}")
+    license_path = root / LICENSE_FILE
+    if license_path.is_symlink():
+        raise InputError(f"SYMLINK: {LICENSE_FILE!r}")
+    contents[LICENSE_FILE] = _read_limited(license_path, remaining - TAR_BLOCK)
+    _check_contents(contents)
     return {path: contents[path] for path in sorted(contents)}
 
 
@@ -180,6 +357,10 @@ def _tar_bytes(contents: dict[str, bytes]) -> bytes:
             info.uname = info.gname = ""
             tar.addfile(info, io.BytesIO(contents[path]))
     return buffer.getvalue()
+
+
+def _padded_size(size: int) -> int:
+    return (size + TAR_BLOCK - 1) // TAR_BLOCK * TAR_BLOCK
 
 
 def _gzip_stored(data: bytes) -> bytes:
@@ -217,9 +398,12 @@ def build(root: Path, out_dir: Path, version: str) -> dict:
         "archive_bytes": len(archive),
         "files": [{"path": path, "bytes": len(data), "sha256": _sha256(data)} for path, data in contents.items()],
     }
+    manifest_data = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if len(manifest_data) > MAX_MANIFEST_BYTES:
+        raise InputError("TOO_LARGE: the bundle manifest exceeds the size limit")
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / ARCHIVE_NAME).write_bytes(archive)
-    (out_dir / MANIFEST_NAME).write_bytes((json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    (out_dir / MANIFEST_NAME).write_bytes(manifest_data)
     return {
         "status": "BUILT",
         "archive": str(out_dir / ARCHIVE_NAME),
@@ -232,6 +416,8 @@ def build(root: Path, out_dir: Path, version: str) -> dict:
 
 
 def _read_limited(path: Path, limit: int) -> bytes:
+    if limit < 0:
+        raise InputError(f"TOO_LARGE: {str(path)!r}")
     if not path.is_file():
         raise InputError(f"NOT_A_FILE: {str(path)!r}")
     with path.open("rb") as handle:
@@ -280,7 +466,8 @@ def load_manifest(data: bytes) -> dict:
     paths: list[str] = []
     for entry in manifest["files"]:
         _require(isinstance(entry, dict) and entry.keys() == FILE_KEYS, "missing or extra fields in a file entry")
-        _require(isinstance(entry["path"], str) and _is_runtime_path(entry["path"]), "bad file path")
+        path = entry["path"]
+        _require(isinstance(path, str) and (path == LICENSE_FILE or _is_runtime_path(path)), "bad file path")
         _require(_is_count(entry["bytes"]), "bad file byte count")
         _require(_is_digest(entry["sha256"]), "bad file sha256")
         paths.append(entry["path"])
@@ -289,39 +476,71 @@ def load_manifest(data: bytes) -> dict:
     return manifest
 
 
-def _check_members(tar: tarfile.TarFile, raw: bytes, expected: dict[str, dict]) -> list[str]:
+def _check_members(raw: bytes, expected: dict[str, dict]) -> list[str]:
     """Compare every tar member with the manifest without extracting to disk."""
     findings: list[str] = []
     seen: set[str] = set()
-    end = 0
-    for member in tar:
+    contents: dict[str, bytes] = {}
+    offset = 0
+    # Read each physical header. TarFile iteration interprets extension records
+    # and can stop at an invalid header as though it had reached EOF.
+    while raw[offset : offset + TAR_BLOCK] != TAR_END[:TAR_BLOCK]:
+        header = raw[offset : offset + TAR_BLOCK]
+        member = tarfile.TarInfo.frombuf(header, "utf-8", "surrogateescape")
+        start = offset + TAR_BLOCK
+        offset = start + _padded_size(member.size)
+        if member.size < 0 or offset > len(raw):
+            raise InputError("BAD_ARCHIVE: invalid tar member size")
         name = member.name
-        end = member.offset_data + (member.size + 511) // 512 * 512
         if name in seen:
             findings.append(f"DUPLICATE_MEMBER: {name!r}")
             continue
         seen.add(name)
         if name.startswith("/") or ".." in name.split("/"):
             findings.append(f"UNSAFE_PATH: {name!r}")
-        elif member.type != tarfile.REGTYPE or member.pax_headers:
+        elif member.type != tarfile.REGTYPE:
             findings.append(f"NOT_REGULAR: {name!r}")
         elif not name.startswith(PREFIX) or name.removeprefix(PREFIX) not in expected:
             findings.append(f"UNEXPECTED_MEMBER: {name!r}")
         else:
             metadata = (member.mode, member.uid, member.gid, member.uname, member.gname, member.mtime)
-            if metadata != (0o644, 0, 0, "", "", 0):
+            if metadata != (0o644, 0, 0, "", "", 0) or member.linkname:
                 findings.append(f"METADATA: {name!r}")
-            entry = expected[name.removeprefix(PREFIX)]
-            data = tar.extractfile(member).read()
+            path = name.removeprefix(PREFIX)
+            entry = expected[path]
+            data = raw[start : start + member.size]
+            contents[path] = data
             if len(data) != entry["bytes"]:
                 findings.append(f"MEMBER_SIZE: {name!r}")
             if _sha256(data) != entry["sha256"]:
                 findings.append(f"MEMBER_SHA256: {name!r}")
+        if any(raw[start + member.size : offset]):
+            findings.append(f"MEMBER_PADDING: {name!r}")
     findings += [f"MISSING_MEMBER: {PREFIX + path!r}" for path in expected if PREFIX + path not in seen]
-    # `tarfile` stops at the first end marker; other readers may go on.
-    if any(raw[end:]):
+    if raw[offset : offset + len(TAR_END)] != TAR_END:
+        raise InputError("BAD_ARCHIVE: missing tar end blocks")
+    if any(raw[offset + len(TAR_END) :]):
         findings.append("TRAILING_DATA: the archive holds data after its last member")
+    elif len(raw) % TAR_BLOCK:
+        raise InputError("BAD_ARCHIVE: partial tar block")
+    if not findings:
+        if list(contents) != list(expected):
+            findings.append("MEMBER_ORDER: the archive members are not sorted")
+        try:
+            _check_contents(contents)
+        except InputError as exc:
+            findings.append(str(exc))
     return findings
+
+
+def _gunzip(archive: bytes) -> bytes:
+    stream = zlib.decompressobj(wbits=31)
+    raw = stream.decompress(archive, MAX_TAR_BYTES + 1)
+    if len(raw) > MAX_TAR_BYTES:
+        raise InputError("TOO_LARGE: the unpacked archive exceeds the bundle size limit")
+    if not stream.eof or stream.unused_data:
+        raise InputError("BAD_ARCHIVE: expected one complete gzip stream")
+    return raw
 
 
 def verify(archive_path: Path, manifest_path: Path) -> dict:
@@ -338,13 +557,9 @@ def verify(archive_path: Path, manifest_path: Path) -> dict:
     # An archive that is not the one the manifest names is never parsed.
     if not findings:
         try:
-            with gzip.GzipFile(fileobj=io.BytesIO(archive)) as stream:
-                raw = stream.read(MAX_TAR_BYTES + 1)
-            if len(raw) > MAX_TAR_BYTES:
-                raise InputError("TOO_LARGE: the unpacked archive exceeds the bundle size limit")
-            with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tar:
-                findings = _check_members(tar, raw, {entry["path"]: entry for entry in manifest["files"]})
-        except (gzip.BadGzipFile, EOFError, zlib.error, tarfile.TarError, ValueError) as exc:
+            raw = _gunzip(archive)
+            findings = _check_members(raw, {entry["path"]: entry for entry in manifest["files"]})
+        except (zlib.error, tarfile.TarError, ValueError) as exc:
             raise InputError(f"BAD_ARCHIVE: {type(exc).__name__}") from exc
 
     if findings:
