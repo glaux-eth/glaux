@@ -18,6 +18,7 @@ export {
   GlauxError,
   NonCanonicalManifestError,
   SignerError,
+  StaleCapsuleError,
   isGlauxErrorLike,
 } from "./errors.js";
 
@@ -866,6 +867,7 @@ export {
 } from "./recovery/index.js";
 
 export * from "./recovery/backup.js";
+export * from "./recovery/capsule.js";
 export * from "./recovery/fanout.js";
 export * from "./guards/rpId.js";
 export * from "./intent/verifier.js";

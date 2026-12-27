@@ -17,7 +17,8 @@ export type GlauxErrorCode =
   | "EQUIVOCATION"
   | "NON_CANONICAL_MANIFEST"
   | "EIP5792"
-  | "BUNDLER";
+  | "BUNDLER"
+  | "STALE_CAPSULE";
 
 /** Base class of every error thrown by the SDK. */
 export class GlauxError extends Error {
@@ -39,6 +40,7 @@ const GLAUX_ERROR_CODES: readonly string[] = [
   "NON_CANONICAL_MANIFEST",
   "EIP5792",
   "BUNDLER",
+  "STALE_CAPSULE",
 ] satisfies readonly GlauxErrorCode[];
 
 /**
@@ -100,5 +102,13 @@ export class Eip5792Error extends GlauxError {
   constructor(message: string, options?: ErrorOptions) {
     super(message, options, "EIP5792");
     this.name = "Eip5792Error";
+  }
+}
+
+/** A recovery capsule that is older than the chain or than a capsule accepted before. */
+export class StaleCapsuleError extends GlauxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options, "STALE_CAPSULE");
+    this.name = "StaleCapsuleError";
   }
 }
