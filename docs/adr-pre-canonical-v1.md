@@ -10,9 +10,11 @@ SDK and wallet integrations targeting post-quantum (PQ) readiness default to `m 
 
 Clients use `planMultichainFanout` in `@glaux-eth/sdk` to plan eager delivery of signed key changes to active, funded chains. Dormant chains catch up lazily in `updateNonce` order when next used. Clients must show delivery status and disclose the risk per chain, since a revoked key remains valid on each copy until that copy applies the update. Delivery requires no project-operated relayer or server. [SDK fan-out](sdk.md#multichain-catch-up), [Lagging networks and their risks](multichain.md#lagging-networks-and-their-risks)
 
-## 3. Core bytecode freeze
+## 3. v0.15.0 core cut
 
-Reject the 118-byte trim studied in Issue #42 for v1. The frozen `GlauxAccount` runtime is `22,956 B`, leaving `1,620 B` below the `24,576 B` EIP-170 ceiling. That headroom makes the trim insufficient reason to break the `v0.6.0` (`d7dfcb46`) audit baseline and change constructor pins and deterministic addresses. [Issue #42](https://github.com/glaux-eth/glaux/issues/42), [Candidate size evidence](evidence.md#candidate-contract-sizes)
+`v0.15.0` ships a single pre-audit core cut. The cut rejects module and core upgrade targets whose code begins with `0xef01`, covering the deployed EIP-7702 designator and later versions in that prefix range. The same cut includes the Issue #42 compaction that removes the unused argument from `checkCommitment`. The five event layouts are retained, and `Discover(bytes32 indexed slotHash)` continues to provide key-to-account discovery. [Issue #42](https://github.com/glaux-eth/glaux/issues/42), [Module admissibility](spec/spec-part-02.md#510-dispatch-and-standard-interfaces)
+
+The cut rotates `GlauxCold`, `GlauxAccount`, the clone `init_hash`, and `GlauxEntry`. It reuses `P256Verifier`, `GlauxSlhVerifier`, `GlauxChecks`, and `CHECKS_HASH`. The 2,058-byte `GlauxSlhVerifier` remains frozen at runtime hash `0xe12f569992d5fe0c2c122e12f661ee1af45c14df882f3c4f37258f42b4207039`. The per-operation readable EIP-712 structs are covered in §4.
 
 ## 4. Readable EIP-712 structs
 

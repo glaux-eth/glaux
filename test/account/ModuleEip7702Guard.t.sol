@@ -63,8 +63,8 @@ contract UnguardedForwarder {
     }
 }
 
-/// @notice The prefix read of the account on its own, with the scratch word written first: copy the three leading
-/// code bytes of `target` to memory 0 and keep the three high bytes of that word.
+/// @notice The prefix read of the account on its own, with the scratch word written first: copy the two leading
+/// code bytes of `target` to memory 0 and keep the two high bytes of that word.
 /// @dev The frame of an account starts with empty memory and nothing on the forwarding paths writes the scratch
 /// word before the read, so a dirty word cannot be placed there from outside. This probe holds the same three
 /// instructions and takes the word as an argument.
@@ -72,8 +72,8 @@ contract PrefixReadProbe {
     function prefixOf(address target, bytes32 scratch) external view returns (uint256 prefix) {
         assembly ("memory-safe") {
             mstore(0, scratch)
-            extcodecopy(target, 0, 0, 3)
-            prefix := shr(232, mload(0))
+            extcodecopy(target, 0, 0, 2)
+            prefix := shr(240, mload(0))
         }
     }
 }
@@ -327,8 +327,7 @@ contract ModuleEip7702GuardTest is UpgradedKit {
     // ============================================================================================ prefix boundary
     //
     // Code that starts with 0xef and is not a 23-byte designator cannot be deployed on a chain (EIP-3541), and a
-    // test EVM may refuse to hold it. The five cases below place it with vm.etch and are skipped, visibly, when the
-    // EVM refuses: they describe the comparison itself, on code that no deployment can produce.
+    // test EVM may refuse to hold it. The cases below use vm.etch to exercise the prefix comparison.
 
     /// @notice Code that is exactly the three bytes 0xef0100: rejected.
     function test_prefix_threeByteCode_rejected() public {
@@ -340,15 +339,17 @@ contract ModuleEip7702GuardTest is UpgradedKit {
         _expectPrefixRejected(abi.encodePacked(hex"ef0100", delegateImpl, hex"dead"), "25-byte code");
     }
 
-    /// @notice The two bytes 0xef01: the copy pads the missing third byte with zero, so the code reads as the
-    /// designator prefix and is rejected. Its first instruction is undefined: a delegation could only have halted.
+    /// @notice The two bytes 0xef01 are the complete rejected prefix.
     function test_prefix_twoByteMagic_readsAsThePrefix_rejected() public {
         _expectPrefixRejected(hex"ef01", "two-byte code 0xef01");
     }
 
-    /// @notice 23 bytes that start with 0xef0101: not a designator, so the module is reached.
-    function test_prefix_otherThirdByte_notRejected() public {
-        _expectPrefixDelegates(abi.encodePacked(hex"ef0101", delegateImpl), "prefix 0xef0101");
+    function test_prefix_version01_rejected() public {
+        _expectPrefixRejected(abi.encodePacked(hex"ef0101", delegateImpl), "prefix 0xef0101");
+    }
+
+    function test_prefix_versionFF_rejected() public {
+        _expectPrefixRejected(abi.encodePacked(hex"ef01ff", delegateImpl), "prefix 0xef01ff");
     }
 
     /// @notice 23 bytes that start with 0xef0000: not a designator, so the module is reached.
@@ -404,14 +405,14 @@ contract ModuleEip7702GuardTest is UpgradedKit {
         }
     }
 
-    /// @notice The prefix read with a scratch word of all ones, and with one that already starts with 0xef0100:
+    /// @notice The prefix read with a scratch word of all ones, and with one that already starts with 0xef01:
     /// short code reads as its own bytes followed by zeros, an address without code reads as zero, and a
-    /// designator reads as 0xef0100 whatever the word held.
+    /// designator reads as 0xef01 whatever the word held.
     function test_prefixRead_dirtyScratchWord_onlyTheCodeBytesCount() public {
         PrefixReadProbe probe = new PrefixReadProbe();
         bytes32[2] memory words;
         words[0] = bytes32(type(uint256).max);
-        words[1] = bytes32(bytes3(0xef0100)) | (words[0] >> 24);
+        words[1] = bytes32(bytes2(0xef01)) | (words[0] >> 16);
         // Code 0x6001, code 0x00, code 0x5b00, no code, a designator.
         address[5] memory targets;
         targets[0] = _place(hex"6001");
@@ -419,17 +420,17 @@ contract ModuleEip7702GuardTest is UpgradedKit {
         targets[2] = _place(hex"5b00");
         targets[3] = _freshAddress();
         targets[4] = _designatorOf(delegateImpl);
-        uint256[5] memory expected = [uint256(0x600100), 0, 0x5b0000, 0, 0xef0100];
+        uint256[5] memory expected = [uint256(0x6001), 0, 0x5b00, 0, 0xef01];
         for (uint256 i = 0; i < words.length; i++) {
             for (uint256 j = 0; j < targets.length; j++) {
                 string memory tag = string.concat("word ", vm.toString(i), ", target ", vm.toString(j));
                 assertEq(probe.prefixOf(targets[j], words[i]), expected[j], tag);
             }
         }
-        assertEq(probe.prefixOf(targets[4], bytes32(0)), 0xef0100, "designator, clean word");
+        assertEq(probe.prefixOf(targets[4], bytes32(0)), 0xef01, "designator, clean word");
     }
 
-    /// @notice For any scratch word and any code that does not start with 0xef, the read gives the three leading
+    /// @notice For any scratch word and any code that does not start with 0xef, the read gives the two leading
     /// code bytes, zero-padded, and never the designator prefix.
     function testFuzz_prefixRead_anyScratchWord_anyCode(bytes memory code, bytes32 scratch) public {
         vm.assume(code.length == 0 || code[0] != bytes1(0xef));
@@ -437,12 +438,12 @@ contract ModuleEip7702GuardTest is UpgradedKit {
         address target = _freshAddress();
         vm.etch(target, code);
         uint256 expected;
-        for (uint256 i = 0; i < 3 && i < code.length; i++) {
-            expected |= uint256(uint8(code[i])) << (8 * (2 - i));
+        for (uint256 i = 0; i < 2 && i < code.length; i++) {
+            expected |= uint256(uint8(code[i])) << (8 * (1 - i));
         }
         uint256 prefix = probe.prefixOf(target, scratch);
-        assertEq(prefix, expected, "the read is not the three leading code bytes");
-        assertTrue(prefix != 0xef0100, "code without the 0xef byte read as a designator");
+        assertEq(prefix, expected, "the read is not the two leading code bytes");
+        assertTrue(prefix != 0xef01, "code without the 0xef byte read as a designator");
     }
 
     // ==================================================================================================== helpers

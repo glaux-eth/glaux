@@ -138,10 +138,10 @@ library GlauxState {
         if (target == address(0) || target.code.length == 0 || target.codehash != expected) return false;
         uint256 prefix;
         assembly ("memory-safe") {
-            extcodecopy(target, 0, 0, 3)
-            prefix := shr(232, mload(0))
+            extcodecopy(target, 0, 0, 2)
+            prefix := shr(240, mload(0))
         }
-        return prefix != 0xef0100;
+        return prefix != 0xef01;
     }
 
     function unpackModule(uint256 word) internal pure returns (address module, uint32 moduleEpoch) {

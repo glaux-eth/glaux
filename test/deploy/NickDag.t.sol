@@ -30,13 +30,13 @@ contract NickDagTest is Test {
     address internal constant ADDR_F = 0xA8Aa7d6525aB427D1A4a51cE2a4b2ad7D97d6EF3;
     address internal constant ADDR_V = 0x8E54Ce06A80620061bf0c54251F5F888b800CAf9;
     address internal constant ADDR_C = 0xD09dfd9DAEF8A1c6b89b54c759351913917D3a2d;
-    address internal constant ADDR_R = 0x3b7A0Ba150d21F5081Ad382E325D26a9536882da;
-    address internal constant ADDR_I = 0x91cc8B13A3860F6b35DDb2E6860825E833b0dC06;
-    address internal constant ADDR_E = 0x1338667649bBfb818ee6d9F938CF34C3f722b79f;
+    address internal constant ADDR_R = 0x751d12235d348543E8e1E565653D6A9Af6487909;
+    address internal constant ADDR_I = 0x515cb09D86E877D03A4eFd7cABA6de408d3b5C62;
+    address internal constant ADDR_E = 0x4F0608B99569C1691E25a3837E2e8acC91fd3230;
 
-    /// @dev The candidate runtime codehashes of I and E, matching `deploy/glaux-k1-testnet-candidate.json`.
-    bytes32 internal constant IMPL_CODEHASH = 0x7364195c6178a99525a138d906bbf7b0b4d26da643dd40de376b0a082d5193ad;
-    bytes32 internal constant ENTRY_CODEHASH = 0x21be2ac762724605878b58a633263d6a82656e4e6b310c70b08dd41fc37233a7;
+    /// @dev The v0.15.0 candidate runtime codehashes of I and E.
+    bytes32 internal constant IMPL_CODEHASH = 0x676707f5bd1776d4b4d671d11a84265636dd73c042f5de0b6612fa93a4961304;
+    bytes32 internal constant ENTRY_CODEHASH = 0xf11a3688c8ce5166c7a6cc53705824b96f67d1a6f9ee03a927c1e4f43a4be74c;
 
     string internal constant P256_SOFT_ARTIFACT = "P256Verifier.sol:P256Verifier";
     string internal constant SLH_VERIFIER_ARTIFACT = "GlauxSlhVerifier.sol:GlauxSlhVerifier";

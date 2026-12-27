@@ -511,13 +511,13 @@ contract GlauxPqTest is HarnessTest {
             bytes32 c = GlauxGen.word(r);
             uint256 w = h.withCommitment(st, c);
             assertEq(w & MODE_PQ_BIT, 0);
-            h.checkCommitment(w, c, bytes32(0));
-            h.checkCommitment(w, bytes32(uint256(c) ^ (GlauxGen.next(r) & LOW_64)), keccak256("any"));
+            h.checkCommitment(w, c);
+            h.checkCommitment(w, bytes32(uint256(c) ^ (GlauxGen.next(r) & LOW_64)));
             for (uint256 b = 64; b < 256; b++) {
                 Expect.expectRevertExact(
                     address(h),
                     0,
-                    abi.encodeCall(ILibHarness.checkCommitment, (w, bytes32(uint256(c) ^ (1 << b)), bytes32(0))),
+                    abi.encodeCall(ILibHarness.checkCommitment, (w, bytes32(uint256(c) ^ (1 << b)))),
                     errBadConfig()
                 );
             }
@@ -532,14 +532,12 @@ contract GlauxPqTest is HarnessTest {
         // Without ROTATED, checkCommitment fails closed with BadConfig even at the CREATE2 address.
         uint256 st = ANCHORED_BIT | (uint256(c) & ~LOW_64); // ROTATED and MODE_PQ off
         assertEq(ILibHarness(at).create2Address(c, initHash), at);
-        Expect.expectRevertExact(at, 0, abi.encodeCall(ILibHarness.checkCommitment, (st, c, initHash)), errBadConfig());
+        Expect.expectRevertExact(at, 0, abi.encodeCall(ILibHarness.checkCommitment, (st, c)), errBadConfig());
         Expect.expectRevertExact(
-            at, 0, abi.encodeCall(ILibHarness.checkCommitment, (st, bytes32(uint256(c) ^ 1), initHash)), errBadConfig()
+            at, 0, abi.encodeCall(ILibHarness.checkCommitment, (st, bytes32(uint256(c) ^ 1))), errBadConfig()
         );
         // The same st and c at an address that is not the CREATE2 address.
-        Expect.expectRevertExact(
-            address(h), 0, abi.encodeCall(ILibHarness.checkCommitment, (st, c, initHash)), errBadConfig()
-        );
+        Expect.expectRevertExact(address(h), 0, abi.encodeCall(ILibHarness.checkCommitment, (st, c)), errBadConfig());
     }
 
     // ================================================================== SEL_PQ_SPEND

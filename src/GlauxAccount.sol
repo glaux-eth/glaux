@@ -14,7 +14,7 @@ import {GlauxVerify} from "./lib/GlauxVerify.sol";
 import {GlauxState} from "./lib/GlauxState.sol";
 
 // Runtime hash of GlauxCold with the testnet-candidate NICK addresses (canonical: false). Recompute at the canonical ceremony.
-bytes32 constant COLD_HASH = 0x52d43c7c23cb019b86bef9188ba50fcb8cdc098f630e9a5214e6647b273a4cba;
+bytes32 constant COLD_HASH = 0x7b694b0b144a6b8bbc080f81fae2a5e00ee4f4e611aa87e96a3c75e8c85e51b0;
 
 /// @notice Account implementation for deterministic clones.
 contract GlauxAccount is GlauxChecksBridge {
@@ -216,7 +216,7 @@ contract GlauxAccount is GlauxChecksBridge {
     function _openPair(uint256 st, uint256 p) private view returns (CurvePair memory pair) {
         uint256 limit = msg.data.length;
         pair.opening = GlauxCodec.curveOpening(p, limit);
-        GlauxCommit.checkCommitment(st, pair.opening.c, INIT_HASH);
+        GlauxCommit.checkCommitment(st, pair.opening.c);
         pair.sig0 = GlauxCodec.curveSig(pair.opening.key0.kind, pair.opening.end, limit);
         pair.sig1 = GlauxCodec.curveSig(pair.opening.key1.kind, pair.sig0.end, limit);
     }
@@ -482,7 +482,7 @@ contract GlauxAccount is GlauxChecksBridge {
         if (st & (G.ANCHORED | G.LOCK | G.MODE_PQ | G.UPGRADED) != G.ANCHORED) revert G.BadState();
         (bytes32 config, uint16 updateNonce, uint256 callsAt) = _executionBody(4, msg.data.length);
         if (updateNonce != GlauxState.updateNonceOf(st)) revert G.BadConfig();
-        GlauxCommit.checkCommitment(st, config, INIT_HASH);
+        GlauxCommit.checkCommitment(st, config);
 
         _runCalls(callsAt | STOP_ON_MODE_CHANGE);
     }
@@ -656,7 +656,7 @@ contract GlauxAccount is GlauxChecksBridge {
         private
         view
     {
-        GlauxCommit.checkCommitment(st, p.opening.c, INIT_HASH);
+        GlauxCommit.checkCommitment(st, p.opening.c);
         if (GlauxCodec.sameKey(p.opening.key0, p.opening.key1, limit)) revert G.BadAuth();
         bytes32 digest =
             userOp ? GlauxDigest.userOpDigest(hash, p.validUntil) : GlauxDigest.messageDigest(hash, p.validUntil);
