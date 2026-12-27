@@ -430,7 +430,7 @@ test("only one spelling of the body is accepted: key order, whitespace and hex c
   const genesis = capsule.genesis_commitment;
   requireRefusedTexts(text, [
     `{"schema":"${CAPSULE_SCHEMA}",${text.slice(1, -last.length)}}`,
-    ` ${text}`, `${text}\n`, text.replace("{", "{ "), text.replace('"account":', '"account": '),
+    ` ${text}`, `${text}\n`, `{ ${text.slice(1)}`, text.replace('"account":', '"account": '),
     text.replace(`"genesis_commitment":"${genesis}"`, `"genesis_commitment":"0x${genesis.slice(2).toUpperCase()}"`),
     text.replace('"account"', '"\\u0061ccount"'),
   ]);
@@ -439,9 +439,10 @@ test("only one spelling of the body is accepted: key order, whitespace and hex c
 test("a key written twice is refused at the root and in a nested object", async () => {
   const { capsule, frame } = (await fixture).two;
   const text = textOf(frame);
+  assert.ok(text.startsWith("{"));
   requireRefusedTexts(text, [
-    text.replace("{", `{"account":"${capsule.account}",`),
-    text.replace("{", `{"\\u0061ccount":"${capsule.account}",`),
+    `{"account":"${capsule.account}",${text.slice(1)}`,
+    `{"\\u0061ccount":"${capsule.account}",${text.slice(1)}`,
     text.replace('"lineage":[{', `"lineage":[{"commitment":"${capsule.lineage[0]!.commitment}",`),
     text.replace('"descriptor":{', `"descriptor":{"account":"${capsule.account}",`),
   ]);
@@ -455,9 +456,10 @@ test("an integer is written with digits only", async () => {
 
 test("an unknown or a missing field is refused at every level", async () => {
   const text = textOf((await fixture).two.frame);
+  assert.ok(text.startsWith("{"));
   requireRefusedTexts(text, [
-    text.replace("{", '{"aaa":1,'),
-    text.replace("{", '{"__proto__":{},'),
+    `{"aaa":1,${text.slice(1)}`,
+    `{"__proto__":{},${text.slice(1)}`,
     text.replace('"lineage":[{', '"lineage":[{"constructor":{},'),
     text.replace('"descriptor":{', '"descriptor":{"__proto__":{},'),
     text.replace('"lineage":[{', '"lineage":[{"aaa":1,'),
@@ -1071,7 +1073,7 @@ test("a file store refuses a damaged, a missing and a locked file and leaves it 
   const good = readFileSync(path, "utf8");
   for (const bad of [
     "", "{}", good.slice(0, -2), `${good} `, good.replace('"headUpdateNonce":2', '"headUpdateNonce":1'),
-    good.replace('"headUpdateNonce":2', '"headUpdateNonce":2.0'), good.replace("{", '{"extra":1,'),
+    good.replace('"headUpdateNonce":2', '"headUpdateNonce":2.0'), `{"extra":1,${good.slice(1)}`,
     good.replace('"headUpdateNonce":2', '"headUpdateNonce":2,"headUpdateNonce":2'),
   ]) {
     assert.notEqual(bad, good);
