@@ -843,8 +843,17 @@ interface EmitObject {
 }
 
 const INDENT = "  ";
+
 /** Printable ASCII without the quote and the backslash: text that is written as it is. */
-const PLAIN_TEXT_PATTERN = /^[ !#-[\]-~]*$/;
+function isPlainAscii(text: string): boolean {
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index);
+    if (code < 0x20 || code > 0x7e || code === 0x22 || code === 0x5c) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function list(items: readonly Emit[]): EmitList {
   return { kind: "list", items };
@@ -856,7 +865,7 @@ function object(members: readonly (readonly [string, Emit])[]): EmitObject {
 
 /** A JSON string in ASCII: every character outside printable ASCII is written as a `\u` escape of its code unit. */
 function quote(text: string): string {
-  if (PLAIN_TEXT_PATTERN.test(text)) {
+  if (isPlainAscii(text)) {
     return `"${text}"`;
   }
   let out = '"';

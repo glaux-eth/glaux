@@ -766,6 +766,37 @@ describe("Recovery Descriptor (v1) parse, serialize, validate, merge", () => {
     assert.throws(() => validateRecoveryDescriptor(classicalDescriptor, { extra: 1 } as never), CodecError);
   });
 
+  it("writes printable ASCII as it is, except the quote and the backslash, and escapes the rest", async () => {
+    const { classicalDescriptor } = await getHistory();
+    // `protocol_version` is the one free-form string the serializer accepts.
+    const withText = (text: string): RecoveryDescriptor => ({ ...classicalDescriptor, protocol_version: text });
+    const cases: readonly (readonly [string, string])[] = [
+      ["\x1f", String.raw`"\u001f"`],
+      [" ", `" "`],
+      ["!", `"!"`],
+      ["\"", String.raw`"\""`],
+      ["#", `"#"`],
+      ["[", `"["`],
+      ["\\", String.raw`"\\"`],
+      ["]", `"]"`],
+      ["~", `"~"`],
+      ["\x7f", String.raw`"\u007f"`],
+      ["\u0080", String.raw`"\u0080"`],
+      ["\u2014", String.raw`"\u2014"`],
+      // A character to escape after plain ones: the whole string is inspected.
+      [" ~\x7f", String.raw`" ~\u007f"`],
+    ];
+
+    for (const [text, written] of cases) {
+      const json = serializeRecoveryDescriptor(withText(text));
+      assert.ok(json.includes(`\n  "protocol_version": ${written},\n`), `wrong JSON text for ${written}`);
+      assert.equal(parseRecoveryDescriptor(json).protocol_version, text);
+    }
+
+    // Empty text never reaches the writer: the field is refused first.
+    assert.throws(() => serializeRecoveryDescriptor(withText("")), CodecError);
+  });
+
   it("validates deployment and pins against trusted manifest", async () => {
     const dep = manifestDeployment();
     validateDeployment(dep);
