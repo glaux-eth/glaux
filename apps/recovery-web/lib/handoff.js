@@ -3,7 +3,7 @@
 (function (root) {
   "use strict";
   const G = (root.GlauxRecovery = root.GlauxRecovery || {});
-  const { fail, checkKeys, parseHex, parseDecimal, parseAddress, concatHex, uintHex, utf8, ZERO32, OP, KIND } = G;
+  const { fail, checkKeys, parseHex, parseDecimal, parseAddress, concatHex, uintHex, utf8, ZERO32, OP } = G;
 
   const HANDOFF_SCHEMA = "glaux.signing-handoff.v1";
   const ROLE = "signer1-handoff";
@@ -16,6 +16,7 @@
     if (!Number.isSafeInteger(value)) bad(label + ": expected a JSON integer");
     return parseDecimal(value, label, { min, max });
   };
+  const readKey = (kind, key, label) => G.parseSigningKey(integer(kind, label + " kind", 1, 4), key, label);
   const requireNull = (...values) => {
     if (values.some((value) => value !== null)) bad("unexpected field value for this handoff operation");
   };
@@ -34,7 +35,7 @@
 
   function readFirst(item, opening) {
     checkKeys(item, "first signer", ["voter_index", "kind", "key", "slot_hash", "sig"]);
-    const { kind, key } = readKey(item.kind, item.key);
+    const { kind, key } = readKey(item.kind, item.key, "first signing key");
     const slot_hash = word(item.slot_hash, "first voter's slot hash");
     if (item.voter_index !== opening.i0 || slot_hash !== opening.slot_hashes[opening.i0] || G.slotHash(kind, key) !== slot_hash) {
       bad("the first signing key does not open the first voting seat");
@@ -87,7 +88,7 @@
       requireNull(payload.new_key, payload.new_key_sig);
     } else {
       checkKeys(payload.new_key, "new key", ["kind", "key"]);
-      new_key = readKey(payload.new_key.kind, payload.new_key.key);
+      new_key = readKey(payload.new_key.kind, payload.new_key.key, "new key");
       new_key_sig = parseHex(payload.new_key_sig, { label: "new key proof" });
       subject = G.slotHash(new_key.kind, new_key.key);
       G.requireNewSlot(opening.slot_hashes, index, new_key.kind, new_key.key, subject);

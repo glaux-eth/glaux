@@ -163,25 +163,36 @@
   const sha256 = async (subtle, bytes) => new Uint8Array(await subtle.digest("SHA-256", bytes));
   const isZeroP256Scalar = (value) => value === 0n || value === P256_N;
 
-  async function webAuthnMessage(subtle, digest, authenticatorData, fields) {
-    const data = typeof authenticatorData === "string" ? hexToBytes(authenticatorData, { maxBytes: G.AD_LEN_MAX }) : authenticatorData;
-    if (!(data instanceof Uint8Array) || data.length < G.AD_LEN_MIN || data.length > G.AD_LEN_MAX) {
-      fail("bad-signature", "passkey: unexpected authenticator data length");
-    }
-    const clientHash = await sha256(subtle, G.buildClientDataJson(digest, fields));
+  async function webAuthnMessage(subtle, data, clientDataJson) {
+    const clientHash = await sha256(subtle, clientDataJson);
     const message = new Uint8Array(data.length + clientHash.length);
     message.set(data);
     message.set(clientHash, data.length);
     return message;
   }
 
+  async function assertionMessage(subtle, digest, authenticatorData, fields) {
+    const data = typeof authenticatorData === "string" ? hexToBytes(authenticatorData, { maxBytes: G.AD_LEN_MAX }) : authenticatorData;
+    if (!(data instanceof Uint8Array) || data.length < G.AD_LEN_MIN || data.length > G.AD_LEN_MAX) {
+      fail("bad-signature", "passkey: unexpected authenticator data length");
+    }
+    return webAuthnMessage(subtle, data, G.buildClientDataJson(digest, fields));
+  }
+
+  /** Hash the authenticator and client data bytes as supplied, before applying assertion rules. */
+  async function webAuthnMessageHashFromClientData(authenticatorData, clientDataJson, crypto = root.crypto) {
+    const { subtle } = crypto;
+    return bytesToHex(await sha256(subtle, await webAuthnMessage(subtle, authenticatorData, clientDataJson)));
+  }
+
   async function webAuthnMessageHash(digest, authenticatorData, fields, crypto = root.crypto) {
-    return bytesToHex(await sha256(crypto.subtle, await webAuthnMessage(crypto.subtle, digest, authenticatorData, fields)));
+    const { subtle } = crypto;
+    return bytesToHex(await sha256(subtle, await assertionMessage(subtle, digest, authenticatorData, fields)));
   }
 
   async function verifyP256Assertion(subtle, key, digest, data, fields, r, s) {
     if ((data[32] & 0x05) !== 0x05 || r <= 0n || r >= P256_N || s <= 0n || s >= P256_N) return false;
-    const message = await webAuthnMessage(subtle, digest, data, fields);
+    const message = await assertionMessage(subtle, digest, data, fields);
     const m = BigInt(bytesToHex(await sha256(subtle, message)));
     if (isZeroP256Scalar(m)) return false;
     const signature = hexToBytes(concatHex(uintHex(r, 32), uintHex(s, 32)));
@@ -236,10 +247,10 @@
 
   /** Asks an authenticator to sign `digest` and returns the signature in the compact form of kind 2. */
   async function signWithPasskey({
-    context = root.window, credentials = context?.navigator?.credentials, crypto = root.crypto,
+    context = root.window ?? root, credentials = context?.navigator?.credentials, crypto = root.crypto,
     publicKey, digest, credentialId, rpId, expectedRpId = rpId, onWarning, signal,
   }) {
-    if (context || root.isSecureContext === false) requireSigningContext(context ?? root);
+    requireSigningContext(context);
     if (typeof credentials?.get !== "function" || !crypto?.subtle) fail("no-webauthn", "this browser offers no passkey support here");
     const options = { challenge: passkeyChallenge(digest), userVerification: "required" };
     const key = await importP256(crypto.subtle, publicKey);
@@ -354,6 +365,15 @@
     if (kind === G.KIND.P256_WEBAUTHN) validateP256Key(key);
   }
 
+  function parseSigningKey(kind, value, label) {
+    const key = kind === G.KIND.SECP256K1_EIP712
+      ? G.parseAddress(value, label)
+      : parseHex(value, { label, bytes: kind <= 2 ? 64 : 20 });
+    const signer = { kind, key };
+    requireBrowserKey(signer, label);
+    return signer;
+  }
+
   /** The opening with two voting seats, lower one first. */
   function openSeats(state, voters, expectedAccount) {
     if (expectedAccount !== undefined && G.parseAddress(expectedAccount, "account") !== state.account) {
@@ -403,11 +423,8 @@
     let candidate;
     if (op !== REMOVE) {
       const kind = parseDecimal(newKind, "kind of the new key", { min: 1, max: 4 });
-      const key = kind === G.KIND.SECP256K1_EIP712
-        ? G.parseAddress(newKey, "new key")
-        : parseHex(newKey, { label: "new key", bytes: kind <= 2 ? 64 : 20 });
-      candidate = { kind, key };
-      requireBrowserKey(candidate, "the new key");
+      candidate = parseSigningKey(kind, newKey, "the new key");
+      const { key } = candidate;
       subject = G.slotHash(kind, key);
       G.requireNewSlot(opening.slotHashes, seat, kind, key, subject, (message) => fail("bad-key", message));
     }
@@ -713,7 +730,9 @@
     const { handoff, draft } = await reviewSigningHandoff(text, pack, env);
     const updates = handoffUpdates(pack, draft, env.pendingUpdates ?? 0);
     const [second] = await collectDraftSignatures(draft, env, [1]);
-    const result = encodeSignedDraft(draft, [handoff.signer1.sig, second, handoff.payload.new_key_sig]);
+    const signatures = [handoff.signer1.sig, second];
+    if (draft.newKey) signatures.push(handoff.payload.new_key_sig);
+    const result = encodeSignedDraft(draft, signatures);
     if (updates.length) {
       result.calldata = concatHex(G.SELECTORS["glaux.updateAndSpend"], uintHex(updates.length, 1),
         ...updates, "0x" + result.calldata.slice(10));
@@ -754,6 +773,7 @@
     extractClientDataFields,
     validateP256Key,
     webAuthnMessageHash,
+    webAuthnMessageHashFromClientData,
     verifyWebAuthnP256,
     verifyCompactSignature,
     signWithPasskey,
@@ -766,6 +786,7 @@
     draftSpend,
     signingStorage,
     requireSigningContext,
+    parseSigningKey,
     requireActive,
     signDraft,
     createSigningHandoff,

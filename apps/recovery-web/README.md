@@ -184,9 +184,24 @@ two of them to sign.
   the same place, even if the first attempt was declined or the spend has expired. To repeat a `REPLACE`, use the same
   salt. The journal uses Web Locks to coordinate tabs on the same origin. Signing requires a browser with Web Locks
   and access to local storage. The journal can only track what was signed in that browser on that origin.
-- Passkeys and WebCrypto need `https` or `localhost`. Signing is refused on a page opened from disk. A passkey signs
-  only for the domain it was enrolled on, or a parent of the host that the page runs on.
+- Signing requires HTTPS or localhost. Open the app on the domain where the passkey was enrolled, or on a subdomain
+  that the browser allows to use that enrollment domain. Enter that domain in the RP ID field when needed. A passkey
+  enrolled on another site generally cannot sign from localhost or from a file. The browser enforces this domain
+  rule. The account contract checks the signature and ignores the RP ID hash, so a valid signature that produces
+  a domain warning can still be used.
 - The page does not read the chain before signing. Check in panel 1 that the data is current, and dry-run the result.
+
+#### Sign across two devices
+
+1. On the first device, review the operation in panel 6 and choose **Sign first vote and export handoff**. For a
+   replacement or addition, the first device also collects the new key's proof.
+2. Transfer the downloaded JSON, or scan every numbered QR frame. The handoff contains the operation and signatures.
+3. On the second device, load the same recovery data in panel 6. For a spend, select its network in panel 1. Paste
+   the JSON or one scanned frame per line in any order under **Import Handoff (JSON / QR frames)**.
+   Choose **Verify and review handoff**, check the operation, then choose **Sign as the second voter** to get the calldata.
+
+The handoff transfer and verification work offline. The page checks the first signature and opening against the
+recovery data and refuses a different handoff for the same nonce during the current page session.
 
 ### Send the transactions
 
@@ -198,9 +213,9 @@ payer only pays gas.
 - **It never asks for a private key or a seed phrase.** It signs only through a wallet or a passkey (panel 6). Other
   signatures must already be in the data, or be made with the SDK. The only secret it ever asks for is the passphrase
   of an encrypted backup file, and only when one is loaded.
-- **It does not verify signatures in imported data,** including those of PQ certificates and MIGRA. It checks framing,
-  key hashes and commitments. The account contract checks the signatures, and the dry run shows whether it would accept
-  them. Only the signatures made in panel 6 are verified in the page.
+- **Local signature verification covers panel 6 signatures and signing handoffs.** For imported recovery data such
+  as PQ certificates and MIGRA, the app checks framing, key hashes and commitments. The account contract checks
+  those signatures, and the dry run shows whether it would accept them.
 - **An RPC can lie or leave out logs.** Compare two independent RPCs for anything that matters. The RPC operator also
   sees the IP address and the account being looked up.
 - **A spend is signed for one chain and one nonce.** Calldata does not show which, so dry-run it first.
@@ -217,7 +232,7 @@ payer only pays gas.
 
 The tests run offline on Node.js 22 with no installation. They compare the app with the deployment manifests, the
 shared test vectors and a recorded recovery from Ethereum Sepolia to Arbitrum Sepolia. Test wallets and passkeys are
-made with the curves of Node. One test also builds and verifies the offline bundle, and is skipped without `python3`.
+made with the curves of Node. The offline bundle test also requires `python3`.
 
 ```bash
 node --test apps/recovery-web/test/recovery-web.test.mjs
