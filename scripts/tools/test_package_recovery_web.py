@@ -63,6 +63,13 @@ def _tar(members: list[tuple[tarfile.TarInfo, bytes]]) -> bytes:
     return buffer.getvalue()
 
 
+def _library_names(case: unittest.TestCase, start: str) -> list[str]:
+    """Return the names in the `const LIBRARY = [...]` array of `lib/start.js`."""
+    library_match = re.search(r"const LIBRARY = \[(.*?)\]", start, re.DOTALL)
+    case.assertIsNotNone(library_match, "lib/start.js has no LIBRARY array")
+    return re.findall(r'"([^"]+)"', library_match.group(1))
+
+
 class _TempCase(unittest.TestCase):
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory()
@@ -156,6 +163,19 @@ class BuildTest(_TempCase):
         verified = _run("verify", "--archive", archive, "--manifest", manifest)
         self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
 
+    def test_multi_line_library_array_is_parsed_and_bundled(self) -> None:
+        start = 'const LIBRARY = [\n  "keccak",\n  "backup",\n  "descriptor",\n];\n'
+        (self.app / "lib" / "start.js").write_text(start, encoding="utf-8")
+        for name in ("keccak", "backup", "descriptor"):
+            (self.app / "lib" / f"{name}.js").write_text("// library\n", encoding="utf-8")
+
+        names = _library_names(self, start)
+        _, manifest = self.build(self.root, "out")
+
+        self.assertEqual(names, ["keccak", "backup", "descriptor"])
+        paths = {entry["path"] for entry in json.loads(manifest.read_text(encoding="utf-8"))["files"]}
+        self.assertLessEqual({f"lib/{name}.js" for name in names}, paths)
+
     def test_refuses_external_resources(self) -> None:
         cases = {
             "index.html": (
@@ -174,6 +194,8 @@ class BuildTest(_TempCase):
                 r"""body { background: u\72l(\68 ttps://cdn.example/a.png); }""",
                 r"""@\69mport/**/ 'https://cdn.example/a.css';""",
                 'body { background: image-set(url("data:,") 1x, "https://cdn.example/a.png" 2x); }',
+                'body { background: url(/*comment*/ "https://cdn.example/a.png"); }',
+                "body { background: url(/*comment*/ 'https://cdn.example/a.png'); }",
             ),
             "app.mjs": (
                 'import "./lib/hex.js";\nexport { item } from "https://cdn.example/a.js";',
@@ -420,7 +442,7 @@ class RepositoryTest(unittest.TestCase):
         self.assertEqual(top_level | {f"lib/{p.name}" for p in library.glob("*.js")}, paths)
         # Every library file that the page loads from disk is in the bundle.
         start = (REPO_ROOT / "apps" / "recovery-web" / "lib" / "start.js").read_text(encoding="utf-8")
-        names = re.findall(r'"(\w+)"', re.search(r"const LIBRARY = \[(.*?)\]", start).group(1))
+        names = _library_names(self, start)
         self.assertTrue(names)
         self.assertLessEqual({f"lib/{name}.js" for name in names}, paths)
 

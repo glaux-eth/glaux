@@ -126,8 +126,12 @@ def _css_references(css: str) -> list[str]:
         if match.start() < skip or token.startswith("/*"):
             continue
         if token.startswith(("'", '"')):
-            if previous == "@import" or (
-                previous in ("(", ",") and functions and functions[-1] in ("image-set", "-webkit-image-set")
+            function = functions[-1] if functions else ""
+            # A comment before the quote stops CSS_URL from matching, so `url(` can reach this branch.
+            if (
+                previous == "@import"
+                or (previous == "(" and function == "url")
+                or (previous in ("(", ",") and function in ("image-set", "-webkit-image-set"))
             ):
                 references.append(_css_unescape(token[1:-1]))
         elif token == "(":
