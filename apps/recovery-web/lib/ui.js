@@ -139,6 +139,14 @@
       reset("probe", $("probe"), $("probe-output"));
       stopScan();
       planChanged();
+      signChanged();
+    }
+    /** The signature being collected, if any. Changed input stops it and removes what was reviewed. */
+    let signing;
+    function signChanged() {
+      signing?.abort();
+      signing = undefined;
+      reset("sign", $("sign"), $("sign-output"));
     }
     function stopScan() {
       $("scan-stop").hidden = true;
@@ -724,6 +732,210 @@
       $("catch-up-files").value = "";
     });
 
+    // -------------------------------------------------------------- panel 6: sign
+
+    function signOpChanged() {
+      const spend = $("sign-op").value === "spend";
+      $("sign-replace").hidden = spend;
+      $("sign-spend").hidden = !spend;
+      signChanged();
+    }
+
+    function draftFromForm() {
+      const data = $("sign-data").value;
+      const pack = G.parsePackage(data);
+      const voters = [$("sign-voter-a").value, $("sign-voter-b").value];
+      const expectedAccount = $("account").value.trim() || undefined;
+      if ($("sign-op").value === "spend") {
+        const draft = G.draftSpend(pack, {
+          voters,
+          expectedAccount,
+          chainId: chosenChainId(),
+          nonce: $("sign-nonce").value.trim(),
+          validUntil: $("sign-valid-until").value.trim(),
+          calls: $("sign-calls").value,
+          now: Math.floor(Date.now() / 1000),
+        });
+        return { data, draft };
+      }
+      if (!$("sign-salt").value.trim()) {
+        $("sign-salt").value = G.bytesToHex(window.crypto.getRandomValues(new Uint8Array(32)));
+      }
+      const draft = G.draftReplace(pack, {
+        voters,
+        expectedAccount,
+        index: $("sign-seat").value,
+        newKind: $("sign-new-kind").value,
+        newKey: $("sign-new-key").value.trim(),
+        newSalt: $("sign-salt").value.trim(),
+      });
+      return { data, draft };
+    }
+
+    const describeSigner = ({ role, kind, key }) => [
+      role === "the new key" ? "New key proves" : `Signs: ${role}`,
+      el("span", {}, `${G.KIND_NAMES[kind]} `, mono(kind === G.KIND.SECP256K1_EIP712 ? G.checksumAddress(key) : key)),
+    ];
+
+    /** A passkey is bound to the domain it was made on. */
+    function passkeyNote(rpId) {
+      const host = window.location?.hostname || "a local file";
+      if (rpId && rpId !== host) {
+        return note(
+          "warn",
+          `RP domain mismatch: the passkeys were enrolled on ${rpId}, this page runs on ${host}. The browser allows this only if ${rpId} is a parent domain of this host.`,
+        );
+      }
+      return note(
+        "warn",
+        `A passkey signs only for the domain it was enrolled on. This page runs on ${host}. If that was another domain, enter it above or open the page there.`,
+      );
+    }
+
+    function renderDraft({ data, draft }) {
+      const rpId = $("sign-rp-id").value.trim();
+      const credentialIds = ["sign-credential-a", "sign-credential-b", "sign-credential-new"].map(
+        (id) => $(id).value.trim() || undefined,
+      );
+      const rows = [["Account", mono(G.checksumAddress(draft.account))]];
+      if (draft.type === "spend") {
+        rows.push(
+          ["Operation", "Spend"],
+          ["Chain", `${G.chainName(draft.chainId)} (${draft.chainId})`],
+          ["Spend nonce", String(draft.nonce)],
+          ["Valid until", `${new Date(draft.validUntil * 1000).toISOString()} (${draft.validUntil})`],
+          ["Calls hash", mono(draft.callsHash)],
+        );
+      } else {
+        rows.push(
+          ["Operation", `REPLACE the key at seat ${draft.index}`],
+          ["Chain", "every chain: no chain ID is signed"],
+          ["Update nonce", String(draft.updateNonce)],
+          ["New slot hash", mono(draft.subject)],
+          ["New salt", mono(draft.newSalt)],
+        );
+      }
+      rows.push(...draft.signers.map(describeSigner));
+      const nodes = [el("h3", {}, "Review before signing"), pairs(rows)];
+      if (draft.type === "spend") {
+        nodes.push(
+          draft.calls.length
+            ? el(
+                "ol",
+                { class: "notes" },
+                ...draft.calls.map((call) =>
+                  el(
+                    "li",
+                    {},
+                    `Send ${amount(call.value, draft.chainId)} to `,
+                    mono(G.checksumAddress(call.to)),
+                    `, at least ${call.minCallGas} gas, data `,
+                    mono(call.data),
+                  ),
+                ),
+              )
+            : el("p", { class: "muted" }, "The spend makes no calls."),
+        );
+      }
+      if (draft.signers.some(({ kind }) => kind === G.KIND.P256_WEBAUTHN)) nodes.push(passkeyNote(rpId));
+      const place = draft.type === "spend" ? `nonce ${draft.nonce} on this chain` : `update ${draft.updateNonce}`;
+      nodes.push(
+        note(
+          "warn",
+          `This browser records what you sign before it asks for a signature. Afterwards it refuses anything else at ${place}, even if you decline. Check every line first.`,
+        ),
+      );
+
+      const button = el("button", { type: "button" }, "Sign with these two keys");
+      const status = el("div", { "aria-live": "polite" });
+      button.addEventListener("click", async () => {
+        button.disabled = true;
+        const controller = new AbortController();
+        signing = controller;
+        status.replaceChildren(el("p", { class: "muted" }, "Waiting for the signatures…"));
+        try {
+          const result = await G.signDraft(draft, {
+            context: window,
+            provider: window.ethereum,
+            credentials: window.navigator?.credentials,
+            crypto: window.crypto,
+            storage: G.signingStorage(window),
+            credentialIds,
+            rpId: rpId || undefined,
+            signal: controller.signal,
+          });
+          if (!controller.signal.aborted) status.replaceChildren(...renderSigned(data, draft, result));
+        } catch (error) {
+          button.disabled = false;
+          status.replaceChildren(note("bad", errorText(error)));
+        }
+      });
+      nodes.push(el("div", { class: "actions" }, button), status);
+      return nodes;
+    }
+
+    function renderSigned(data, draft, { calldata, block }) {
+      const spend = draft.type === "spend";
+      const output = readOnly(calldata, spend ? "glaux.spend calldata" : "glaux.config calldata", 6);
+      const next = () => (spend ? data : G.appendBlock(data, block));
+      const action = (label, work) => {
+        const button = el("button", { type: "button", class: "quiet" }, label);
+        button.addEventListener("click", () => {
+          try {
+            work();
+          } catch (error) {
+            button.textContent = errorText(error);
+          }
+        });
+        return button;
+      };
+      const actions = el(
+        "div",
+        { class: "actions" },
+        action("Use in panel 3", () => {
+          $("package").value = next();
+          if (spend) $("spend").value = calldata;
+          packageChanged();
+          $("panel-build").scrollIntoView();
+        }),
+      );
+      if (!spend) {
+        actions.append(
+          action("Save updated recovery data", () => saveText(next(), `glaux-recovery-${draft.account}.json`)),
+          action("Continue from the new configuration", () => {
+            $("sign-data").value = next();
+            $("sign-salt").value = "";
+            signChanged();
+          }),
+        );
+      }
+      return [
+        note("good", "Signed, and both signatures and any new key proof were checked here. Nothing was sent."),
+        el("div", { class: "field" }, el("div", { class: "row" }, el("span", {}, "Calldata"), copyButton(output)), output),
+        actions,
+      ];
+    }
+
+    $("sign-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      signChanged();
+      run("sign", $("sign"), $("sign-output"), async () => renderDraft(draftFromForm()));
+    });
+    $("sign-op").addEventListener("change", signOpChanged);
+    for (const id of ["sign-voter-a", "sign-voter-b", "sign-seat", "sign-new-kind"]) {
+      $(id).addEventListener("change", signChanged);
+    }
+    for (const id of [
+      "sign-data", "sign-voter-a", "sign-voter-b", "sign-seat", "sign-new-kind", "sign-new-key", "sign-salt",
+      "sign-nonce", "sign-valid-until", "sign-calls", "sign-credential-a", "sign-credential-b", "sign-credential-new",
+      "sign-rp-id",
+    ]) $(id).addEventListener("input", signChanged);
+    $("sign-use-package").addEventListener("click", () => {
+      $("sign-data").value = $("package").value;
+      signChanged();
+    });
+
+    signOpChanged();
     chainChanged();
     showBackupFields(G.isEncryptedBackup($("package").value));
     $("loading").hidden = true;

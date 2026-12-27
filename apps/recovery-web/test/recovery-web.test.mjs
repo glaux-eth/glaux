@@ -4,9 +4,13 @@
 // Expected values come from files of this repository that the app does not use: the deployment manifests, the SDK and
 // contract sources, the shared test vectors, and the recorded Sepolia to Arbitrum Sepolia recovery.
 import assert from "node:assert/strict";
-import { createCipheriv, pbkdf2Sync, randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createCipheriv, createECDH, createHash, generateKeyPairSync, pbkdf2Sync, randomBytes, sign as nodeSign, webcrypto } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join as joinPath } from "node:path";
 import { describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 import glaux from "../app.mjs";
@@ -2623,7 +2627,12 @@ describe("static page", () => {
     for (const name of [...library, "start"]) {
       const source = appFile(`lib/${name}.js`);
       assert.doesNotMatch(source, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(|new Function/, name);
-      assert.doesNotMatch(source, /localStorage|sessionStorage|indexedDB/, name);
+      // The signing journal is the one thing the page stores.
+      if (name !== "signing") assert.doesNotMatch(source, /localStorage|sessionStorage|indexedDB/, name);
+    }
+    for (const name of ["digest", "signing"]) {
+      const source = appFile(`lib/${name}.js`);
+      assert.doesNotMatch(source, /fetch\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|createRpc|sessionStorage|indexedDB/, name);
     }
   });
 
@@ -2692,5 +2701,634 @@ describe("static page", () => {
     context.GlauxRecovery.startUi = (root) => { started = root === document; };
     listeners.get(loaded.at(-1))();
     assert.equal(started, true);
+  });
+});
+
+// ------------------------------------------------------------------ signing: test wallets and passkeys
+// Signatures are made with the curves of Node, not with code of the app.
+
+const K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+const P256_ORDER = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+
+function powMod(base, exponent, m) {
+  let result = 1n;
+  for (let b = base % m, e = exponent; e > 0n; e >>= 1n, b = (b * b) % m) if (e & 1n) result = (result * b) % m;
+  return result;
+}
+
+function walletKey(name) {
+  const secret = BigInt(glaux.keccakText(name)) % K1_N;
+  const multiple = (scalar) => {
+    const ecdh = createECDH("secp256k1");
+    ecdh.setPrivateKey(Buffer.from(word(scalar).slice(2), "hex"));
+    return ecdh.getPublicKey();
+  };
+  const address = "0x" + glaux.keccakHex("0x" + multiple(secret).subarray(1).toString("hex")).slice(26);
+  const sign = (digest) => {
+    const k = BigInt(glaux.keccakText(name + digest)) % K1_N;
+    const point = multiple(k);
+    const r = BigInt("0x" + point.subarray(1, 33).toString("hex")) % K1_N;
+    const s = (powMod(k, K1_N - 2n, K1_N) * ((BigInt(digest) + r * secret) % K1_N)) % K1_N;
+    return { r, s, parity: point[64] & 1 };
+  };
+  return { address, sign };
+}
+
+const signatureHex = ({ r, s, parity }, v = 27 + parity) => glaux.concatHex(word(r), word(s), glaux.uintHex(v, 1));
+
+/** What a wallet derives from an eth_signTypedData_v4 payload. */
+function walletDigest({ types, primaryType, domain, message }) {
+  const structHash = (type, value) => {
+    const members = types[type];
+    const encoded = `${type}(${members.map((member) => `${member.type} ${member.name}`).join(",")})`;
+    const words = members.map(({ name, type: memberType }) => {
+      if (memberType === "string") return glaux.keccakText(value[name]);
+      return memberType === "bytes32" ? value[name] : word(BigInt(value[name]));
+    });
+    return glaux.keccakHex(glaux.concatHex(glaux.keccakText(encoded), ...words));
+  };
+  return glaux.keccakHex(glaux.concatHex("0x1901", structHash("EIP712Domain", domain), structHash(primaryType, message)));
+}
+
+function mockWallet(keys, { chainId = 421614 } = {}) {
+  const requests = [];
+  const request = async ({ method, params }) => {
+    requests.push({ method, params });
+    if (method === "eth_requestAccounts") return keys.map((key) => key.address);
+    if (method === "eth_chainId") return glaux.quantity(chainId);
+    assert.equal(method, "eth_signTypedData_v4");
+    const [signer, json] = params;
+    const key = keys.find((item) => glaux.checksumAddress(item.address) === signer);
+    assert.ok(key, `the wallet does not hold ${signer}`);
+    return signatureHex(key.sign(walletDigest(JSON.parse(json))));
+  };
+  return { requests, request };
+}
+const signRequests = (wallet) => wallet.requests.filter(({ method }) => method === "eth_signTypedData_v4");
+
+const derInteger = (value) => {
+  let hex = value.toString(16);
+  if (hex.length % 2) hex = "0" + hex;
+  if (parseInt(hex.slice(0, 2), 16) >= 0x80) hex = "00" + hex;
+  return "02" + (hex.length / 2).toString(16).padStart(2, "0") + hex;
+};
+const derSignature = (r, s) => {
+  const body = derInteger(r) + derInteger(s);
+  return "30" + (body.length / 2).toString(16).padStart(2, "0") + body;
+};
+
+function passkey() {
+  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const { x, y } = publicKey.export({ format: "jwk" });
+  const key = "0x" + [x, y].map((part) => Buffer.from(part, "base64url").toString("hex")).join("");
+  return { id: "0x" + randomBytes(16).toString("hex"), key, privateKey };
+}
+
+/** navigator.credentials, with `keys` as its passkeys. */
+function mockPasskeys(keys, { flags = 0x05, highS = false } = {}) {
+  const requests = [];
+  const get = async ({ publicKey }) => {
+    requests.push(publicKey);
+    const wanted = publicKey.allowCredentials && "0x" + Buffer.from(publicKey.allowCredentials[0].id).toString("hex");
+    const { privateKey } = keys.find((item) => !wanted || item.id === wanted);
+    const authenticatorData = Buffer.concat([Buffer.alloc(32, 0xaa), Buffer.from([flags]), Buffer.alloc(4)]);
+    const challenge = Buffer.from(publicKey.challenge).toString("base64url");
+    const clientDataJSON = Buffer.from(
+      `{"type":"webauthn.get","challenge":"${challenge}","origin":"https://localhost","crossOrigin":false}`,
+    );
+    const message = Buffer.concat([authenticatorData, createHash("sha256").update(clientDataJSON).digest()]);
+    const raw = nodeSign("sha256", message, { key: privateKey, dsaEncoding: "ieee-p1363" }).toString("hex");
+    const r = BigInt("0x" + raw.slice(0, 64));
+    let s = BigInt("0x" + raw.slice(64));
+    if (s > P256_ORDER / 2n !== highS) s = P256_ORDER - s;
+    return { response: { authenticatorData, clientDataJSON, signature: Buffer.from(derSignature(r, s), "hex") } };
+  };
+  return { requests, get };
+}
+
+function memoryStorage() {
+  const items = new Map();
+  return { items, getItem: (name) => (items.has(name) ? items.get(name) : null), setItem: (name, value) => items.set(name, value) };
+}
+
+const SECURE = { isSecureContext: true, location: { protocol: "https:", hostname: "localhost" } };
+
+/** A birth segment for `keys`. Its signatures are filler: the app does not check them. */
+function birthOf(keys) {
+  const filler = (keyKind) =>
+    glaux.concatHex(keyKind === 2 ? "0x25" + "05".repeat(37) + "00027b7d" : "0x", word(1), word(2));
+  return glaux.concatHex(
+    glaux.uintHex(keys.length, 1),
+    ...keys.map((item) => glaux.slotHash(item.kind, item.key)),
+    "0x00000000", ZERO32, ZERO32, ZERO32, ZERO32, ZERO32,
+    ...keys.map((item) => glaux.concatHex(glaux.uintHex(item.kind, 1), item.key, filler(item.kind))),
+  );
+}
+
+/** Seat 0 is lost. Seats 1 (a wallet) and 2 (a passkey) survive. */
+function survivors() {
+  const wallet = walletKey("seat 1");
+  const phone = passkey();
+  const birth = birthOf([
+    { kind: 3, key: "0x" + "11".repeat(20) },
+    { kind: 4, key: wallet.address },
+    { kind: 2, key: phone.key },
+  ]);
+  return { wallet, phone, birth };
+}
+
+const spendDraft = (birth, more = {}) =>
+  glaux.draftSpend(glaux.parsePackage(birth), {
+    voters: ["1", "2"], chainId: 421614, nonce: "0", validUntil: "2000000000", calls: "[]", ...more,
+  });
+const replaceDraft = (birth, more = {}) =>
+  glaux.draftReplace(glaux.parsePackage(birth), {
+    voters: ["1", "2"], index: "0", newKind: "4", newKey: walletKey("next").address, newSalt: word(1), ...more,
+  });
+
+describe("signing digests", () => {
+  const vectors = (name) => repoJson(`test/vectors/digest/digest-${name}.json`).vectors;
+  const seatSlot = (account) => glaux.slotHash(3, account);
+  const wrapped = (account, hash) => glaux.keccakHex(glaux.concatHex("0x1900", account, hash));
+  const vote = (account, digest, seat) =>
+    wrapped(account, glaux.keccakHex(glaux.concatHex(
+      glaux.keccakText("GlauxVote(bytes32 operationDigest,uint8 voterIndex,bytes32 voterSlotHash)"),
+      digest, word(seat), seatSlot(account),
+    )));
+
+  test("the type strings are those of the contracts and the SDK", () => {
+    const solidity = repoFile("src/lib/GlauxConstants.sol");
+    for (const type of Object.values(glaux.TYPE_STRINGS)) assert.ok(solidity.includes(`"${type}"`), type);
+    const sdk = repoFile("sdk/src/digests.ts");
+    for (const line of [
+      'const CONFIG_MEMBERS = "uint16 updateNonce,uint8 op,uint8 index,bytes32 subject,bytes32 newSalt";',
+      'const VOTER_MEMBERS = "uint8 voterIndex,bytes32 voterSlotHash";',
+      "GlauxConfig: fieldsOf(CONFIG_MEMBERS),",
+      "GlauxConfigVote: fieldsOf(`${CONFIG_MEMBERS},${VOTER_MEMBERS}`),",
+      "GlauxSpendVote: fieldsOf(`uint256 chainId,uint64 nonce,uint40 validUntil,bytes32 callsHash,${VOTER_MEMBERS}`),",
+    ]) assert.ok(sdk.includes(line), line);
+  });
+
+  test("calls, domain and base64url match the shared vectors", () => {
+    for (const { id, pre, expected } of vectors("call")) assert.equal(glaux.callHash(pre), expected.value, id);
+    for (const { id, pre, expected } of vectors("calls")) assert.equal(glaux.callsHash(pre.calls), expected.value, id);
+    for (const { id, pre, expected } of vectors("authorize")) {
+      assert.equal(glaux.domainSeparator(pre.account), expected.domainSeparator, id);
+      assert.equal(glaux.eip712TypedDigest(pre.account, pre.digest), expected.value, id);
+    }
+    for (const { id, pre, expected } of vectors("clientDataJson")) {
+      const challenge = glaux.webAuthnChallengeBase64Url(pre.digest);
+      assert.equal(challenge, Buffer.from(pre.digest.slice(2), "hex").toString("base64url"), id);
+      const json = Buffer.from(expected.value.slice(2), "hex").toString("latin1");
+      assert.ok(json.startsWith(`{"type":"webauthn.get","challenge":"${challenge}",`), id);
+    }
+  });
+
+  test("REPLACE: struct, account digest, votes and proof", () => {
+    for (const [i, { id, pre, expected }] of vectors("config").entries()) {
+      const fields = [pre.updateNonce, pre.op, pre.index, pre.subject, pre.newSalt];
+      assert.equal(glaux.configStructHash(...fields), expected.structHash, id);
+      assert.equal(glaux.configDigest(pre.account, ...fields), expected.value, id);
+      const seat = i % 4;
+      const ballot = glaux.configBallot(pre.account, ...fields);
+      assert.equal(glaux.voterSigningHash(ballot, 2, seat, seatSlot(pre.account)), vote(pre.account, expected.value, seat), id);
+      const message = {
+        updateNonce: pre.updateNonce, op: pre.op, index: pre.index, subject: pre.subject, newSalt: pre.newSalt,
+      };
+      const typed = glaux.buildEip712TypedData(pre.account, {
+        primaryType: "GlauxConfigVote",
+        message: { ...message, voterIndex: seat, voterSlotHash: seatSlot(pre.account) },
+      });
+      assert.equal(glaux.voterSigningHash(ballot, 4, seat, seatSlot(pre.account)), walletDigest(typed), id);
+      const proof = glaux.buildEip712TypedData(pre.account, { primaryType: "GlauxConfig", message });
+      assert.equal(glaux.proofSigningHash(pre.account, 4, expected.structHash), walletDigest(proof), id);
+      assert.equal(glaux.proofSigningHash(pre.account, 2, expected.structHash), expected.value, id);
+    }
+  });
+
+  test("spend: struct, account digest and votes", () => {
+    for (const [i, { id, pre, expected }] of vectors("spend").entries()) {
+      const fields = [pre.chainId, pre.nonce, pre.validUntil, pre.callsHash];
+      assert.equal(glaux.spendStructHash(...fields), expected.structHash, id);
+      assert.equal(glaux.spendDigest(pre.account, ...fields), expected.value, id);
+      const seat = i % 4;
+      const ballot = glaux.spendBallot(pre.account, ...fields);
+      assert.equal(glaux.voterSigningHash(ballot, 2, seat, seatSlot(pre.account)), vote(pre.account, expected.value, seat), id);
+      const typed = glaux.buildEip712TypedData(pre.account, {
+        primaryType: "GlauxSpendVote",
+        message: {
+          chainId: pre.chainId, nonce: pre.nonce, validUntil: pre.validUntil, callsHash: pre.callsHash,
+          voterIndex: seat, voterSlotHash: seatSlot(pre.account),
+        },
+      });
+      assert.equal(glaux.voterSigningHash(ballot, 4, seat, seatSlot(pre.account)), walletDigest(typed), id);
+    }
+  });
+
+  test("votes that a chain accepted recover to the signing key", () => {
+    const recovered = (signature, digest) => {
+      const vs = BigInt("0x" + signature.slice(64));
+      const r = BigInt("0x" + signature.slice(0, 64));
+      return glaux.ecrecover(digest, r, vs & ((1n << 255n) - 1n), Number(vs >> 255n));
+    };
+    for (const [i, hex] of [BLOCK_1, BLOCK_2].entries()) {
+      const block = glaux.decodeBlock(hex);
+      const { i1, keys, slotHashes } = block.opening;
+      assert.deepEqual(keys.map((item) => item.kind), [1, 3]);
+      const ballot = glaux.configBallot(ACCOUNT, i + 1, block.op, block.index, block.subject, block.newSalt);
+      // Behind X: the 64-byte signature of the first signing key, then this one.
+      const at = 2 + 2 * (block.xAt + 32 + 64);
+      assert.equal(recovered(hex.slice(at, at + 128), glaux.voterSigningHash(ballot, 3, i1, slotHashes[i1])), keys[1].key);
+    }
+    const spend = glaux.parseSpend(SPEND);
+    const { i1, keys, slotHashes, x } = spend.opening;
+    assert.equal(keys[1].kind, 3);
+    const ballot = glaux.spendBallot(ACCOUNT, lagging.chainId, 0, spend.validUntil, glaux.callsHash(spend.calls));
+    const at = SPEND.indexOf(x.slice(2)) + 64 + 128;
+    assert.equal(recovered(SPEND.slice(at, at + 128), glaux.voterSigningHash(ballot, 3, i1, slotHashes[i1])), keys[1].key);
+  });
+});
+
+describe("wallet signatures (kind 4)", () => {
+  test("v of 0, 1, 27 and 28 and either s become the compact low-s form", () => {
+    const key = walletKey("compact");
+    const digest = glaux.keccakText("message");
+    const signed = key.sign(digest);
+    const flip = ({ r, s, parity }) => ({ r, s: K1_N - s, parity: parity ^ 1 });
+    const low = signed.s > K1_N / 2n ? flip(signed) : signed;
+    const compact = glaux.concatHex(word(low.r), word((BigInt(low.parity) << 255n) | low.s));
+    for (const form of [low, flip(low)]) {
+      for (const v of [form.parity, 27 + form.parity]) {
+        const parsed = glaux.parseEthSignatureToCompact(signatureHex(form, v));
+        assert.equal(parsed.compact, compact);
+        assert.equal(glaux.ecrecover(digest, parsed.r, parsed.s, parsed.yParity), key.address);
+      }
+    }
+  });
+
+  test("out-of-range values are refused", () => {
+    const good = { r: 1n, s: 1n, parity: 0 };
+    for (const bad of [{ r: 0n }, { s: 0n }, { r: K1_N }, { s: K1_N }]) {
+      assert.throws(() => glaux.parseEthSignatureToCompact(signatureHex({ ...good, ...bad })), code("bad-signature"));
+    }
+    for (const v of [2, 26, 29]) {
+      assert.throws(() => glaux.parseEthSignatureToCompact(signatureHex(good, v)), code("bad-signature"));
+    }
+    assert.throws(() => glaux.parseEthSignatureToCompact(signatureHex(good).slice(0, -2)), code("bad-length"));
+  });
+
+  test("a signature from another key is refused", async () => {
+    const { wallet, phone, birth } = survivors();
+    const impostor = { address: wallet.address, sign: walletKey("impostor").sign };
+    const env = {
+      context: SECURE, provider: mockWallet([impostor]), credentials: mockPasskeys([phone]),
+      crypto: webcrypto, storage: memoryStorage(),
+    };
+    await assert.rejects(glaux.signDraft(spendDraft(birth), env), code("wrong-signer"));
+  });
+});
+
+describe("passkey signatures (kind 2)", () => {
+  const digest = glaux.keccakText("challenge");
+  const challenge = Buffer.from(digest.slice(2), "hex").toString("base64url");
+  const head = `{"type":"webauthn.get","challenge":"${challenge}",`;
+
+  test("DER is strict", () => {
+    const parse = (hex) => glaux.parseDerEcdsaSignature(new Uint8Array(Buffer.from(hex, "hex")));
+    assert.deepEqual(parse(derSignature(1n, P256_ORDER - 1n)), { r: 1n, s: P256_ORDER - 1n });
+    for (const bad of [
+      "", "308106020101020101", "300702810101020101", "3006020180020101", "300702020001020101",
+      "300602010102010100", "300702010102010100", "3006020100020101",
+      "30260221" + "00" + P256_ORDER.toString(16) + "020101",
+    ]) assert.throws(() => parse(bad), code("bad-signature"), bad);
+  });
+
+  test("client data must start exactly as the account rebuilds it", () => {
+    const read = (text) => glaux.extractClientDataFields(new Uint8Array(Buffer.from(text)), digest);
+    const good = `${head}"origin":"https://localhost"}`;
+    assert.equal(Buffer.from(read(good).slice(2), "hex").toString(), '"origin":"https://localhost"');
+    assert.equal(glaux.hexLength(read(`${head}${"a".repeat(1966)}}`)), 1966);
+    for (const bad of [
+      good.replace("webauthn.get", "webauthn.create"),
+      good.replace(challenge, "A".repeat(43)),
+      `{"challenge":"${challenge}","type":"webauthn.get","origin":"x"}`,
+      good.slice(0, -1) + " ",
+      `${head}${"a".repeat(1967)}}`,
+    ]) assert.throws(() => read(bad), code("bad-client-data"), bad.slice(0, 80));
+  });
+
+  test("a high or a low s is accepted, verified and written as low s", async () => {
+    const key = passkey();
+    for (const highS of [false, true]) {
+      const credentials = mockPasskeys([key], { highS });
+      const signature = await glaux.signWithPasskey({
+        credentials, crypto: webcrypto, publicKey: key.key, digest, credentialId: key.id, rpId: "localhost",
+      });
+      const bytes = Buffer.from(signature.slice(2), "hex");
+      assert.equal(bytes[0], 37);
+      const fields = bytes.subarray(40, 40 + bytes.readUInt16BE(38));
+      const rs = bytes.subarray(40 + fields.length);
+      assert.equal(rs.length, 64);
+      assert.ok(BigInt("0x" + rs.subarray(32).toString("hex")) <= P256_ORDER / 2n);
+      const json = Buffer.concat([Buffer.from(head), fields, Buffer.from("}")]);
+      const message = Buffer.concat([bytes.subarray(1, 38), createHash("sha256").update(json).digest()]);
+      const algorithm = { name: "ECDSA", namedCurve: "P-256" };
+      const raw = Buffer.from("04" + key.key.slice(2), "hex");
+      const verifyKey = await webcrypto.subtle.importKey("raw", raw, algorithm, false, ["verify"]);
+      assert.ok(await webcrypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, verifyKey, rs, message));
+      assert.equal(credentials.requests[0].userVerification, "required");
+      assert.equal(credentials.requests[0].rpId, "localhost");
+    }
+  });
+
+  test("user presence, user verification and the right key are required", async () => {
+    const key = passkey();
+    const sign = (credentials, publicKey = key.key) =>
+      glaux.signWithPasskey({ credentials, crypto: webcrypto, publicKey, digest });
+    for (const flags of [0x00, 0x01, 0x04]) {
+      await assert.rejects(sign(mockPasskeys([key], { flags })), code("bad-signature"), String(flags));
+    }
+    await assert.rejects(sign(mockPasskeys([key]), passkey().key), code("wrong-signer"));
+    await assert.rejects(sign(mockPasskeys([key]), "0x" + "01".repeat(64)), code("bad-key"));
+  });
+});
+
+describe("two-survivor signing", () => {
+  const environment = (wallet, phone, more = {}) => ({
+    context: SECURE,
+    provider: mockWallet([wallet, walletKey("next")]),
+    credentials: mockPasskeys([phone]),
+    crypto: webcrypto,
+    storage: memoryStorage(),
+    ...more,
+  });
+
+  test("a REPLACE and then a spend go straight into the planner", async () => {
+    const { wallet, phone, birth } = survivors();
+    const fresh = passkey();
+    const env = environment(wallet, phone, { credentials: mockPasskeys([phone, fresh]) });
+    const draft = replaceDraft(birth, { newKind: "2", newKey: fresh.key });
+    const { block, calldata } = await glaux.signDraft(draft, { ...env, credentialIds: [undefined, phone.id, fresh.id] });
+    assert.equal(calldata, SELECTORS["glaux.config"] + block.slice(2));
+    const decoded = glaux.decodeBlock(block);
+    assert.equal(decoded.before, glaux.decodeBirth(birth).commitment);
+    assert.deepEqual([decoded.op, decoded.index, decoded.after.slotHashes[0]], [1, 0, glaux.slotHash(2, fresh.key)]);
+    assert.equal(glaux.decodeAccountCalldata(calldata).path, "glaux.config");
+    // A REPLACE names no chain, so the wallet is not asked for one.
+    assert.deepEqual(env.provider.requests.map(({ method }) => method), ["eth_requestAccounts", "eth_signTypedData_v4"]);
+    const [signer, json] = signRequests(env.provider)[0].params;
+    assert.equal(signer, glaux.checksumAddress(wallet.address));
+    assert.deepEqual(Object.keys(JSON.parse(json).domain), ["name", "version", "verifyingContract"]);
+
+    const data = glaux.appendBlock(birth, block);
+    const calls = [{ to: "0x" + "22".repeat(20), value: "1000000000000000000", minCallGas: 50000, data: "0x" }];
+    const next = spendDraft(data, { voters: ["0", "1"], calls: JSON.stringify(calls), now: 1_800_000_000 });
+    const signed = await glaux.signDraft(next, { ...env, credentialIds: [fresh.id] });
+    assert.equal(glaux.decodeAccountCalldata(signed.calldata).path, "glaux.spend");
+    const spend = glaux.parseSpend(signed.calldata);
+    assert.equal(spend.calls[0].value, 10n ** 18n);
+    const { steps } = glaux.planTransactions(glaux.parsePackage(data), freshTarget(), { spend });
+    assert.equal(steps.length, 1);
+    const inner = glaux.decodeEntryCalldata(steps[0].data).accountCalldata;
+    assert.equal(glaux.decodeAccountCalldata(inner).path, "glaux.updateAndSpend");
+  });
+
+  test("a new wallet key proves itself with GlauxConfig", async () => {
+    const { wallet, phone, birth } = survivors();
+    const env = environment(wallet, phone);
+    const newKey = glaux.checksumAddress(walletKey("next").address);
+    const { block } = await glaux.signDraft(replaceDraft(birth, { newKey }), env);
+    assert.equal(glaux.decodeBlock(block).newKey.key, walletKey("next").address);
+    assert.deepEqual(
+      signRequests(env.provider).map(({ params }) => JSON.parse(params[1]).primaryType),
+      ["GlauxConfigVote", "GlauxConfig"],
+    );
+  });
+
+  test("the journal allows the same content again and nothing else at that place", async () => {
+    const { wallet, phone, birth } = survivors();
+    const env = environment(wallet, phone);
+    const asked = () => [signRequests(env.provider).length, env.credentials.requests.length];
+    for (const draft of [spendDraft(birth), spendDraft(birth), replaceDraft(birth), replaceDraft(birth)]) {
+      await glaux.signDraft(draft, env);
+    }
+    const before = asked();
+    for (const draft of [spendDraft(birth, { validUntil: "2000000001" }), replaceDraft(birth, { newSalt: word(2) })]) {
+      await assert.rejects(glaux.signDraft(draft, env), code("journal-conflict"));
+    }
+    assert.deepEqual(asked(), before);
+    // Another nonce and another chain are other places.
+    await glaux.signDraft(spendDraft(birth, { nonce: "1", validUntil: "2000000001" }), env);
+    const base = { ...env, provider: mockWallet([wallet], { chainId: 84532 }) };
+    await glaux.signDraft(spendDraft(birth, { chainId: 84532, validUntil: "2000000001" }), base);
+  });
+
+  test("nothing is signed without a journal, a secure context or the right chain", async () => {
+    const { wallet, phone, birth } = survivors();
+    const refused = async (more, expected) => {
+      const env = environment(wallet, phone, more);
+      await assert.rejects(glaux.signDraft(spendDraft(birth), env), code(expected));
+      assert.deepEqual([signRequests(env.provider).length, env.credentials.requests.length], [0, 0], expected);
+      return env;
+    };
+    await refused({ storage: undefined }, "no-journal");
+    const full = { getItem: () => null, setItem: () => { throw new Error("quota"); } };
+    await refused({ storage: full }, "no-journal");
+    const elsewhere = await refused({ provider: mockWallet([wallet], { chainId: 1 }) }, "chain-mismatch");
+    assert.equal(elsewhere.storage.items.size, 0);
+    for (const context of [
+      undefined,
+      { isSecureContext: true, location: { protocol: "file:" } },
+      { isSecureContext: false, location: { protocol: "http:" } },
+    ]) await refused({ context }, "insecure-context");
+  });
+
+  test("drafts that must not be signed are refused", () => {
+    const { wallet, birth } = survivors();
+    for (const voters of [["2", "1"], ["1", "1"]]) assert.throws(() => spendDraft(birth, { voters }), code("bad-voters"));
+    assert.throws(() => spendDraft(birth, { voters: ["0", "1"] }), code("unsupported-key"));
+    assert.throws(() => spendDraft(birth, { validUntil: "0" }), code("out-of-range"));
+    assert.throws(() => spendDraft(birth, { now: 2_000_000_001 }), code("expired"));
+    assert.throws(() => spendDraft(birth, { expectedAccount: "0x" + "33".repeat(20) }), code("other-account"));
+    assert.throws(() => replaceDraft(birth, { newKind: "3" }), code("unsupported-key"));
+    assert.throws(() => replaceDraft(birth, { newKey: glaux.ZERO_ADDRESS }), code("bad-key"));
+    assert.throws(() => replaceDraft(birth, { newKey: wallet.address }), code("bad-key"));
+    assert.throws(() => glaux.draftSpend(glaux.parsePackage(birth), { voters: ["1", "2"] }), code("bad-number"));
+    // NONCE_MAX (2^40 - 1) always reverts with Overflow() in GlauxState.bumpNonce; 2^40 - 2 is the max signable nonce.
+    assert.throws(() => spendDraft(birth, { nonce: String(0xffffffffff) }), code("out-of-range"));
+    assert.equal(spendDraft(birth, { nonce: String(0xfffffffffe) }).nonce, 0xfffffffffe);
+    // Descriptor snapshots showing PQ mode, upgrade, or newer update nonces must stop classical signing.
+    const baseSnapshot = {
+      chain_id: 11155111, block_number: 1, block_hash: word(1), update_nonce: 0, pq_epoch: 0,
+      commitment: glaux.decodeBirth(birth).commitment, pq_root: ZERO32, mode_pq: false,
+    };
+    const withSnapshot = (snapshot) => glaux.parsePackage(JSON.stringify({
+      ...birthDescriptor,
+      account: glaux.decodeBirth(birth).account,
+      birth: { commitment: glaux.decodeBirth(birth).commitment, segment_bytes: birth, anchor: null },
+      updates: [],
+      snapshots: [snapshot],
+    }));
+    assert.throws(() => glaux.signingState(withSnapshot({ ...baseSnapshot, mode_pq: true })), code("wrong-state"));
+    assert.throws(() => glaux.signingState(withSnapshot({
+      ...baseSnapshot,
+      upgrade: {
+        epoch: 1, target: "0x" + "11".repeat(20), code_hash: word(2),
+        scheme: glaux.ZERO_ADDRESS, scheme_epoch: 0, scheme_code_hash: ZERO32, publication_key: ZERO32,
+      },
+    })), code("wrong-state"));
+    assert.throws(() => glaux.signingState(withSnapshot({ ...baseSnapshot, update_nonce: 1 })), code("history-behind"));
+  });
+
+  test("pre-flight refuses bad credential IDs, bad typed data, bad contexts and checksummed wallet signer works", async () => {
+    const { wallet, phone, birth } = survivors();
+    const env = environment(wallet, phone);
+    // Malformed credential ID for signer 1 must fail before writing the journal or prompting signer 0.
+    await assert.rejects(
+      glaux.signDraft(spendDraft(birth), { ...env, credentialIds: [undefined, "not-hex"] }),
+      code("not-hex"),
+    );
+    assert.equal(env.storage.items.size, 0);
+    assert.equal(signRequests(env.provider).length, 0);
+
+    // Checksummed signer works directly with signWithWalletKey; ZERO_ADDRESS and zero/K1_N digests are refused.
+    const draft = spendDraft(birth);
+    const voter = draft.signers[0];
+    const compact = await glaux.signWithWalletKey({
+      provider: mockWallet([wallet]), signer: glaux.checksumAddress(wallet.address),
+      typedData: voter.typedData, digest: voter.digest,
+    });
+    assert.equal(glaux.hexLength(compact), 64);
+    await assert.rejects(
+      glaux.signWithWalletKey({
+        provider: mockWallet([wallet]), signer: glaux.ZERO_ADDRESS, typedData: voter.typedData, digest: voter.digest,
+      }),
+      code("bad-key"),
+    );
+    assert.throws(() => glaux.ecrecover(ZERO32, 1n, 1n, 0), code("bad-signature"));
+    assert.throws(() => glaux.ecrecover(word(K1_N), 1n, 1n, 0), code("bad-signature"));
+
+    // Context allowlist allows https and loopback http only.
+    glaux.requireSigningContext({ isSecureContext: true, location: { protocol: "http:", hostname: "localhost" } });
+    glaux.requireSigningContext({ isSecureContext: true, location: { protocol: "http:", hostname: "127.0.0.1" } });
+    for (const bad of [
+      { isSecureContext: true, location: { protocol: "http:", hostname: "example.com" } },
+      { isSecureContext: true, location: { protocol: "about:", hostname: "" } },
+      { isSecureContext: true, location: { protocol: "blob:", hostname: "localhost" } },
+    ]) assert.throws(() => glaux.requireSigningContext(bad), code("insecure-context"));
+
+    // Aborting during passkey get reports "aborted"; bad digest length fails before prompting.
+    const controller = new AbortController();
+    const abortingCreds = {
+      get: async () => { controller.abort(); throw new DOMException("aborted", "AbortError"); },
+    };
+    await assert.rejects(
+      glaux.signWithPasskey({
+        credentials: abortingCreds, crypto: webcrypto, publicKey: phone.key,
+        digest: glaux.keccakText("x"), signal: controller.signal,
+      }),
+      code("aborted"),
+    );
+    let prompted = false;
+    await assert.rejects(
+      glaux.signWithPasskey({
+        credentials: { get: async () => { prompted = true; } }, crypto: webcrypto, publicKey: phone.key, digest: "0x1234",
+      }),
+      code("bad-length"),
+    );
+    assert.equal(prompted, false);
+
+    // buildEip712TypedData and encodeCalls reject invalid/out-of-range inputs.
+    const baseMsg = { updateNonce: 1, op: 1, index: 0, subject: word(1), newSalt: word(2) };
+    assert.throws(() => glaux.buildEip712TypedData(ACCOUNT, { primaryType: "GlauxConfig", message: null }), code("bad-encoding"));
+    assert.throws(() => glaux.buildEip712TypedData(ACCOUNT, { primaryType: "GlauxConfig", message: { ...baseMsg, updateNonce: "" } }), code("bad-number"));
+    assert.throws(() => glaux.buildEip712TypedData(ACCOUNT, { primaryType: "GlauxConfig", message: { ...baseMsg, updateNonce: 65536 } }), code("out-of-range"));
+    assert.throws(() => glaux.buildEip712TypedData(ACCOUNT, { primaryType: "GlauxConfig", message: { ...baseMsg, op: -1 } }), code("out-of-range"));
+    assert.throws(() => glaux.buildEip712TypedData(ACCOUNT, { primaryType: "GlauxConfig", message: { ...baseMsg, op: "-1" } }), code("bad-number"));
+    assert.throws(() => glaux.encodeCalls([{ to: ACCOUNT, value: -1n, minCallGas: 1, data: "0x" }]), code("out-of-range"));
+    assert.throws(() => glaux.encodeCalls([{ to: ACCOUNT, value: 1n << 256n, minCallGas: 1, data: "0x" }]), code("out-of-range"));
+  });
+
+  test("signed updates are added to recovery data in its own form", () => {
+    const descriptor = glaux.appendBlock(JSON.stringify(birthDescriptor), BLOCK_1);
+    assert.equal(glaux.parsePackage(descriptor).headCommitment, origin.replace_a.after.commitment);
+    const short = glaux.appendBlock(JSON.stringify({ birth: BIRTH, blocks: [BLOCK_1] }), BLOCK_2);
+    const state = glaux.signingState(glaux.parsePackage(short));
+    assert.equal(state.updateNonce, 2);
+    assert.deepEqual(state.keys.map((item) => glaux.slotHash(item.kind, item.key)), state.slotHashes);
+    assert.throws(() => glaux.appendBlock(BIRTH, BLOCK_2), code("broken-history"));
+  });
+
+  test("the page reviews, signs and hands the spend to panel 3", async () => {
+    const { wallet, phone, birth } = survivors();
+    const window = {
+      ...SECURE, crypto: webcrypto, ethereum: mockWallet([wallet]), localStorage: memoryStorage(),
+      navigator: { credentials: mockPasskeys([phone]) },
+    };
+    const get = mockPage(window);
+    get("chain").value = "arbitrum-sepolia";
+    get("chain").dispatchEvent(new Event("change"));
+    const fields = {
+      account: "", "chain-id": "", "sign-data": birth, "sign-op": "spend", "sign-voter-a": "1", "sign-voter-b": "2",
+      "sign-nonce": "0", "sign-valid-until": "4000000000", "sign-calls": "[]", "sign-rp-id": "",
+      "sign-credential-a": "", "sign-credential-b": phone.id, "sign-credential-new": "",
+    };
+    for (const [id, value] of Object.entries(fields)) get(id).value = value;
+    get("sign-op").dispatchEvent(new Event("change"));
+    assert.deepEqual([get("sign-spend").hidden, get("sign-replace").hidden], [false, true]);
+
+    get("sign-form").dispatchEvent(new Event("submit"));
+    const review = await settled(get("sign-output"));
+    assert.match(review, /Review before signing/);
+    assert.match(review, /Arbitrum Sepolia \(421614\)/);
+    assert.match(review, /passkey signs only for the domain/);
+    assert.equal(signRequests(window.ethereum).length, 0);
+
+    findText(get("sign-output"), "Sign with these two keys").click();
+    const use = () => findText(get("sign-output"), "Use in panel 3");
+    for (let i = 0; i < 1000 && !use(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    use().click();
+    assert.equal(glaux.parseSpend(get("spend").value).validUntil, 4000000000);
+    assert.equal(get("package").value, birth);
+
+    get("sign-nonce").dispatchEvent(new Event("input"));
+    assert.deepEqual(get("sign-output").children, []);
+
+    // Changing any select via "change" also clears reviewed output, and empty hostname renders a readable note.
+    for (const id of ["sign-voter-a", "sign-voter-b", "sign-seat", "sign-new-kind"]) {
+      get("sign-form").dispatchEvent(new Event("submit"));
+      assert.match(await settled(get("sign-output")), /Review before signing/);
+      get(id).dispatchEvent(new Event("change"));
+      assert.deepEqual(get("sign-output").children, [], id);
+    }
+    const fileWindow = { isSecureContext: true, location: { protocol: "file:", hostname: "" }, crypto: webcrypto };
+    const getFile = mockPage(fileWindow);
+    getFile("chain").value = "arbitrum-sepolia";
+    getFile("chain").dispatchEvent(new Event("change"));
+    for (const [id, value] of Object.entries(fields)) getFile(id).value = value;
+    getFile("sign-op").dispatchEvent(new Event("change"));
+    getFile("sign-form").dispatchEvent(new Event("submit"));
+    assert.match(await settled(getFile("sign-output")), /runs on a local file/);
+  });
+});
+
+describe("offline bundle", () => {
+  test("package_recovery_web.py builds and verifies the app with the signing files", (t) => {
+    const root = fileURLToPath(new URL("../../../", import.meta.url));
+    const out = mkdtempSync(joinPath(tmpdir(), "glaux-bundle-"));
+    t.after(() => rmSync(out, { recursive: true, force: true }));
+    const script = joinPath(root, "scripts/tools/package_recovery_web.py");
+    const tool = (...args) => JSON.parse(execFileSync("python3", ["-I", script, ...args, "--json"], { encoding: "utf8" }));
+    let built;
+    try {
+      built = tool("build", "--root", root, "--out-dir", out);
+    } catch (error) {
+      if (error.code === "ENOENT") return t.skip("python3 is not installed");
+      throw error;
+    }
+    assert.equal(built.status, "BUILT");
+    assert.equal(tool("verify", "--archive", built.archive, "--manifest", built.manifest).status, "VERIFIED");
+    const { files } = JSON.parse(readFileSync(built.manifest, "utf8"));
+    for (const path of ["lib/digest.js", "lib/signing.js"]) assert.ok(files.some((file) => file.path === path), path);
   });
 });

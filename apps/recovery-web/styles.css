@@ -144,6 +144,10 @@ fieldset {
   gap: 0 1rem;
 }
 
+.grid.two {
+  grid-template-columns: repeat(2, 1fr);
+}
+
 .grid.three {
   grid-template-columns: repeat(3, 1fr);
 }
@@ -356,6 +360,7 @@ footer {
 
 @media (max-width: 40rem) {
   .grid,
+  .grid.two,
   .grid.three,
   .pairs {
     grid-template-columns: 1fr;

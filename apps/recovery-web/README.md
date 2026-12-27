@@ -32,6 +32,8 @@ pages opened that way.
 5. **All chains.** Compares exported data of one account from several chains, finds the ones that lag behind, and
    builds the transactions each one still needs. A whole history can be saved as one merged recovery descriptor. It
    works offline.
+6. **Sign with two keys.** Signs a `REPLACE` of one key, or a spend for one chain, with two keys the account still has.
+   See [Sign with two keys](#sign-with-two-keys).
 
 ### Other EVM chains
 
@@ -165,6 +167,26 @@ The file is not encrypted. It holds no key, but it shows the history of the acco
 signatures in it: check it with `validateRecoveryDescriptor`, and seal it with `encryptRecoveryBackup` if it should stay
 private.
 
+### Sign with two keys
+
+Panel 6 reads recovery data with the birth segment and every signed update, finds the key behind each seat, and asks
+two of them to sign.
+
+- **Keys it can use:** wallet accounts (kind 4, `eth_signTypedData_v4`) and passkeys (kind 2, WebAuthn with user
+  verification). Kinds 1 and 3 sign raw digests, so the page refuses them: use the SDK.
+- **`REPLACE`** needs both votes and a proof from the new key. The result is valid on every chain. It can be added to
+  the recovery data and taken to panel 3.
+- **Spend** is signed for the network in panel 1, one spend nonce and one expiry. A connected wallet must be on that
+  network. A time that has already passed is refused.
+- Every signature is verified in the page before it is used. Nothing is sent from panel 6.
+- **Signing journal.** Before it asks for a signature, the page records the change in `localStorage`, by account and
+  update nonce, or by account, chain and spend nonce. It then signs that content again if asked, but nothing else at
+  the same place, even if the first attempt was declined or the spend has expired. To repeat a `REPLACE`, use the same
+  salt. The journal belongs to one browser and one origin: it cannot see what was signed elsewhere.
+- Passkeys and WebCrypto need `https` or `localhost`. Signing is refused on a page opened from disk. A passkey signs
+  only for the domain it was enrolled on, or a parent of the host that the page runs on.
+- The page does not read the chain before signing. Check in panel 1 that the data is current, and dry-run the result.
+
 ### Send the transactions
 
 To use a generated command, set `PAYER` to a cast keystore account and `RPC_URL` to an RPC of the target chain. The
@@ -172,11 +194,12 @@ payer only pays gas.
 
 ## Limits
 
-- **It never asks for a private key or a seed phrase, and it cannot sign.** All signatures must already be in the
-  data. New updates and spends are signed elsewhere, for example with the SDK. The only secret it ever asks for is the
-  passphrase of an encrypted backup file, and only when one is loaded.
-- **It does not verify signatures,** including those of PQ certificates and MIGRA. It checks framing, key hashes and
-  commitments. The account contract checks the signatures, and the dry run shows whether it would accept them.
+- **It never asks for a private key or a seed phrase.** It signs only through a wallet or a passkey (panel 6). Other
+  signatures must already be in the data, or be made with the SDK. The only secret it ever asks for is the passphrase
+  of an encrypted backup file, and only when one is loaded.
+- **It does not verify signatures in imported data,** including those of PQ certificates and MIGRA. It checks framing,
+  key hashes and commitments. The account contract checks the signatures, and the dry run shows whether it would accept
+  them. Only the signatures made in panel 6 are verified in the page.
 - **An RPC can lie or leave out logs.** Compare two independent RPCs for anything that matters. The RPC operator also
   sees the IP address and the account being looked up.
 - **A spend is signed for one chain and one nonce.** Calldata does not show which, so dry-run it first.
@@ -192,7 +215,8 @@ payer only pays gas.
 ## Test
 
 The tests run offline on Node.js 22 with no installation. They compare the app with the deployment manifests, the
-shared test vectors and a recorded recovery from Ethereum Sepolia to Arbitrum Sepolia.
+shared test vectors and a recorded recovery from Ethereum Sepolia to Arbitrum Sepolia. Test wallets and passkeys are
+made with the curves of Node. One test also builds and verifies the offline bundle, and is skipped without `python3`.
 
 ```bash
 node --test apps/recovery-web/test/recovery-web.test.mjs

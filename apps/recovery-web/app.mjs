@@ -8,6 +8,8 @@ import "./lib/codec.js";
 import "./lib/planner.js";
 import "./lib/descriptor.js";
 import "./lib/backup.js";
+import "./lib/digest.js";
+import "./lib/signing.js";
 import "./lib/rpc.js";
 import "./lib/history.js";
 import "./lib/multichain.js";

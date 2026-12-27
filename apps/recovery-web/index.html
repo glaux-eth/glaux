@@ -49,6 +49,7 @@
       <a href="#panel-build">3. Calldata</a>
       <a href="#panel-deployment">4. Deployment</a>
       <a href="#panel-catch-up">5. All chains</a>
+      <a href="#panel-sign">6. Sign</a>
     </nav>
 
     <main>
@@ -224,6 +225,129 @@
           </fieldset>
         </form>
         <div id="catch-up-output" class="output" aria-live="polite"></div>
+      </section>
+
+      <section id="panel-sign" class="panel">
+        <h2><span class="number">6</span> Sign with two keys</h2>
+        <p>
+          Replaces one key of the account, or signs a spend for the network in panel 1, with two keys the account still
+          has: a wallet account or a passkey. Your wallet or authenticator keeps the key. Nothing is sent from this
+          panel. Signing needs <code>https</code> or <code>localhost</code>.
+        </p>
+        <form id="sign-form">
+          <fieldset data-app disabled>
+            <label class="field"
+              ><span>Recovery data of the account, with its birth segment and every signed update</span
+              ><textarea
+                id="sign-data"
+                class="code"
+                rows="6"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder='{"birth": "0x…", "blocks": ["0x…"]}'
+              ></textarea>
+            </label>
+            <div class="actions"><button id="sign-use-package" type="button" class="quiet">Copy from panel 3</button></div>
+            <label class="field"
+              ><span>What to sign</span
+              ><select id="sign-op">
+                <option value="replace">Replace one key (REPLACE, valid on every chain)</option>
+                <option value="spend">Spend on the network in panel 1</option>
+              </select>
+            </label>
+            <div class="grid two">
+              <label class="field"
+                ><span>First signing seat</span
+                ><select id="sign-voter-a">
+                  <option value="0" selected>Seat 0</option>
+                  <option value="1">Seat 1</option>
+                  <option value="2">Seat 2</option>
+                  <option value="3">Seat 3</option>
+                </select>
+              </label>
+              <label class="field"
+                ><span>Second signing seat</span
+                ><select id="sign-voter-b">
+                  <option value="0">Seat 0</option>
+                  <option value="1" selected>Seat 1</option>
+                  <option value="2">Seat 2</option>
+                  <option value="3">Seat 3</option>
+                </select>
+              </label>
+            </div>
+            <div id="sign-replace">
+              <div class="grid two">
+                <label class="field"
+                  ><span>Seat to replace</span
+                  ><select id="sign-seat">
+                    <option value="0">Seat 0</option>
+                    <option value="1">Seat 1</option>
+                    <option value="2" selected>Seat 2</option>
+                    <option value="3">Seat 3</option>
+                  </select>
+                </label>
+                <label class="field"
+                  ><span>Kind of the new key</span
+                  ><select id="sign-new-kind">
+                    <option value="4">Wallet account (secp256k1, EIP-712)</option>
+                    <option value="2">Passkey (P-256, WebAuthn)</option>
+                  </select>
+                </label>
+              </div>
+              <label class="field"
+                ><span>New key: the wallet address, or the passkey public key (x then y, 64 bytes of hex)</span
+                ><input id="sign-new-key" class="code" type="text" autocomplete="off" spellcheck="false" placeholder="0x…"
+              /></label>
+              <label class="field"
+                ><span>New salt, 32 bytes. Leave empty for a random one</span
+                ><input id="sign-salt" class="code" type="text" autocomplete="off" spellcheck="false" placeholder="0x…"
+              /></label>
+              <label class="field"
+                ><span>Credential ID of the new passkey, hex, optional</span
+                ><input id="sign-credential-new" class="code" type="text" autocomplete="off" spellcheck="false"
+              /></label>
+            </div>
+            <div id="sign-spend" hidden>
+              <div class="grid two">
+                <label class="field"
+                  ><span>Spend nonce on this network (panel 1 shows it)</span
+                  ><input id="sign-nonce" type="text" inputmode="numeric" autocomplete="off"
+                /></label>
+                <label class="field"
+                  ><span>Valid until, in Unix seconds</span
+                  ><input id="sign-valid-until" type="text" inputmode="numeric" autocomplete="off"
+                /></label>
+              </div>
+              <label class="field"
+                ><span>Calls, as JSON. <code>value</code> is in wei</span
+                ><textarea
+                  id="sign-calls"
+                  class="code"
+                  rows="5"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder='[{"to": "0x…", "value": "0", "minCallGas": 100000, "data": "0x"}]'
+                ></textarea>
+              </label>
+            </div>
+            <div class="grid two">
+              <label class="field"
+                ><span>Credential ID of the first seat, hex, optional</span
+                ><input id="sign-credential-a" class="code" type="text" autocomplete="off" spellcheck="false"
+              /></label>
+              <label class="field"
+                ><span>Credential ID of the second seat, hex, optional</span
+                ><input id="sign-credential-b" class="code" type="text" autocomplete="off" spellcheck="false"
+              /></label>
+            </div>
+            <label class="field"
+              ><span>Domain the passkeys were enrolled on (RP ID), optional</span
+              ><input id="sign-rp-id" type="text" autocomplete="off" spellcheck="false" placeholder="example.org"
+            /></label>
+            <div class="actions"><button id="sign" type="submit">Review</button></div>
+          </fieldset>
+        </form>
+        <div id="sign-output" class="output" aria-live="polite"></div>
       </section>
     </main>
 
