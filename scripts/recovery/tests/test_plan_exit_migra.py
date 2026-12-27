@@ -14,6 +14,8 @@ from eth_utils import keccak
 from scripts.oracle.glaux_oracle import slh as oracle_slh
 from scripts.recovery import chain, cli, codec, crypto, descriptor, signers
 from scripts.recovery.tests.test_chain import (
+    SALT_3,
+    SIGNER_A,
     SIGNER_C,
     SIGNER_D,
     FakeRpcClient,
@@ -23,8 +25,13 @@ from scripts.recovery.tests.test_chain import (
     _pack_state_word,
     _signed_certified_history,
 )
-from scripts.recovery.tests.test_descriptor import _slh_keypairs
-from scripts.recovery.tests.test_pq_cert_regressions import _copy_state, _recorded_descriptor, _signed_migra
+from scripts.recovery.tests.test_descriptor import _build_fixture_descriptor, _slh_keypairs
+from scripts.recovery.tests.test_pq_cert_regressions import (
+    RECORDED_ORDERS,
+    _copy_state,
+    _recorded_descriptor,
+    _signed_migra,
+)
 
 
 def _bundled_migra() -> bytes:
@@ -57,6 +64,41 @@ def _birth_reserve_migra() -> bytes:
     )
 
 
+@functools.cache
+def _reserve_update_descriptor() -> descriptor.RecoveryDescriptor:
+    """Sign once an account born without a reserve: REPLACE, INIT_RESERVE, REPLACE, and a MIGRA for that reserve."""
+    fixture = descriptor.load_descriptor_json(json.dumps(_build_fixture_descriptor()))
+    desc = dataclasses.replace(fixture, updates=fixture.updates[:2], snapshots=())
+    state = descriptor.validate_descriptor(desc)
+    block, _ = signers.build_update_block(
+        state,
+        voter0=(2, SIGNER_C),
+        voter1=(3, SIGNER_D),
+        op=crypto.OP_REPLACE,
+        index=0,
+        new_salt=SALT_3,
+        new_signer=SIGNER_A,
+    )
+    digest = crypto.migra_digest(
+        desc.account, state.pq_root, crypto.ZERO_ADDRESS, crypto.ZERO_WORD, crypto.ZERO_WORD
+    )
+    # The INIT_RESERVE of the fixture puts the two reserve keys at positions 0 and 2.
+    legs = tuple(
+        codec.PqSig(index=idx, pk=pk, sig=oracle_slh.sign(sk, digest))
+        for idx, (sk, pk) in zip((0, 2), _slh_keypairs(), strict=True)
+    )
+    migra = codec.MigraPayload(
+        certificates=(),
+        opening=codec.PqOpening(pq_epoch=state.pq_epoch, key_ids=state.key_ids, pq_root=state.pq_root),
+        module=crypto.ZERO_ADDRESS,
+        module_code_hash=crypto.ZERO_WORD,
+        init_policy_hash=crypto.ZERO_WORD,
+        pair=codec.PqPair(a=legs[0], b=legs[1]),
+    )
+    record = descriptor.UpdateRecord(update_nonce=3, op="REPLACE", block_bytes=codec.encode_update_block(block))
+    return dataclasses.replace(desc, updates=(*desc.updates, record), migra=codec.encode_migra_calldata(migra))
+
+
 def _untouched_rpc() -> FakeRpcClient:
     return FakeRpcClient(chain_id=8453, head_block=10)
 
@@ -77,10 +119,12 @@ def _plan(
 ) -> tuple[signers.PreparedTx, ...]:
     """Plan everything `desc` holds for the copy behind `rpc`, as `plan-exit` does."""
     view = chain.reconstruct_with_descriptor(rpc, desc)
+    # MODE_PQ closed the updates a migrated copy never ran.
+    pending = () if view.state is not None and view.state.mode_pq else view.pending_updates
     return signers.build_catchup_transactions(
         view,
         deployment=desc.deployment,
-        updates=tuple(codec.parse_update_block(record.block_bytes, 0)[0] for record in view.pending_updates),
+        updates=tuple(codec.parse_update_block(record.block_bytes, 0)[0] for record in pending),
         pq_changes=signers.pending_pq_changes(view, desc),
         migra=migra,
     )
@@ -130,16 +174,16 @@ def test_plan_exit_without_the_flag_warns_and_leaves_migra_out(
 
 @pytest.mark.parametrize("holder", ["descriptor", "snapshot"])
 @pytest.mark.parametrize(
-    ("ran", "expected"),
+    ("ran", "expected", "skipped"),
     [
-        ("untouched", ["entry(birth)+pqCert[pq_epoch=2]", "config[0]", "migra[pq_epoch=2]"]),
-        ("nothing", ["pqCert[pq_epoch=2]", "config[0]", "migra[pq_epoch=2]"]),
-        ("certificate", ["config[0]", "migra[pq_epoch=2]"]),
-        ("both", ["migra[pq_epoch=2]"]),
+        ("untouched", ["entry(birth)+pqCert[pq_epoch=2]", "migra[pq_epoch=2]"], [1]),
+        ("nothing", ["pqCert[pq_epoch=2]", "migra[pq_epoch=2]"], [1]),
+        ("certificate", ["migra[pq_epoch=2]"], [1]),
+        ("both", ["migra[pq_epoch=2]"], []),
     ],
 )
-def test_plan_exit_includes_migra_after_the_pending_operations(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], holder: str, ran: str, expected: list[str]
+def test_plan_exit_includes_migra_before_the_updates_it_closes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], holder: str, ran: str, expected: list[str], skipped: list[int]
 ) -> None:
     desc = _certified_descriptor()
     if holder == "descriptor":
@@ -153,6 +197,9 @@ def test_plan_exit_includes_migra_after_the_pending_operations(
     assert [tx["description"] for tx in plan["transactions"]] == expected
     assert plan["tx_count"] == len(expected)
     assert (plan["pending_migra"], plan["migra_included"]) == (True, True)
+    assert plan["pending_update_nonces"] == plan["skipped_update_nonces"] == skipped
+    assert (cli._SUPERSEDED_UPDATES_WARNING + "1" in plan["warnings"]) is bool(skipped)
+    assert (cli._SUPERSEDED_UPDATES_WARNING in err) is bool(skipped)
     assert not any("glaux.migra" in warning for warning in plan["warnings"])
     assert "glaux.migra" not in err
     last = plan["transactions"][-1]
@@ -180,26 +227,125 @@ def test_untouched_copy_gets_birth_and_migra_in_one_entry_transaction(
     assert plan["transactions"][0]["calldata_bytes"] == len(tx.calldata)
 
 
-def test_migra_carries_exactly_the_certificates_the_copy_still_lacks() -> None:
-    # The update comes last, so the certificate goes out before it and MIGRA carries nothing.
-    first = dataclasses.replace(_recorded_descriptor("certificate-first"), migra=_bundled_migra())
-    txs = _plan(_certified_copy_rpc(_copy_state("nothing"), chain_id=10), first, first.migra)
-    assert [tx.description for tx in txs] == ["pqCert[pq_epoch=2]", "config[0]", "migra[pq_epoch=2]"]
-    assert txs[-1].calldata == _signed_migra()
-
-    # The certificate comes last: it travels inside MIGRA and is not sent on its own.
-    last = dataclasses.replace(_recorded_descriptor("update-first"), migra=_bundled_migra())
-    txs = _plan(_certified_copy_rpc(_copy_state("nothing"), chain_id=10), last, last.migra)
-    assert [tx.description for tx in txs] == ["config[0]", "migra[pq_epoch=2]"]
-    assert txs[-1].calldata == _bundled_migra()
-    assert {tx.to for tx in txs} == {last.account}
-    txs = _plan(_untouched_rpc(), last, last.migra)
-    assert [tx.description for tx in txs] == ["entry(birth)+config[0]", "migra[pq_epoch=2]"]
-    assert [tx.to for tx in txs] == [_deployment().entry, last.account]
+@pytest.mark.parametrize("order", RECORDED_ORDERS)
+def test_migra_carries_exactly_the_certificates_the_copy_still_lacks(order: str) -> None:
+    # The certificate travels inside MIGRA wherever the history records it, and the update is left out.
+    desc = dataclasses.replace(_recorded_descriptor(order), migra=_bundled_migra())
+    for ran in ("nothing", "update"):
+        (tx,) = _plan(_certified_copy_rpc(_copy_state(ran), chain_id=10), desc, desc.migra)
+        assert (tx.to, tx.description, tx.calldata) == (desc.account, "migra[pq_epoch=2]", _bundled_migra())
+    (tx,) = _plan(_untouched_rpc(), desc, desc.migra)
+    assert (tx.to, tx.description) == (_deployment().entry, "entry(birth)+migra[pq_epoch=2]")
+    assert codec.parse_entry_payload(tx.calldata).account_calldata == _bundled_migra()
 
     # The copy ran the certificate already.
-    (tx,) = _plan(_certified_copy_rpc(_copy_state("both"), chain_id=10), last, last.migra)
-    assert (tx.to, tx.calldata) == (last.account, _signed_migra())
+    for ran in ("certificate", "both"):
+        (tx,) = _plan(_certified_copy_rpc(_copy_state(ran), chain_id=10), desc, desc.migra)
+        assert (tx.to, tx.calldata) == (desc.account, _signed_migra())
+
+
+def test_certificate_recorded_after_a_skipped_update_opens_the_configuration_the_copy_holds() -> None:
+    # MIGRA holds no certificate here, so the one it needs goes first, on the birth configuration.
+    _, birth_seg, _, _, _ = _signed_certified_history()
+    desc = dataclasses.replace(_recorded_descriptor("update-first"), migra=_signed_migra())
+    txs = _plan(_certified_copy_rpc(_copy_state("nothing"), chain_id=10), desc, desc.migra)
+    assert [tx.description for tx in txs] == ["pqCert[pq_epoch=2]", "migra[pq_epoch=2]"]
+    (sent,) = codec.parse_pq_cert_calldata(txs[0].calldata, mode_pq=False).certificates
+    assert sent.opening == birth_seg.opening
+
+
+@pytest.mark.parametrize("order", RECORDED_ORDERS)
+@pytest.mark.parametrize("untouched", [True, False])
+def test_early_migra_goes_before_a_later_certificate_and_drops_the_update(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], order: str, untouched: bool
+) -> None:
+    _, _, change, _, _ = _signed_certified_history()
+    desc = dataclasses.replace(_recorded_descriptor(order), migra=_birth_reserve_migra())
+
+    def rpc() -> FakeRpcClient:
+        return _untouched_rpc() if untouched else _certified_copy_rpc(_copy_state("nothing"), chain_id=10)
+
+    first, second = _plan(rpc(), desc, desc.migra)
+    prefix = "entry(birth)+" if untouched else ""
+    assert [first.description, second.description] == [prefix + "migra[pq_epoch=1]", "pqCert[pq_epoch=2]"]
+    sent = codec.parse_entry_payload(first.calldata).account_calldata if untouched else first.calldata
+    assert sent == _birth_reserve_migra()
+    (cert,) = codec.parse_pq_cert_calldata(second.calldata, mode_pq=True).certificates
+    assert cert == descriptor.parse_change_certificate(change)
+
+    code, out, err = _run_cli(tmp_path, capsys, desc, rpc(), "--include-migra")
+    plan = json.loads(out)
+    assert code == 0
+    assert [tx["description"] for tx in plan["transactions"]] == [first.description, second.description]
+    assert (plan["pending_update_nonces"], plan["skipped_update_nonces"]) == ([1], [1])
+    assert cli._SUPERSEDED_UPDATES_WARNING + "1" in plan["warnings"]
+    assert cli._SUPERSEDED_UPDATES_WARNING in err
+
+
+@pytest.mark.parametrize(
+    ("ran", "expected", "skipped"),
+    [
+        (None, ["entry(birth)+config[0]", "config[1]", "migra[pq_epoch=1]"], [3]),
+        (0, ["config[0]", "config[1]", "migra[pq_epoch=1]"], [3]),
+        (1, ["config[0]", "migra[pq_epoch=1]"], [3]),
+        (2, ["migra[pq_epoch=1]"], [3]),
+        (3, ["migra[pq_epoch=1]"], []),
+    ],
+)
+def test_early_migra_waits_only_for_the_last_init_reserve(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], ran: int | None, expected: list[str], skipped: list[int]
+) -> None:
+    desc = _reserve_update_descriptor()
+
+    def rpc() -> FakeRpcClient:
+        if ran is None:
+            return _untouched_rpc()
+        history = dataclasses.replace(desc, updates=desc.updates[:ran], migra=None)
+        state = descriptor.validate_descriptor(history, verify_signatures=False)
+        return _certified_copy_rpc(state, chain_id=10)
+
+    txs = _plan(rpc(), desc, desc.migra)
+    assert [tx.description for tx in txs] == expected
+    assert txs[-1].calldata == desc.migra
+    if len(txs) > 1:
+        # The INIT_RESERVE goes out right before MIGRA, and the REPLACE behind it never does.
+        assert codec.parse_config_calldata(txs[-2].calldata).op == crypto.OP_INIT_RESERVE
+
+    code, out, _ = _run_cli(tmp_path, capsys, desc, rpc(), "--include-migra")
+    plan = json.loads(out)
+    assert code == 0
+    assert [tx["description"] for tx in plan["transactions"]] == expected
+    assert plan["skipped_update_nonces"] == skipped
+    assert (cli._SUPERSEDED_UPDATES_WARNING + "3" in plan["warnings"]) is bool(skipped)
+
+    # Without the flag every pending update is still planned.
+    code, out, _ = _run_cli(tmp_path, capsys, desc, rpc())
+    plan = json.loads(out)
+    assert (code, plan["tx_count"], plan["skipped_update_nonces"]) == (0, 3 - (ran or 0), [])
+
+
+@pytest.mark.parametrize("order", RECORDED_ORDERS)
+@pytest.mark.parametrize("flags", [(), ("--include-migra",)])
+def test_plan_exit_skips_the_closed_updates_of_a_copy_that_migrated_early(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], order: str, flags: tuple[str, ...]
+) -> None:
+    # The copy migrated on its birth reserve: the update never ran, and the certificate is still pending. When the
+    # history records the certificate after that update, it runs at the live update nonce all the same.
+    _, _, change, _, _ = _signed_certified_history()
+    desc = dataclasses.replace(_recorded_descriptor(order), migra=_birth_reserve_migra())
+    code, out, err = _run_cli(tmp_path, capsys, desc, _migrated_rpc("nothing"), *flags)
+    plan = json.loads(out)
+    assert code == 0
+    assert [tx["description"] for tx in plan["transactions"]] == ["pqCert[pq_epoch=2]"]
+    assert (plan["pending_update_nonces"], plan["skipped_update_nonces"]) == ([1], [1])
+    assert plan["pending_pq_epochs"] == [2]
+    assert (plan["pending_migra"], plan["migra_included"]) == (False, False)
+    assert cli._CLOSED_UPDATES_WARNING + "1" in plan["warnings"]
+    assert cli._CLOSED_UPDATES_WARNING in err
+
+    (tx,) = _plan(_migrated_rpc("nothing"), desc, desc.migra if flags else None)
+    (sent,) = codec.parse_pq_cert_calldata(tx.calldata, mode_pq=True).certificates
+    assert (tx.to, sent) == (desc.account, descriptor.parse_change_certificate(change))
 
 
 def test_oversized_migra_sends_its_certificates_first(monkeypatch: pytest.MonkeyPatch) -> None:

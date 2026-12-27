@@ -806,7 +806,8 @@ def pending_pq_changes(
     The certificates a view reconciled with `desc` lists are a prefix of those of `desc`, each at the place this copy
     ran it (`chain.reconstruct_with_descriptor`), so the two are compared without `after_update_nonce`; any other view
     raises `SignerError`. A certificate the copy has not run is placed at or after its live update nonce: a copy that
-    ran an update before a certificate recorded ahead of it receives that certificate next.
+    ran an update before a certificate recorded ahead of it receives that certificate next. Under MODE_PQ the update
+    nonce never moves again, so every pending certificate is placed at the live one.
     """
     applied = view.pq_changes
 
@@ -816,8 +817,9 @@ def pending_pq_changes(
     if unplaced(desc.pq_changes[: len(applied)]) != unplaced(applied):
         raise SignerError("the certificates the view applied are not a prefix of those of the descriptor")
     live_nonce = 0 if view.needs_birth or view.state is None else view.state.update_nonce
+    closed = view.state is not None and view.state.mode_pq
     return tuple(
-        replace(change, after_update_nonce=max(change.after_update_nonce, live_nonce))
+        replace(change, after_update_nonce=live_nonce if closed else max(change.after_update_nonce, live_nonce))
         for change in desc.pq_changes[len(applied) :]
     )
 
@@ -849,25 +851,47 @@ def _parse_migra(calldata: bytes) -> codec.MigraPayload:
     return migra
 
 
+def updates_before_migra(updates: Sequence[codec.UpdateBlock]) -> int:
+    """Return how many of the pending `updates` must run before MIGRA: those up to the last `INIT_RESERVE`.
+
+    MIGRA and the certificates in front of it need a reserve of two keys, which only a birth or an `INIT_RESERVE`
+    builds. A reserve that has two keys accepts no further `INIT_RESERVE`, so every pending one is still needed, and
+    so are the updates it builds on. MIGRA closes all the updates behind the last one.
+    """
+    return max((count for count, block in enumerate(updates, start=1) if block.op == crypto.OP_INIT_RESERVE), default=0)
+
+
 def _split_migra_steps(
-    steps: Sequence[_Step], migra: codec.MigraPayload
+    start_nonce: int, steps: Sequence[_Step], migra: codec.MigraPayload
 ) -> tuple[list[_Step], list[_Step], list[_Step]]:
     """Split `steps` into those sent before MIGRA, the certificates MIGRA carries, and those sent after it.
 
-    A certificate that MIGRA holds and that no update follows travels inside it: there it opens the reserve alone, so
-    no classical update can land in between and stale it. MIGRA is signed for one reserve, so later certificates
-    follow it.
+    MIGRA goes out as early as its reserve allows: a classical update in front of it leaves the classical keys in
+    charge for longer. Only the updates of `updates_before_migra` stay, the others are left out. Certificates commute
+    with updates (Specification §6.3), so one recorded after an update left out runs after the last one kept. The
+    certificates MIGRA holds travel inside it: there each opens the reserve alone, so no classical update can land in
+    between and stale it. MIGRA is signed for one reserve, so later certificates follow it.
     """
     epochs = [step.change.pq_epoch for step in steps if step.change is not None]
     if any(current <= previous for previous, current in zip(epochs, epochs[1:])):
         raise SignerError("pending certificate epochs must be strictly increasing")
     end = migra.opening.pq_epoch
     start = end - len(migra.certificates)
-    before = list(steps)
+    last_nonce = start_nonce + updates_before_migra([step.block for step in steps if step.block is not None])
+    before: list[_Step] = []
     carried: list[_Step] = []
     after: list[_Step] = []
-    while before and (change := before[-1].change) is not None and change.pq_epoch > start:
-        (after if change.pq_epoch > end else carried).insert(0, before.pop())
+    nonce = start_nonce
+    for step in steps:
+        change = step.change
+        if change is None:
+            nonce += 1
+            if nonce <= last_nonce:
+                before.append(step)
+            continue
+        placed = replace(change, after_update_nonce=min(change.after_update_nonce, last_nonce))
+        group = before if change.pq_epoch <= start else carried if change.pq_epoch <= end else after
+        group.append(replace(step, change=placed))
     return before, carried, after
 
 
@@ -943,11 +967,13 @@ def build_catchup_transactions(
     transaction reverts with `BadConfig()`; a certificate without its signed bytes raises `SignerError`.
 
     `migra` is signed `glaux.migra` calldata (`descriptor_migra`). By default none is planned, and `plan-exit` reports
-    one the descriptor holds as `pending_migra`. When given, it follows every pending update and the certificates
-    those need, and carries the certificates it holds that no update follows (`_split_migra_steps`). With nothing
-    before it, the birth of an untouched copy and MIGRA share one `GlauxEntry` transaction. A MIGRA signed for another
-    reserve than the one the plan reaches raises `SignerError`, and so does a `spend` next to it: MODE_PQ closes
-    classical spends. A copy already in MODE_PQ gets no MIGRA.
+    one the descriptor holds as `pending_migra`. When given, it goes out as soon as the copy holds the reserve it
+    starts from (`_split_migra_steps`): only the updates up to the last pending `INIT_RESERVE` and the certificates of
+    earlier reserves precede it, it carries the certificates it holds, and later ones follow it in MODE_PQ. The other
+    `updates` are left out, since MODE_PQ closes them for good (`updates_before_migra` counts those kept). With
+    nothing before it, the birth of an untouched copy and MIGRA share one `GlauxEntry` transaction. A MIGRA signed for
+    another reserve than the one the plan reaches raises `SignerError`, and so does a `spend` next to it: MODE_PQ
+    closes classical spends. A copy already in MODE_PQ gets no MIGRA, and `updates` given for it raise `SignerError`.
 
     With a spend, the updates after the last certificate travel in one `updateAndSpend` (the excess beyond
     `chunk_size` first, through `glaux.config`); everything before goes out one transaction per operation.
@@ -977,7 +1003,7 @@ def build_catchup_transactions(
     if mode_pq:
         migration = None
     if migration is not None:
-        steps, carried, after_migra = _split_migra_steps(steps, migration)
+        steps, carried, after_migra = _split_migra_steps(start_nonce, steps, migration)
     met = _require_operations_chain(view, deployment, birth_seg, steps, spend)
     txs: list[PreparedTx] = []
     needs_birth = view.needs_birth
