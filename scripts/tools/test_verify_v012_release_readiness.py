@@ -22,9 +22,11 @@ LOCK = "codehash.lock"
 PACKAGE = "sdk/package.json"
 CHANGELOG = "CHANGELOG.md"
 MANIFEST = "deploy/glaux-k1-testnet-candidate.json"
+ACTIVE_MANIFEST = "deploy/glaux-k2-testnet-candidate.json"
 PROTECTED = ("docs", "deploy", "sdk", "scripts", "src", ".github", "lib", "apps", "test")
 REQUIRED = (
     MANIFEST,
+    ACTIVE_MANIFEST,
     CHANGELOG,
     "docs/device-probe/index.html",
     "docs/adr-pre-canonical-v1.md",
@@ -318,14 +320,54 @@ def test_corrupt_manifest(repo, keys, value, error):
     failure(repo, MANIFEST, error)
 
 
+@pytest.mark.parametrize(
+    "keys,value,error",
+    [
+        (("canonical",), True, "expected pre-canonical deployment"),
+        (("nick_dag", "nodes", 3, "salt"), "0x" + "12" * 32, "R salt differs from release pin"),
+        (("steps", 4, "calldata"), "0x" + "12" * 64, "I calldata does not start with its salt"),
+        (("steps", 5, "calldata"), "0xabc", "invalid calldata for E"),
+        (("steps", 2, "calldata"), "0x" + "12" * 64, "C calldata differs from release pin"),
+        (("checks_hash",), None, "expected checks_hash object"),
+        (("checks_hash", "pins", "COLD_HASH"), "0x" + "12" * 32, "checks_hash.pins.COLD_HASH differs from DAG"),
+    ],
+)
+def test_corrupt_active_manifest(repo, keys, value, error):
+    manifest = read(repo / ACTIVE_MANIFEST)
+    obj = manifest
+    for key in keys[:-1]:
+        obj = obj[key]
+    obj[keys[-1]] = value
+    write(repo / ACTIVE_MANIFEST, manifest)
+    _, report = failure(repo, ACTIVE_MANIFEST, error)
+    assert report["errors"] == [f"{ACTIVE_MANIFEST}: {error}"]
+
+
+@pytest.mark.parametrize("index,role", [(3, "R"), (4, "I"), (5, "E")])
+@pytest.mark.parametrize("field,size", [("address", 20), ("runtime_codehash", 32), ("initcode_keccak", 32)])
+def test_active_manifest_cannot_override_its_pins(repo, index, role, field, size):
+    manifest = read(repo / ACTIVE_MANIFEST)
+    forged = "0x" + "12" * size
+    if field == "address":
+        manifest["addresses"]["Entry" if role == "E" else role] = forged
+    manifest["nick_dag"]["nodes"][index][field] = manifest["steps"][index][field] = forged
+    write(repo / ACTIVE_MANIFEST, manifest)
+    failure(repo, ACTIVE_MANIFEST, f"{role} {field} differs from release pin")
+
+
+def test_deployed_candidate_cannot_stand_in_for_the_active_one(repo):
+    shutil.copyfile(repo / MANIFEST, repo / ACTIVE_MANIFEST)
+    failure(repo, ACTIVE_MANIFEST, "R address differs from release pin")
+
+
 @pytest.mark.parametrize("filename", [*RECORDS, LOCK, PACKAGE, *REQUIRED])
 def test_missing_required_input(repo, filename):
     (repo / filename).unlink()
-    regular_file_input = filename in (*RECORDS, LOCK, PACKAGE, MANIFEST, CHANGELOG)
+    regular_file_input = filename in (*RECORDS, LOCK, PACKAGE, MANIFEST, ACTIVE_MANIFEST, CHANGELOG)
     failure(repo, filename, "expected a regular file" if regular_file_input else "expected a non-empty regular file")
 
 
-@pytest.mark.parametrize("filename", [RECORDS[1], LOCK, PACKAGE, MANIFEST])
+@pytest.mark.parametrize("filename", [RECORDS[1], LOCK, PACKAGE, MANIFEST, ACTIVE_MANIFEST])
 @pytest.mark.parametrize("bad", [b"{", b"\xff", b"[]", b"\xef\xbb\xbf"])
 def test_invalid_json(repo, filename, bad):
     path = repo / filename

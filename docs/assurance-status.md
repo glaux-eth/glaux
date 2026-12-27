@@ -10,7 +10,7 @@ The [`v0.11.0` measurements](evidence.md#v0110-module-and-client-evidence) cover
 
 | Check | Evidence or configuration | Reproduce |
 |---|---|---|
-| Frozen core | Six contracts frozen at `v0.6.0` (`d7dfcb46`). [`codehash.lock`](../codehash.lock) pins 49 entries (41 at `v0.11.0`, plus `StarkBatchAggregatorV2`, `GlauxActivation`, `GlauxStagioniEscrow`, `GlauxDefiSessionValidator` and four capability fragment entries), all `canonical: false`. | `.venv/bin/python scripts/tools/codehash_lock.py --check --out cache/codehash-default` |
+| Core contracts | Six contracts: `v0.6.0` (`d7dfcb46`) deployed on four Sepolia testnets; `v0.15.0` candidate rotates `GlauxAccount`, `GlauxCold`, and `GlauxEntry` (see [pre-canonical v1 decisions](adr-pre-canonical-v1.md#3-v0150-core-cut)). [`codehash.lock`](../codehash.lock) pins 49 entries (41 at `v0.11.0`, plus `StarkBatchAggregatorV2`, `GlauxActivation`, `GlauxStagioniEscrow`, `GlauxDefiSessionValidator` and four capability fragment entries), all `canonical: false`. | `.venv/bin/python scripts/tools/codehash_lock.py --check --out cache/codehash-default` |
 | Prague and Osaka bytecode | Creation and runtime bytecode matched for all 41 entries at `v0.11.0`. | `.venv/bin/python scripts/tools/profile_bytecode_identity.py --a cache/codehash-default --b cache/codehash-osaka` |
 | Differential tests against the Python oracle | 15,057 vectors across 64 parity files | `forge test --offline --match-path 'test/parity/ParityRead.t.sol'` |
 | SLH-DSA differential and NIST ACVP tests | Included in the CI Solidity runs | `forge test --offline --match-path 'test/slh/*.t.sol'` |
@@ -47,7 +47,7 @@ python3 -I -S -B scripts/tools/verify_recovery_proof.py \
 | Proposed audit | Scope | Size | Status |
 |---|---|---|---|
 | A | [`slh-dsa-verifier`](https://github.com/glaux-eth/slh-dsa-verifier), the standalone SLH-DSA-SHA2-128s verifier | [`src/GlauxSlhVerifier.sol`](../src/GlauxSlhVerifier.sol) has 120 SLOC in this checkout (158 lines minus 5 blank and 33 comment-only lines). | Open, pending funding |
-| B | Six Glaux core contracts frozen at `v0.6.0` | [Runtime bytes](evidence.md#candidate-contract-sizes): `GlauxAccount` 22,956, `GlauxChecks` 21,687, `GlauxCold` 20,794, `GlauxEntry` 6,250, `P256Verifier` 3,470, `GlauxSlhVerifier` 2,058 | Open, pending funding |
+| B | Six Glaux core contracts (`v0.6.0` deployed / `v0.15.0` candidate) | Runtime bytes ([`v0.6.0`](evidence.md#candidate-contract-sizes) / `v0.15.0` `out/`): `GlauxAccount` 22,956 / 22,851, `GlauxChecks` 21,687, `GlauxCold` 20,794 / 20,775, `GlauxEntry` 6,250, `P256Verifier` 3,470, `GlauxSlhVerifier` 2,058 | Open, pending funding |
 
 The opt-in contracts in `src/modules/` and `src/upgrades/` are outside both proposed audits and need their own review. [Core audit scope](adr-pre-canonical-v1.md#5-supported-scope-and-erc-777-reception)
 

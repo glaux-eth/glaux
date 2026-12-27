@@ -3,6 +3,8 @@
 By default the target release is read from the top versioned heading in
 CHANGELOG.md (must be >= v0.12.0) and must match sdk/package.json. Pass
 --release vX.Y.Z to assert a specific release tag (>= v0.12.0).
+The chain records are bound to the deployed v0.12.0 candidate (k1). codehash.lock
+is bound to the current build candidate (k2), which has no chain records yet.
 Use --evidence 46=report.json (repeat for issues 3, 4, 46, 47 or 5) to inventory
 local reports by SHA-256. Each must identify its issue (e.g. 46 or "46") and
 the target release. Use --require-evidence to require all five reports.
@@ -44,7 +46,10 @@ CORE = {
 LOCK = "codehash.lock"
 PACKAGE = "sdk/package.json"
 CHANGELOG = "CHANGELOG.md"
+# The deployed v0.12.0 candidate, bound to deploy/chains.
 MANIFEST = "deploy/glaux-k1-testnet-candidate.json"
+# The candidate of the current build, bound to codehash.lock.
+ACTIVE_MANIFEST = "deploy/glaux-k2-testnet-candidate.json"
 MANIFEST_SCHEMA = "create2-dag-manifest/1"
 SEMVER_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[\w.-]+)?(?:\+[\w.-]+)?", re.ASCII)
 CHANGELOG_HEADING_RE = re.compile(r"^## \[([^\]]+)\](?:\s|$)")
@@ -102,8 +107,31 @@ RELEASE_PIN = {
         "calldata_sha256": "d9a23f4ae1d72d699923eba1281fd9ba05dbec880d3c07d60e398d50db448278",
     },
 }
+# Current v0.15.0 candidate. F, V and C are unchanged. R, I and E have no calldata digest here:
+# check_checks_hash.py --manifest verifies their creation code against the build.
+ACTIVE_PIN = RELEASE_PIN | {
+    "R": {
+        "address": "0x751d12235d348543E8e1E565653D6A9Af6487909",
+        "runtime_codehash": "0x7b694b0b144a6b8bbc080f81fae2a5e00ee4f4e611aa87e96a3c75e8c85e51b0",
+        "initcode_keccak": "0xa9d625bce0d376058bd2268c4bc8286908f94a6ae71a4f7b75466664c3f966ae",
+        "salt": RELEASE_PIN["R"]["salt"],
+    },
+    "I": {
+        "address": "0x515cb09D86E877D03A4eFd7cABA6de408d3b5C62",
+        "runtime_codehash": "0x676707f5bd1776d4b4d671d11a84265636dd73c042f5de0b6612fa93a4961304",
+        "initcode_keccak": "0x613b17bc26f45723db5fa6f8f1bc7e51497f2704220c9b822c0ce1be1078e907",
+        "salt": RELEASE_PIN["I"]["salt"],
+    },
+    "E": {
+        "address": "0x4F0608B99569C1691E25a3837E2e8acC91fd3230",
+        "runtime_codehash": "0xf11a3688c8ce5166c7a6cc53705824b96f67d1a6f9ee03a927c1e4f43a4be74c",
+        "initcode_keccak": "0xdc6b0420a0870c78755749532aee36c83dae9c92bba52f7a35d472ec7aeef3ff",
+        "salt": RELEASE_PIN["E"]["salt"],
+    },
+}
 REQUIRED = (
     MANIFEST,
+    ACTIVE_MANIFEST,
     CHANGELOG,
     "docs/device-probe/index.html",
     "docs/adr-pre-canonical-v1.md",
@@ -128,7 +156,6 @@ class Finding(Exception):
 class Candidate(NamedTuple):
     nodes: dict[str, dict]
     transactions: dict[int, dict[str, str]]
-    templates: dict[str, dict]
 
 
 def require(condition, message):
@@ -324,8 +351,7 @@ def is_nick(value):
     return isinstance(value, str) and value.lower() == NICK
 
 
-def check_deployment(role, node, step, nodes):
-    pin = RELEASE_PIN[role]
+def check_deployment(role, node, step, nodes, pin):
     # Address, runtime and initcode have already been matched across both representations.
     require(node["address"].lower() == pin["address"].lower(), f"{role} address differs from release pin")
     for field in ("runtime_codehash", "initcode_keccak"):
@@ -340,11 +366,15 @@ def check_deployment(role, node, step, nodes):
         isinstance(calldata, str) and len(calldata) % 2 == 0 and re.fullmatch("0x[0-9a-fA-F]+", calldata),
         f"invalid calldata for {role}",
     )
-    digest = hashlib.sha256(bytes.fromhex(calldata[2:])).hexdigest()
-    require(digest == pin["calldata_sha256"], f"{role} calldata differs from release pin")
+    if "calldata_sha256" in pin:
+        digest = hashlib.sha256(bytes.fromhex(calldata[2:])).hexdigest()
+        require(digest == pin["calldata_sha256"], f"{role} calldata differs from release pin")
+    else:
+        require(calldata[:66].lower() == pin["salt"], f"{role} calldata does not start with its salt")
 
 
-def check_manifest(manifest):
+def check_candidate(manifest, pins):
+    """Check a candidate against its pins. Return its DAG nodes and build templates."""
     require(manifest.get("schema") == MANIFEST_SCHEMA, "unexpected manifest schema")
     require(manifest.get("canonical") is False, "expected pre-canonical deployment")
     require(manifest.get("deployable") is True, "expected deployable candidate")
@@ -362,12 +392,16 @@ def check_manifest(manifest):
         require(
             steps[role].get("initcode_keccak") == node["initcode_keccak"], f"steps initcode differs from DAG for {role}"
         )
-        check_deployment(role, node, steps[role], nodes)
+        check_deployment(role, node, steps[role], nodes, pins[role])
 
     checks = object_field(manifest, "checks_hash")
     require(type(checks.get("version")) is int and checks["version"] == 2, "wrong checks_hash version")
     require(checks.get("mode") == "pre-canonical", "wrong checks_hash mode")
-    templates = check_pins(checks, object_field(manifest, "pins"), nodes)
+    return nodes, check_pins(checks, object_field(manifest, "pins"), nodes)
+
+
+def check_manifest(manifest):
+    nodes, _ = check_candidate(manifest, RELEASE_PIN)
     chains = object_field(manifest, "chains")
     require(set(chains) == set(CHAINS.values()), "unexpected Tier 1 chains")
     transactions = {}
@@ -384,7 +418,7 @@ def check_manifest(manifest):
             require(tx.lower() not in seen, "duplicate manifest tx_hash")
             seen.add(tx.lower())
             transactions[chain][role] = tx
-    return Candidate(nodes, transactions, templates)
+    return Candidate(nodes, transactions)
 
 
 def bind_record(record, candidate):
@@ -486,6 +520,13 @@ def verify(root, evidence, require_evidence=False, target_release=None):
     except Finding as exc:
         errors.append(f"{MANIFEST}: {exc}")
 
+    templates = None
+    try:
+        active, _ = read_object(root / ACTIVE_MANIFEST)
+        _, templates = check_candidate(active, ACTIVE_PIN)
+    except Finding as exc:
+        errors.append(f"{ACTIVE_MANIFEST}: {exc}")
+
     records = {}
     for chain, filename in RECORDS.items():
         try:
@@ -512,7 +553,7 @@ def verify(root, evidence, require_evidence=False, target_release=None):
     sdk = None
     try:
         lock, _ = read_object(root / LOCK)
-        check_lock(lock, candidate.templates if candidate else None)
+        check_lock(lock, templates)
     except Finding as exc:
         errors.append(f"{LOCK}: {exc}")
     try:
@@ -522,7 +563,7 @@ def verify(root, evidence, require_evidence=False, target_release=None):
         errors.append(f"{PACKAGE}: {exc}")
 
     for filename in REQUIRED:
-        if filename in (MANIFEST, CHANGELOG):
+        if filename in (MANIFEST, ACTIVE_MANIFEST, CHANGELOG):
             continue  # Already read and validated above.
         path = root / filename
         try:

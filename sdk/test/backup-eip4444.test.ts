@@ -8,7 +8,7 @@ import { create2Address } from "../src/commitment.js";
 import { encodeBirthSegment } from "../src/codec/operations.js";
 import { hashOpeningCommitment } from "../src/codec/primitives.js";
 import { ZERO_ADDRESS, ZERO_WORD } from "../src/constants.js";
-import { TESTNET_CANDIDATE_K1_MANIFEST, deploymentInitHash } from "../src/deployments.js";
+import { TESTNET_CANDIDATE_K2_MANIFEST, deploymentInitHash } from "../src/deployments.js";
 import { birthDigest } from "../src/digests.js";
 import { CodecError, CommitmentError, NonCanonicalManifestError, SignerError } from "../src/errors.js";
 import {
@@ -20,7 +20,7 @@ import {
 } from "../src/recovery/descriptor.js";
 import { Secp256k1RawSigner } from "../src/signers/secp256k1Raw.js";
 
-const manifest = TESTNET_CANDIDATE_K1_MANIFEST;
+const manifest = TESTNET_CANDIDATE_K2_MANIFEST;
 
 async function signedBirth(): Promise<RecoveryDescriptor> {
   const deployment = {

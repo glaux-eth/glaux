@@ -144,10 +144,7 @@ abstract contract CoreTestBase is Test {
 
     function etchDelegationVersion(address target, bytes3 prefix) internal {
         bytes memory code = abi.encodePacked(prefix, IMPL);
-        try vm.etch(target, code) {}
-        catch {
-            vm.skip(true, "The test EVM cannot etch this delegation version");
-        }
+        vm.etch(target, code);
         assertEq(target.code, code);
     }
 

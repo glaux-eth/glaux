@@ -12,7 +12,7 @@ import {
   CodecError, CommitmentError, DEFAULT_PROTOCOL_VERSION, DESCRIPTOR_SCHEMA,
   InMemorySlhCounterStore, LocalSlhSigner, NonCanonicalManifestError, OP_INIT_RESERVE,
   OP_SET_MODULE, moduleConfigBallot, cloneRuntime, checkModuleCode, decodeBirthSegment, planEoaSweep,
-  OP_REMOVE, Secp256k1RawSigner, TESTNET_CANDIDATE_K1_MANIFEST, ZERO_WORD,
+  OP_REMOVE, Secp256k1RawSigner, TESTNET_CANDIDATE_K2_MANIFEST, ZERO_WORD,
   birthDigest, birthpqDigest, bytesToHex, commitX, computePqBirthCommitment, configBallot, create2Address, decodeConfigCalldata,
   decodeGlauxEntryCalldata, decodePqCertCalldata, deploymentInitHash, encodeBirthSegment,
   encodePqBirthSegment, encodePqCertificate, encodeUpdateBlock, hashOpeningCommitment, pqRoot, pqcertDigest,
@@ -21,7 +21,7 @@ import {
 import { type MultichainCopyStatus, planMultichainFanout } from "../src/recovery/fanout.js";
 import { verifyEip4444Completeness } from "../src/recovery/backup.js";
 
-const manifest = TESTNET_CANDIDATE_K1_MANIFEST;
+const manifest = TESTNET_CANDIDATE_K2_MANIFEST;
 const deployment = {
   deployer: manifest.deployer, implementation: manifest.addresses.I, entry: manifest.addresses.Entry,
   p256_soft: manifest.addresses.F, slh_verifier: manifest.addresses.V, checks: manifest.addresses.C,

@@ -8,6 +8,46 @@
     "V": "0x8E54Ce06A80620061bf0c54251F5F888b800CAf9"
   },
   "canonical": false,
+  "checks_hash": {
+    "addresses": {
+      "C": "0xd09dfd9daef8a1c6b89b54c759351913917d3a2d",
+      "F": "0xa8aa7d6525ab427d1a4a51ce2a4b2ad7d97d6ef3",
+      "R": "0x751d12235d348543e8e1e565653d6a9af6487909",
+      "V": "0x8e54ce06a80620061bf0c54251f5f888b800caf9"
+    },
+    "contracts": {
+      "GlauxAccount": {
+        "initcode_keccak": "0xd575025f088bf4cf8c3e2ee0ec643825e53520c3680f25f5bded6f887cf3e938",
+        "runtime_keccak": "0x5860c8bc6a21a022a737dfb67f1f7bbcbf6963c1347c3093b28bab8868fe678e"
+      },
+      "GlauxChecks": {
+        "initcode_keccak": "0x093bc92e82947146ad29ff0455c6dc58cf6f44e7f0740006c11bb03513a3d959",
+        "materialized_runtime_keccak": "0xb08ebf8c79fb1ce79dd4013face5b96bc148674ab6a6b3a09df7d916bb5ec351",
+        "runtime_keccak": "0x364ebb73e7990e931e0676020aa9a0ed3c46f20da867db60023e891dee3f01e7"
+      },
+      "GlauxCold": {
+        "initcode_keccak": "0x07c98d6efb58642e265776d3840cf7504c46590cb9d52fb74c38c9d4183983e1",
+        "materialized_runtime_keccak": "0x7b694b0b144a6b8bbc080f81fae2a5e00ee4f4e611aa87e96a3c75e8c85e51b0",
+        "runtime_keccak": "0x842feb4e3aa48ad355e2ac64e41132a129aca65d005610409a10e521e55419eb"
+      },
+      "GlauxSlhVerifier": {
+        "initcode_keccak": "0x5dd33a37df505e72331e54c5802107c09b5c865840d23e89fcf3ec75cd8b228c",
+        "runtime_keccak": "0xe12f569992d5fe0c2c122e12f661ee1af45c14df882f3c4f37258f42b4207039"
+      },
+      "P256Verifier": {
+        "initcode_keccak": "0xefb84c361c4fae246070238bddd318903e0f473a390f5a70f672ec16631e5a9c",
+        "runtime_keccak": "0x861fcab33b8882c3e9d109fdeaf29d2c8b62a06079561b1c0b106c1ce04575f4"
+      }
+    },
+    "mode": "pre-canonical",
+    "pins": {
+      "CHECKS_HASH": "0xb08ebf8c79fb1ce79dd4013face5b96bc148674ab6a6b3a09df7d916bb5ec351",
+      "COLD_HASH": "0x7b694b0b144a6b8bbc080f81fae2a5e00ee4f4e611aa87e96a3c75e8c85e51b0",
+      "P256_SOFT_HASH": "0x861fcab33b8882c3e9d109fdeaf29d2c8b62a06079561b1c0b106c1ce04575f4",
+      "SLH_VERIFIER_HASH": "0xe12f569992d5fe0c2c122e12f661ee1af45c14df882f3c4f37258f42b4207039"
+    },
+    "version": 2
+  },
   "deployable": true,
   "deployer": "0x4e59b44847b379578588920cA78FbF26c0B4956C",
   "nick_dag": {

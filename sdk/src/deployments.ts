@@ -588,15 +588,17 @@ export function deploymentInitHash(manifest: DeploymentManifest): Hex32 {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The test deployment recorded in `deploy/glaux-k1-testnet-candidate.json`.
+// The test candidates recorded in `deploy/glaux-k2-testnet-candidate.json` and `deploy/glaux-k1-testnet-candidate.json`.
 // ---------------------------------------------------------------------------------------------------------------
 
-/** Clone creation hashes of the testnet candidate families. */
-export const CANDIDATE_INIT_HASH: Hex32 = "0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6";
+/** Clone creation hash of the current v0.15.0 candidate, derived from its implementation address. */
+export const CANDIDATE_INIT_HASH: Hex32 = initHash("0x515cb09d86e877d03a4efd7caba6de408d3b5c62");
+/** Clone creation hashes of the superseded testnet candidate families. */
+export const V060_CANDIDATE_INIT_HASH: Hex32 = "0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6";
 export const V050_CANDIDATE_INIT_HASH: Hex32 = "0xe7aa4c93f7865c4eabfa5d1c7c58b2daea3024f58bb060142f3e83c6b274bd7a";
 export const V040_CANDIDATE_INIT_HASH: Hex32 = "0xe69d9c52a1a0b2399091e19a04441cd563c78e1dba278dd28cebdb5b5e428952";
 
-export const DEFAULT_PROTOCOL_VERSION = "0.6.0";
+export const DEFAULT_PROTOCOL_VERSION = "0.15.0";
 
 /** Use the clone creation hash derived from the implementation, never a caller's version label, to identify known families. */
 export function deploymentProtocolVersion(hash: Hex32): string | undefined {
@@ -604,6 +606,7 @@ export function deploymentProtocolVersion(hash: Hex32): string | undefined {
     case V040_CANDIDATE_INIT_HASH: return "0.4.0";
     case V050_CANDIDATE_INIT_HASH: return "0.5.0";
     case V060_DRAFT_CANDIDATE_INIT_HASH:
+    case V060_CANDIDATE_INIT_HASH: return "0.6.0";
     case CANDIDATE_INIT_HASH: return DEFAULT_PROTOCOL_VERSION;
     default: return undefined;
   }
@@ -654,6 +657,27 @@ const candidateNodes: CandidateNodes = {
     initcode_keccak: "0x91ddf32f3f464e1e196d61c6e762f90722e65748327877f9a6942d52db1b45a9",
     runtime_codehash: "0xb08ebf8c79fb1ce79dd4013face5b96bc148674ab6a6b3a09df7d916bb5ec351",
   },
+  R: {
+    address: "0x751d12235d348543e8e1e565653d6a9af6487909",
+    initcode_keccak: "0xa9d625bce0d376058bd2268c4bc8286908f94a6ae71a4f7b75466664c3f966ae",
+    runtime_codehash: "0x7b694b0b144a6b8bbc080f81fae2a5e00ee4f4e611aa87e96a3c75e8c85e51b0",
+  },
+  I: {
+    address: "0x515cb09d86e877d03a4efd7caba6de408d3b5c62",
+    initcode_keccak: "0x613b17bc26f45723db5fa6f8f1bc7e51497f2704220c9b822c0ce1be1078e907",
+    runtime_codehash: "0x676707f5bd1776d4b4d671d11a84265636dd73c042f5de0b6612fa93a4961304",
+  },
+  Entry: {
+    address: "0x4f0608b99569c1691e25a3837e2e8acc91fd3230",
+    initcode_keccak: "0xdc6b0420a0870c78755749532aee36c83dae9c92bba52f7a35d472ec7aeef3ff",
+    runtime_codehash: "0xf11a3688c8ce5166c7a6cc53705824b96f67d1a6f9ee03a927c1e4f43a4be74c",
+  },
+};
+
+const v060Nodes: CandidateNodes = {
+  F: candidateNodes.F,
+  V: candidateNodes.V,
+  C: candidateNodes.C,
   R: {
     address: "0x3b7a0ba150d21f5081ad382e325d26a9536882da",
     initcode_keccak: "0xff4dae1eb45685c3ad91a17cf7adda15cb766d0597c14ac742d468620e1dfdc8",
@@ -755,6 +779,7 @@ export const PRE_V040_CANDIDATE_INIT_HASH: Hex32 = "0x8447dabf3bee9808548b9786b3
  */
 export const KNOWN_TEST_INIT_HASHES: ReadonlySet<Hex32> = new Set<Hex32>([
   CANDIDATE_INIT_HASH,
+  V060_CANDIDATE_INIT_HASH,
   V060_DRAFT_CANDIDATE_INIT_HASH,
   V050_CANDIDATE_INIT_HASH,
   V040_CANDIDATE_INIT_HASH,
@@ -778,27 +803,36 @@ const SUPERSEDED_IDENTIFIERS: readonly string[] = [
  * and `I`. `loadDeploymentManifest` refuses a canonical manifest that carries any of them.
  */
 export const TEST_CANDIDATE_IDENTIFIERS: ReadonlySet<string> = new Set<string>([
-  ...[candidateNodes, v050Nodes, legacyNodes].flatMap((nodes) => [
+  ...[candidateNodes, v060Nodes, v050Nodes, legacyNodes].flatMap((nodes) => [
     nodes.I.address, nodes.Entry.address, nodes.C.runtime_codehash, nodes.R.runtime_codehash, nodes.I.runtime_codehash,
   ]),
   ...SUPERSEDED_IDENTIFIERS,
 ]);
 
 /**
- * The test deployment candidate recorded in `deploy/glaux-k1-testnet-candidate.json`.
+ * The current test candidate recorded in `deploy/glaux-k2-testnet-candidate.json`.
+ *
+ * The v0.15.0 candidate has no recorded deployment. Its addresses serve testing only, and `canonical` is `false` in
+ * both the value and its type. The JSON file also contains the creation calldata.
+ */
+export const TESTNET_CANDIDATE_K2_MANIFEST: NonCanonicalDeploymentManifest = candidateManifest(candidateNodes, {});
+
+/**
+ * The superseded test candidate recorded in `deploy/glaux-k1-testnet-candidate.json`.
  *
  * The v0.6.0 candidate is deployed on four Sepolia testnets. Its addresses serve testing only, and
  * `canonical` is `false` in both the value and its type. The JSON file also contains the creation calldata.
  */
-export const TESTNET_CANDIDATE_K1_MANIFEST: NonCanonicalDeploymentManifest = candidateManifest(candidateNodes, {
-  "arbitrum-sepolia": { chain_id: 421614, date: "2026-12-17", init_hash: CANDIDATE_INIT_HASH, nick: NICK },
-  "base-sepolia": { chain_id: 84532, date: "2026-12-17", init_hash: CANDIDATE_INIT_HASH, nick: NICK },
-  "ethereum-sepolia": { chain_id: 11155111, date: "2026-12-17", init_hash: CANDIDATE_INIT_HASH, nick: NICK },
-  "op-sepolia": { chain_id: 11155420, date: "2026-12-17", init_hash: CANDIDATE_INIT_HASH, nick: NICK },
+export const TESTNET_CANDIDATE_K1_MANIFEST: NonCanonicalDeploymentManifest = candidateManifest(v060Nodes, {
+  "arbitrum-sepolia": { chain_id: 421614, date: "2026-12-17", init_hash: V060_CANDIDATE_INIT_HASH, nick: NICK },
+  "base-sepolia": { chain_id: 84532, date: "2026-12-17", init_hash: V060_CANDIDATE_INIT_HASH, nick: NICK },
+  "ethereum-sepolia": { chain_id: 11155111, date: "2026-12-17", init_hash: V060_CANDIDATE_INIT_HASH, nick: NICK },
+  "op-sepolia": { chain_id: 11155420, date: "2026-12-17", init_hash: V060_CANDIDATE_INIT_HASH, nick: NICK },
 });
 
-/** Candidate manifests by protocol version for recovery of earlier deployments. */
+/** Candidate manifests by protocol version, including those needed to recover earlier deployments. */
 export const TESTNET_CANDIDATE_MANIFESTS = Object.freeze({
+  "0.15.0": TESTNET_CANDIDATE_K2_MANIFEST,
   "0.6.0": TESTNET_CANDIDATE_K1_MANIFEST,
   "0.5.0": candidateManifest(v050Nodes, {}),
   "0.4.0": candidateManifest(legacyNodes, {
