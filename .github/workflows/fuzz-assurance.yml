@@ -21,7 +21,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}
+  # Each trigger keeps its own queue entry, including nightly runs on the same commit.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}-${{ github.run_id }}
   cancel-in-progress: false
 
 defaults:
@@ -31,7 +32,7 @@ defaults:
 jobs:
   fuzz:
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -132,6 +133,17 @@ jobs:
             args+=(--fuzz-seed="$FUZZ_SEED")
           fi
           python -B scripts/tools/run_seeded_fuzz.py "${args[@]}"
+
+      - name: Upload the seeded fuzz report and counterexamples
+        if: ${{ !cancelled() && (steps.fuzz.outcome == 'success' || steps.fuzz.outcome == 'failure') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: seeded-fuzz-${{ matrix.profile }}-${{ github.sha }}
+          path: |
+            seeded-fuzz-${{ matrix.profile }}.json
+            fuzz-failures-${{ matrix.profile }}/
+          retention-days: 90
+          if-no-files-found: warn
 
       - name: Publish the JSON report
         if: ${{ !cancelled() && (steps.fuzz.outcome == 'success' || steps.fuzz.outcome == 'failure') }}

@@ -261,6 +261,23 @@ def test_summary_write_error_exits_two(campaign, tmp_path):
     assert run(arguments=["--dry-run", "--json-out", str(report), "--out-summary", str(tmp_path)]) == 2
 
 
+@pytest.mark.parametrize("use_symlink", [False, True])
+def test_json_and_summary_cannot_share_a_path(campaign, tmp_path, use_symlink):
+    run, command, report = campaign
+    original = '{"existing": true}\n'
+    report.write_text(original, encoding="utf-8")
+    summary = report
+    if use_symlink:
+        summary = tmp_path / "summary.md"
+        summary.symlink_to(report)
+    arguments = ["--dry-run", "--out-json", str(report), "--out-summary", str(summary)]
+    with pytest.raises(SystemExit) as exc:
+        run(arguments=arguments)
+    assert exc.value.code == 2
+    command.assert_not_called()
+    assert report.read_text(encoding="utf-8") == original
+
+
 def test_run_limit_is_one_hundred_thousand():
     assert fuzz.DEFAULT_RUNS == 1024
     assert fuzz.parse_runs("100000") == fuzz.MAX_RUNS == 100_000
@@ -348,14 +365,19 @@ def test_invariant_report_and_summary(campaign, monkeypatch, tmp_path):
         "--out-json", str(report), "--out-summary", str(summary), "--fuzz-runs", "8", "--fuzz-seed", SEED,
         "--profile", "prague", "--include-invariants",
     ]
-    assert run(BUILD_OK, forge_result("Success"), invariant_result("Success"), arguments=arguments) == 0
+    # Forge 1.7.1 emits aggregate counters, per-handler metrics, and no depth.
+    invariants = invariant_result(
+        "Success", reverts=3, metrics={"test/Handler.sol:Handler.act": {"calls": 1024, "reverts": 3, "discards": 0}},
+        failed_corpus_replays=0, optimization_best_value=None,
+    )
+    assert run(BUILD_OK, forge_result("Success"), invariants, arguments=arguments) == 0
 
     result = json.loads(report.read_bytes())["profiles"]["prague"]
     assert result["duration_seconds"] == 2.5
     name = f"{SUITE} invariant_case0()"
     assert result["invariants"] == {
         "status": "passed", "returncode": 0, "count": 1, "passed": 1, "failed": 0, "skipped": 0,
-        "duration_seconds": 1.25, "tests": {name: {"status": "passed", "runs": 32, "calls": 1024}},
+        "duration_seconds": 1.25, "tests": {name: {"status": "passed", "runs": 32, "calls": 1024, "reverts": 3}},
     }
     text = summary.read_text(encoding="utf-8")
     assert text.startswith("earlier\n### Seeded fuzz assurance\n")
@@ -363,7 +385,7 @@ def test_invariant_report_and_summary(campaign, monkeypatch, tmp_path):
     assert "- Profile selection: `prague`" in text
     assert "| prague | fuzz | passed | 1 | 0 | 0 | 2.5 |" in text
     assert "| prague | invariant | passed | 1 | 0 | 0 | 1.25 |" in text
-    assert f"| prague | `{name}` | passed | 32 | - | 1024 |" in text
+    assert f"| prague | `{name}` | passed | 32 | - | 1024 | 3 |" in text
 
 
 def test_invariant_depth_is_recorded_when_forge_reports_it(campaign):
@@ -381,6 +403,8 @@ def test_invariant_depth_is_recorded_when_forge_reports_it(campaign):
         pytest.param(subprocess.CompletedProcess(["forge"], 0, stdout="No tests"), "error", 0, id="not-json"),
         pytest.param(invariant_result("Skipped"), "error", 1, id="all-skipped"),
         pytest.param(invariant_result("Success", runs=0), "error", 0, id="zero-runs"),
+        pytest.param(invariant_result("Success", calls=None), "error", 0, id="invalid-calls"),
+        pytest.param(invariant_result("Success", reverts=-1), "error", 0, id="invalid-reverts"),
         pytest.param(forge_result("Success"), "error", 0, id="not-invariant"),
         pytest.param(invariant_result("Success", "Failure", returncode=1), "failed", 2, id="failure"),
         pytest.param(invariant_result("Success", returncode=7), "failed", 1, id="forge-exit"),
@@ -395,6 +419,37 @@ def test_invariant_problems_fail_closed(campaign, response, status, count):
     assert result["status"] == "passed"
     assert result["invariants"]["status"] == status
     assert result["invariants"]["count"] == count
+
+
+def test_invariant_setup_failure_is_not_counted_as_a_campaign(campaign, capsys):
+    run, _, report = campaign
+    response = subprocess.CompletedProcess(["forge"], 1, stdout=json.dumps({
+        SUITE: {"test_results": {"setUp()": {
+            "status": "Failure", "reason": "vm.getCode: no matching artifact found", "kind": {"Unit": {"gas": 0}},
+        }}},
+    }))
+    arguments = campaign_args(report, "--profile", "prague", "--include-invariants")
+    assert run(BUILD_OK, forge_result("Success"), response, arguments=arguments) == 1
+    phase = json.loads(report.read_bytes())["profiles"]["prague"]["invariants"]
+    assert (phase["status"], phase["returncode"], phase["count"], phase["failed"], phase["tests"]) == (
+        "failed", 1, 0, 0, {},
+    )
+    assert "setUp() failed: 'vm.getCode: no matching artifact found'" in capsys.readouterr().err
+
+
+def test_fuzz_failure_still_runs_invariants(campaign):
+    run, command, report = campaign
+    arguments = campaign_args(report, "--include-invariants")
+    assert run(
+        BUILD_OK, forge_result("Failure", returncode=1), invariant_result("Success"),
+        BUILD_OK, forge_result("Success"), invariant_result("Success"), arguments=arguments,
+    ) == 1
+    assert command.call_count == 7
+    profiles = json.loads(report.read_bytes())["profiles"]
+    assert profiles["prague"]["status"] == "failed"
+    assert profiles["prague"]["invariants"]["status"] == "passed"
+    assert profiles["osaka"]["status"] == "passed"
+    assert profiles["osaka"]["invariants"]["status"] == "passed"
 
 
 def test_build_failure_marks_invariants_as_error(campaign):

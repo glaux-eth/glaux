@@ -108,18 +108,25 @@ def count_invariants(output: str) -> tuple[dict[str, int], dict[str, dict], list
     for suite, result in json.loads(output).items():
         for test, details in result["test_results"].items():
             status = TEST_STATUSES[details["status"]]
-            counts[status] += 1
             name = f"{suite} {test}"
-            if status == "passed":
-                campaign = details["kind"]["Invariant"]
-                if type(campaign["runs"]) is not int or campaign["runs"] < 1:
+            if status == "failed":
+                findings.append(f"{name} failed: {details.get('reason')!r}")
+                # Forge records suite setup failures as a synthetic Unit result.
+                if test == "setUp()":
+                    continue
+
+            campaign = details.get("kind", {}).get("Invariant")
+            counters = {}
+            if status == "passed" or campaign is not None:
+                counters = {field: campaign[field] for field in ("runs", "calls", "reverts")}
+                if any(type(value) is not int or value < 0 for value in counters.values()):
+                    raise ValueError(f"{name} has invalid invariant counters")
+                if status == "passed" and counters["runs"] == 0:
                     raise ValueError(f"{name} has an invalid invariant run count")
-            else:
-                campaign = details.get("kind", {}).get("Invariant", {})
-                if status == "failed":
-                    findings.append(f"{name} failed: {details.get('reason')!r}")
-            tests[name] = {"status": status}
-            tests[name].update({key: campaign[key] for key in ("runs", "depth", "calls") if key in campaign})
+                if "depth" in campaign:
+                    counters["depth"] = campaign["depth"]
+            counts[status] += 1
+            tests[name] = {"status": status, **counters}
     return counts, tests, findings
 
 
@@ -221,13 +228,13 @@ def render_summary(report: dict) -> str:
         for name, test in result.get("invariants", {}).get("tests", {}).items():
             invariant_rows.append(
                 f"| {profile} | `{name}` | {test['status']} | {test.get('runs', '-')} | {test.get('depth', '-')} "
-                f"| {test.get('calls', '-')} |"
+                f"| {test.get('calls', '-')} | {test.get('reverts', '-')} |"
             )
     if invariant_rows:
         lines += [
             "",
-            "| Profile | Invariant | Status | Runs | Depth | Calls |",
-            "| --- | --- | --- | ---: | ---: | ---: |",
+            "| Profile | Invariant | Status | Runs | Depth | Calls | Reverts |",
+            "| --- | --- | --- | ---: | ---: | ---: | ---: |",
             *invariant_rows,
         ]
     return "\n".join(lines) + "\n"
@@ -268,6 +275,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--dry-run", action="store_true", help="show the commands and write a dry-run report")
     args = parser.parse_args(argv)
+    if args.out_summary and os.path.realpath(args.out_summary) == os.path.realpath(args.json_out):
+        parser.error("--out-summary and --json-out must use different paths")
     selected = list(PROFILES) if args.profile == "both" else [args.profile]
 
     try:
