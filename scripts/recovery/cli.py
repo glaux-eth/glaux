@@ -21,6 +21,14 @@ _PENDING_MIGRA_WARNING = (
     "the descriptor holds a signed glaux.migra that this plan does not include: the target copy is not in MODE_PQ and "
     "the planned transactions leave it that way. Deliver the migration separately"
 )
+_CLOSED_UPDATES_WARNING = (
+    "this plan leaves out classical updates that can no longer run: the target copy is already in MODE_PQ, which "
+    "closes them permanently. Skipped update nonces: "
+)
+_SUPERSEDED_UPDATES_WARNING = (
+    "this plan leaves out classical updates that MIGRA supersedes: MIGRA goes first and closes them permanently on "
+    "this chain. Skipped update nonces: "
+)
 
 
 def _parse_hex(value: str, label: str, expected_len: int | None = None) -> bytes:
@@ -445,9 +453,14 @@ def _cmd_plan_exit(args: argparse.Namespace, rpc_factory: RpcFactory) -> int:
     if release is not None:
         # The planned transactions go to these components: their code is checked at the block of the view.
         chain.verify_release_code(rpc, release, block_number=view.block_number)
-    pending_blocks = tuple(codec.parse_update_block(u.block_bytes, 0)[0] for u in view.pending_updates)
+    mode_pq = view.state is not None and view.state.mode_pq
+    # MODE_PQ closed the updates a migrated copy never ran: none of them can be sent.
+    pending_blocks = (
+        () if mode_pq else tuple(codec.parse_update_block(u.block_bytes, 0)[0] for u in view.pending_updates)
+    )
     # The certificates this copy has not run go out between the pending updates, each where the history places it.
     pending_changes = signers.pending_pq_changes(view, desc)
+    migra = signers.descriptor_migra(desc) if args.include_migra else None
     txs = signers.build_catchup_transactions(
         view,
         deployment=desc.deployment,
@@ -455,12 +468,20 @@ def _cmd_plan_exit(args: argparse.Namespace, rpc_factory: RpcFactory) -> int:
         spend=None,
         chunk_size=args.chunk_size,
         pq_changes=pending_changes,
+        migra=migra,
     )
     # The descriptor was validated with its signatures, every `migra` payload it holds included.
     holds_migra = desc.migra is not None or any(snap.migra is not None for snap in desc.snapshots)
-    pending_migra = holds_migra and (view.state is None or not view.state.mode_pq)
-    if pending_migra:
+    pending_migra = holds_migra and not mode_pq
+    # A copy already in MODE_PQ gets no second MIGRA.
+    migra_included = migra is not None and pending_migra
+    if pending_migra and not migra_included:
         view = dataclasses.replace(view, warnings=(*view.warnings, _PENDING_MIGRA_WARNING))
+    sent_updates = signers.updates_before_migra(pending_blocks) if migra_included else len(pending_blocks)
+    skipped_nonces = [u.update_nonce for u in view.pending_updates[sent_updates:]]
+    if skipped_nonces:
+        reason = _CLOSED_UPDATES_WARNING if mode_pq else _SUPERSEDED_UPDATES_WARNING
+        view = dataclasses.replace(view, warnings=(*view.warnings, reason + ", ".join(map(str, skipped_nonces))))
     _emit_json(
         {
             "chain_id": view.chain_id,
@@ -468,8 +489,11 @@ def _cmd_plan_exit(args: argparse.Namespace, rpc_factory: RpcFactory) -> int:
             "deployed": view.deployed,
             "needs_birth": view.needs_birth,
             "pending_update_nonces": [u.update_nonce for u in view.pending_updates],
+            # The pending updates this plan does not send: MODE_PQ closes them, or closed them already.
+            "skipped_update_nonces": skipped_nonces,
             "pending_pq_epochs": [change.pq_epoch for change in pending_changes],
             "pending_migra": pending_migra,
+            "migra_included": migra_included,
             "tx_count": len(txs),
             "transactions": [
                 {
@@ -660,6 +684,12 @@ _ACCEPT_REORG_HELP = (
     "Proceed when the block of the descriptor snapshot now has another hash on this chain (a reorganization past "
     "the snapshot): the difference becomes a warning instead of an error."
 )
+_INCLUDE_MIGRA_HELP = (
+    "Also plan the signed glaux.migra of the descriptor, as early as the copy can run it: only the updates up to the "
+    "last pending INIT_RESERVE and the certificates it builds on go first. MIGRA is permanent: it closes classical "
+    "updates and spends of the account on this chain, so the other pending updates are left out and reported as "
+    "skipped_update_nonces. Fails when the descriptor holds no glaux.migra. A copy already in MODE_PQ gets none."
+)
 _ALLOW_INSECURE_RPC_HELP = (
     "Accept a plain http:// --rpc URL, for a local node such as Anvil (loopback hosts need it too): the URL and every "
     "request travel unencrypted."
@@ -730,6 +760,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--log-chunk-size", type=int, default=2000)
     p_plan.add_argument("--release-manifest", default=None, help=_RELEASE_MANIFEST_HELP)
     p_plan.add_argument("--accept-reorg", action="store_true", help=_ACCEPT_REORG_HELP)
+    p_plan.add_argument("--include-migra", action="store_true", help=_INCLUDE_MIGRA_HELP)
 
     p_sign = sub.add_parser("sign-update", help="Sign a classical config update using env-var keys.")
     p_sign.add_argument("--descriptor", required=True)
