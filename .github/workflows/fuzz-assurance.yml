@@ -1,12 +1,15 @@
 name: Seeded fuzz assurance
 
 on:
+  push:
+    branches: [main]
+    tags: ['v*']
   schedule:
     - cron: '17 3 * * *'
   workflow_dispatch:
     inputs:
       fuzz_runs:
-        description: Default runs per fuzz test (1 through 10000)
+        description: Default runs per fuzz test (1 through 100000)
         type: number
         default: 1024
       fuzz_seed:
@@ -18,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 
 defaults:
@@ -28,7 +31,11 @@ defaults:
 jobs:
   fuzz:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [prague, osaka]
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -92,34 +99,55 @@ jobs:
           git -C "$staging_dir" checkout --detach --no-recurse-submodules "$dependency_commit"
           mv "$staging_dir" "$dependency_path"
 
-      - name: Run seeded Prague and Osaka fuzz tests offline
+      - name: Run seeded fuzz and invariant tests offline
         id: fuzz
         env:
+          PROFILE: ${{ matrix.profile }}
           FUZZ_RUNS: ${{ github.event.inputs.fuzz_runs || '1024' }}
           FUZZ_SEED: ${{ github.event.inputs.fuzz_seed }}
           GITHUB_SHA: ${{ github.sha }}
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == schedule && -z "$FUZZ_SEED" ]]; then
-            digest=$(printf '%s:%s' "$GITHUB_SHA" "$GITHUB_RUN_ID" | sha256sum)
-            FUZZ_SEED="0x${digest%% *}"
-          fi
-          args=(--json-out "$RUNNER_TEMP/seeded-fuzz.json" --fuzz-runs="$FUZZ_RUNS")
+          # A push seed depends on the commit alone. A nightly seed also depends on the run ID.
+          case "$GITHUB_EVENT_NAME" in
+            push)
+              FUZZ_RUNS=2048
+              digest=$(printf '%s' "$GITHUB_SHA" | sha256sum)
+              FUZZ_SEED="0x${digest%% *}"
+              ;;
+            schedule)
+              FUZZ_RUNS=4096
+              digest=$(printf '%s:%s' "$GITHUB_SHA" "$GITHUB_RUN_ID" | sha256sum)
+              FUZZ_SEED="0x${digest%% *}"
+              ;;
+          esac
+          args=(
+            --profile "$PROFILE" --include-invariants
+            --persist-failures-dir "fuzz-failures-$PROFILE"
+            --out-json "seeded-fuzz-$PROFILE.json"
+            --out-summary "$GITHUB_STEP_SUMMARY"
+            --fuzz-runs="$FUZZ_RUNS"
+          )
           if [[ -n "$FUZZ_SEED" ]]; then
             args+=(--fuzz-seed="$FUZZ_SEED")
           fi
           python -B scripts/tools/run_seeded_fuzz.py "${args[@]}"
 
-      - name: Publish the fuzz report
+      - name: Publish the JSON report
         if: ${{ !cancelled() && (steps.fuzz.outcome == 'success' || steps.fuzz.outcome == 'failure') }}
+        env:
+          PROFILE: ${{ matrix.profile }}
         run: |
-          report="$RUNNER_TEMP/seeded-fuzz.json"
+          report="seeded-fuzz-$PROFILE.json"
           if [[ -f "$report" ]]; then
             {
-              echo '### Seeded fuzz assurance'
+              echo
+              echo '<details><summary>JSON report</summary>'
               echo
               echo '```json'
               cat "$report"
               echo '```'
+              echo
+              echo '</details>'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
