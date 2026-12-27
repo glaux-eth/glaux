@@ -26,10 +26,12 @@ pages opened that way.
    configuration the account stores. The result can be saved as JSON, and a complete history also as an SDK recovery
    descriptor.
 3. **Catch-up calldata.** Turns a descriptor, an exported bundle, or signed blocks into `GlauxEntry` calldata. It
-   offers a `cast send` command, a dry run, and a send button when a browser wallet is present.
+   offers a `cast send` command, a dry run, and a send button when a browser wallet is present. An encrypted SDK backup
+   is decrypted in the page first.
 4. **Deployment check.** Compares the code of the six v0.6.0 contracts with the hashes pinned in the app.
 5. **All chains.** Compares exported data of one account from several chains, finds the ones that lag behind, and
-   builds the transactions each one still needs. It works offline.
+   builds the transactions each one still needs. A whole history can be saved as one merged recovery descriptor. It
+   works offline.
 
 ### Other EVM chains
 
@@ -56,6 +58,23 @@ selector in front:
 
 If the account already exists on the target chain, `commitment` can replace `birth`. Account calldata that is already
 complete goes in `account_calldata` instead of `blocks`.
+
+### Encrypted backups
+
+Panel 3 opens `glaux.encrypted-backup.v1` files from the SDK for the v0.6.0 testnet deployment. When the pasted text or
+the loaded file is one, the page asks for its passphrase. "Decrypt backup" then replaces it with the recovery descriptor
+inside. This step makes no request. Press "Check and build" afterwards to plan, or add the descriptor to panel 5.
+
+- Decryption uses the WebCrypto of the browser: PBKDF2-SHA256 and AES-256-GCM. Browsers offer it over `https`, on
+  `localhost` and usually for pages opened from disk, but not over plain `http` from another host.
+- The passphrase field preserves spaces and accepts a single line. It is never sent or stored, and the field is cleared
+  once the backup is open. Use the SDK or `decryptBackup` for passphrases containing line breaks.
+- A wrong passphrase and a changed file give the same error. The account named in the file is authenticated, and must
+  be the account of the descriptor inside. If the content is not a descriptor this app can read, the error repeats
+  nothing from it.
+- Backups sealed with a raw AES key have no passphrase, and the page does not ask for keys. Open those with the SDK, or
+  with `decryptBackup` in `lib/backup.js`.
+- Panel 3 requires a descriptor of at most 4 MiB with chain IDs and block numbers at most 2^53 - 1.
 
 ### PQ reserve changes and MIGRA
 
@@ -130,6 +149,22 @@ when the certificate is unavailable. The report can be saved as JSON.
 The order of certificates and MIGRA follows the rules above. If a descriptor or snapshot holds a signed MIGRA, every
 chain that has not migrated gets it.
 
+### Save a merged descriptor
+
+To bring an old backup up to date, scan a chain in panel 2 and press "Add to panel 5", add the old descriptor (decrypted
+in panel 3 if needed), compare, and press "Download merged descriptor". The file has the canonical form of the SDK, so
+`parseRecoveryDescriptor` reads it and `serializeRecoveryDescriptor` writes the same bytes.
+
+It holds the birth, every signed update, every PQ certificate and the newest signed MIGRA, with the anchors and
+snapshots of all documents. The rules follow `mergeRecoveryDescriptors`. Nothing is saved if the history has a gap or a
+conflict, if a PQ certificate lacks its signed bytes, or if anchors, snapshots or birth signatures contradict each
+other. A snapshot of a chain that applied certificates in another order than the merged history is left out, and the
+page says so.
+
+The file is not encrypted. It holds no key, but it shows the history of the account. The page does not verify the
+signatures in it: check it with `validateRecoveryDescriptor`, and seal it with `encryptRecoveryBackup` if it should stay
+private.
+
 ### Send the transactions
 
 To use a generated command, set `PAYER` to a cast keystore account and `RPC_URL` to an RPC of the target chain. The
@@ -138,7 +173,8 @@ payer only pays gas.
 ## Limits
 
 - **It never asks for a private key or a seed phrase, and it cannot sign.** All signatures must already be in the
-  data. New updates and spends are signed elsewhere, for example with the SDK.
+  data. New updates and spends are signed elsewhere, for example with the SDK. The only secret it ever asks for is the
+  passphrase of an encrypted backup file, and only when one is loaded.
 - **It does not verify signatures,** including those of PQ certificates and MIGRA. It checks framing, key hashes and
   commitments. The account contract checks the signatures, and the dry run shows whether it would accept them.
 - **An RPC can lie or leave out logs.** Compare two independent RPCs for anything that matters. The RPC operator also
