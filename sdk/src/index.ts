@@ -4,8 +4,9 @@
  * Public interface of the SDK: errors, byte helpers, closed constants, deployment manifests, the configuration
  * commitment, the signing digests, the calldata codec, the signers and SLH-DSA-SHA2-128s, the gas budgets of a
  * spend, ERC-4337 user operations, ERC-1271 and ERC-6492 message signatures, the journal written before a
- * signature, the EIP-5792 wallet call interface, the assisted migration of an externally owned account, and recovery:
- * the Recovery Descriptor, the chain evidence of an account, its reconstruction from the chain and account discovery.
+ * signature, the EIP-5792 wallet call interface, the assisted migration of an externally owned account, recovery (the
+ * Recovery Descriptor, the chain evidence of an account, its reconstruction from the chain and account discovery) and
+ * the derivation of post-quantum key generation seeds from a steel backup.
  * ENSIP-5 post-quantum discovery is a separate, untrusted hint that is cross-checked against on-chain state.
  */
 
@@ -1574,6 +1575,52 @@ export {
   validateDefiSessionConfig,
   validateDefiSessionPermission,
 } from "./defiSession.js";
+
+export {
+  type AccountGapEntry as PqSeedAccountGapEntry,
+  type AccountGapPredicate as PqSeedAccountGapPredicate,
+  type LeansphincsKeygenSeeds,
+  type MasterPrkOptions as PqSeedMasterPrkOptions,
+  type PqSeedSourceTag,
+  type PqSeedVectorCase,
+  type PqSeedVectors,
+  type ScanAccountGapOptions as PqSeedScanAccountGapOptions,
+  BIP39_PBKDF2_ITERATIONS,
+  DEFAULT_GAP_LIMIT as PQ_SEED_DEFAULT_GAP_LIMIT,
+  LEANSPHINCS_KEYGEN_SEED_BYTES,
+  LEANSPHINCS_N_BYTES,
+  LEANSPHINCS_SEED_BYTES,
+  MAX_GAP_LIMIT as PQ_SEED_MAX_GAP_LIMIT,
+  MAX_SCAN_TOTAL as PQ_SEED_MAX_SCAN_TOTAL,
+  MIN_PASSPHRASE_LENGTH as PQ_SEED_MIN_PASSPHRASE_LENGTH,
+  MIN_WALLET_SALT_BYTES as PQ_SEED_MIN_WALLET_SALT_BYTES,
+  ML_DSA_65_SEED_BYTES,
+  PRK_BYTES as PQ_SEED_PRK_BYTES,
+  ROOT_ENTROPY_BYTES as PQ_SEED_ROOT_ENTROPY_BYTES,
+  SLH_DSA_128S_PK_SEED_BYTES,
+  SLH_DSA_128S_SEED_BYTES,
+  SLH_DSA_128S_SK_BYTES,
+  SPEC_VERSION as PQ_SEED_SPEC_VERSION,
+  UINT32_MAX as PQ_SEED_UINT32_MAX,
+  UINT64_MAX as PQ_SEED_UINT64_MAX,
+  VALID_SOURCE_TAGS as PQ_SEED_VALID_SOURCE_TAGS,
+  buildVectors as buildPqSeedVectors,
+  deriveArgon2Salt,
+  deriveLeansphincs60bSeed,
+  deriveLeansphincsKeygenSeeds,
+  deriveLeansphincsPkSeed,
+  deriveLeansphincsSeed,
+  deriveMasterPrk,
+  deriveMlDsa65Seed,
+  deriveSlhDsa128sPkSeed,
+  deriveSlhDsa128sSeed,
+  ephemeralBuffer as ephemeralPqSeedBuffer,
+  hkdfExpand as pqSeedHkdfExpand,
+  hkdfExtract as pqSeedHkdfExtract,
+  scanAccountGap,
+  validateBackupPassphrase,
+  zeroize as zeroizePqSeedBuffer,
+} from "./pqSeed.js";
 
 export {
   type CcipReadExpectations,
