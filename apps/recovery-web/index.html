@@ -230,7 +230,7 @@
       <section id="panel-sign" class="panel">
         <h2><span class="number">6</span> Sign with two keys</h2>
         <p>
-          Replaces one key of the account, or signs a spend for the network in panel 1, with two keys the account still
+          Changes the account's keys, or signs a spend for the network in panel 1, with two keys the account still
           has: a wallet account or a passkey. Your wallet or authenticator keeps the key. Nothing is sent from this
           panel. Signing needs <code>https</code> or <code>localhost</code>.
         </p>
@@ -252,6 +252,8 @@
               ><span>What to sign</span
               ><select id="sign-op">
                 <option value="replace">Replace one key (REPLACE, valid on every chain)</option>
+                <option value="add">Add a fourth key (ADD, valid on every chain)</option>
+                <option value="remove">Remove the fourth key (REMOVE, valid on every chain)</option>
                 <option value="spend">Spend on the network in panel 1</option>
               </select>
             </label>
@@ -276,16 +278,16 @@
               </label>
             </div>
             <div id="sign-replace">
-              <div class="grid two">
-                <label class="field"
-                  ><span>Seat to replace</span
-                  ><select id="sign-seat">
-                    <option value="0">Seat 0</option>
-                    <option value="1">Seat 1</option>
-                    <option value="2" selected>Seat 2</option>
-                    <option value="3">Seat 3</option>
-                  </select>
-                </label>
+              <label class="field"
+                ><span>Seat to replace</span
+                ><select id="sign-seat">
+                  <option value="0">Seat 0</option>
+                  <option value="1">Seat 1</option>
+                  <option value="2" selected>Seat 2</option>
+                  <option value="3">Seat 3</option>
+                </select>
+              </label>
+              <div id="sign-candidate">
                 <label class="field"
                   ><span>Kind of the new key</span
                   ><select id="sign-new-kind">
@@ -293,18 +295,18 @@
                     <option value="2">Passkey (P-256, WebAuthn)</option>
                   </select>
                 </label>
+                <label class="field"
+                  ><span>New key: the wallet address, or the passkey public key (x then y, 64 bytes of hex)</span
+                  ><input id="sign-new-key" class="code" type="text" autocomplete="off" spellcheck="false" placeholder="0x…"
+                /></label>
+                <label class="field"
+                  ><span>Credential ID of the new passkey, hex, optional</span
+                  ><input id="sign-credential-new" class="code" type="text" autocomplete="off" spellcheck="false"
+                /></label>
               </div>
-              <label class="field"
-                ><span>New key: the wallet address, or the passkey public key (x then y, 64 bytes of hex)</span
-                ><input id="sign-new-key" class="code" type="text" autocomplete="off" spellcheck="false" placeholder="0x…"
-              /></label>
               <label class="field"
                 ><span>New salt, 32 bytes. Leave empty for a random one</span
                 ><input id="sign-salt" class="code" type="text" autocomplete="off" spellcheck="false" placeholder="0x…"
-              /></label>
-              <label class="field"
-                ><span>Credential ID of the new passkey, hex, optional</span
-                ><input id="sign-credential-new" class="code" type="text" autocomplete="off" spellcheck="false"
               /></label>
             </div>
             <div id="sign-spend" hidden>
@@ -348,6 +350,27 @@
           </fieldset>
         </form>
         <div id="sign-output" class="output" aria-live="polite"></div>
+        <details class="handoff">
+          <summary>Import Handoff (JSON / QR frames)</summary>
+          <form id="handoff-form">
+            <fieldset data-app disabled>
+              <p class="muted">
+                Use the recovery data and optional second-seat credential ID and RP ID above. For a spend, select its
+                network in panel 1.
+              </p>
+              <label class="field" for="handoff-input">
+                <span>Handoff JSON or scanned frame text, one frame per line in any order</span>
+                <textarea id="handoff-input" class="code" rows="6" autocomplete="off" spellcheck="false"></textarea>
+              </label>
+              <label class="field" for="handoff-updates">
+                <span>Pending updates to include before a spend (leave blank if already applied)</span>
+                <input id="handoff-updates" type="text" inputmode="numeric" autocomplete="off" />
+              </label>
+              <div class="actions"><button id="handoff-review" type="submit">Verify and review handoff</button></div>
+            </fieldset>
+          </form>
+          <div id="handoff-output" class="output" aria-live="polite"></div>
+        </details>
       </section>
     </main>
 

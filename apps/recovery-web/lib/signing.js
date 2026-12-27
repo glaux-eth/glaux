@@ -91,6 +91,7 @@
   // ---------------------------------------------------------------- WebAuthn assertions
 
   const P256_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+  const P256_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffffn;
 
   /** The account accepts both forms. The low one is the form that signedIdentity compares (codec.js). */
   const normalizeP256LowS = (s) => (s > P256_N / 2n ? P256_N - s : s);
@@ -132,7 +133,7 @@
    * be exactly this one, or the signature can never verify on chain.
    */
   function extractClientDataFields(clientDataJSON, digest) {
-    const head = utf8(`{"type":"webauthn.get","challenge":"${G.webAuthnChallengeBase64Url(digest)}",`);
+    const head = G.webAuthnClientDataPrefix(digest);
     const bad = () =>
       fail("bad-client-data", "passkey: the browser wrote client data that the account cannot rebuild, or for another challenge");
     if (clientDataJSON.length <= head.length || clientDataJSON[clientDataJSON.length - 1] !== 0x7d) bad();
@@ -142,8 +143,16 @@
     return bytesToHex(fields);
   }
 
+  function validateP256Key(publicKey) {
+    const key = parseHex(publicKey, { label: "P-256 public key", bytes: 64 });
+    const x = BigInt(key.slice(0, 66));
+    const y = BigInt("0x" + key.slice(66));
+    if (x >= P256_P || y >= P256_P || (x === 0n && y === 0n)) fail("bad-key", "P-256 public key: invalid coordinates");
+    return key;
+  }
+
   async function importP256(subtle, publicKey) {
-    const raw = hexToBytes(concatHex("0x04", parseHex(publicKey, { label: "P-256 public key", bytes: 64 })));
+    const raw = hexToBytes(concatHex("0x04", validateP256Key(publicKey)));
     try {
       return await subtle.importKey("raw", raw, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
     } catch {
@@ -151,10 +160,89 @@
     }
   }
 
+  const sha256 = async (subtle, bytes) => new Uint8Array(await subtle.digest("SHA-256", bytes));
+  const isZeroP256Scalar = (value) => value === 0n || value === P256_N;
+
+  async function webAuthnMessage(subtle, digest, authenticatorData, fields) {
+    const data = typeof authenticatorData === "string" ? hexToBytes(authenticatorData, { maxBytes: G.AD_LEN_MAX }) : authenticatorData;
+    if (!(data instanceof Uint8Array) || data.length < G.AD_LEN_MIN || data.length > G.AD_LEN_MAX) {
+      fail("bad-signature", "passkey: unexpected authenticator data length");
+    }
+    const clientHash = await sha256(subtle, G.buildClientDataJson(digest, fields));
+    const message = new Uint8Array(data.length + clientHash.length);
+    message.set(data);
+    message.set(clientHash, data.length);
+    return message;
+  }
+
+  async function webAuthnMessageHash(digest, authenticatorData, fields, crypto = root.crypto) {
+    return bytesToHex(await sha256(crypto.subtle, await webAuthnMessage(crypto.subtle, digest, authenticatorData, fields)));
+  }
+
+  async function verifyP256Assertion(subtle, key, digest, data, fields, r, s) {
+    if ((data[32] & 0x05) !== 0x05 || r <= 0n || r >= P256_N || s <= 0n || s >= P256_N) return false;
+    const message = await webAuthnMessage(subtle, digest, data, fields);
+    const m = BigInt(bytesToHex(await sha256(subtle, message)));
+    if (isZeroP256Scalar(m)) return false;
+    const signature = hexToBytes(concatHex(uintHex(r, 32), uintHex(s, 32)));
+    // WebCrypto hashes the message once, so pass the bytes before its outer SHA-256.
+    return subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, signature, message);
+  }
+
+  /** Mirrors the contract predicate, including its acceptance of high-s and zero-valued challenges. */
+  async function verifyWebAuthnP256(publicKey, digest, sig, crypto = root.crypto) {
+    try {
+      if (sig?.kind !== G.KIND.P256_WEBAUTHN) return false;
+      const { subtle } = crypto;
+      const key = await importP256(subtle, publicKey);
+      const data = typeof sig.authenticatorData === "string"
+        ? hexToBytes(sig.authenticatorData, { maxBytes: G.AD_LEN_MAX })
+        : sig.authenticatorData;
+      return await verifyP256Assertion(subtle, key, digest, data, sig.clientDataFields, BigInt(sig.r), BigInt(sig.s));
+    } catch {
+      return false;
+    }
+  }
+
+  /** Verify one complete compact signature, with no trailing bytes. */
+  async function verifyCompactSignature({ kind, key, digest }, value, crypto = root.crypto) {
+    try {
+      if (kind === G.KIND.SECP256K1_EIP712) {
+        const hex = parseHex(value, { label: "wallet signature", bytes: 64 });
+        const r = BigInt(hex.slice(0, 66));
+        const vs = BigInt("0x" + hex.slice(66));
+        const s = vs & ((1n << 255n) - 1n);
+        return s <= K1_N / 2n && ecrecover(digest, r, s, Number(vs >> 255n)) === key;
+      }
+      if (kind !== G.KIND.P256_WEBAUTHN) return false;
+      const reader = new G.Reader(hexToBytes(value, { maxBytes: 3 + G.AD_LEN_MAX + G.CF_LEN_MAX + 64 }));
+      const authenticatorData = reader.hex(reader.uint(1, "authenticator data length"), "authenticator data");
+      const clientDataFields = reader.hex(reader.uint(2, "client data length"), "client data fields");
+      const r = reader.hex(32, "r");
+      const s = reader.hex(32, "s");
+      reader.finish("passkey signature");
+      return await verifyWebAuthnP256(key, digest, { kind, authenticatorData, clientDataFields, r, s }, crypto);
+    } catch {
+      return false;
+    }
+  }
+
+  function passkeyChallenge(digest) {
+    const challenge = hexToBytes(digest, { label: "digest", bytes: 32 });
+    const d = BigInt(digest);
+    if (isZeroP256Scalar(d)) fail("bad-signature", "passkey: this challenge is reserved");
+    return challenge;
+  }
+
   /** Asks an authenticator to sign `digest` and returns the signature in the compact form of kind 2. */
-  async function signWithPasskey({ credentials, crypto, publicKey, digest, credentialId, rpId, signal }) {
+  async function signWithPasskey({
+    context = root.window, credentials = context?.navigator?.credentials, crypto = root.crypto,
+    publicKey, digest, credentialId, rpId, expectedRpId = rpId, onWarning, signal,
+  }) {
+    if (context || root.isSecureContext === false) requireSigningContext(context ?? root);
+    if (typeof credentials?.get !== "function" || !crypto?.subtle) fail("no-webauthn", "this browser offers no passkey support here");
+    const options = { challenge: passkeyChallenge(digest), userVerification: "required" };
     const key = await importP256(crypto.subtle, publicKey);
-    const options = { challenge: hexToBytes(digest, { label: "digest", bytes: 32 }), userVerification: "required" };
     const id = credentialBytes(credentialId);
     if (id) options.allowCredentials = [{ type: "public-key", id }];
     if (rpId) options.rpId = rpId;
@@ -178,13 +266,16 @@
     const fields = extractClientDataFields(clientDataJSON, digest);
     const { r, s } = parseDerEcdsaSignature(der);
     const lowS = normalizeP256LowS(s);
-    const clientHash = new Uint8Array(await crypto.subtle.digest("SHA-256", clientDataJSON));
-    const message = new Uint8Array(length + clientHash.length);
-    message.set(authenticatorData);
-    message.set(clientHash, length);
-    const signature = hexToBytes(concatHex(uintHex(r, 32), uintHex(lowS, 32)));
-    if (!(await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, signature, message))) {
+    if (!(await verifyP256Assertion(crypto.subtle, key, digest, authenticatorData, fields, r, lowS))) {
       fail("wrong-signer", "passkey: the signature is not from the public key of this seat");
+    }
+    if (expectedRpId) {
+      const expectedHash = bytesToHex(await sha256(crypto.subtle, utf8(expectedRpId)));
+      const actualHash = bytesToHex(authenticatorData.subarray(0, 32));
+      requireActive(signal);
+      if (actualHash !== expectedHash) onWarning?.({
+        code: "rp-id-hash-mismatch", expectedRpId, expectedHash, actualHash, hostname: context?.location?.hostname,
+      });
     }
     requireActive(signal);
     return concatHex(
@@ -260,6 +351,7 @@
       );
     }
     if (kind === G.KIND.SECP256K1_EIP712 && key === G.ZERO_ADDRESS) fail("bad-key", `${label}: the zero address cannot sign`);
+    if (kind === G.KIND.P256_WEBAUTHN) validateP256Key(key);
   }
 
   /** The opening with two voting seats, lower one first. */
@@ -298,60 +390,64 @@
     });
   }
 
-  /** A REPLACE of one seat: two current keys vote, the new key proves that it exists. */
-  function draftReplace(pack, { voters, index, newKind, newKey, newSalt, expectedAccount }) {
+  /** Two current keys vote. For REPLACE and ADD the new key also proves that it exists. */
+  function draftConfig(pack, { op, voters, index, newKind, newKey, newSalt, expectedAccount }) {
     const state = signingState(pack);
     const { account } = state;
     const opening = openSeats(state, voters, expectedAccount);
-    const seat = parseDecimal(index, "seat to replace", { max: state.n - 1 });
-    const kind = parseDecimal(newKind, "kind of the new key", { min: 1, max: 4 });
-    const key =
-      kind === G.KIND.SECP256K1_EIP712
+    const { REPLACE, ADD, REMOVE } = G.OP;
+    if (![REPLACE, ADD, REMOVE].includes(op)) fail("bad-encoding", "unsupported signing operation");
+    const seat = parseDecimal(index, "seat to change", { max: op === REPLACE ? state.n - 1 : 3 });
+    G.requireUpdateIndex({ op, index: seat, opening });
+    let subject = G.ZERO32;
+    let candidate;
+    if (op !== REMOVE) {
+      const kind = parseDecimal(newKind, "kind of the new key", { min: 1, max: 4 });
+      const key = kind === G.KIND.SECP256K1_EIP712
         ? G.parseAddress(newKey, "new key")
         : parseHex(newKey, { label: "new key", bytes: kind <= 2 ? 64 : 20 });
-    requireBrowserKey({ kind, key }, "the new key");
-    const subject = G.slotHash(kind, key);
-    const twin = G.slotHash(((kind - 1) ^ 1) + 1, key);
-    if (state.slotHashes.slice(0, state.n).some((hash, i) => i !== seat && (hash === subject || hash === twin))) {
-      fail("bad-key", "the new key is already in the account");
+      candidate = { kind, key };
+      requireBrowserKey(candidate, "the new key");
+      subject = G.slotHash(kind, key);
+      G.requireNewSlot(opening.slotHashes, seat, kind, key, subject, (message) => fail("bad-key", message));
     }
     const salt = parseHex(newSalt, { label: "new salt", bytes: 32 });
     const updateNonce = state.updateNonce + 1;
     if (updateNonce > 0xffff) fail("out-of-range", "the account has no update nonce left");
-    const op = G.OP.REPLACE;
     const fields = [updateNonce, op, seat, subject, salt];
     const ballot = G.configBallot(account, ...fields);
     const message = { updateNonce, op, index: seat, subject, newSalt: salt };
-    const structHash = G.configStructHash(...fields);
-    const proof = {
+    const signers = voterRequests(opening, ballot, "GlauxConfigVote", message);
+    if (candidate) signers.push({
       role: "the new key",
-      kind,
-      key,
-      digest: G.proofSigningHash(account, kind, structHash),
-      typedData:
-        kind === G.KIND.SECP256K1_EIP712
-          ? G.buildEip712TypedData(account, { primaryType: "GlauxConfig", message })
-          : undefined,
-    };
+      ...candidate,
+      digest: G.proofSigningHash(account, candidate.kind, G.configStructHash(...fields)),
+      typedData: candidate.kind === G.KIND.SECP256K1_EIP712
+        ? G.buildEip712TypedData(account, { primaryType: "GlauxConfig", message })
+        : undefined,
+    });
+    const opName = G.OP_NAMES[op];
     return {
-      type: "replace",
+      type: opName.toLowerCase(),
       account,
       opening,
       op,
       index: seat,
       updateNonce,
-      newKey: { kind, key },
+      newKey: candidate,
       subject,
       oldSalt: state.salt,
       newSalt: salt,
       pqRoot: state.pqRoot,
-      signers: [...voterRequests(opening, ballot, "GlauxConfigVote", message), proof],
+      signers,
       journal: {
         slot: `update:${account}:${updateNonce}`,
-        entry: { account, nonce: updateNonce, op: "REPLACE", index: seat, subject, newSalt: salt, digest: ballot.digest },
+        entry: { account, nonce: updateNonce, op: opName, index: seat, subject, newSalt: salt, digest: ballot.digest },
       },
     };
   }
+
+  const draftReplace = (pack, options) => draftConfig(pack, { ...options, op: G.OP.REPLACE });
 
   /** Calls typed by a person: [{"to", "value" (wei, decimal text), "minCallGas", "data"}]. */
   function parseCalls(text) {
@@ -385,9 +481,7 @@
     const expiry = parseDecimal(validUntil, "valid until", { min: 1, max: 0xffffffffff });
     // Signing it would use up this nonce in the journal for a spend that can only revert.
     if (now !== undefined) requireUnexpired(expiry, now);
-    const list = parseCalls(calls);
-    // Leave room for the opening, two passkey signatures and the updates that may travel with the spend.
-    if (hexLength(G.encodeCalls(list)) > G.MAX_CALLDATA_BYTES - 16384) fail("too-long", "the calls are too large");
+    const list = signingCalls(calls);
     const hash = G.callsHash(list);
     const ballot = G.spendBallot(account, chain, spendNonce, expiry, hash);
     const message = { chainId: chain, nonce: spendNonce, validUntil: expiry, callsHash: hash };
@@ -395,6 +489,9 @@
       type: "spend",
       account,
       opening,
+      updateNonce: state.updateNonce,
+      pqRoot: state.pqRoot,
+      oldSalt: state.salt,
       chainId: chain,
       nonce: spendNonce,
       validUntil: expiry,
@@ -408,6 +505,13 @@
         },
       },
     };
+  }
+
+  function signingCalls(text) {
+    const calls = parseCalls(text);
+    // Leave room for the opening, two passkey signatures and the updates that may travel with the spend.
+    if (hexLength(G.encodeCalls(calls)) > G.MAX_CALLDATA_BYTES - 16384) fail("too-long", "the calls are too large");
+    return calls;
   }
 
   // ---------------------------------------------------------------- the journal
@@ -476,18 +580,14 @@
     }
   }
 
-  /**
-   * Collects and checks every signature of a draft, then encodes it. `env` holds what the browser offers:
-   * { context, provider, credentials, crypto, storage, credentialIds, rpId, signal }.
-   * @returns { calldata } for a spend, { block, calldata } for a REPLACE
-   */
-  async function signDraft(draft, env) {
-    const { context, provider, credentials, crypto, storage, credentialIds = [], rpId, signal } = env;
+  /** All signing paths use the same write-before-sign journal and browser checks. */
+  async function collectDraftSignatures(draft, env, indices) {
+    const { context, provider, credentials, crypto, storage, credentialIds = [], rpId, expectedRpId, onWarning, signal } = env;
     requireSigningContext(context);
     const locks = context.navigator?.locks;
     if (!storage || typeof locks?.request !== "function") noJournal();
-    const usesWallet = draft.signers.some(({ kind }) => kind === G.KIND.SECP256K1_EIP712);
-    const usesPasskey = draft.signers.some(({ kind }) => kind === G.KIND.P256_WEBAUTHN);
+    const usesWallet = indices.some((i) => draft.signers[i].kind === G.KIND.SECP256K1_EIP712);
+    const usesPasskey = indices.some((i) => draft.signers[i].kind === G.KIND.P256_WEBAUTHN);
     const checkReady = () => {
       requireActive(signal);
       if (draft.type === "spend") requireUnexpired(draft.validUntil, Math.floor(Date.now() / 1000));
@@ -505,9 +605,11 @@
         fail("no-webauthn", "this browser offers no passkey support here");
       }
       if (!Array.isArray(credentialIds)) fail("bad-encoding", "credential IDs: expected a list");
-      for (const [i, { kind, key }] of draft.signers.entries()) {
+      for (const i of indices) {
+        const { kind, key, digest } = draft.signers[i];
         if (kind !== G.KIND.P256_WEBAUTHN) continue;
         credentialBytes(credentialIds[i]);
+        passkeyChallenge(digest);
         await importP256(crypto.subtle, key);
       }
     }
@@ -532,7 +634,8 @@
     }
 
     const signatures = [];
-    for (const [i, { kind, key, digest, typedData }] of draft.signers.entries()) {
+    for (const i of indices) {
+      const { kind, key, digest, typedData } = draft.signers[i];
       checkReady();
       if (kind === G.KIND.SECP256K1_EIP712) {
         await requireWalletChain();
@@ -541,12 +644,17 @@
       } else {
         const credentialId = credentialIds[i];
         signatures.push(
-          await signWithPasskey({ credentials, crypto, publicKey: key, digest, credentialId, rpId, signal }),
+          await signWithPasskey({
+            context, credentials, crypto, publicKey: key, digest, credentialId, rpId, expectedRpId, onWarning, signal,
+          }),
         );
       }
     }
     checkReady();
+    return signatures;
+  }
 
+  function encodeSignedDraft(draft, signatures) {
     const { opening } = draft;
     if (draft.type === "spend") {
       const calldata = G.encodeSpendCalldata({ ...draft, signatures });
@@ -557,6 +665,63 @@
     const block = G.encodeUpdateBlock({ ...draft, opening, signatures: [first, second], proof });
     G.decodeBlock(block);
     return { block, calldata: concatHex(G.SELECTORS["glaux.config"], block) };
+  }
+
+  async function signDraft(draft, env) {
+    const signatures = await collectDraftSignatures(draft, env, draft.signers.map((_, i) => i));
+    return encodeSignedDraft(draft, signatures);
+  }
+
+  /** Device A signs as the first voter and, for REPLACE or ADD, proves the candidate key. */
+  async function createSigningHandoff(draft, env) {
+    const [first, proof] = await collectDraftSignatures(draft, env, draft.newKey ? [0, 2] : [0]);
+    const text = G.encodeSigningHandoff(draft, first, proof);
+    await G.readSigningHandoff(text, env);
+    if (draft.type === "spend") requireUnexpired(draft.validUntil, Math.floor(Date.now() / 1000));
+    requireActive(env.signal);
+    return text;
+  }
+
+  async function reviewSigningHandoff(text, pack, options) {
+    const handoff = await G.readSigningHandoff(text, options);
+    if (handoff.mode === "spend" && options.resolveSpendChain) {
+      G.requireChain(options.resolveSpendChain(), handoff.chain_id, "the handoff");
+    }
+    const draft = G.draftFromHandoff(handoff, pack);
+    G.rememberHandoff(options.conflicts, handoff);
+    return { handoff, draft };
+  }
+
+  /** A spend may follow a contiguous suffix of the receiver's signed updates. */
+  function handoffUpdates(pack, draft, count) {
+    const size = parseDecimal(count, "pending updates", { max: Math.min(pack.blocks.length, 255) });
+    if (size === 0) return [];
+    if (draft.type !== "spend") fail("bad-handoff", "pending updates require a spend handoff");
+    const blocks = pack.blocks.slice(-size);
+    const spendCommitment = G.commitC(draft.opening.n, draft.opening.slotHashes, draft.opening.x);
+    for (const [i, block] of blocks.entries()) {
+      const next = blocks[i + 1]?.opening.commitment ?? spendCommitment;
+      if (block.op === G.OP.SET_MODULE || block.after.commitment !== next) {
+        fail("state-mismatch", "the pending updates cannot run together with this spend");
+      }
+    }
+    return blocks.map((block) => block.hex);
+  }
+
+  /** Device B revalidates the envelope before asking the second voter to sign. */
+  async function completeSigningHandoff(text, pack, env) {
+    const { handoff, draft } = await reviewSigningHandoff(text, pack, env);
+    const updates = handoffUpdates(pack, draft, env.pendingUpdates ?? 0);
+    const [second] = await collectDraftSignatures(draft, env, [1]);
+    const result = encodeSignedDraft(draft, [handoff.signer1.sig, second, handoff.payload.new_key_sig]);
+    if (updates.length) {
+      result.calldata = concatHex(G.SELECTORS["glaux.updateAndSpend"], uintHex(updates.length, 1),
+        ...updates, "0x" + result.calldata.slice(10));
+    }
+    const decoded = G.decodeAccountCalldata(result.calldata);
+    if (draft.type === "spend") requireUnexpired(draft.validUntil, Math.floor(Date.now() / 1000));
+    requireActive(env.signal);
+    return { ...result, path: decoded.path };
   }
 
   /** Recovery data with one more signed update, in the form it came in. It must still replay. */
@@ -587,15 +752,25 @@
     parseDerEcdsaSignature,
     normalizeP256LowS,
     extractClientDataFields,
+    validateP256Key,
+    webAuthnMessageHash,
+    verifyWebAuthnP256,
+    verifyCompactSignature,
     signWithPasskey,
     signWithWalletKey,
     signingState,
     parseCalls,
+    signingCalls,
+    draftConfig,
     draftReplace,
     draftSpend,
     signingStorage,
     requireSigningContext,
+    requireActive,
     signDraft,
+    createSigningHandoff,
+    reviewSigningHandoff,
+    completeSigningHandoff,
     appendBlock,
   });
 })(globalThis);

@@ -488,6 +488,13 @@
     if (!ok) bad(`${OP_NAMES[op]}: index ${index} is not allowed for a ${n}-key account`);
   }
 
+  function requireNewSlot(slotHashes, index, kind, key, hash, reject = bad) {
+    const twin = slotHash(((kind - 1) ^ 1) + 1, key);
+    if (slotHashes.some((other, i) => i !== index && (other === hash || other === twin))) {
+      reject("update: the new key is already in the account");
+    }
+  }
+
   /** Applies the update rules and computes the configuration after the block. */
   function describeBlock(block) {
     const { op, index, opening } = block;
@@ -501,10 +508,7 @@
     if (op === OP.REPLACE || op === OP.ADD) {
       const { kind, key, slotHash: hash } = block.newKey;
       requireUsableKey(block.newKey);
-      const twin = slotHash(((kind - 1) ^ 1) + 1, key);
-      if (slotHashes.some((other, i) => i !== index && (other === hash || other === twin))) {
-        bad("update: the new key is already in the account");
-      }
+      requireNewSlot(slotHashes, index, kind, key, hash);
       slotHashes[index] = hash;
       subject = hash;
     } else if (op === OP.REMOVE) {
@@ -637,6 +641,8 @@
     decodeBirth,
     describeBlock,
     decodeBlock,
+    requireUpdateIndex: requireIndex,
+    requireNewSlot,
     decodeAccountCalldata,
     decodeEntryCalldata,
     encodeEntryCalldata,

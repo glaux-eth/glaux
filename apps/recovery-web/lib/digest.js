@@ -167,6 +167,22 @@
     return out + BASE64URL[Number((value << 2n) & 63n)];
   }
 
+  const webAuthnClientDataPrefix = (digest) =>
+    G.utf8(`{"type":"webauthn.get","challenge":"${webAuthnChallengeBase64Url(digest)}",`);
+
+  function buildClientDataJson(digest, fields) {
+    const opaque = typeof fields === "string" ? G.hexToBytes(fields, { label: "client data fields", maxBytes: CF_LEN_MAX }) : fields;
+    if (!(opaque instanceof Uint8Array) || opaque.length > CF_LEN_MAX) {
+      fail("bad-length", `client data fields: expected at most ${CF_LEN_MAX} bytes`);
+    }
+    const prefix = webAuthnClientDataPrefix(digest);
+    const json = new Uint8Array(prefix.length + opaque.length + 1);
+    json.set(prefix);
+    json.set(opaque, prefix.length);
+    json[json.length - 1] = 0x7d;
+    return json;
+  }
+
   // ---------------------------------------------------------------- compact encoders (see the readers in codec.js)
 
   const keyHex = ({ kind, key }) => concatHex(uintHex(kind, 1), key);
@@ -195,10 +211,11 @@
     return concatHex(uintHex(calls.length, 1), ...items);
   }
 
-  /** A REPLACE or ADD block: opening, pair, operation, root and salts, new key, proof of the new key. */
+  /** A REPLACE, ADD or REMOVE block. Only REPLACE and ADD carry a key and proof. */
   function encodeUpdateBlock({ opening, signatures, op, index, pqRoot, oldSalt, newSalt, newKey, proof }) {
     const change = concatHex(uintHex(op, 1), uintHex(index, 1), pqRoot, oldSalt, newSalt);
-    return concatHex(encodeOpening(opening), ...signatures, change, keyHex(newKey), proof);
+    const prefix = concatHex(encodeOpening(opening), ...signatures, change);
+    return op === G.OP.REMOVE ? prefix : concatHex(prefix, keyHex(newKey), proof);
   }
 
   const encodeSpendCalldata = ({ validUntil, opening, signatures, calls }) =>
@@ -225,6 +242,8 @@
     proofSigningHash,
     buildEip712TypedData,
     webAuthnChallengeBase64Url,
+    webAuthnClientDataPrefix,
+    buildClientDataJson,
     encodeOpening,
     encodeCalls,
     encodeUpdateBlock,

@@ -244,6 +244,21 @@ button:disabled {
   border-top: 1px solid var(--line);
 }
 
+.handoff {
+  margin-top: 1.25rem;
+}
+
+.handoff-qr {
+  margin-top: 1rem;
+}
+
+.handoff-qr svg {
+  display: block;
+  width: min(100%, 32rem);
+  height: auto;
+  shape-rendering: crispEdges;
+}
+
 .muted {
   color: var(--muted);
   font-size: 0.9rem;

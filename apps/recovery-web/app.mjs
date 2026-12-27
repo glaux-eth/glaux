@@ -10,6 +10,8 @@ import "./lib/signing.js";
 import "./lib/planner.js";
 import "./lib/descriptor.js";
 import "./lib/backup.js";
+import "./lib/handoff.js";
+import "./lib/qr.js";
 import "./lib/rpc.js";
 import "./lib/history.js";
 import "./lib/multichain.js";

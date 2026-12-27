@@ -147,6 +147,13 @@
       signing?.abort();
       signing = undefined;
       reset("sign", $("sign"), $("sign-output"));
+      handoffChanged();
+    }
+    let handoffSigning;
+    function handoffChanged() {
+      handoffSigning?.abort();
+      handoffSigning = undefined;
+      reset("handoff", $("handoff-review"), $("handoff-output"));
     }
     function stopScan() {
       $("scan-stop").hidden = true;
@@ -735,9 +742,12 @@
     // -------------------------------------------------------------- panel 6: sign
 
     function signOpChanged() {
-      const spend = $("sign-op").value === "spend";
+      const op = $("sign-op").value;
+      const spend = op === "spend";
       $("sign-replace").hidden = spend;
       $("sign-spend").hidden = !spend;
+      $("sign-seat").disabled = op !== "replace";
+      $("sign-candidate").hidden = op === "remove";
       signChanged();
     }
 
@@ -761,10 +771,12 @@
       if (!$("sign-salt").value.trim()) {
         $("sign-salt").value = G.bytesToHex(window.crypto.getRandomValues(new Uint8Array(32)));
       }
-      const draft = G.draftReplace(pack, {
+      const op = G.OP[$("sign-op").value.toUpperCase()];
+      const draft = G.draftConfig(pack, {
+        op,
         voters,
         expectedAccount,
-        index: $("sign-seat").value,
+        index: op === G.OP.REPLACE ? $("sign-seat").value : 3,
         newKind: $("sign-new-kind").value,
         newKey: $("sign-new-key").value.trim(),
         newSalt: $("sign-salt").value.trim(),
@@ -792,11 +804,7 @@
       );
     }
 
-    function renderDraft({ data, draft }) {
-      const rpId = $("sign-rp-id").value.trim();
-      const credentialIds = ["sign-credential-a", "sign-credential-b", "sign-credential-new"].map(
-        (id) => $(id).value.trim() || undefined,
-      );
+    function reviewDraft(draft, rpId, signers = draft.signers) {
       const rows = [["Account", mono(G.checksumAddress(draft.account))]];
       if (draft.type === "spend") {
         rows.push(
@@ -808,7 +816,7 @@
         );
       } else {
         rows.push(
-          ["Operation", `REPLACE the key at seat ${draft.index}`],
+          ["Operation", `${G.OP_NAMES[draft.op]} the key at seat ${draft.index}`],
           ["Chain", "every chain: no chain ID is signed"],
           ["Update nonce", String(draft.updateNonce)],
           ["New slot hash", mono(draft.subject)],
@@ -837,7 +845,7 @@
             : el("p", { class: "muted" }, "The spend makes no calls."),
         );
       }
-      if (draft.signers.some(({ kind }) => kind === G.KIND.P256_WEBAUTHN)) nodes.push(passkeyNote(rpId));
+      if (signers.some(({ kind }) => kind === G.KIND.P256_WEBAUTHN)) nodes.push(passkeyNote(rpId));
       const place = draft.type === "spend" ? `nonce ${draft.nonce} on this chain` : `update ${draft.updateNonce}`;
       nodes.push(
         note(
@@ -846,37 +854,113 @@
         ),
       );
 
-      const button = el("button", { type: "button" }, "Sign with these two keys");
-      const status = el("div", { "aria-live": "polite" });
-      button.addEventListener("click", async () => {
-        button.disabled = true;
-        const controller = new AbortController();
-        signing = controller;
-        status.replaceChildren(el("p", { class: "muted" }, "Waiting for the signatures…"));
-        try {
-          const result = await G.signDraft(draft, {
-            context: window,
-            provider: window.ethereum,
-            credentials: window.navigator?.credentials,
-            crypto: window.crypto,
-            storage: G.signingStorage(window),
-            credentialIds,
-            rpId: rpId || undefined,
-            signal: controller.signal,
-          });
-          if (!controller.signal.aborted) status.replaceChildren(...renderSigned(data, draft, result));
-        } catch (error) {
-          button.disabled = false;
-          status.replaceChildren(note("bad", errorText(error)));
-        }
-      });
-      nodes.push(el("div", { class: "actions" }, button), status);
       return nodes;
     }
 
-    function renderSigned(data, draft, { calldata, block }) {
+    function signingOptions(controller, onWarning) {
+      return {
+        context: window,
+        provider: window.ethereum,
+        credentials: window.navigator?.credentials,
+        crypto: window.crypto,
+        storage: G.signingStorage(window),
+        credentialIds: [$("sign-credential-a"), $("sign-credential-b"), $("sign-credential-new")].map(
+          (field) => field.value.trim() || undefined,
+        ),
+        rpId: $("sign-rp-id").value.trim() || undefined,
+        signal: controller.signal,
+        onWarning,
+      };
+    }
+
+    function signingActions(actions, setController) {
+      const status = el("div", { "aria-live": "polite" });
+      const buttons = actions.map(([label, work]) => {
+        const button = el("button", { type: "button" }, label);
+        button.addEventListener("click", async () => {
+          if (button.disabled) return;
+          buttons.forEach((item) => { item.disabled = true; });
+          const controller = new AbortController();
+          setController(controller);
+          const warnings = [];
+          const onWarning = ({ expectedRpId }) => warnings.push(note(
+            "warn", `RP domain mismatch: the authenticator's RP ID hash differs from ${expectedRpId}.`,
+          ));
+          status.replaceChildren(el("p", { class: "muted" }, "Waiting for the signatures…"));
+          try {
+            const result = await work(signingOptions(controller, onWarning));
+            if (!controller.signal.aborted) status.replaceChildren(...warnings, ...result);
+          } catch (error) {
+            if (!controller.signal.aborted) status.replaceChildren(...warnings, note("bad", errorText(error)));
+          } finally {
+            buttons.forEach((item) => { item.disabled = false; });
+          }
+        });
+        return button;
+      });
+      return [el("div", { class: "actions" }, ...buttons), status];
+    }
+
+    function renderDraft({ data, draft }) {
+      return [
+        ...reviewDraft(draft, $("sign-rp-id").value.trim()),
+        ...signingActions([
+          ["Sign with these two keys", async (env) => renderSigned(data, draft, await G.signDraft(draft, env))],
+          ["Sign first vote and export handoff", async (env) => renderHandoffExport(await G.createSigningHandoff(draft, env))],
+        ], (controller) => {
+          handoffChanged();
+          signing = controller;
+        }),
+      ];
+    }
+
+    function renderHandoffExport(text) {
+      const json = readOnly(text, "Signing handoff JSON", 5);
+      const frames = G.handoffQrFrames(text);
+      const frameText = readOnly("", "Current QR frame text", 3);
+      const svgElement = (name, attrs) => {
+        const node = document.createElementNS("http://www.w3.org/2000/svg", name);
+        for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+        return node;
+      };
+      const figure = el("div", { class: "handoff-qr" });
+      const label = el("span", { "aria-live": "polite" });
+      const previous = el("button", { type: "button", class: "quiet" }, "Previous frame");
+      const next = el("button", { type: "button", class: "quiet" }, "Next frame");
+      let index = 0;
+      function showFrame() {
+        const frame = frames[index];
+        const { path, viewSize } = G.encodeQr(frame);
+        const title = `QR frame ${index + 1} of ${frames.length}`;
+        const svg = svgElement("svg", { viewBox: `0 0 ${viewSize} ${viewSize}`, role: "img", "aria-label": title });
+        svg.append(
+          svgElement("rect", { width: viewSize, height: viewSize, fill: "white" }),
+          svgElement("path", { d: path, fill: "black" }),
+        );
+        figure.replaceChildren(svg);
+        label.replaceChildren(`${index + 1}/${frames.length}`);
+        frameText.value = frame;
+        previous.disabled = index === 0;
+        next.disabled = index === frames.length - 1;
+      }
+      previous.addEventListener("click", () => { if (index > 0) { index--; showFrame(); } });
+      next.addEventListener("click", () => { if (index + 1 < frames.length) { index++; showFrame(); } });
+      showFrame();
+      const download = el("button", { type: "button", class: "quiet" }, "Download JSON");
+      download.addEventListener("click", () => saveText(text, "glaux-signing-handoff.json"));
+      return [
+        el("h3", {}, "Export Handoff (JSON / QR)"),
+        el("div", { class: "actions" }, copyButton(json, "Copy JSON"), download),
+        json,
+        figure,
+        el("div", { class: "actions" }, previous, label, next, copyButton(frameText, "Copy frame")),
+        frameText,
+      ];
+    }
+
+    function renderSigned(data, draft, { calldata, block, path }) {
       const spend = draft.type === "spend";
-      const output = readOnly(calldata, spend ? "glaux.spend calldata" : "glaux.config calldata", 6);
+      const output = readOnly(calldata, `${path ?? (spend ? "glaux.spend" : "glaux.config")} calldata`, 6);
       const next = () => (spend ? data : G.appendBlock(data, block));
       const action = (label, work) => {
         const button = el("button", { type: "button", class: "quiet" }, label);
@@ -894,7 +978,7 @@
         { class: "actions" },
         action("Use in panel 3", () => {
           $("package").value = next();
-          if (spend) $("spend").value = calldata;
+          if (spend) $("spend").value = path === "glaux.updateAndSpend" ? G.decodeAccountCalldata(calldata).spend.hex : calldata;
           packageChanged();
           $("panel-build").scrollIntoView();
         }),
@@ -921,6 +1005,43 @@
       signChanged();
       run("sign", $("sign"), $("sign-output"), async () => renderDraft(draftFromForm()));
     });
+    const handoffConflicts = new Map();
+    $("handoff-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      signChanged();
+      run("handoff", $("handoff-review"), $("handoff-output"), async (signal) => {
+        const entered = $("handoff-input").value.trim();
+        const text = entered.startsWith("GLXH1:") ? G.reassembleHandoffQr(entered) : entered;
+        const data = $("sign-data").value;
+        const pack = G.parsePackage(data);
+        const options = {
+          expectedAccount: $("account").value.trim() || undefined,
+          resolveSpendChain: chosenChainId,
+          crypto: window.crypto,
+          conflicts: handoffConflicts,
+          signal,
+        };
+        const { handoff, draft } = await G.reviewSigningHandoff(text, pack, options);
+        const spend = draft.type === "spend";
+        const pendingUpdates = spend ? G.parseDecimal($("handoff-updates").value.trim() || "0", "pending updates", {
+          max: Math.min(pack.blocks.length, 255),
+        }) : 0;
+        const details = [
+          ["Handoff digest", mono(handoff.digest_check)],
+          ...(pendingUpdates ? [["Pending updates", `${draft.updateNonce - pendingUpdates + 1} through ${draft.updateNonce}`]] : []),
+        ];
+        return [
+          note("good", "The first signature and opening were verified locally."),
+          ...reviewDraft(draft, $("sign-rp-id").value.trim(), [draft.signers[1]]),
+          pairs(details),
+          ...signingActions([["Sign as the second voter", async (env) => renderSigned(data, draft,
+            await G.completeSigningHandoff(text, pack, { ...options, ...env, pendingUpdates }))]],
+          (controller) => { handoffSigning = controller; }),
+        ];
+      });
+    });
+    $("handoff-input").addEventListener("input", handoffChanged);
+    $("handoff-updates").addEventListener("input", handoffChanged);
     $("sign-op").addEventListener("change", signOpChanged);
     for (const id of ["sign-voter-a", "sign-voter-b", "sign-seat", "sign-new-kind"]) {
       $(id).addEventListener("change", signChanged);

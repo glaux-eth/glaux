@@ -4,8 +4,8 @@
 (function () {
   "use strict";
   const LIBRARY = [
-    "keccak", "hex", "constants", "codec", "digest", "signing", "planner", "descriptor", "backup", "rpc", "history",
-    "multichain", "wallet", "ui",
+    "keccak", "hex", "constants", "codec", "digest", "signing", "planner", "descriptor", "backup", "handoff", "qr",
+    "rpc", "history", "multichain", "wallet", "ui",
   ];
 
   function load(src, props) {
