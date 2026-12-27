@@ -4644,6 +4644,8 @@ describe("anchors and freshness", () => {
 
     // The account of the capsule in panel 1: no warning.
     get("account").value = glaux.checksumAddress(ACCOUNT);
+    get("account").dispatchEvent(new Event("input"));
+    assert.equal(textOf(get("capsule-output")), offline);
     assert.doesNotMatch(await loadCapsule(get), /panel 1/);
     let output = await liveCheck(get);
     assert.deepEqual(badgeOf(output), ["badge good", "live_fresh"]);
@@ -4671,6 +4673,40 @@ describe("anchors and freshness", () => {
     assert.deepEqual(badgeOf(output), ["badge good", "live_fresh"]);
     assert.match(textOf(output), unbound);
     assert.match(await loadCapsule(get), unbound);
+
+    get("account").value = ACCOUNT;
+    const pending = liveCheck(get);
+    get("account").value = IMPLEMENTATION;
+    output = await pending;
+    assert.match(textOf(output), refused);
+    assert.deepEqual([badgeOf(output), greens(output)], [[undefined, undefined], []]);
+  });
+
+  test("a capsule for another account cannot be handed to panel 3", async (t) => {
+    const get = livePage(t, { account: ACCOUNT });
+    await loadCapsule(get);
+    const account = get("account");
+    const output = get("capsule-output");
+    const handoff = () => findText(output, "Use in panel 3");
+    assert.ok(handoff());
+
+    account.value = IMPLEMENTATION;
+    account.dispatchEvent(new Event("input"));
+    assert.equal(handoff(), undefined, "a refused capsule must not offer a handoff");
+
+    account.value = ACCOUNT;
+    account.dispatchEvent(new Event("input"));
+    assert.ok(handoff());
+    get("package").value = "existing data";
+    account.value = IMPLEMENTATION;
+    handoff().click();
+    assert.equal(get("package").value, "existing data");
+    assert.match(textOf(output), /made for another account/);
+
+    account.value = "";
+    account.dispatchEvent(new Event("input"));
+    handoff().click();
+    assert.equal(JSON.parse(get("package").value).account, ACCOUNT);
   });
 
   test("loading a capsule invalidates a concurrent account-only result", async (t) => {

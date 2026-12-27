@@ -1153,15 +1153,19 @@
         return "other";
       }
     }
-    const bindingNotes = (verified) => {
-      const binding = capsuleBinding(verified);
-      return binding === "bound" ? [] : [binding === "other" ? note("bad", OTHER_ACCOUNT) : note("warn", NO_PANEL_ACCOUNT)];
-    };
+    const bindingNotes = (binding) => binding === "unbound" ? [note("warn", NO_PANEL_ACCOUNT)] : [];
     const pinnedDeployment = (verified) => G.isPinnedDeployment(verified.descriptor.deployment);
 
     function renderCapsule(verified) {
+      const binding = capsuleBinding(verified);
+      if (binding === "other") return [note("bad", OTHER_ACCOUNT)];
       const use = el("button", { type: "button", class: "quiet" }, "Use in panel 3");
       use.addEventListener("click", () => {
+        if (capsule !== verified) return;
+        if (capsuleBinding(verified) === "other") {
+          $("capsule-output").replaceChildren(note("bad", OTHER_ACCOUNT));
+          return;
+        }
         $("package").value = G.canonicalJson(verified.descriptor);
         packageChanged();
         $("panel-build").scrollIntoView();
@@ -1178,7 +1182,7 @@
           ["Newest update", String(verified.head.update_nonce)],
           ["Newest PQ epoch", String(verified.head.pq_epoch)],
         ]),
-        ...bindingNotes(verified),
+        ...bindingNotes(binding),
         ...(pinned ? [] : [note("warn", CUSTOM_DEPLOYMENT)]),
         signatureNote(),
         el("div", { class: "actions" }, use),
@@ -1212,6 +1216,8 @@
 
     /** `rpcs` names the two RPCs that agreed on the anchor. Without it, one RPC answered. */
     function renderLive(verified, anchor, { blockTag, rpcs }) {
+      const binding = verified && capsuleBinding(verified);
+      if (binding === "other") G.fail("other-account", OTHER_ACCOUNT);
       const age = G.blockAge(anchor.block, blockTag, Date.now());
       const cautions = liveCautions(verified, anchor, age);
       const warnings = cautions.map((text) => note("warn", text));
@@ -1243,7 +1249,7 @@
           ["Pending updates", String(verdict.aheadByUpdates)], ["Pending PQ epochs", String(verdict.aheadByPqEpochs)]);
       }
       const status = verdict.status === "live_fresh" && cautions.length ? "live_unconfirmed" : verdict.status;
-      return [...lead, freshness(status), pairs(rows), ...warnings, ...bindingNotes(verified), signatureNote(), ...trail];
+      return [...lead, freshness(status), pairs(rows), ...warnings, ...bindingNotes(binding), signatureNote(), ...trail];
     }
 
     function renderMismatch({ diffs, rpcs, reason }) {
