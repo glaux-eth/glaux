@@ -7,6 +7,7 @@
  * signature, the EIP-5792 wallet call interface, the assisted migration of an externally owned account, recovery (the
  * Recovery Descriptor, the chain evidence of an account, its reconstruction from the chain and account discovery) and
  * the derivation of post-quantum key generation seeds from a steel backup.
+ * ENSIP-5 post-quantum discovery is a separate, untrusted hint that is cross-checked against on-chain state.
  */
 
 export {
@@ -1688,3 +1689,53 @@ export {
   validateBackupPassphrase,
   zeroize as zeroizePqSeedBuffer,
 } from "./pqSeed.js";
+
+export {
+  type CcipReadExpectations,
+  type CcipReadResponse,
+  type CcipSingleBlobParams,
+  type CcipSingleBlobPayload,
+  type DiscoveryErrorCode as EnsipPqDiscoveryErrorCode,
+  type Ensip5Records,
+  type EnsipRecoveryKind,
+  type OnChainAccountState as EnsipPqOnChainAccountState,
+  type OnchainVerification as EnsipPqOnchainVerification,
+  type OpenEnvelopeOptions as OpenEnsipPqEnvelopeOptions,
+  type OpenedEnvelope as OpenedEnsipPqEnvelope,
+  type ParityVectors as EnsipPqParityVectors,
+  type ParsedEnsip5Records,
+  type PqSchemeMeta,
+  type PqSchemeTag,
+  type RecoveryHint as EnsipPqRecoveryHint,
+  type SealEnvelopeOptions as SealEnsipPqEnvelopeOptions,
+  type VerifyOnchainOptions as VerifyEnsipPqOnchainOptions,
+  AAD_DOMAIN as ENSIP_PQ_AAD_DOMAIN,
+  CLASSICAL_DOWNGRADE_PREFIXES as ENSIP_PQ_CLASSICAL_DOWNGRADE_PREFIXES,
+  DiscoveryError as EnsipPqDiscoveryError,
+  ENC_KEY_DOMAIN as ENSIP_PQ_ENC_KEY_DOMAIN,
+  ENVELOPE_MAGIC as ENSIP_PQ_ENVELOPE_MAGIC,
+  ENVELOPE_VERSION as ENSIP_PQ_ENVELOPE_VERSION,
+  EnvelopeAuthError as EnsipPqEnvelopeAuthError,
+  FLAG_CCIP_SINGLE_BLOB as ENSIP_PQ_FLAG_CCIP_SINGLE_BLOB,
+  FLAG_GENERIC as ENSIP_PQ_FLAG_GENERIC,
+  GuardianTopologyLeakError as EnsipPqGuardianTopologyLeakError,
+  HEADER_LEN as ENSIP_PQ_HEADER_LEN,
+  MAC_KEY_DOMAIN as ENSIP_PQ_MAC_KEY_DOMAIN,
+  MAX_AAD_LEN as ENSIP_PQ_MAX_AAD_LEN,
+  MAX_CIPHERTEXT_LEN as ENSIP_PQ_MAX_CIPHERTEXT_LEN,
+  MAX_SAFE_UINT as ENSIP_PQ_MAX_SAFE_UINT,
+  OnChainMismatchError as EnsipPqOnChainMismatchError,
+  SINGLE_BLOB_SCHEMA as ENSIP_PQ_SINGLE_BLOB_SCHEMA,
+  SUPPORTED_PQ_SCHEMES as ENSIP_PQ_SUPPORTED_SCHEMES,
+  TAG_DOMAIN as ENSIP_PQ_TAG_DOMAIN,
+  TAG_LEN as ENSIP_PQ_TAG_LEN,
+  buildAad as buildEnsipPqAad,
+  generateParityVectors as buildEnsipPqVectors,
+  openEnvelope as openEnsipPqEnvelope,
+  parseEnsip5Records,
+  sealCcipSingleBlob,
+  sealEnvelope as sealEnsipPqEnvelope,
+  validateCcipGatewayUrl,
+  verifyAgainstOnchainState,
+  verifyCcipReadResponse,
+} from "./ensipPqDiscovery.js";
