@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # `@glaux-eth/sdk`
 
 > **Project status:** see [glaux `v0.13.0` Status](https://github.com/glaux-eth/glaux#status). The embedded `TESTNET_CANDIDATE_K1_MANIFEST` records four Sepolia deployments of the Glaux `v0.6.0` frozen core (`canonical: false`). Pass `{ allowNonCanonical: true }` to `loadDeploymentManifest`.
@@ -26,7 +28,7 @@ Node.js 20 or later. The package is dual ESM + CommonJS with TypeScript declarat
 | `@glaux-eth/sdk/viem` | A viem-compatible smart account and a `fetch` bundler client. viem is not a dependency. |
 | `@glaux-eth/sdk/node` | `FileJournalStore` and `FileEip5792Store`, two durable stores for Node.js. |
 
-The `v0.13.0` tag includes `@glaux-eth/sdk/viem`, `FileEip5792Store`, EIP-8141 helpers, `coaLint`, `stagioni`, and `capabilityFragments`. This checkout adds `defiSession` after that tag. To build from source, see [Development](#development).
+The `v0.13.0` tag includes `@glaux-eth/sdk/viem`, `FileEip5792Store`, EIP-8141 helpers, `coaLint`, `stagioni`, and `capabilityFragments`. This checkout adds `defiSession`, `pqSeed` and `ensipPqDiscovery` after that tag. To build from source, see [Development](#development).
 
 ## Quickstart
 
@@ -109,6 +111,7 @@ node --import tsx examples/multi-testnet-demo.ts
 | Encrypted recovery | `verifyEip4444Completeness` checks signed history offline. `encryptRecoveryBackup` and `decryptRecoveryBackup` protect a descriptor with AES-256-GCM using a raw key or passphrase. |
 | Multichain catch-up | `planMultichainFanout` derives ordered initialization, configuration, certificate, migration and upgrade calldata for each reported copy. Supply `eagerMigra`, `migraCalldata`, `upgradeCalldata` and `now` as described in [multichain catch-up](https://github.com/glaux-eth/glaux/blob/v0.13.0/docs/sdk.md#multichain-catch-up). Supply `MultichainCopyStatus.commitmentHigh` to detect different classical histories even when counters and `currentRoot` match. Divergent copies receive a reason and an empty action list. |
 | Passkey independence | `auditPasskeyRpIds` groups slots sharing a relying-party hash from a hostname or WebAuthn authenticator data. `assertNoCorrelatedRpIds` enforces the result. |
+| WebAuthn credential codecs (`webauthnPqcCose`) | `parseAttestationObject` and `parseAuthenticatorData` extract RFC 9964 ML-DSA-44/65/87 and ES256 public keys with strict CBOR, COSE and backup flag checks. `encodeSpkiDerMlDsa` wraps ML-DSA keys for RFC 9881 verification tools. `es256DerToRaw` produces EIP-7951 `r\|\|s` bytes, normalizes high `s` by default, and accepts `{ rejectHighS: true }` for a strict low-`s` policy. |
 | Independent clear signing | `inspectAccountCalldata` displays operation details, amounts, spenders and risks. `verifyClearSigningIntent` compares the selector and digest against independent expectations using the signing context supplied by the caller. |
 | Post-quantum daily modules | `encodeDailyAuthorization` encodes the EIP-712 struct and `hashDailyAuthorization` computes the digest used by `GlauxPqDailyModule`. `buildDailyAuthorization` takes the packed gas fields and returns both, along with `gasHash` and execution calldata. `hashDailyCalls`, `hashDailyAssetLimits` and `hashDailySignerSet` produce its commitments, and `evaluateFeeCap` applies the wallet fee ceiling. The CLI command is `glaux-sdk daily-auth`. The `pqPolicy` module builds `GlauxPqPolicyModule` inputs, and the `starkBatch` module reproduces `StarkBatchAggregator` commitments and signature framing. The daily and policy modules, `Glaux8151VouchModule` and `Glaux7579Adapter` occupy the account's `MODULE_SLOT` one at a time. `FalconSessionValidator` is an ERC-7579 validator inside the adapter, and `StarkBatchAggregator` is an external ERC-7766 aggregator. `compute7579BootstrapPolicyHash` and `checkModuleCode` supply the adapter policy hash and module code hash that a module triple commits. |
 | Classical policy (`classicalPolicy`) | `buildClassicalPolicyOperation` builds a pre-MIGRA `GlauxClassicalPolicyModule` operation, and `checkClassicalPolicyOperation` replays the module's `validateUserOp` checks off chain. Use the signing role's cancellation ring for emergency fees. A freeze bypasses all rolling fee rings. |
@@ -122,6 +125,8 @@ node --import tsx examples/multi-testnet-demo.ts
 | Succession escrow (`stagioni`) | `stagioniCommitment` and `encodeStagioni*Calldata` helpers build commitments and calls for the opt-in `GlauxStagioniEscrow` ETH and ERC-20 inheritance escrow. |
 | Capability fragments (`capabilityFragments`) | `buildCapabilityFragmentProof`, `encodeCapabilityFragmentExecute`, fast/fallback signature encoders, `encodeRotateClassRoot`, and `rotationDigest` support the experimental opt-in `GlauxCapabilityFragmentAccount`. Fast signers must durably reserve each leaf before signing. |
 | DeFi sessions (`defiSession`) | `buildDefiSessionModuleInits` prepares the validator and hook for bootstrap. The `encodeDefi*Calldata` helpers prepare installation, session administration and read calls. `validateDefiSessionConfig` checks session configuration offline. |
+| Deterministic PQ seeds (`pqSeed`) | `deriveMasterPrk` turns the 256-bit entropy of a 24-word BIP-39 or 33-word SLIP-0039 backup into a master key. `deriveSlhDsa128sSeed`, `deriveMlDsa65Seed` and `deriveLeansphincs60bSeed` derive key generation seeds from it, and `scanAccountGap` lists public seeds for recovery. See [seeds from a steel backup](#seeds-from-a-steel-backup). |
+| Post-quantum ENS discovery (`ensipPqDiscovery`) | `parseEnsip5Records` validates the ENSIP-5 `pq.scheme`, `pq.root`, `pq.recovery` and `pq.ccip_blob` text records. It refuses classical schemes and guardian lists. `sealCcipSingleBlob` and `verifyCcipReadResponse` handle one encrypted CCIP-Read blob bound to the chain, account, PQ root and ENS node. Responses must supply `blobCount: 1`. |
 
 For session signing, read `validatorContext(validator)` through the account and
 use `defiInstallationSlot` and `decodeDefiInstallationWord` to read the
@@ -133,6 +138,10 @@ the compact `r` and `vs` to `encodeDefiSessionSignature`.
 A permission authorizes every argument of the target selector. The wei caps
 cover ETH value and self-funded fees. Token amounts follow the target contract's
 own rules.
+
+For ENS discovery, call `validateCcipGatewayUrl` before requesting a blob. Treat ENS records and gateway answers as
+untrusted hints. Call `verifyAgainstOnchainState` with independently read account state, including ENS expiry and
+the pinned owner when available. Validation errors are instances of `EnsipPqDiscoveryError` and have a stable `code`.
 
 ## Personal vault
 
@@ -313,6 +322,28 @@ const healthy = verifyPqHealthcheck(signer.pk, challenge, signature);
 ```
 
 Use `validatePqSeedEnvelope` to parse a stored envelope, `unsealPqSeed` to recover a caller-owned seed, and `rekeyPqSeedEnvelope` to rotate its wrapping factor. Before activating a reserve, call `validatePqReserveCustody(slots, 2)` with a stable provider or location identifier for each active slot. At least two independent providers must be accessible in everyday use.
+
+### Seeds from a steel backup
+
+`pqSeed` derives reserve seeds offline from a 256-bit backup. The SDK exports the derivation domain as `PQ_SEED_SPEC_VERSION` (`glaux-pq-v1`) and the coordinate bounds as `PQ_SEED_UINT32_MAX` and `PQ_SEED_UINT64_MAX`. `buildPqSeedVectors()` serializes to the same known-answer JSON as `scripts/tools/glaux_pq_seed.py --vectors`.
+
+```ts
+import {
+  deriveMasterPrk, deriveSlhDsa128sSeed, ephemeralPqSeedBuffer, sealPqSeed, validateBackupPassphrase,
+} from "@glaux-eth/sdk";
+
+if (typeof kek === "string") validateBackupPassphrase(kek);
+// `entropy` is the raw 32-byte entropy of the 24 words, not the 64-byte BIP-39 seed.
+const prk = deriveMasterPrk(entropy, "bip39", undefined, { bip39Passphrase });
+const envelope = await ephemeralPqSeedBuffer(prk, () =>
+  ephemeralPqSeedBuffer(deriveSlhDsa128sSeed(prk, 0, 0), (seed) => sealPqSeed(seed, binding, kek)));
+```
+
+- Raw BIP-39 entropy excludes the optional passphrase (25th word). Pass it as `bip39Passphrase`, otherwise the steel plate alone derives the reserve keys. SLIP-0039 already binds its passphrase, so the `slip39` source refuses one.
+- Record the source, any wallet salt, the chain scope, account index and rotation epoch with the backup. A different value gives different keys. Scope `0` is for multichain reserve keys.
+- Seeds from one backup are compromised together. Use a separate backup for each reserve key that must fail independently.
+- A wallet salt is empty or at least 16 bytes. `validateBackupPassphrase` requires 12 code points after trimming surrounding separators and 6 distinct visible characters. It rejects numeric-only PINs. Backup passphrases and BIP-39 passphrases use the Unicode 15.0 repertoire for consistent validation and normalization.
+- `ephemeralPqSeedBuffer` clears the caller's buffer after the callback completes, including after an asynchronous callback settles. `zeroizePqSeedBuffer` clears it immediately. The JavaScript engine can keep other copies.
 
 ## Security and status
 
