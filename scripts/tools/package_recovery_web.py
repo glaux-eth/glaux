@@ -89,7 +89,6 @@ JS_UNESCAPE = re.compile(
 JS_ESCAPED_CHARS = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
 JS_REGEX_CONTEXT = frozenset({"", "(", "[", ",", "=", "!", ":", "?", ";", "{", "return", "throw", ">"})
 JS_LOADERS = frozenset({"import", "importScripts", "load", "fetch", "Worker", "SharedWorker", "URL"})
-JS_CALL_ARGUMENT_END = re.compile(r"(?:\s|//[^\r\n\u2028\u2029]*|/\*[\s\S]*?\*/)*[,)]")
 
 
 class InputError(Exception):
@@ -160,6 +159,24 @@ def _js_unescape(text: str) -> str:
     return JS_UNESCAPE.sub(replace, text)
 
 
+def _is_call_argument_end(source: str, offset: int) -> bool:
+    """Tell whether `,` or `)` follows `offset`, past whitespace and comments, in linear time."""
+    while offset < len(source):
+        if source[offset].isspace():
+            offset += 1
+        elif source.startswith("//", offset):
+            while offset < len(source) and source[offset] not in "\r\n\u2028\u2029":
+                offset += 1
+        elif source.startswith("/*", offset):
+            end = source.find("*/", offset + 2)
+            if end == -1:
+                return False
+            offset = end + 2
+        else:
+            break
+    return offset < len(source) and source[offset] in (",", ")")
+
+
 def _js_references(source: str) -> list[tuple[str, bool, bool]]:
     """Return literal loads with flags for module resolution and complete local paths."""
     references: list[tuple[str, bool, bool]] = []
@@ -179,7 +196,7 @@ def _js_references(source: str) -> list[tuple[str, bool, bool]]:
         is_assignment = previous == "=" and before_previous in ("src", "href")
         if (is_module or in_call or is_assignment) and token[0] in ("'", '"', "\x60"):
             value = token[1:-1]
-            complete = not in_call or JS_CALL_ARGUMENT_END.match(source, match.end()) is not None
+            complete = not in_call or _is_call_argument_end(source, match.end())
             if token[0] == "\x60":
                 value, *substitution = re.split(r"(?<!\\)\$\{", value, maxsplit=1)
                 complete = complete and not substitution

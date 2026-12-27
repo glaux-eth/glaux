@@ -424,6 +424,27 @@ class VerifyTest(_TempCase):
         self.assertEqual(_run("verify", "--archive", self.archive).returncode, 2)
 
 
+class CallArgumentEndTest(unittest.TestCase):
+    def test_comments_before_the_end_of_an_argument(self) -> None:
+        for end in (")", ", done)"):
+            source = f'load("a.js" /* c */ // line\n {end}'
+            with self.subTest(source=source):
+                self.assertTrue(tool._is_call_argument_end(source, source.index(" /*")))
+                self.assertEqual(tool._js_references(source), [("a.js", False, True)])
+
+    def test_unterminated_block_comment_is_not_complete(self) -> None:
+        source = 'load("a.js" /* )'
+        self.assertFalse(tool._is_call_argument_end(source, source.index(" /*")))
+        self.assertEqual(tool._js_references(source), [("a.js", False, False)])
+
+    def test_long_comment_runs_take_linear_time(self) -> None:
+        # These inputs made the earlier regular expression backtrack exponentially.
+        for tail in ("//" * 5000 + "x", "/*" + "*//*" * 5000):
+            with self.subTest(start=tail[:8]):
+                self.assertFalse(tool._is_call_argument_end(tail, 0))
+                self.assertEqual(tool._js_references('load("a.js"' + tail), [("a.js", False, False)])
+
+
 class RepositoryTest(unittest.TestCase):
     def test_live_app_builds_and_verifies(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
