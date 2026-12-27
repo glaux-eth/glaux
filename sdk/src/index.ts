@@ -1590,6 +1590,7 @@ export {
   parseGovernancePolicyJson,
   parsePhysicalCustodyJson,
 } from "./coaLint.js";
+export * from "./coaGate.js";
 
 export {
   type CapabilityFragmentEndorsement,
