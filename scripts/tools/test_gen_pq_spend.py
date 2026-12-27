@@ -5,6 +5,7 @@ it signs, so the tests can check which chain each `pqSpend` digest binds without
 """
 
 import json
+from pathlib import Path
 
 import pytest
 from eth_utils import keccak
@@ -55,7 +56,8 @@ def spend_rows(rows):
 
 def benchmark_account():
     nick = bytes.fromhex("4e59b44847b379578588920ca78fbf26c0b4956c")
-    impl = bytes.fromhex("91cc8b13a3860f6b35ddb2e6860825e833b0dc06")
+    manifest = json.loads(Path("deploy/glaux-k2-testnet-candidate.json").read_text())
+    impl = bytes.fromhex(manifest["addresses"]["I"][2:])
     init = bytes.fromhex("3d603480600a3d3981f33615603257363d3d373d3d3d363d73") + impl
     init += bytes.fromhex("5af43d82803e903d91603057fd5bf35b00")
     return keccak(b"\xff" + nick + bytes(32) + keccak(init))[12:]
