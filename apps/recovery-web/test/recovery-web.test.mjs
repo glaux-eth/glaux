@@ -4363,6 +4363,22 @@ describe("anchors and freshness", () => {
     await assert.rejects(read({ chainId: 17000 }), code("wrong-deployment"));
   });
 
+  test("a failed anchor preserves its input error without rechecking the block or chain", async () => {
+    for (const [options, expected] of [
+      [{ runtime: "0x6000" }, "wrong-state"],
+      [{ chainId: 17000 }, "wrong-deployment"],
+    ]) {
+      const requests = [];
+      let blockReads = 0;
+      const node = anchorNode({ ...options, blockHash: () => word(++blockReads) });
+      await assert.rejects(glaux.readAnchor(rpcFor(node, { requests }), { account: ACCOUNT }), code(expected));
+      assert.deepEqual(
+        requests.map(({ method }) => method).filter((method) => ["eth_chainId", "eth_getBlockByNumber"].includes(method)),
+        ["eth_chainId", "eth_getBlockByNumber"],
+      );
+    }
+  });
+
   test("the verdict follows the live state", async () => {
     const verified = verify(recorded());
     const at = (options, more = {}) => judged(verified, { state: stateWord(options), ...more });
@@ -4382,6 +4398,26 @@ describe("anchors and freshness", () => {
     assert.throws(() => glaux.judgeCapsuleAgainstAnchor(verified, other), code("other-account"));
   });
 
+  test("same-chain snapshots constrain anchors at older and newer blocks", async () => {
+    const snapshot = {
+      chain_id: 11155111, block_number: 1000, block_hash: word(1000), update_nonce: 2, pq_epoch: 0,
+      commitment: FINAL_C, pq_root: ZERO32, mode_pq: false,
+    };
+    const withSnapshot = (changes) => verify(recorded((d) => (d.snapshots = [{ ...snapshot, ...changes }])));
+    const verified = withSnapshot();
+    const prev = stateWord({ commitment: verified.lineage[1].commitment, updateNonce: 1 });
+    const cases = [
+      ["lost anchor", verified, { head: 1001, runtime: "0x", state: ZERO32 }, "diverged_from_chain"],
+      ["cleared MODE_PQ", withSnapshot({ mode_pq: true }), { head: 1001 }, "diverged_from_chain"],
+      ["regressed nonce", verified, { head: 1001, state: prev }, "diverged_from_chain"],
+      ["ahead of newer snapshot", withSnapshot({ update_nonce: 1, commitment: verified.lineage[1].commitment }),
+        { head: 999 }, "diverged_from_chain"],
+      ["older and behind", verified, { head: 999, state: prev }, "chain_lagging"],
+      ["newer and current", verified, { head: 1001 }, "live_fresh"],
+    ];
+    for (const [label, capsule, node, expected] of cases) assert.equal((await judged(capsule, node))[0], expected, label);
+  });
+
   test("an upgraded core has to match the record in the capsule", async () => {
     const snapshot = {
       chain_id: 11155111, block_number: 1, block_hash: word(1), update_nonce: 2, pq_epoch: 0, commitment: FINAL_C,
@@ -4395,7 +4431,8 @@ describe("anchors and freshness", () => {
     const stale = ["stale_against_chain", "the on-chain core upgrade is ahead of every upgrade the capsule records"];
     assert.deepEqual(await judged(verify(recorded()), upgradedNode()), stale);
     assert.deepEqual(await judged(known, upgradedNode()), ["live_fresh", undefined]);
-    assert.deepEqual(await judged(known, {}), ["chain_lagging", undefined]);
+    assert.equal((await judged(known, {}))[0], "diverged_from_chain");
+    assert.deepEqual(await judged(known, { head: 0 }), ["chain_lagging", undefined]);
     assert.deepEqual(await judged(known, upgradedNode({ moduleWord: moduleWordFor(CORE.target, 2) })), stale);
     const conflicting = verify(recorded((d) => (d.snapshots = [{ ...snapshot, upgrade: { ...snapshot.upgrade, code_hash: word(8) } }])));
     assert.equal((await judged(conflicting, upgradedNode()))[0], "diverged_from_chain");

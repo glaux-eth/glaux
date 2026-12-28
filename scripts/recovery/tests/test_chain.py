@@ -7,6 +7,7 @@ import functools
 import json
 from collections.abc import Sequence
 from pathlib import Path
+from types import SimpleNamespace
 
 import eth_abi
 import pytest
@@ -1753,6 +1754,48 @@ def test_cli_inspect_reports_mid_read_reorg_as_an_error(tmp_path: Path, capsys: 
     assert captured.out == ""
 
 
+@pytest.mark.parametrize("by_slot", [False, True])
+@pytest.mark.parametrize("to_block", [40, None])
+def test_discovery_raises_when_pinned_block_reorgs_mid_read(by_slot: bool, to_block: int | None) -> None:
+    rpc = _ReorgMidReadRpc(trigger="get_logs")
+    pinned = 49 if to_block is None else to_block
+    with pytest.raises(chain.ReorgError, match=f"block {pinned} was pinned at hash"):
+        if by_slot:
+            chain.discover_accounts_by_slot_hash(rpc, _deployment(), HASH_E, to_block=to_block)
+        else:
+            chain.discover_accounts_by_topic0(rpc, _deployment(), to_block=to_block)
+    assert rpc.recorded_log_ranges
+    assert rpc.recorded_block_reads[-1] == pinned
+
+
+def test_cli_slot_discovery_rejects_reorg_between_queries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rpc = _ReorgMidReadRpc(trigger="never")
+    dep = _deployment()
+    dep_path = tmp_path / "deployment.json"
+    dep_path.write_text(
+        json.dumps({name: "0x" + getattr(dep, name).hex() for name in cli._DEPLOYMENT_FIELDS}), encoding="utf-8"
+    )
+    discover = chain.discover_accounts_by_slot_hash
+
+    def discover_then_reorg(*args, **kwargs):
+        result = discover(*args, **kwargs)
+        rpc.reorged = True
+        return result
+
+    monkeypatch.setattr(chain, "discover_accounts_by_slot_hash", discover_then_reorg)
+    assert cli.main(
+        ["discover", "--rpc", "http://x", "--deployment", str(dep_path),
+         "--slot-hash", "0x" + HASH_D.hex(), "--slot-hash", "0x" + HASH_E.hex()],
+        rpc_factory=lambda _url: rpc,
+    ) == 2
+    captured = capsys.readouterr()
+    assert "reorganized while the view was read" in captured.err
+    assert captured.out == ""
+    assert len(rpc.recorded_log_ranges) == 2
+
+
 def test_verify_live_mode_pq_and_pq_changed_events() -> None:
     # An account born with a reserve of two keys: its certificate is signed by both, so the PqChanged it emits is
     # a real reserve change, bound to the calldata that carries the signed certificate.
@@ -2046,6 +2089,34 @@ def test_web3_get_tx_separates_missing_transaction_from_transport_failure() -> N
     pruned = chain.Web3RpcClient(_StubWeb3(ValueError("missing trie node")))  # type: ignore[arg-type]
     with pytest.raises(chain.PrunedHistoryError, match="missing trie node"):
         pruned.get_tx(tx_hash)
+
+
+@pytest.mark.parametrize(
+    ("changes", "error", "reason"),
+    [
+        ({"removed": True}, chain.ReorgError, "removed log"),
+        ({"blockNumber": 9}, chain.MalformedLogError, r"outside \[10, 12\]"),
+        ({"blockNumber": 13}, chain.MalformedLogError, r"outside \[10, 12\]"),
+        ({"address": b"\x22" * 20}, chain.MalformedLogError, "requested address"),
+    ],
+)
+def test_web3_get_logs_rejects_removed_or_misfiltered_entries(
+    changes: dict[str, object], error: type[chain.ChainError], reason: str
+) -> None:
+    address = b"\x11" * 20
+    entry = {
+        "removed": False,
+        "address": address,
+        "topics": [crypto.TOPIC_CONFIGURED],
+        "data": b"",
+        "blockNumber": 10,
+        "transactionHash": b"\x33" * 32,
+        "logIndex": 0,
+    }
+    web3 = SimpleNamespace(eth=SimpleNamespace(get_logs=lambda _: [{**entry, **changes}]))
+    client = chain.Web3RpcClient(web3)  # type: ignore[arg-type]
+    with pytest.raises(error, match=reason):
+        client.get_logs(address=address, topics=[crypto.TOPIC_CONFIGURED], from_block=10, to_block=12)
 
 
 class _RecordingEth:

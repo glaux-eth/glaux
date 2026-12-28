@@ -899,41 +899,39 @@ function holdsCommitment(word: StateWord, state: LineageState, root: Hex32): boo
  * Find the live state among the states the signed transitions of the capsule can reach.
  *
  * Updates and certificates commute: a copy may have applied them in another order than the lineage, so the
- * configuration is looked up by its nonce and the reserve by its root. Only INIT_RESERVE moves both at once. The result
- * is the lineage state that names the reserve, `undefined` when the capsule cannot lead to the live state.
+ * configuration is looked up by its nonce independently of the reserve. Only INIT_RESERVE moves both at once.
  */
-function findReserve(states: readonly LineageState[], anchor: LiveStateAnchor): LineageState | undefined {
-  const { stateWord: word } = anchor;
-  const reserve = states.find((state) => state.pqRoot === anchor.pqRoot);
+function reachesLiveState(states: readonly LineageState[], word: StateWord, reserve: LineageState): boolean {
   const configuration = states.find((state) => state.updateNonce === word.updateNonce);
-  if (reserve === undefined || configuration === undefined) {
-    return undefined;
+  if (configuration === undefined) {
+    return false;
   }
   for (let index = 1; index < states.length; index++) {
     const before = states[index - 1]!;
     const after = states[index]!;
     const movesBoth = after.updateNonce !== before.updateNonce && after.pqEpoch !== before.pqEpoch;
     if (movesBoth && (word.updateNonce >= after.updateNonce) !== (reserve.pqEpoch >= after.pqEpoch)) {
-      return undefined;
+      return false;
     }
   }
   if (!word.modePq || configuration.n === 0) {
-    return holdsCommitment(word, configuration, reserve.pqRoot) ? reserve : undefined;
+    return holdsCommitment(word, configuration, reserve.pqRoot);
   }
   // MIGRA freezes the commitment at the root before any certificates bundled in the migration. Later certificates
   // can advance the root while leaving the classical commitment untouched.
-  const frozen = states.some(
+  return states.some(
     (state) =>
       state.pqEpoch > 0 && state.pqEpoch <= reserve.pqEpoch && state.keyIds.filter((id) => id !== ZERO_WORD).length >= 2 &&
       holdsCommitment(word, configuration, state.pqRoot),
   );
-  return frozen ? reserve : undefined;
 }
 
 function judge(descriptor: RecoveryDescriptor, states: readonly LineageState[], { anchor, policy }: LiveRead): Judgement {
   const { stateWord: live } = anchor;
   const { snapshots } = descriptor;
   const head = states[states.length - 1]!;
+  const { blockNumber } = anchor;
+  const chainSnapshots = snapshots.filter((snapshot) => snapshot.chain_id === anchor.chainId);
   const stale = (reason: string): Judgement => ({
     freshness: { status: "stale_against_chain", fresh: false, anchor, reason },
     refusal: new StaleCapsuleError(reason),
@@ -957,7 +955,35 @@ function judge(descriptor: RecoveryDescriptor, states: readonly LineageState[], 
     ) {
       throw new CommitmentError("the account is not anchored, yet its state shows a history");
     }
+    if (chainSnapshots.some((snapshot) => snapshot.block_number <= blockNumber)) {
+      return diverged("the live account is unanchored after the capsule records it anchored on this chain");
+    }
     return { freshness: { status: "unanchored_counterfactual", fresh: false, anchor } };
+  }
+  const reserve = states.find((state) => state.pqRoot === anchor.pqRoot);
+  const coreEpoch = anchor.moduleEpoch ?? 0;
+  for (const snapshot of chainSnapshots) {
+    const snapshotBlock = snapshot.block_number;
+    if (snapshotBlock === blockNumber) {
+      if (snapshot.block_hash !== anchor.blockHash) {
+        return diverged("the capsule and provider disagree on the pinned block hash");
+      }
+      if (snapshot.mode_pq !== live.modePq || snapshot.update_nonce !== live.updateNonce ||
+          snapshot.pq_root !== anchor.pqRoot ||
+          (snapshot.upgrade !== undefined && Boolean(snapshot.upgrade) !== live.upgraded)) {
+        return diverged("the capsule and provider disagree on the state at the pinned block");
+      }
+    } else if (snapshotBlock < blockNumber) {
+      if (live.updateNonce < snapshot.update_nonce || (reserve && reserve.pqEpoch < snapshot.pq_epoch) ||
+          (snapshot.mode_pq && !live.modePq) || (snapshot.upgrade && !live.upgraded) ||
+          coreEpoch < (snapshot.upgrade?.epoch ?? 0)) {
+        return diverged("the live state regresses from an older snapshot on this chain");
+      }
+    } else if (live.updateNonce > snapshot.update_nonce || (reserve && reserve.pqEpoch > snapshot.pq_epoch) ||
+        (live.modePq && !snapshot.mode_pq) || (live.upgraded && !snapshot.upgrade) ||
+        coreEpoch > (snapshot.upgrade?.epoch ?? 0)) {
+      return diverged("the live state is ahead of a newer snapshot on this chain");
+    }
   }
   if (live.updateNonce > head.updateNonce) {
     return stale("on-chain updateNonce is ahead of capsule head");
@@ -973,17 +999,6 @@ function judge(descriptor: RecoveryDescriptor, states: readonly LineageState[], 
     return diverged("the live state word is missing the classical commitment flag", CommitmentError);
   }
 
-  for (const snapshot of snapshots) {
-    if (snapshot.chain_id !== anchor.chainId || snapshot.block_number !== anchor.blockNumber) continue;
-    if (snapshot.block_hash !== anchor.blockHash) {
-      return diverged("the capsule and provider disagree on the pinned block hash");
-    }
-    if (snapshot.mode_pq !== live.modePq || snapshot.update_nonce !== live.updateNonce ||
-        snapshot.pq_root !== anchor.pqRoot ||
-        (snapshot.upgrade !== undefined && Boolean(snapshot.upgrade) !== live.upgraded)) {
-      return diverged("the capsule and provider disagree on the state at the pinned block");
-    }
-  }
   if (policy !== undefined) {
     const configuration = states.find((state) => state.updateNonce === live.updateNonce)!;
     if (policy.moduleEpoch !== configuration.moduleEpoch || policy.moduleAddress !== (configuration.module ?? ZERO_ADDRESS) ||
@@ -994,18 +1009,15 @@ function judge(descriptor: RecoveryDescriptor, states: readonly LineageState[], 
   }
 
   // A copy that a snapshot of the same chain already shows further on is behind the capsule, not equal to it.
-  let copyIsBehind = snapshots.some(
-    (snapshot) =>
-      snapshot.chain_id === anchor.chainId &&
-      ((snapshot.mode_pq && !live.modePq) || (snapshot.upgrade?.epoch ?? 0) > (anchor.moduleEpoch ?? 0)),
-  );
+  const copyIsBehind = chainSnapshots.some((snapshot) => snapshot.block_number > blockNumber &&
+    ((snapshot.mode_pq && !live.modePq) || (snapshot.upgrade?.epoch ?? 0) > coreEpoch));
+  let coreIsRecorded = true;
   if (live.upgraded) {
-    const epoch = anchor.moduleEpoch ?? 0;
     const upgrades = snapshots.flatMap((snapshot) => (snapshot.upgrade ? [snapshot.upgrade] : []));
-    if (upgrades.every((upgrade) => epoch > upgrade.epoch)) {
+    if (upgrades.every((upgrade) => coreEpoch > upgrade.epoch)) {
       return stale("the on-chain core upgrade is ahead of every upgrade the capsule records");
     }
-    const recorded = upgrades.filter((upgrade) => upgrade.epoch === epoch);
+    const recorded = upgrades.filter((upgrade) => upgrade.epoch === coreEpoch);
     if (
       recorded.some(
         (upgrade) => upgrade.target !== anchor.moduleAddress || upgrade.code_hash !== anchor.moduleCodeHash,
@@ -1013,14 +1025,13 @@ function judge(descriptor: RecoveryDescriptor, states: readonly LineageState[], 
     ) {
       return diverged("the on-chain core differs from the one the capsule records at the same upgrade epoch");
     }
-    copyIsBehind ||= recorded.length === 0;
+    coreIsRecorded = recorded.length > 0;
   }
 
   const atHeadNonce = live.updateNonce === head.updateNonce;
-  const reserve = findReserve(states, anchor);
-  if (reserve === undefined) {
+  if (reserve === undefined || !reachesLiveState(states, live, reserve)) {
     // When the classical configuration still matches, an unknown root could be from a later or conflicting certificate.
-    const unknownRoot = anchor.pqRoot !== ZERO_WORD && !states.some((state) => state.pqRoot === anchor.pqRoot);
+    const unknownRoot = anchor.pqRoot !== ZERO_WORD && reserve === undefined;
     return atHeadNonce && unknownRoot && (live.modePq || holdsCommitment(live, head, anchor.pqRoot))
       ? diverged("the chain holds a PQ root that the capsule does not know at its head updateNonce", StaleCapsuleError)
       : diverged("the chain holds a state that the signed history of the capsule does not reach");
@@ -1031,7 +1042,7 @@ function judge(descriptor: RecoveryDescriptor, states: readonly LineageState[], 
   if (live.modePq && head.n !== 0 && !recordsMigration) {
     return stale("the account migrated to PQ mode on-chain and the capsule records no migration");
   }
-  if (atHeadNonce && anchor.pqRoot === head.pqRoot && !copyIsBehind) {
+  if (atHeadNonce && anchor.pqRoot === head.pqRoot && !copyIsBehind && coreIsRecorded) {
     return { freshness: { status: "live_fresh", fresh: true, anchor } };
   }
   // Neither counter ever decreases, so the entries within both live counters are a prefix of the lineage.
