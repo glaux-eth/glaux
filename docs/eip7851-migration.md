@@ -1,6 +1,6 @@
 # Same-address EOA migration (draft EIP-7851 and EIP-8151)
 
-These contracts are experimental R&D, off by default and outside the frozen `v0.6.0` core audit scope.
+These contracts are experimental R&D, off by default and outside the proposed frozen `v0.6.0` core audit scope.
 
 This page describes the opt-in contracts that move an existing externally owned account (EOA) to a post-quantum-only glaux account at the same address. They depend on two draft protocol changes, [EIP-7851](https://eips.ethereum.org/EIPS/eip-7851) and [EIP-8151](https://eips.ethereum.org/EIPS/eip-8151), which have yet to activate on Ethereum mainnet. Every measurement below comes from a local EVM simulation of those drafts.
 

@@ -21,11 +21,16 @@ from time import monotonic
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_RUNS = 1024
+MIN_RUNS = 2
 MAX_RUNS = 100_000
 PROFILES = {
     "prague": ("foundry.toml", "out", "cache"),
     "osaka": ("foundry.osaka.toml", "out-osaka", "cache/osaka"),
 }
+# Baseline of tests selected by the Forge filters below. Osaka excludes three
+# additional fuzz tests, while both profiles run the same invariant campaigns.
+MIN_FUZZ_TESTS = {"prague": 147, "osaka": 144}
+MIN_INVARIANT_TESTS = 4
 TEST_STATUSES = {"Success": "passed", "Failure": "failed", "Skipped": "skipped"}
 
 
@@ -36,9 +41,9 @@ def parse_seed(value: str) -> str:
 
 
 def parse_runs(value: str) -> int:
-    if re.fullmatch(r"[1-9][0-9]{0,4}|100000", value):
-        return int(value)
-    raise argparse.ArgumentTypeError(f"runs must be an integer from 1 through {MAX_RUNS}")
+    if re.fullmatch(r"[1-9][0-9]{0,4}|100000", value) and (runs := int(value)) >= MIN_RUNS:
+        return runs
+    raise argparse.ArgumentTypeError(f"runs must be an integer from {MIN_RUNS} through {MAX_RUNS}")
 
 
 def forge_commands(profile: str, runs: int, seed: str) -> tuple[list[str], list[str]]:
@@ -92,12 +97,14 @@ def count_results(output: str, runs: int) -> tuple[dict[str, int], dict[str, int
             name = f"{suite} {test}"
             if status == "passed":
                 actual = details["kind"]["Fuzz"]["runs"]
-                if type(actual) is not int or actual < 1:
-                    raise ValueError(f"{name} has an invalid fuzz run count")
+                if type(actual) is not int or actual < MIN_RUNS:
+                    raise ValueError(f"{name} must report at least {MIN_RUNS} fuzz runs")
                 if actual != runs:
                     overrides[name] = actual
             elif status == "failed":
                 findings.append(f"{name} failed: {details.get('reason')!r}")
+            else:
+                findings.append(f"{name} skipped")
     return counts, overrides, findings
 
 
@@ -114,6 +121,8 @@ def count_invariants(output: str) -> tuple[dict[str, int], dict[str, dict], list
                 # Forge records suite setup failures as a synthetic Unit result.
                 if test == "setUp()":
                     continue
+            elif status == "skipped":
+                findings.append(f"{name} skipped")
 
             campaign = details.get("kind", {}).get("Invariant")
             counters = {}
@@ -138,6 +147,7 @@ def new_phase(status: str = "error", **extra) -> dict:
 
 def run_phase(
     label: str, kind: str, command: list[str], env: dict[str, str], parse: Callable, detail_key: str, result: dict,
+    *, minimum: int,
 ) -> None:
     """Run one Forge test pass and record its outcome in result."""
     started = monotonic()
@@ -152,8 +162,8 @@ def run_phase(
     result["returncode"] = process.returncode
     try:
         counts, details, findings = parse(process.stdout)
-    except (AttributeError, KeyError, TypeError, ValueError):
-        print(f"{label}: no usable Forge {kind} results (exit {process.returncode})", file=sys.stderr)
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        print(f"{label}: no usable Forge {kind} results (exit {process.returncode}): {exc}", file=sys.stderr)
         return
 
     result.update(counts)
@@ -162,10 +172,10 @@ def run_phase(
         print(f"{label}: {finding}", file=sys.stderr)
     if process.returncode or findings:
         result["status"] = "failed"
-    elif counts["passed"]:
-        result["status"] = "passed"
+    elif counts["passed"] < minimum:
+        print(f"{label}: {counts['passed']} {kind} tests passed (minimum {minimum})", file=sys.stderr)
     else:
-        print(f"{label}: no {kind} tests passed", file=sys.stderr)
+        result["status"] = "passed"
 
 
 def run_profile(profile: str, runs: int, seed: str, failures: Path, include_invariants: bool = False) -> dict:
@@ -191,7 +201,10 @@ def run_profile(profile: str, runs: int, seed: str, failures: Path, include_inva
         result["returncode"] = compiled.returncode
         return result
 
-    run_phase(profile, "fuzz", test, env, lambda output: count_results(output, runs), "run_overrides", result)
+    run_phase(
+        profile, "fuzz", test, env, lambda output: count_results(output, runs), "run_overrides", result,
+        minimum=MIN_FUZZ_TESTS[profile],
+    )
     if include_invariants:
         directory = str(failures / profile / "invariant")
         # Forge configures fuzz and invariant persistence separately.
@@ -199,7 +212,7 @@ def run_profile(profile: str, runs: int, seed: str, failures: Path, include_inva
         invariants = result["invariants"]
         run_phase(
             f"{profile} invariants", "invariant", invariant_command(profile, seed), env, count_invariants, "tests",
-            invariants,
+            invariants, minimum=MIN_INVARIANT_TESTS,
         )
         invariants["count"] = len(invariants["tests"])
     return result
@@ -256,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
         "--fuzz-runs", type=parse_runs, default=DEFAULT_RUNS,
-        help=f"default runs per test before inline overrides (default {DEFAULT_RUNS})",
+        help=f"default runs per test before inline overrides ({MIN_RUNS} through {MAX_RUNS}, default {DEFAULT_RUNS})",
     )
     parser.add_argument("--fuzz-seed", type=parse_seed, help="32-byte hex seed (defaults to SHA-256 of Git HEAD)")
     parser.add_argument(
