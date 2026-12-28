@@ -422,6 +422,16 @@ def test_missing_fcntl_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPa
             pytest.fail("the journal was opened without a lock")
 
 
+def test_symlinked_journal_lock_is_rejected(tmp_path: Path) -> None:
+    target = tmp_path / "existing.lock"
+    target.touch()
+    (tmp_path / "journal.json.lock").symlink_to(target)
+
+    with pytest.raises(journal.JournalError, match="sign journal lock"):
+        with journal._locked(tmp_path / "journal.json"):
+            pytest.fail("the symlinked lock was opened")
+
+
 @pytest.mark.parametrize("operation", ["open", "fsync"])
 @pytest.mark.parametrize("error_number", [errno.EINVAL, errno.EIO])
 def test_directory_sync_only_ignores_unsupported_errors(

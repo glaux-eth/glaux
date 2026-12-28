@@ -53,7 +53,7 @@ import { buildGlauxErc6492Signature } from "../erc6492.js";
 import { CodecError, CommitmentError } from "../errors.js";
 import { type EstimateSignedCallGasOptions, batchCallGasFloor, estimateSignedCallGas } from "../gas.js";
 import type { CurveSigner, Eip1193Provider } from "../signers/types.js";
-import { addressWord, requireAddress, selectorOf, uintWord } from "../strict.js";
+import { addressWord, maxOperationFeeOf, readPaymasterAndData, requireAddress, selectorOf, uintWord } from "../strict.js";
 import {
   matchesClone,
   pinBlockTag,
@@ -126,6 +126,8 @@ export interface ToGlauxViemSmartAccountOptions<TClient extends GlauxViemClient 
   readonly validUntil?: (purpose: GlauxSignaturePurpose) => UintLike | Promise<UintLike>;
   /** The bounds of the gas estimate of a call with no `minCallGas`. */
   readonly estimateGasOptions?: EstimateSignedCallGasOptions;
+  /** Optional maximum fee in wei for an operation without a paymaster. */
+  readonly maxOperationFeeWei?: UintLike;
 }
 
 const ENTRYPOINT_ABI = [
@@ -171,8 +173,8 @@ export interface GlauxViemSmartAccount<TClient extends GlauxViemClient = GlauxVi
    * Sign a user operation and return its signature.
    *
    * Refused with `CommitmentError` before any key is used: another sender or network, a `callData` made for another
-   * configuration, a factory that does not match the state of the account, and a `callGasLimit` below
-   * `batchCallGasFloor` of the calls, with which the execution would fail.
+   * configuration, a factory that does not match the state of the account, a `callGasLimit` below
+   * `batchCallGasFloor` of the calls, or an unsponsored operation whose maximum fee exceeds `maxOperationFeeWei`.
    */
   signUserOperation(
     parameters: GlauxUserOperationInput & { readonly chainId?: number | undefined },
@@ -185,7 +187,7 @@ export interface GlauxViemSmartAccount<TClient extends GlauxViemClient = GlauxVi
 
 const OPTION_FIELDS = [
   "client", "address", "chainId", "opening", "signer0", "signer1", "birth", "entry", "initHash", "impl", "nonceKey",
-  "validUntil", "estimateGasOptions",
+  "validUntil", "estimateGasOptions", "maxOperationFeeWei",
 ] as const;
 const CALL_FIELDS = ["to", "value", "data", "minCallGas"] as const;
 const GET_NONCE = hexToBytes(selectorOf("getNonce(address,uint192)"));
@@ -245,6 +247,8 @@ export async function toGlauxViemSmartAccount<TClient extends GlauxViemClient>(
   const commitment = curveOpeningCommitment(opening);
   const initHash = resolveInitHash(options.initHash, options.impl, "options");
   const nonceKey = options.nonceKey === undefined ? 0n : toUint(options.nonceKey, 192, "options.nonceKey");
+  const feeCeiling = options.maxOperationFeeWei;
+  const maxOperationFeeWei = feeCeiling === undefined ? undefined : toUint(feeCeiling, 256, "options.maxOperationFeeWei");
   const expiry = options.validUntil;
   if (expiry !== undefined && typeof expiry !== "function") {
     throw new CodecError("options.validUntil must be a function");
@@ -410,6 +414,15 @@ export async function toGlauxViemSmartAccount<TClient extends GlauxViemClient>(
       const userOp = packUserOperation(operation, "userOperation", "refuse", address);
       if (userOp.sender !== address) {
         throw new CommitmentError(`userOperation.sender must be ${address}`);
+      }
+      if (
+        maxOperationFeeWei !== undefined &&
+        readPaymasterAndData(userOp.paymasterAndData, "userOperation.paymasterAndData").length === 0
+      ) {
+        const fee = maxOperationFeeOf(userOp.accountGasLimits, userOp.preVerificationGas, userOp.gasFees);
+        if (fee > maxOperationFeeWei) {
+          throw new CommitmentError(`userOperation maximum fee of ${fee} wei exceeds maxOperationFeeWei (${maxOperationFeeWei} wei)`);
+        }
       }
       const execution = decodeExecute4337Calldata(userOp.callData);
       const floor = batchCallGasFloor(execution.calls);
