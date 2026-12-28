@@ -77,7 +77,7 @@ python -m venv .venv
 .venv/bin/python scripts/tools/codehash_lock.py --check --out cache/codehash-default
 .venv/bin/python scripts/tools/codehash_lock.py --check --out cache/codehash-osaka
 .venv/bin/python scripts/tools/profile_bytecode_identity.py --a cache/codehash-default --b cache/codehash-osaka
-.venv/bin/python .github/tools/check_checks_hash.py .github/tools/checks_hash_config.json --pre-canonical --manifest deploy/glaux-k1-testnet-candidate.json
+.venv/bin/python .github/tools/check_checks_hash.py .github/tools/checks_hash_config.json --pre-canonical --manifest deploy/glaux-k2-testnet-candidate.json
 ```
 
 ### Run the live Anvil recovery test

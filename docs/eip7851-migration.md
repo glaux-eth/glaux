@@ -1,10 +1,10 @@
 # Same-address EOA migration (draft EIP-7851 and EIP-8151)
 
-These contracts are experimental R&D, off by default and outside the proposed frozen `v0.6.0` core audit scope.
+These contracts are experimental R&D, off by default and outside both the proposed frozen `v0.6.0` core audit scope and the `v0.15.0` core cut audit scope.
 
 This page describes the opt-in contracts that move an existing externally owned account (EOA) to a post-quantum-only glaux account at the same address. They depend on two draft protocol changes, [EIP-7851](https://eips.ethereum.org/EIPS/eip-7851) and [EIP-8151](https://eips.ethereum.org/EIPS/eip-8151), which have yet to activate on Ethereum mainnet. Every measurement below comes from a local EVM simulation of those drafts.
 
-The six frozen core contracts are unchanged. The migrated account runs the same `GlauxAccount` code, storage layout and built-in `pqSpend` as a native `n = 0` account.
+The six core contracts are unchanged by these modules. The migrated account runs the same `GlauxAccount` code, storage layout and built-in `pqSpend` as a native `n = 0` account.
 
 ## Why an EOA cannot retire its key today
 
@@ -148,7 +148,7 @@ The Solidity lens suite and the SDK use the same nine [detector vectors](../test
 - **No ECDSA fallback afterwards.** Losing the reserve keys loses the account on that chain. Two keys are the minimum. Three or four tolerate the loss of one ([how many fingerprints](post-quantum.md#how-many-fingerprints-and-why)).
 - **Old signatures stop working.** Unused `permit` signatures and signed orders from the EOA stop verifying under EIP-8151 (`Glaux8151VouchTest.test_permitBeforeAndAfter`). On-chain token allowances are storage in the token contract. They survive, and the holder revokes them separately if needed.
 - **Code running in the account frame can reach `0xA7`.** In the modeled draft, an account already carrying `0xef0101` can still execute `SETSELFDELEGATE` and re-point its delegate (`Eip7851VmTest.test_replacementAndRollback`). A module runs by `DELEGATECALL` in the account frame, so a module containing `0xA7` could move the delegate away from the anchor. The eight-slot return guard covers storage, not the delegation indicator. `test_bytecode` walks the runtimes of `Glaux7851Migration`, `Glaux7851AccountFactsLens` and `Glaux8151VouchModule` and asserts they contain no `0xA7` instruction. Any module installed on a migrated EOA needs the same check.
-- **`0xef0101` and admissibility checks.** `GlauxState.admissible` refuses code that starts with `0xef0100` but not `0xef0101`. A migrated EOA has 23 bytes of code whose hash is the hash of its indicator, so a call site that pins `target.codehash` would admit it as a module, verifier or aggregator. The frozen core keeps its check. Clients should refuse any `0xef01` prefix when they authorize a module or pin a dependency ([module forwarding](post-quantum.md#optional-post-quantum-module)).
+- **`0xef0101` and admissibility checks.** The `v0.15.0` k2 core refuses any target whose code starts with the two-byte `0xef01` prefix, including the draft EIP-7851 indicator `0xef0101`. Clients should apply the same check before authorizing a target, including when interacting with earlier cores.
 - **Discovery.** The migrated account emits no `Discover` log, and recovery tools that require the canonical clone runtime at the address do not list it. The holder keeps the address and the birth segment. The facts lens identifies the account from chain state.
 
 ## Notes for EIP-7851 and EIP-8151 implementers

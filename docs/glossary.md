@@ -102,7 +102,7 @@ The key type (`SECP256K1_EIP712`) whose signer signs a flat, readable EIP-712 st
 
 ### EIP-7702 delegation designator
 
-The 23-byte code `0xef0100 ‖ address` that EIP-7702 places on a delegated account. The account never forwards to a module whose code starts with `0xef0100`, and client preflight covers all `0xef01` prefixes and EOF magic `0xef00` before signing `OP_SET_MODULE`, MIGRA, or `pqSetModule` ([Specification §5.10](spec/spec-part-02.md#510-dispatch-and-standard-interfaces), [Client guidance](client-guidance.md#11-check-module-code-before-signing-op_set_module-migra-or-pqsetmodule)).
+The 23-byte code `0xef0100 ‖ address` that EIP-7702 places on a delegated account. The `v0.15.0` account never forwards to a module whose code starts with `0xef01`. Client preflight refuses this prefix and EOF magic `0xef00` before signing `OP_SET_MODULE`, MIGRA, or `pqSetModule` ([Specification §5.10](spec/spec-part-02.md#510-dispatch-and-standard-interfaces), [Client guidance](client-guidance.md#11-check-module-code-before-signing-op_set_module-migra-or-pqsetmodule)).
 
 ### Entry contract
 

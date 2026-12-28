@@ -535,10 +535,7 @@ abstract contract ParityContext is Test {
         R.requireKeys(v, ".pre", "st,c,account,initHash");
         address account = _placeHarness(R.readAddress(v, ".pre.account"));
         (bool ok, bytes memory ret) = account.call(
-            abi.encodeCall(
-                ILibHarness.checkCommitment,
-                (R.readUint(v, ".pre.st", 256), R.readBytes32(v, ".pre.c"), R.readBytes32(v, ".pre.initHash"))
-            )
+            abi.encodeCall(ILibHarness.checkCommitment, (R.readUint(v, ".pre.st", 256), R.readBytes32(v, ".pre.c")))
         );
         if (ok) {
             o.json = '{"value":true}';

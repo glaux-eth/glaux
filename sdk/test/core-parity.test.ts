@@ -113,7 +113,10 @@ import {
 const HERE: string = import.meta.dirname ?? path.join(process.cwd(), "test");
 const REPO_ROOT = path.resolve(HERE, "..", "..");
 const VECTOR_ROOT = path.join(REPO_ROOT, "test", "vectors");
+/** The deployed v0.6.0 candidate, with its network records. */
 const DEPLOYMENT_FILE = path.join(REPO_ROOT, "deploy", "glaux-k1-testnet-candidate.json");
+/** The candidate of the current build. */
+const CURRENT_CANDIDATE_FILE = path.join(REPO_ROOT, "deploy", "glaux-k2-testnet-candidate.json");
 const SOLIDITY_CONSTANTS_FILE = path.join(REPO_ROOT, "src", "lib", "GlauxConstants.sol");
 const SOLIDITY_ACCOUNT_FILE = path.join(REPO_ROOT, "src", "GlauxAccount.sol");
 
@@ -514,6 +517,8 @@ describe("clone code and CREATE2 address", () => {
 describe("deployment manifest", () => {
   const text = readFileSync(DEPLOYMENT_FILE, "utf8");
   const file = (): Record<string, any> => JSON.parse(text) as Record<string, any>;
+  const currentFile = (): Record<string, any> =>
+    JSON.parse(readFileSync(CURRENT_CANDIDATE_FILE, "utf8")) as Record<string, any>;
   const optIn = { allowNonCanonical: true } as const;
   const roles = ["F", "V", "C", "R", "I", "Entry"] as const;
   const pinnedInitHash = "0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6";
@@ -535,13 +540,36 @@ describe("deployment manifest", () => {
     assert.deepEqual(previous.chains, {});
     assert.throws(() => loadDeploymentManifest({ ...previous, canonical: true }), /known non-canonical/);
     assert.equal(sdk.TESTNET_CANDIDATE_MANIFESTS["0.6.0"], TESTNET_CANDIDATE_K1_MANIFEST);
+    assert.equal(sdk.TESTNET_CANDIDATE_MANIFESTS["0.15.0"], sdk.TESTNET_CANDIDATE_K2_MANIFEST);
+    assert.equal(sdk.TESTNET_CANDIDATE_MANIFESTS[sdk.DEFAULT_PROTOCOL_VERSION], sdk.TESTNET_CANDIDATE_K2_MANIFEST);
+  });
+
+  it("loads the current candidate and derives its clone creation hash", () => {
+    const source = currentFile();
+    const manifest = sdk.TESTNET_CANDIDATE_K2_MANIFEST;
+    assert.deepEqual(loadDeploymentManifest(source, optIn), manifest);
+    assert.throws(() => loadDeploymentManifest(source), NonCanonicalManifestError);
+    assert.throws(() => loadDeploymentManifest({ ...manifest, canonical: true }, optIn), /known non-canonical/);
+    assert.deepEqual(manifest.chains, {});
+    assert.ok(Object.isFrozen(manifest) && Object.isFrozen(manifest.addresses));
+    manifest.nick_dag.nodes.forEach((node, index) => {
+      const step = source.steps[index];
+      assert.equal(node.initcode_keccak, keccak(raw(step.calldata).subarray(32)), step.role);
+      assert.equal(node.runtime_codehash, step.runtime_codehash, step.role);
+      assert.equal(create2Address(node.salt, node.initcode_keccak, manifest.deployer), node.address, step.role);
+    });
+    assert.equal(manifest.addresses.I, "0x1f69833dbcf9b90e6aee54c9a4544b5ec10f5e1d");
+    assert.equal(manifest.addresses.Entry, "0x67c2feeba3fcb8754a837dd12add4f33497c886d");
+    assert.equal(sdk.CANDIDATE_INIT_HASH, keccak(cloneInitCode(manifest.addresses.I)));
+    assert.equal(sdk.CANDIDATE_INIT_HASH, deploymentInitHash(manifest));
+    assert.notEqual(sdk.CANDIDATE_INIT_HASH, sdk.V060_CANDIDATE_INIT_HASH);
   });
 
   it("checks candidate creation templates against the frozen compiler lock", () => {
     const lock = JSON.parse(readFileSync(path.join(REPO_ROOT, "codehash.lock"), "utf8")) as {
       contracts: { name: string; initcode_keccak: Hex; runtime_keccak: Hex; canonical: boolean }[];
     };
-    for (const step of file().steps) {
+    for (const step of currentFile().steps) {
       const entry = lock.contracts.find((contract) => contract.name === step.contract);
       assert.ok(entry);
       assert.equal(entry.canonical, false);
@@ -634,7 +662,7 @@ describe("deployment manifest", () => {
     assert.equal(initHash(manifest.addresses.I), pinnedInitHash);
     assert.equal(deploymentInitHash(manifest), pinnedInitHash);
     assert.equal(keccak(cloneInitCode(manifest.addresses.I)), pinnedInitHash);
-    assert.equal(sdk.CANDIDATE_INIT_HASH, pinnedInitHash);
+    assert.equal(sdk.V060_CANDIDATE_INIT_HASH, pinnedInitHash);
   });
 
   it("loads all four live Tier 1 testnets with the shared init hash and NICK factory", () => {

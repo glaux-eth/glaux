@@ -99,7 +99,6 @@ import {
 } from "../src/index.js";
 import { legacyMigraDigest } from "../src/digests.js";
 import {
-  DEFAULT_PROTOCOL_VERSION,
   DESCRIPTOR_SCHEMA,
   type DeploymentRef,
   type RecoveryDescriptor,
@@ -1447,7 +1446,7 @@ describe("Recovery chain reconstruction and authenticated discovery", () => {
 
     const aheadDescriptor: RecoveryDescriptor = {
       schema: DESCRIPTOR_SCHEMA,
-      protocol_version: DEFAULT_PROTOCOL_VERSION,
+      protocol_version: view.descriptor.protocol_version,
       account,
       deployment,
       birth: view.descriptor.birth,

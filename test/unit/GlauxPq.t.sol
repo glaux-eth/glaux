@@ -108,7 +108,7 @@ contract GlauxPqTest is HarnessTest {
         vm.chainId(CHAIN);
     }
 
-    // ================================================================== fixtures
+    // ------------------------------------------------------------------ fixtures
 
     function _pair(Rng memory r) internal pure returns (EPqSig memory a, EPqSig memory b) {
         a = GlauxGen.makePqSig(r, 0);
@@ -192,7 +192,7 @@ contract GlauxPqTest is HarnessTest {
         expectPrefixesRevert(abi.encodePacked(tag, operation), OP_BASE + 4, errBadEncoding());
     }
 
-    // ================================================================== PqOpening element (opening grammar, PD-06)
+    // ------------------------------------------------------------------ PqOpening element (opening grammar, PD-06)
 
     function _parsePqOpening(bytes memory input) internal returns (PqOpeningOut memory) {
         return abi.decode(rawOk(rawCall(HTAG_PQ_OPENING, input)), (PqOpeningOut));
@@ -292,7 +292,7 @@ contract GlauxPqTest is HarnessTest {
         expectErr(rawCallAt(HTAG_PQ_OPENING, 10, input), errBadEncoding()); // one byte short
     }
 
-    // ================================================================== root checks (spec 5.3, 6.2)
+    // ------------------------------------------------------------------ root checks (spec 5.3, 6.2)
 
     function test_F11_requireHashRoot_equalAccepted() public view {
         hp.requireHashRoot(keccak256("root"), keccak256("root"));
@@ -353,7 +353,7 @@ contract GlauxPqTest is HarnessTest {
         }
     }
 
-    // ================================================================== PqSpend digest (spec 5.7)
+    // ------------------------------------------------------------------ PqSpend digest (spec 5.7)
 
     function test_D4_pqSpendDigest_knownAnswer() public view {
         // Python: keccak(b"\x19\x00" + A + keccak(PQSPEND_TYPEHASH + k("pqRoot") + w(10) + w(7) + w(VU) + callsHash))
@@ -410,7 +410,7 @@ contract GlauxPqTest is HarnessTest {
         assertTrue(h.spendDigest(7, VU, KAT_CALLS_HASH) != hp.pqSpendDigest(bytes32(0), 7, VU, KAT_CALLS_HASH));
     }
 
-    // ================================================================== V-13, V-19 (digest level)
+    // ------------------------------------------------------------------ V-13, V-19 (digest level)
 
     function test_V13_digestsChangeWithRoot() public view {
         bytes32 r1 = keccak256("root1");
@@ -445,7 +445,7 @@ contract GlauxPqTest is HarnessTest {
         }
     }
 
-    // ================================================================== V-14 with fourteen typehashes
+    // ------------------------------------------------------------------ V-14 with fourteen typehashes
 
     function test_V14_fourteenTypehashesExactAndDistinct() public pure {
         bytes32[14] memory v = [
@@ -502,7 +502,7 @@ contract GlauxPqTest is HarnessTest {
         }
     }
 
-    // ================================================================== I-08 (unit level, MODE_PQ off)
+    // ------------------------------------------------------------------ I-08 (unit level, MODE_PQ off)
 
     function test_I08_rotatedAcceptsExactlySameTop192() public {
         Rng memory r = Rng(keccak256("seed.pq.i08.rotated"));
@@ -511,13 +511,13 @@ contract GlauxPqTest is HarnessTest {
             bytes32 c = GlauxGen.word(r);
             uint256 w = h.withCommitment(st, c);
             assertEq(w & MODE_PQ_BIT, 0);
-            h.checkCommitment(w, c, bytes32(0));
-            h.checkCommitment(w, bytes32(uint256(c) ^ (GlauxGen.next(r) & LOW_64)), keccak256("any"));
+            h.checkCommitment(w, c);
+            h.checkCommitment(w, bytes32(uint256(c) ^ (GlauxGen.next(r) & LOW_64)));
             for (uint256 b = 64; b < 256; b++) {
                 Expect.expectRevertExact(
                     address(h),
                     0,
-                    abi.encodeCall(ILibHarness.checkCommitment, (w, bytes32(uint256(c) ^ (1 << b)), bytes32(0))),
+                    abi.encodeCall(ILibHarness.checkCommitment, (w, bytes32(uint256(c) ^ (1 << b)))),
                     errBadConfig()
                 );
             }
@@ -532,17 +532,15 @@ contract GlauxPqTest is HarnessTest {
         // Without ROTATED, checkCommitment fails closed with BadConfig even at the CREATE2 address.
         uint256 st = ANCHORED_BIT | (uint256(c) & ~LOW_64); // ROTATED and MODE_PQ off
         assertEq(ILibHarness(at).create2Address(c, initHash), at);
-        Expect.expectRevertExact(at, 0, abi.encodeCall(ILibHarness.checkCommitment, (st, c, initHash)), errBadConfig());
+        Expect.expectRevertExact(at, 0, abi.encodeCall(ILibHarness.checkCommitment, (st, c)), errBadConfig());
         Expect.expectRevertExact(
-            at, 0, abi.encodeCall(ILibHarness.checkCommitment, (st, bytes32(uint256(c) ^ 1), initHash)), errBadConfig()
+            at, 0, abi.encodeCall(ILibHarness.checkCommitment, (st, bytes32(uint256(c) ^ 1))), errBadConfig()
         );
         // The same st and c at an address that is not the CREATE2 address.
-        Expect.expectRevertExact(
-            address(h), 0, abi.encodeCall(ILibHarness.checkCommitment, (st, c, initHash)), errBadConfig()
-        );
+        Expect.expectRevertExact(address(h), 0, abi.encodeCall(ILibHarness.checkCommitment, (st, c)), errBadConfig());
     }
 
-    // ================================================================== SEL_PQ_SPEND
+    // ------------------------------------------------------------------ SEL_PQ_SPEND
 
     function test_F01_op_pqSpend_valid() public {
         Rng memory r = Rng(keccak256("seed.pq.op.spend"));
@@ -592,7 +590,7 @@ contract GlauxPqTest is HarnessTest {
         _bothBadEncoding(GlauxEncoder.withByte(op, countAt, 4));
     }
 
-    // ================================================================== SEL_PQ_MODULE
+    // ------------------------------------------------------------------ SEL_PQ_MODULE
 
     function test_F01_op_pqModule_valid() public {
         Rng memory r = Rng(keccak256("seed.pq.op.module"));
@@ -621,7 +619,7 @@ contract GlauxPqTest is HarnessTest {
         _bothBadEncoding(GlauxEncoder.opPqModule(GlauxGen.makePqOpening(r, 0x1, 0), address(1), keccak256("c"), a, b));
     }
 
-    // ================================================================== SEL_MIGRA
+    // ------------------------------------------------------------------ SEL_MIGRA
 
     function test_F15_op_migra_k0to4Accepted() public {
         Rng memory r = Rng(keccak256("seed.pq.op.migra"));
@@ -685,7 +683,7 @@ contract GlauxPqTest is HarnessTest {
         _bothOk(GlauxEncoder.opMigra(one, _reserve(r), address(1), keccak256("c"), a, b));
     }
 
-    // ================================================================== SEL_PQ_CERT (CertOpening per mode)
+    // ------------------------------------------------------------------ SEL_PQ_CERT (CertOpening per mode)
 
     function test_F15_op_pqCert_modeOff_k1to4Accepted() public {
         Rng memory r = Rng(keccak256("seed.pq.op.cert.off"));
@@ -760,7 +758,7 @@ contract GlauxPqTest is HarnessTest {
         _opErrTag(HTAG_OP_MODE_PQ, GlauxEncoder.opPqCert(one), errBadEncoding());
     }
 
-    // ================================================================== opModePq equals op elsewhere
+    // ------------------------------------------------------------------ opModePq equals op elsewhere
 
     function _nonCertOps(Rng memory r) internal pure returns (bytes[] memory ops) {
         ops = new bytes[](9);
@@ -806,7 +804,7 @@ contract GlauxPqTest is HarnessTest {
         }
     }
 
-    // ================================================================== harness tags
+    // ------------------------------------------------------------------ harness tags
 
     function test_harness_pqTagsDistinct() public pure {
         bytes4[24] memory t = [

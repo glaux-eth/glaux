@@ -42,7 +42,7 @@ import {
   SECP256K1_N,
   Secp256k1Eip712Signer,
   Secp256k1RawSigner,
-  TESTNET_CANDIDATE_K1_MANIFEST,
+  TESTNET_CANDIDATE_K2_MANIFEST,
   TESTNET_CANDIDATE_MANIFESTS,
   WebAuthnP256Signer,
   ZERO_ADDRESS,
@@ -157,7 +157,7 @@ function slhSeed48(tag: number): Uint8Array {
   return new Uint8Array(48).fill(tag);
 }
 
-const TRUSTED_MANIFEST = loadDeploymentManifest(TESTNET_CANDIDATE_K1_MANIFEST, { allowNonCanonical: true });
+const TRUSTED_MANIFEST = loadDeploymentManifest(TESTNET_CANDIDATE_K2_MANIFEST, { allowNonCanonical: true });
 
 function manifestDeployment(manifest = TRUSTED_MANIFEST): DeploymentRef {
   return {
@@ -623,15 +623,19 @@ describe("Recovery Descriptor protocol rules", () => {
         schema: DESCRIPTOR_SCHEMA, protocol_version, deployment, account: create2Address(commitment, deployment.init_hash),
         birth: { commitment, segment_bytes, anchor: null }, updates: [], pq_changes: [], snapshots: [],
       };
-      const reason = deployment === current ? /protocol_version must match deployment 0\.6\.0/ : /does not support native PQ birth/;
+      const reason = deployment === current ? /protocol_version must match deployment 0\.15\.0/ : /does not support native PQ birth/;
       for (const verifySignatures of [true, false]) {
         assert.throws(() => validateRecoveryDescriptor(desc, { verifySignatures }), refusedWith(CommitmentError, reason));
       }
     }
   });
 
-  it("rejects signed SET_MODULE updates on legacy histories and replays them on 0.6.0", async () => {
-    for (const [protocol_version, deployment] of [...legacy, ["0.6.0", current]] as const) {
+  it("rejects signed SET_MODULE updates on legacy histories and replays them on 0.6.0 and later", async () => {
+    const replayed = [
+      ["0.6.0", manifestDeployment(TESTNET_CANDIDATE_MANIFESTS["0.6.0"])], [DEFAULT_PROTOCOL_VERSION, current],
+    ] as const;
+    for (const [protocol_version, deployment] of [...legacy, ...replayed]) {
+      const supported = replayed.some(([, known]) => known === deployment);
       const { account, commitment, birthSegment, slotHashes, signers, curveProofs } = await classicalBirth(deployment.init_hash);
       const fields = { module: deployment.checks, moduleCodeHash: slotHashes[0]!, initPolicyHash: ZERO_WORD };
       const newSalt = slotHashes[2]!;
@@ -651,10 +655,10 @@ describe("Recovery Descriptor protocol rules", () => {
       const refused = refusedWith(CommitmentError, /update_nonce=1: OP_SET_MODULE is not supported on legacy protocol/);
       for (const verifySignatures of [true, false]) {
         const replay = () => validateRecoveryDescriptor(desc, { verifySignatures });
-        if (deployment === current) assert.equal(replay().module, fields.module);
+        if (supported) assert.equal(replay().module, fields.module);
         else assert.throws(replay, refused);
       }
-      if (deployment === current) assert.equal(validatedRecoveryTimeline(desc).timeline[1]!.state.module, fields.module);
+      if (supported) assert.equal(validatedRecoveryTimeline(desc).timeline[1]!.state.module, fields.module);
       else assert.throws(() => validatedRecoveryTimeline(desc), refused);
     }
   });
@@ -710,7 +714,7 @@ describe("Recovery Descriptor (v1) parse, serialize, validate, merge", () => {
       assert.equal(validateRecoveryDescriptor(imported).updateNonce, desc.updates.length);
     }
 
-    const current = { ...pqReserveDescriptor, protocol_version: "0.6.0", migra: migration,
+    const current = { ...pqReserveDescriptor, protocol_version: DEFAULT_PROTOCOL_VERSION, migra: migration,
       snapshots: [{ ...migrated, migra: migration }] };
     const encoded = serializeRecoveryDescriptor(current);
     const roundtrip = runPythonDescriptor(encoded, "roundtrip");

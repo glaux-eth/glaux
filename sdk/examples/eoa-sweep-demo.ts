@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   type Address, type PlanSponsoredVaultSweepParams, type SponsoredSweepPlan,
-  CANDIDATE_INIT_HASH, KIND_SECP256K1_RAW, TESTNET_CANDIDATE_K1_MANIFEST, ZERO_WORD,
+  KIND_SECP256K1_RAW, TESTNET_CANDIDATE_K1_MANIFEST, V060_CANDIDATE_INIT_HASH, ZERO_WORD,
   bytesToHex, encodeBirthSegment, encodeGlauxEntryCalldata, packAccountGasLimits,
   planSponsoredVaultSweep, slotHash, verifyAddressClaim, verifySponsoredSweepReceipt,
 } from "../src/index.js";
@@ -48,7 +48,7 @@ function prepareVault() {
   const { addresses } = TESTNET_CANDIDATE_K1_MANIFEST;
   // The verifier derives the CREATE2 address and checks each proof against it.
   const claim = verifyAddressClaim(bytesToHex(encodeBirthSegment(birth)), {
-    accountImpl: addresses.I, initHash: CANDIDATE_INIT_HASH,
+    accountImpl: addresses.I, initHash: V060_CANDIDATE_INIT_HASH,
     expect: { curveKeys: curveProofs.map(proof => proof.key) },
   });
   if (claim.status !== "VERIFIED" || claim.n !== 4) throw new Error("Invalid demo vault birth");

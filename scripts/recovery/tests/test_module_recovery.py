@@ -120,6 +120,17 @@ LEGACY_DEPLOYMENTS = [
     ("0.6.0", PRE_V040),
 ]
 CURRENT = _candidate("91cc8b13a3860f6b35ddb2e6860825e833b0dc06")
+V015 = _candidate("1f69833dbcf9b90e6aee54c9a4544b5ec10f5e1d")
+
+
+def test_deployed_and_current_candidates_pin_their_own_protocol_version():
+    assert descriptor.V060_CANDIDATE_INIT_HASH == CURRENT.init_hash
+    assert descriptor.CANDIDATE_INIT_HASH == V015.init_hash
+    for dep, version, other in ((CURRENT, "0.6.0", "0.15.0"), (V015, "0.15.0", "0.6.0")):
+        assert descriptor.require_birth_protocol(dep.init_hash, True) == version
+        assert descriptor.require_birth_protocol(dep.init_hash, True, version) == version
+        with pytest.raises(descriptor.DescriptorError, match=f"protocol_version must match deployment {version}"):
+            descriptor.require_birth_protocol(dep.init_hash, True, other)
 
 
 @pytest.mark.parametrize("version,dep", [*LEGACY_DEPLOYMENTS, ("0.5.0", CURRENT)])

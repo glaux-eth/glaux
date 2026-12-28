@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import { buildSweepDemo, serializeSweepDemo } from "../examples/eoa-sweep-demo.js";
 import {
-  type Address, type Hex, CANDIDATE_INIT_HASH, NICK, TESTNET_CANDIDATE_K1_MANIFEST, ZERO_ADDRESS,
+  type Address, type Hex, V060_CANDIDATE_INIT_HASH, NICK, TESTNET_CANDIDATE_K1_MANIFEST, ZERO_ADDRESS,
   birthCommitment, bytesToHex, checksumAddress, create2Address, decodeGlauxEntryCalldata,
   encodeBirthSegment, packAccountGasLimits, planSponsoredVaultSweep, verifyAddressClaim,
   verifySponsoredSweepReceipt,
@@ -70,7 +70,7 @@ test("the separate GlauxEntry call initializes the same 2-of-4 CREATE2 vault", (
   assert.equal(vault.threshold, 2);
   assert.equal(vault.seats, 4);
   assert.equal(vault.deployer, NICK);
-  assert.equal(vault.initCodeHash, CANDIDATE_INIT_HASH);
+  assert.equal(vault.initCodeHash, V060_CANDIDATE_INIT_HASH);
   assert.equal(vault.optionalDeployment.to, TESTNET_CANDIDATE_K1_MANIFEST.addresses.Entry);
   assert.equal(vault.optionalDeployment.value, 0n);
   const { c, birth, accountCallData } = decodeGlauxEntryCalldata(vault.optionalDeployment.data);
@@ -79,10 +79,10 @@ test("the separate GlauxEntry call initializes the same 2-of-4 CREATE2 vault", (
   assert.equal(birth.opening.n, 4);
   assert.equal(c, birthCommitment(birth));
   assert.equal(c, vault.salt);
-  assert.equal(create2Address(c, CANDIDATE_INIT_HASH, NICK), destination);
+  assert.equal(create2Address(c, V060_CANDIDATE_INIT_HASH, NICK), destination);
   assert.equal(vault.address, plan.destination);
   const claim = verifyAddressClaim(bytesToHex(encodeBirthSegment(birth)), {
-    address: destination, initHash: CANDIDATE_INIT_HASH, proofs: "all",
+    address: destination, initHash: V060_CANDIDATE_INIT_HASH, proofs: "all",
   });
   assert.equal(claim.proofs_checked, 4);
 });

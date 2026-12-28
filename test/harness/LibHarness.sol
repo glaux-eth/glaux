@@ -418,8 +418,8 @@ contract LibHarness is ILibHarness, ILibHarnessPq {
         return GlauxCommit.create2Address(c, initHash);
     }
 
-    function checkCommitment(uint256 st, bytes32 c, bytes32 initHash) external view {
-        GlauxCommit.checkCommitment(st, c, initHash);
+    function checkCommitment(uint256 st, bytes32 c) external view {
+        GlauxCommit.checkCommitment(st, c);
     }
 
     function withCommitment(uint256 st, bytes32 c) external pure returns (uint256) {

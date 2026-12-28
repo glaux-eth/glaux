@@ -79,14 +79,14 @@ The [main SDK exports](../sdk/src/index.ts) have just two [runtime dependencies]
 
 A manifest is a JSON document of schema `create2-dag-manifest/1` (`DEPLOYMENT_MANIFEST_SCHEMA`) that lists the six contracts of one deployment, created in order by the deterministic deployment proxy `NICK`:
 
-| Role | Contract | v0.6.0 candidate address |
-| --- | --- | --- |
-| `F` | `P256Verifier` | `0xA8Aa7d6525aB427D1A4a51cE2a4b2ad7D97d6EF3` |
-| `V` | `GlauxSlhVerifier` | `0x8E54Ce06A80620061bf0c54251F5F888b800CAf9` |
-| `C` | `GlauxChecks` | `0xD09dfd9DAEF8A1c6b89b54c759351913917D3a2d` |
-| `R` | `GlauxCold` | `0x3b7A0Ba150d21F5081Ad382E325D26a9536882da` |
-| `I` | `GlauxAccount` | `0x91cc8B13A3860F6b35DDb2E6860825E833b0dC06` |
-| `Entry` | `GlauxEntry` | `0x1338667649bBfb818ee6d9F938CF34C3f722b79f` |
+| Role | Contract | v0.6.0 (k1) live address | v0.15.0 (k2) candidate address |
+| --- | --- | --- | --- |
+| `F` | `P256Verifier` | `0xA8Aa7d6525aB427D1A4a51cE2a4b2ad7D97d6EF3` | `0xA8Aa7d6525aB427D1A4a51cE2a4b2ad7D97d6EF3` |
+| `V` | `GlauxSlhVerifier` | `0x8E54Ce06A80620061bf0c54251F5F888b800CAf9` | `0x8E54Ce06A80620061bf0c54251F5F888b800CAf9` |
+| `C` | `GlauxChecks` | `0xD09dfd9DAEF8A1c6b89b54c759351913917D3a2d` | `0xD09dfd9DAEF8A1c6b89b54c759351913917D3a2d` |
+| `R` | `GlauxCold` | `0x3b7A0Ba150d21F5081Ad382E325D26a9536882da` | `0x751d12235d348543E8e1E565653D6A9Af6487909` |
+| `I` | `GlauxAccount` | `0x91cc8B13A3860F6b35DDb2E6860825E833b0dC06` | `0x1F69833dbcf9B90e6aeE54c9a4544b5ec10F5e1d` |
+| `Entry` | `GlauxEntry` | `0x1338667649bBfb818ee6d9F938CF34C3f722b79f` | `0x67c2fEEBa3FcB8754A837dD12aDd4F33497c886D` |
 
 `loadDeploymentManifest(raw, options)` accepts JSON text or a parsed value. Alongside the [address and code-hash checks](#before-accepting-an-account-or-module), it checks constructor arguments against earlier nodes, every per-network `init_hash` against `initHash(addresses.I)` and any creation calldata supplied. The `chains` member is optional: a manifest without it, or with an empty object, records no deployed network. `nick_dag.salt_scheme` is optional and kept only when present. Addresses are accepted in lowercase or valid EIP-55 form and returned in lowercase. The result is deeply frozen.
 
@@ -94,9 +94,9 @@ The two outcomes have distinct static types. A call without options returns `Can
 
 The [v0.6.0 deployment manifest](../deploy/glaux-k1-testnet-candidate.json) is pre-canonical. Its `chains` map records the [four live Tier 1 testnets](multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false). Load it explicitly with `loadDeploymentManifest(raw, { allowNonCanonical: true })`. Its pins are `CHECKS_HASH = 0xb08ebf8c79fb1ce79dd4013face5b96bc148674ab6a6b3a09df7d916bb5ec351`, `COLD_HASH = 0x52d43c7c23cb019b86bef9188ba50fcb8cdc098f630e9a5214e6647b273a4cba`, `P256_SOFT_HASH = 0x861fcab33b8882c3e9d109fdeaf29d2c8b62a06079561b1c0b106c1ce04575f4`, `SLH_VERIFIER_HASH = 0xe12f569992d5fe0c2c122e12f661ee1af45c14df882f3c4f37258f42b4207039`.
 
-`TESTNET_CANDIDATE_MANIFESTS["0.6.0"]` is the same `NonCanonicalDeploymentManifest` as `TESTNET_CANDIDATE_K1_MANIFEST`. It contains the frozen v0.6.0 pins with `canonical: false` and records the four live Tier 1 testnets (`arbitrum-sepolia`, `base-sepolia`, `ethereum-sepolia`, `op-sepolia`) under `chains`. Use `TESTNET_CANDIDATE_MANIFESTS["0.5.0"]` for the historical v0.5.0 candidate DAG and `TESTNET_CANDIDATE_MANIFESTS["0.4.0"]` for the historical v0.4.0 DAG and the 2026-12-10 deployments on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia. The historical implementations support classical birth. Native `n = 0` PQ birth requires a compatible implementation family such as the frozen v0.6.0 baseline. [Historical receipts and checks](evidence.md#public-testnet-candidate-deployment-canonical-false)
+`TESTNET_CANDIDATE_MANIFESTS["0.15.0"]` is the same `NonCanonicalDeploymentManifest` as `TESTNET_CANDIDATE_K2_MANIFEST` ([`deploy/glaux-k2-testnet-candidate.json`](../deploy/glaux-k2-testnet-candidate.json), `canonical: false`, no recorded chain deployments yet, `COLD_HASH = 0x7b694b0b144a6b8bbc080f81fae2a5e00ee4f4e611aa87e96a3c75e8c85e51b0`). `TESTNET_CANDIDATE_MANIFESTS["0.6.0"]` is the same `NonCanonicalDeploymentManifest` as `TESTNET_CANDIDATE_K1_MANIFEST` ([`deploy/glaux-k1-testnet-candidate.json`](../deploy/glaux-k1-testnet-candidate.json)); it contains the live `v0.6.0` pins with `canonical: false` and records the four live Tier 1 testnets (`arbitrum-sepolia`, `base-sepolia`, `ethereum-sepolia`, `op-sepolia`) under `chains`. Use `TESTNET_CANDIDATE_MANIFESTS["0.5.0"]` for the historical v0.5.0 candidate DAG and `TESTNET_CANDIDATE_MANIFESTS["0.4.0"]` for the historical v0.4.0 DAG and the 2026-12-10 deployments on Arbitrum Sepolia, Base Sepolia, and Ethereum Sepolia. The historical implementations support classical birth. Native `n = 0` PQ birth requires a compatible implementation family such as `v0.6.0` or `v0.15.0`. [Historical receipts and checks](evidence.md#public-testnet-candidate-deployment-canonical-false)
 
-`deploymentInitHash(manifest)` derives the clone creation hash for the supplied manifest. For v0.6.0, `I` is `0x91cc8B13A3860F6b35DDb2E6860825E833b0dC06` and `initHash(I)` is `0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6`.
+`deploymentInitHash(manifest)` derives the clone creation hash for the supplied manifest. For `v0.6.0` (`k1`), `I` is `0x91cc8B13A3860F6b35DDb2E6860825E833b0dC06` and `initHash(I)` is `0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6`. For `v0.15.0` (`k2`), `I` is `0x1F69833dbcf9B90e6aeE54c9a4544b5ec10F5e1d` and `initHash(I)` is `0xe5bb167d0e8a3d6b11b7e1a9b5661bee1823c035c0bc41b0d8f6abba770cf965`.
 
 ## Account identity and commitments
 

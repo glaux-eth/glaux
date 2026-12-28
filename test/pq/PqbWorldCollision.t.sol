@@ -237,7 +237,7 @@ contract PqbWorldCollisionTest is PqbKit {
         vm.expectRevert(
             abi.encodeWithSignature(
                 "Error(string)",
-                "collision-birth step 0: got success ret=0x, expected revert ret=0x8523b62a; possible cause: corpus/bench address collision on 0xa005/0xa006 tied to the COLD_HASH/CHECKS_HASH literals; closes at the canonical recomputation of the literals [0x3b7a0ba150d21f5081ad382e325d26a9536882da (GlauxCold)]"
+                "collision-birth step 0: got success ret=0x, expected revert ret=0x8523b62a; possible cause: corpus/bench address collision on 0xa005/0xa006 tied to the COLD_HASH/CHECKS_HASH literals; closes at the canonical recomputation of the literals [0x751d12235d348543e8e1e565653d6a9af6487909 (GlauxCold)]"
             )
         );
         this.runSingleSyntheticStep(FREE_ECHO, FREE_ECHO, StepSpec(COLD_ADDR, "BadState", "0x8523b62a", 0, "", hex""));
@@ -282,7 +282,7 @@ contract PqbWorldCollisionTest is PqbKit {
         vm.expectRevert(
             abi.encodeWithSignature(
                 "Error(string)",
-                "collision-birth step 0: got success ret=0x, expected revert ret=0x8523b62a; possible cause: corpus/bench address collision on 0xa005/0xa006 tied to the COLD_HASH/CHECKS_HASH literals; closes at the canonical recomputation of the literals [0x3b7a0ba150d21f5081ad382e325d26a9536882da (GlauxCold)]"
+                "collision-birth step 0: got success ret=0x, expected revert ret=0x8523b62a; possible cause: corpus/bench address collision on 0xa005/0xa006 tied to the COLD_HASH/CHECKS_HASH literals; closes at the canonical recomputation of the literals [0x751d12235d348543e8e1e565653d6a9af6487909 (GlauxCold)]"
             )
         );
         this.runSingleSyntheticStep(FREE_ECHO, COLD_ADDR, StepSpec(COLD_ADDR, "BadState", "0x8523b62a", 0, "", hex""));
@@ -292,7 +292,7 @@ contract PqbWorldCollisionTest is PqbKit {
         vm.expectRevert(
             abi.encodeWithSignature(
                 "Error(string)",
-                "collision-birth step 0: got success ret=0x, expected revert ret=0x8523b62a; possible cause: corpus/bench address collision on 0xa005/0xa006 tied to the COLD_HASH/CHECKS_HASH literals; closes at the canonical recomputation of the literals [0xd09dfd9daef8a1c6b89b54c759351913917d3a2d (GlauxChecks), 0x3b7a0ba150d21f5081ad382e325d26a9536882da (GlauxCold)]"
+                "collision-birth step 0: got success ret=0x, expected revert ret=0x8523b62a; possible cause: corpus/bench address collision on 0xa005/0xa006 tied to the COLD_HASH/CHECKS_HASH literals; closes at the canonical recomputation of the literals [0xd09dfd9daef8a1c6b89b54c759351913917d3a2d (GlauxChecks), 0x751d12235d348543e8e1e565653d6a9af6487909 (GlauxCold)]"
             )
         );
         this.runSingleSyntheticStep(CHECKS_ADDR, FREE_ECHO, StepSpec(COLD_ADDR, "BadState", "0x8523b62a", 0, "", hex""));

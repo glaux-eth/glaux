@@ -60,7 +60,6 @@ bytes32 constant V2_PQ_MSG_TYPEHASH = keccak256(
 
 // --- V2 Storage Slots (strictly disjoint from the 8 core-guarded slots) ---
 uint256 constant V2_PUBLISHED_SLOT = uint256(keccak256("glaux.v2.published")) - 1;
-uint256 constant V2_SCHEME_POLICY_SLOT = uint256(keccak256("glaux.v2.schemePolicy")) - 1;
 
 // --- V2 PQ extension registry ---
 // The extension record is not account storage: a module that ran in the account before the upgrade could have
@@ -419,7 +418,7 @@ contract GlauxCoreReplacementV2 is GlauxChecksBridge {
     function _execute4337(uint256 st) private {
         if (msg.sender != G.ENTRYPOINT) _BadState();
         if (!_executionBody(st, 4, msg.data.length)) _BadConfig();
-        GlauxCommit.checkCommitment(st, _word(4), 0);
+        GlauxCommit.checkCommitment(st, _word(4));
         _runCalls(38 | STOP_ON_MODE_CHANGE);
     }
 
@@ -445,7 +444,7 @@ contract GlauxCoreReplacementV2 is GlauxChecksBridge {
             GlauxCodec.checkValidUntil(expiry);
             Pair memory o = _pair(p + 5, msg.data.length);
             if (o.end == 0) _BadEncoding();
-            GlauxCommit.checkCommitment(st, o.config, 0);
+            GlauxCommit.checkCommitment(st, o.config);
             bytes32 callsHash = _callsHash(o.end);
             uint64 nonce = uint64(GlauxState.nonceOf(st));
             bytes32 digest = GlauxDigest.spendDigest(nonce, expiry, callsHash);
@@ -545,7 +544,7 @@ contract GlauxCoreReplacementV2 is GlauxChecksBridge {
             bytes32 salt = _word(p + 132);
             if (p + 164 != msg.data.length || epoch == 0) _BadEncoding();
             GlauxCommit.requirePqRoot(root, GlauxState.loadPqRoot());
-            GlauxCommit.checkCommitment(st, _commit(n, slots, GlauxCommit.commitX(root, salt)), 0);
+            GlauxCommit.checkCommitment(st, _commit(n, slots, GlauxCommit.commitX(root, salt)));
             bytes32 key = bytes32((1 << 48) | (GlauxState.updateNonceOf(st) << 32) | epoch);
             if (GlauxState.loadWord(G.PUBLISHED_SLOT) == key || GlauxState.loadWord(V2_PUBLISHED_SLOT) == key) {
                 revert G.Duplicate();
@@ -595,7 +594,7 @@ contract GlauxCoreReplacementV2 is GlauxChecksBridge {
             uint256 limit = msg.data.length;
             Pair memory o = _pair(start, limit);
             if (o.end == 0 || o.end + 98 > limit) _BadEncoding();
-            GlauxCommit.checkCommitment(st, o.config, 0);
+            GlauxCommit.checkCommitment(st, o.config);
             uint8 op = _byte(o.end);
             if (op == G.OP_INIT_RESERVE) _BadConfig();
             if (op == G.OP_SET_MODULE) _BadState();
@@ -732,7 +731,7 @@ contract GlauxCoreReplacementV2 is GlauxChecksBridge {
     function _scheme(GlauxCodec.ModulePolicy memory m, uint32 epoch) private {
         _store(G.PQ_SCHEME_SLOT, bytes32(GlauxState.packModule(m.module, epoch)));
         _store(G.PQ_SCHEME_HASH_SLOT, m.codeHash);
-        _store(V2_SCHEME_POLICY_SLOT, m.initPolicyHash);
+        _store(G.INIT_POLICY_SLOT, m.initPolicyHash);
     }
 
     /// @dev Signatures were verified by the checks contract. Derive their extent from the two local key vectors.

@@ -66,7 +66,7 @@ contract ReplayInitReserveSlhNegativesTest is ReplayCorpus {
     uint256 internal constant SHARD = 2;
     /// @dev sha256 of test/vectors MANIFEST.json the negatives were built against. Update it whenever MANIFEST.json changes, for any shard: a regenerated corpus must fail here instead of silently replaying different vectors.
     bytes32 internal constant RESERVE_MANIFEST_SHA256 =
-        0x094203b04ebac5ac90551f4c04e0c8b8ed811b43028a43f038c4457a57f7705d;
+        0x29236ff856a390deeebdbeb80807c400c174e1dd90c936ae78fd67e79271f51e;
     string internal constant ONE_PROOF = "machine-tx/a-config/pqproof/pos-init-reserve";
     string internal constant TWO_PROOFS = "machine-tx/a-config/pqproof/pos-init-reserve-zero-to-two";
 
@@ -84,7 +84,7 @@ contract ReplayInitReserveSlhNegativesTest is ReplayCorpus {
 
     bytes4 internal constant VERIFY_PURE = bytes4(keccak256("verifyPure(bytes,bytes,bytes,bytes)"));
 
-    // ======================================================================================== negatives
+    // ---------------------------------------------------------------------------------------- negatives
 
     /// @notice Two proofs, at positions a < b. Only the two signatures change places: each proof keeps its index and
     /// its pk, so keccak256(pk) == W[i] still holds, and carries the genuine signature of the other position.
@@ -149,7 +149,7 @@ contract ReplayInitReserveSlhNegativesTest is ReplayCorpus {
         _restoreReplaySnapshot(c.built, true);
     }
 
-    // ================================================================================== positive control
+    // ---------------------------------------------------------------------------------- positive control
 
     /// @dev Loads vector `id`, checks that its corpus replay is green, rebuilds its pre-world, reads the block and
     /// derives the proof digests, then checks that the unmutated call succeeds with one verifier call per proof on
@@ -291,7 +291,7 @@ contract ReplayInitReserveSlhNegativesTest is ReplayCorpus {
         assertEq(k, proofs, "block: fewer additions than proofs");
     }
 
-    // ======================================================================================= rejection
+    // --------------------------------------------------------------------------------------- rejection
 
     /// @dev Calls with `mutated` on the rebuilt pre-world and requires: a revert with exactly `err`, no kept storage
     /// write, and every declared account of the pre-world unchanged. Restores the pre-world snapshot only at the end of
@@ -360,7 +360,7 @@ contract ReplayInitReserveSlhNegativesTest is ReplayCorpus {
         assertEq(keccak256(got.sig), keccak256(sig), string.concat(label, ": verifier signature"));
     }
 
-    // ========================================================================================== vectors
+    // ------------------------------------------------------------------------------------------ vectors
 
     /// @notice The JSON text of vector `id` in shard SHARD, after the MANIFEST and shard checks of the corpus replay.
     function negVectorText(string memory id) external view returns (bytes memory) {
@@ -379,7 +379,7 @@ contract ReplayInitReserveSlhNegativesTest is ReplayCorpus {
         revert ReplayFormat(string.concat("vector.missing:", id), 0);
     }
 
-    // ============================================================================================ bytes
+    // -------------------------------------------------------------------------------------------- bytes
 
     /// @dev The error data of the spec error `name`, a selector without arguments (spec §7.10).
     function _negErr(string memory name) internal pure returns (bytes memory) {

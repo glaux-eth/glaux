@@ -10,9 +10,11 @@ SDK and wallet integrations targeting post-quantum (PQ) readiness default to `m 
 
 Clients use `planMultichainFanout` in `@glaux-eth/sdk` to plan eager delivery of signed key changes to active, funded chains. Dormant chains catch up lazily in `updateNonce` order when next used. Clients must show delivery status and disclose the risk per chain, since a revoked key remains valid on each copy until that copy applies the update. Delivery requires no project-operated relayer or server. [SDK fan-out](sdk.md#multichain-catch-up), [Lagging networks and their risks](multichain.md#lagging-networks-and-their-risks)
 
-## 3. Core bytecode freeze
+## 3. v0.15.0 core cut
 
-Reject the 118-byte trim studied in Issue #42 for v1. The frozen `GlauxAccount` runtime is `22,956 B`, leaving `1,620 B` below the `24,576 B` EIP-170 ceiling. That headroom makes the trim insufficient reason to break the `v0.6.0` (`d7dfcb46`) audit baseline and change constructor pins and deterministic addresses. [Issue #42](https://github.com/glaux-eth/glaux/issues/42), [Candidate size evidence](evidence.md#candidate-contract-sizes)
+`v0.15.0` ships a single pre-audit core cut. The cut rejects module and core upgrade targets whose code begins with `0xef01`, covering the deployed EIP-7702 designator and later versions in that prefix range. The same cut includes the Issue #42 compaction that removes the unused argument from `checkCommitment`. The five event layouts are retained, and `Discover(bytes32 indexed slotHash)` continues to provide key-to-account discovery. [Issue #42](https://github.com/glaux-eth/glaux/issues/42), [Module admissibility](spec/spec-part-02.md#510-dispatch-and-standard-interfaces)
+
+The cut rotates `GlauxCold`, `GlauxAccount`, the clone `init_hash`, and `GlauxEntry`. It reuses `P256Verifier`, `GlauxSlhVerifier`, `GlauxChecks`, and `CHECKS_HASH`. The 2,058-byte `GlauxSlhVerifier` remains frozen at runtime hash `0xe12f569992d5fe0c2c122e12f661ee1af45c14df882f3c4f37258f42b4207039`. The per-operation readable EIP-712 structs are covered in [§4](#4-readable-eip-712-structs).
 
 ## 4. Readable EIP-712 structs
 
@@ -20,6 +22,6 @@ Retain the per-operation readable EIP-712 structs introduced in `v0.2.0` for `ki
 
 ## 5. Supported scope and ERC-777 reception
 
-The supported pre-audit v1 configuration consists solely of the six frozen `v0.6.0` contracts `P256Verifier`, `GlauxSlhVerifier`, `GlauxChecks`, `GlauxCold`, `GlauxAccount`, and `GlauxEntry`. All opt-in contracts under `src/modules/` are off by default and outside both the supported v1 configuration and the proposed scope of a core audit. Core replacement modules require separate qualification. [Specification §5.1](spec/spec-part-02.md#51-components-and-addresses), [§8.6](spec/spec-part-03.md#86-qualification-tests-and-evidence)
+The supported pre-audit v1 configuration consists solely of the six core contracts `P256Verifier`, `GlauxSlhVerifier`, `GlauxChecks`, `GlauxCold`, `GlauxAccount`, and `GlauxEntry` (the live four-Sepolia `v0.6.0` deployment and the unbroadcast `v0.15.0` core cut described in [section 3](#3-v0150-core-cut)). All opt-in contracts under `src/modules/` are off by default and outside both the supported v1 configuration and the proposed scope of a core audit. Core replacement modules require separate qualification. [Specification §5.1](spec/spec-part-02.md#51-components-and-addresses), [§8.6](spec/spec-part-03.md#86-qualification-tests-and-evidence)
 
 `GlauxAccount.tokensReceived` (`0x0023de29`) is an empty `pure` hook, and `GlauxAccount` does not implement `IERC1820Implementer.canImplementInterfaceForAddress`. Glaux prohibits ERC-1820 registration on its own paths, so a compliant ERC-777 `send()` to a deployed clone reverts unless the account itself self-registers via a signed user call (`implementer == msg.sender`) or registers a separate implementer contract. Direct zero-value calls to the hook succeed. Standard ERC-20 `transfer` and `transferFrom` are unaffected by the missing registry entry. [Specification §5.9](spec/spec-part-02.md#59-receiving-assets), [ERC-777](https://eips.ethereum.org/EIPS/eip-777), [ERC-1820](https://eips.ethereum.org/EIPS/eip-1820)

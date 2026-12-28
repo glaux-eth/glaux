@@ -1316,8 +1316,8 @@ CORE_CATALOG: tuple[Mutant, ...] = (
     Mutant(
         mutant_id="account-module-frame-fault",
         path="src/GlauxAccount.sol",
-        original=_i(12, "if (!fixedScheme || z.root != f.root) return true;"),
-        replacement=_i(12, "if (!fixedScheme) return true;"),
+        original=_i(12, "if (!fixedScheme || z.root != f.root || z.initPolicy != f.initPolicy) return true;"),
+        replacement=_i(12, "if (!fixedScheme || z.initPolicy != f.initPolicy) return true;"),
         guard="a base account's module cannot change the PQ root",
         test_path="test/account/ModuleFrameTransitions.t.sol",
         test_contracts=("ModuleFrameTransitionsTest",),
