@@ -271,7 +271,14 @@ Apply these additional gas and receipt rules ([Specification §10.5](spec/spec-p
 
 ### Optional ERC-7579 adapter
 
-When configuring `Glaux7579Adapter`, commit a nonzero `initPolicyHash` with a fresh random salt, including for an empty initial module list. Compute it as `keccak256(abi.encode("glaux.7579.bootstrap.v1", salt, keccak256(abi.encode(inits))))`. Complete the initial bootstrap before upgrading the core. Epoch rotation after upgrade does not reopen bootstrap.
+When configuring `Glaux7579Adapter`, commit a nonzero `initPolicyHash` with a fresh random salt, including for an empty initial module list. The preimage depends on whether the account will be migrated when the adapter runs. An account is migrated when it is in `MODE_PQ` and either reached it through `MIGRA` or carries an EIP-7851 `0xef01` delegation (`GlauxActivation.migrated()`). With `initsHash = keccak256(abi.encode(inits))`:
+
+- **Unmigrated account** (including a native `n = 0` clone): compute `initPolicyHash = keccak256(abi.encode("glaux.7579.bootstrap.v1", salt, initsHash))`. The adapter uses the `erc7579.glaux.v1` namespace.
+- **Migrated account:** compute `opening = keccak256(abi.encode("glaux.7579.bootstrap.v2", salt, initsHash))`, then `initPolicyHash = keccak256(abi.encode("glaux.module.activation.v1", chainId, account, opening))`. The adapter uses the `erc7579.glaux.v2` namespace and is inert until `bootstrapModules(salt, inits)` reveals the opening.
+
+For a migrated account, `salt` MUST be a fresh 256-bit random secret, distinct per account and chain. Keep it unpublished until migration is final on that chain, and never call `bootstrapModules` in the same transaction or bundle as the migration. `MIGRA` carries no chain ID while the commitment does, so a `MIGRA` replayed on another chain leaves the adapter inert there until `pqSetModule` commits that chain's own policy hash.
+
+Complete the initial bootstrap before upgrading the core. Epoch rotation after upgrade does not reopen bootstrap.
 
 For Falcon session operations, allowlist only a paymaster that never charges the account. When estimating with a correctly shaped dummy signature, add at least 40,000 gas to the estimated `verificationGasLimit` for reservation and ticket issuance on successful validation. Size the verifier's own gas separately if the dummy signature returns early.
 
