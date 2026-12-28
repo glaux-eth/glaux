@@ -69,6 +69,15 @@ The account delegates to the anchor clone, not to `GlauxAccount`. The clone's 52
 
 After migration the account behaves as a native `n = 0` account in `MODE_PQ`. In the tests, classical `SEL_INIT` and `SEL_SPEND` revert with `BadState()`, plain ETH transfers in succeed, and a third party relays a two-key `pqSpend` that moves funds and advances the nonce. The account cannot originate transactions, so a relayer or bundler submits every operation, and the signed batch can reimburse it ([built-in post-quantum spend](post-quantum.md#built-in-post-quantum-spend)).
 
+### Activating modules after migration
+
+EIP-7851 migration overwrites the eight protected glaux slots. Other EOA storage persists. When installing `GlauxPqDailyModule`, `GlauxPqPolicyModule` or `Glaux7579Adapter` on the migrated EOA with `pqSetModule`, set `initPolicyHash` to `keccak256(abi.encode("glaux.module.activation.v1", chainId, account, opening))`. Use a fresh 256-bit random secret per account and chain, and keep it private until migration is final on that chain.
+
+- For the daily and policy modules, call `activate(opening)` on the account. The modules check the opening against `initPolicyHash` and bind their storage to the opening and module epoch.
+- For the ERC-7579 adapter, derive the opening from the `glaux.7579.bootstrap.v2` domain, a fresh secret salt and the hash of the initial module list. Call `bootstrapModules(salt, inits)` on the account to reveal the opening and initialize the adapter's `erc7579.glaux.v2` namespace.
+
+These modules require a valid opening before using their post-migration storage. The opening-bound namespaces isolate state left by earlier delegates. Native `n = 0` CREATE2 clones use their existing initialization paths without this activation step.
+
 ### `Glaux8151VouchModule`
 
 > **Compatibility note.** On 2026-12-21, [draft EIP-8151 dropped the transient-storage vouch slot](https://github.com/ethereum/EIPs/pull/12983) in favor of `VOUCH` (`0xa5`) in [draft EIP-8565](https://eips.ethereum.org/EIPS/eip-8565). `Glaux8151VouchModule` targets the pre-2026-12-21 local `TSTORE` simulation. Alignment with `VOUCH` awaits convergence on the relayed-vouch interface discussed in [ethereum/EIPs#13003](https://github.com/ethereum/EIPs/pull/13003#issuecomment-7994984140) and [ethereum/EIPs#12993](https://github.com/ethereum/EIPs/pull/12993).
