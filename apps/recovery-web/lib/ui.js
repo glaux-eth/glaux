@@ -11,6 +11,21 @@
     return digits.slice(0, -18) + (fraction ? "." + fraction : "");
   }
 
+  const DURATION_UNITS = [["day", 86400], ["hour", 3600], ["minute", 60], ["second", 1]];
+
+  /** A number of seconds in its two largest units, rounded down: "1 hour 2 minutes". */
+  function formatDuration(seconds) {
+    const total = Math.floor(seconds);
+    const first = DURATION_UNITS.findIndex(([, size]) => total >= size);
+    if (first < 0) return "0 seconds";
+    const rest = total % DURATION_UNITS[first][1];
+    return DURATION_UNITS.slice(first, first + 2)
+      .map(([unit, size], i) => [Math.floor((i ? rest : total) / size), unit])
+      .filter(([count]) => count > 0)
+      .map(([count, unit]) => `${count} ${unit}${count === 1 ? "" : "s"}`)
+      .join(" ");
+  }
+
   /** One plain sentence for each result of classifyCode. */
   function describeCode(code) {
     const at = code.implementation ? G.checksumAddress(code.implementation) : "";
@@ -132,6 +147,7 @@
 
     // A result never outlives the inputs it was made from.
     function connectionChanged() {
+      verifiedDeployments.clear();
       reset("verify", $("verify"), $("verify-output"));
       accountChanged();
     }
@@ -139,6 +155,28 @@
       reset("probe", $("probe"), $("probe-output"));
       stopScan();
       planChanged();
+      signChanged();
+      liveChanged();
+    }
+    const liveChanged = () => reset("capsule-live", $("capsule-check"), $("capsule-live-output"));
+    /** Chains outside the recorded testnets on which panel 4 matched all six contracts. */
+    const verifiedDeployments = new Set();
+    const canSend = (chainId) => G.chainById(chainId) !== undefined || verifiedDeployments.has(chainId);
+    /** The chain of every finalized spend signed in this page, including copies pasted back into the planner. */
+    const signedSpends = new Map();
+    /** The signature being collected, if any. Changed input stops it and removes what was reviewed. */
+    let signing;
+    function signChanged() {
+      signing?.abort();
+      signing = undefined;
+      reset("sign", $("sign"), $("sign-output"));
+      handoffChanged();
+    }
+    let handoffSigning;
+    function handoffChanged() {
+      handoffSigning?.abort();
+      handoffSigning = undefined;
+      reset("handoff", $("handoff-review"), $("handoff-output"));
     }
     function stopScan() {
       $("scan-stop").hidden = true;
@@ -161,13 +199,31 @@
     function chainChanged() {
       const chain = presetChain();
       $("custom-chain").hidden = chain !== undefined;
+      $("wallet-chain").hidden = chain !== undefined;
       $("chain-id").required = chain === undefined;
+      clearWalletChain();
       $("rpc-url").value = chain?.rpc ?? "";
       $("from-block").value = chain?.firstBlock ?? 0;
       connectionChanged();
     }
+    // Details typed for one chain ID must not describe the next one.
+    function clearWalletChain() {
+      for (const id of ["wallet-chain-name", "wallet-chain-symbol", "wallet-chain-rpc"]) $(id).value = "";
+    }
+
+    function walletChainConfig(chainId) {
+      const [chainName, symbol, url] = ["wallet-chain-name", "wallet-chain-symbol", "wallet-chain-rpc"].map((id) =>
+        ($(id).value ?? "").trim(),
+      );
+      if (!chainName && !symbol && !url) return undefined;
+      // The details belong to the chain chosen in panel 1, and to no other.
+      if (presetChain() || chainId !== chosenChainId()) return undefined;
+      return { chainName, nativeCurrency: { name: symbol, symbol, decimals: 18 }, rpcUrls: [url] };
+    }
+
     chainSelect.addEventListener("change", chainChanged);
     for (const id of ["chain-id", "rpc-url"]) $(id).addEventListener("input", connectionChanged);
+    $("chain-id").addEventListener("input", clearWalletChain);
     $("account").addEventListener("input", accountChanged);
     for (const id of ["from-block", "to-block", "chunk-size"]) $(id).addEventListener("input", stopScan);
 
@@ -421,7 +477,7 @@
       });
       const actions = el("div", { class: "actions" }, dryRun);
       let send;
-      if (window.ethereum && G.chainById(step.chainId)) {
+      if (window.ethereum && canSend(step.chainId)) {
         send = el("button", { type: "button", disabled: !sendable }, "Send with wallet");
         actions.append(send);
       }
@@ -437,6 +493,8 @@
           let sent;
           try {
             const result = await G.sendWithWallet(window.ethereum, step, {
+              allowCustomChain: verifiedDeployments.has(step.chainId),
+              chainConfig: G.chainById(step.chainId) ? undefined : walletChainConfig(step.chainId),
               onSent: (hash) => {
                 sent = hash;
                 status.replaceChildren(note("info", "Sent. Waiting for the receipt of ", mono(hash)));
@@ -460,7 +518,9 @@
     }
 
     function noSendButton(chainId) {
-      if (!G.chainById(chainId)) return "This page sends to the recorded testnets only. Use the cast command for this chain.";
+      if (!canSend(chainId)) {
+        return "This page sends to the recorded testnets only, until panel 4 has matched all six contracts on another chain. Use the cast command, or run that check and build again.";
+      }
       if (!window.ethereum) return "No browser wallet was found, so there is no send button. The cast command does the same.";
       return undefined;
     }
@@ -523,6 +583,8 @@
         const pack = G.parsePackage($("package").value);
         const spendText = $("spend").value.trim();
         const spend = spendText ? G.parseSpend(spendText) : undefined;
+        const signed = spend ?? pack.accountCalldata?.spend;
+        if (signed && signedSpends.has(signed.hex)) signed.chainId = signedSpends.get(signed.hex);
         const expectedChainId = chosenChainId();
         const target = await readTarget(pack, spend, signal);
         const plan = G.planTransactions(pack, target, { spend, now: Math.floor(Date.now() / 1000), expectedChainId });
@@ -597,7 +659,10 @@
     $("verify").addEventListener("click", () => {
       run("verify", $("verify"), $("verify-output"), async (signal) => {
         const { rpc, expectedChainId } = connection();
-        return renderDeployment(await G.verifyDeployment(rpc, { expectedChainId, signal }));
+        if (verifiedDeployments.delete(expectedChainId)) planChanged();
+        const result = await G.verifyDeployment(rpc, { expectedChainId, signal });
+        if (result.ok && !result.recorded && !signal.aborted) verifiedDeployments.add(result.chainId);
+        return renderDeployment(result);
       });
     });
 
@@ -724,11 +789,540 @@
       $("catch-up-files").value = "";
     });
 
+    // -------------------------------------------------------------- panel 6: sign
+
+    function signOpChanged() {
+      const op = $("sign-op").value;
+      const spend = op === "spend";
+      $("sign-replace").hidden = spend;
+      $("sign-spend").hidden = !spend;
+      $("sign-seat").disabled = op !== "replace";
+      $("sign-candidate").hidden = op === "remove";
+      signChanged();
+    }
+
+    function draftFromForm() {
+      const data = $("sign-data").value;
+      const pack = G.parsePackage(data);
+      const voters = [$("sign-voter-a").value, $("sign-voter-b").value];
+      const expectedAccount = $("account").value.trim() || undefined;
+      if ($("sign-op").value === "spend") {
+        const draft = G.draftSpend(pack, {
+          voters,
+          expectedAccount,
+          chainId: chosenChainId(),
+          nonce: $("sign-nonce").value.trim(),
+          validUntil: $("sign-valid-until").value.trim(),
+          calls: $("sign-calls").value,
+          now: Math.floor(Date.now() / 1000),
+        });
+        return { data, draft };
+      }
+      if (!$("sign-salt").value.trim()) {
+        $("sign-salt").value = G.bytesToHex(window.crypto.getRandomValues(new Uint8Array(32)));
+      }
+      const op = G.OP[$("sign-op").value.toUpperCase()];
+      const draft = G.draftConfig(pack, {
+        op,
+        voters,
+        expectedAccount,
+        index: op === G.OP.REPLACE ? $("sign-seat").value : 3,
+        newKind: $("sign-new-kind").value,
+        newKey: $("sign-new-key").value.trim(),
+        newSalt: $("sign-salt").value.trim(),
+      });
+      return { data, draft };
+    }
+
+    const describeSigner = ({ role, kind, key }) => [
+      role === "the new key" ? "New key proves" : `Signs: ${role}`,
+      el("span", {}, `${G.KIND_NAMES[kind]} `, mono(kind === G.KIND.SECP256K1_EIP712 ? G.checksumAddress(key) : key)),
+    ];
+
+    /** A passkey is bound to the domain it was made on. */
+    function passkeyNote(rpId) {
+      const host = window.location?.hostname || "a local file";
+      if (rpId && rpId !== host) {
+        return note(
+          "warn",
+          `RP domain mismatch: the passkeys were enrolled on ${rpId}, this page runs on ${host}. The browser allows this only if ${rpId} is a parent domain of this host.`,
+        );
+      }
+      return note(
+        "warn",
+        `A passkey signs only for the domain it was enrolled on. This page runs on ${host}. If that was another domain, enter it above or open the page there.`,
+      );
+    }
+
+    function reviewDraft(draft, rpId, signers = draft.signers) {
+      const rows = [["Account", mono(G.checksumAddress(draft.account))]];
+      if (draft.type === "spend") {
+        rows.push(
+          ["Operation", "Spend"],
+          ["Chain", `${G.chainName(draft.chainId)} (${draft.chainId})`],
+          ["Spend nonce", String(draft.nonce)],
+          ["Valid until", `${new Date(draft.validUntil * 1000).toISOString()} (${draft.validUntil})`],
+          ["Calls hash", mono(draft.callsHash)],
+        );
+      } else {
+        rows.push(
+          ["Operation", `${G.OP_NAMES[draft.op]} the key at seat ${draft.index}`],
+          ["Chain", "every chain: no chain ID is signed"],
+          ["Update nonce", String(draft.updateNonce)],
+          ["New slot hash", mono(draft.subject)],
+          ["New salt", mono(draft.newSalt)],
+        );
+      }
+      rows.push(...draft.signers.map(describeSigner));
+      const nodes = [el("h3", {}, "Review before signing"), pairs(rows)];
+      if (draft.type === "spend") {
+        nodes.push(
+          draft.calls.length
+            ? el(
+                "ol",
+                { class: "notes" },
+                ...draft.calls.map((call) =>
+                  el(
+                    "li",
+                    {},
+                    `Send ${amount(call.value, draft.chainId)} to `,
+                    mono(G.checksumAddress(call.to)),
+                    `, at least ${call.minCallGas} gas, data `,
+                    mono(call.data),
+                  ),
+                ),
+              )
+            : el("p", { class: "muted" }, "The spend makes no calls."),
+        );
+      }
+      if (signers.some(({ kind }) => kind === G.KIND.P256_WEBAUTHN)) nodes.push(passkeyNote(rpId));
+      const place = draft.type === "spend" ? `nonce ${draft.nonce} on this chain` : `update ${draft.updateNonce}`;
+      nodes.push(
+        note(
+          "warn",
+          `This browser records what you sign before it asks for a signature. Afterwards it refuses anything else at ${place}, even if you decline. Check every line first.`,
+        ),
+      );
+
+      return nodes;
+    }
+
+    function signingOptions(controller, onWarning) {
+      return {
+        context: window,
+        provider: window.ethereum,
+        credentials: window.navigator?.credentials,
+        crypto: window.crypto,
+        storage: G.signingStorage(window),
+        credentialIds: [$("sign-credential-a"), $("sign-credential-b"), $("sign-credential-new")].map(
+          (field) => field.value.trim() || undefined,
+        ),
+        rpId: $("sign-rp-id").value.trim() || undefined,
+        signal: controller.signal,
+        onWarning,
+      };
+    }
+
+    function signingActions(actions, setController) {
+      const status = el("div", { "aria-live": "polite" });
+      const buttons = actions.map(([label, work]) => {
+        const button = el("button", { type: "button" }, label);
+        button.addEventListener("click", async () => {
+          if (button.disabled) return;
+          buttons.forEach((item) => { item.disabled = true; });
+          const controller = new AbortController();
+          setController(controller);
+          const warnings = [];
+          const onWarning = ({ expectedRpId }) => warnings.push(note(
+            "warn", `RP domain mismatch: the authenticator's RP ID hash differs from ${expectedRpId}.`,
+          ));
+          status.replaceChildren(el("p", { class: "muted" }, "Waiting for the signatures…"));
+          try {
+            const result = await work(signingOptions(controller, onWarning));
+            if (!controller.signal.aborted) status.replaceChildren(...warnings, ...result);
+          } catch (error) {
+            if (!controller.signal.aborted) status.replaceChildren(...warnings, note("bad", errorText(error)));
+          } finally {
+            buttons.forEach((item) => { item.disabled = false; });
+          }
+        });
+        return button;
+      });
+      return [el("div", { class: "actions" }, ...buttons), status];
+    }
+
+    function renderDraft({ data, draft }) {
+      return [
+        ...reviewDraft(draft, $("sign-rp-id").value.trim()),
+        ...signingActions([
+          ["Sign with these two keys", async (env) => renderSigned(data, draft, await G.signDraft(draft, env))],
+          ["Sign first vote and export handoff", async (env) => renderHandoffExport(await G.createSigningHandoff(draft, env))],
+        ], (controller) => {
+          handoffChanged();
+          signing = controller;
+        }),
+      ];
+    }
+
+    function renderHandoffExport(text) {
+      const json = readOnly(text, "Signing handoff JSON", 5);
+      const frames = G.handoffQrFrames(text);
+      const frameText = readOnly("", "Current QR frame text", 3);
+      const svgElement = (name, attrs) => {
+        const node = document.createElementNS("http://www.w3.org/2000/svg", name);
+        for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+        return node;
+      };
+      const figure = el("div", { class: "handoff-qr" });
+      const label = el("span", { "aria-live": "polite" });
+      const previous = el("button", { type: "button", class: "quiet" }, "Previous frame");
+      const next = el("button", { type: "button", class: "quiet" }, "Next frame");
+      let index = 0;
+      function showFrame() {
+        const frame = frames[index];
+        const { path, viewSize } = G.encodeQr(frame);
+        const title = `QR frame ${index + 1} of ${frames.length}`;
+        const svg = svgElement("svg", { viewBox: `0 0 ${viewSize} ${viewSize}`, role: "img", "aria-label": title });
+        svg.append(
+          svgElement("rect", { width: viewSize, height: viewSize, fill: "white" }),
+          svgElement("path", { d: path, fill: "black" }),
+        );
+        figure.replaceChildren(svg);
+        label.replaceChildren(`${index + 1}/${frames.length}`);
+        frameText.value = frame;
+        previous.disabled = index === 0;
+        next.disabled = index === frames.length - 1;
+      }
+      previous.addEventListener("click", () => { if (index > 0) { index--; showFrame(); } });
+      next.addEventListener("click", () => { if (index + 1 < frames.length) { index++; showFrame(); } });
+      showFrame();
+      const download = el("button", { type: "button", class: "quiet" }, "Download JSON");
+      download.addEventListener("click", () => saveText(text, "glaux-signing-handoff.json"));
+      return [
+        el("h3", {}, "Export Handoff (JSON / QR)"),
+        el("div", { class: "actions" }, copyButton(json, "Copy JSON"), download),
+        json,
+        figure,
+        el("div", { class: "actions" }, previous, label, next, copyButton(frameText, "Copy frame")),
+        frameText,
+      ];
+    }
+
+    function renderSigned(data, draft, { calldata, block, path }) {
+      const spend = draft.type === "spend";
+      const spendHex = spend ? G.decodeAccountCalldata(calldata).spend.hex : undefined;
+      if (spendHex) signedSpends.set(spendHex, draft.chainId);
+      const output = readOnly(calldata, `${path ?? (spend ? "glaux.spend" : "glaux.config")} calldata`, 6);
+      const next = () => (spend ? data : G.appendBlock(data, block));
+      const action = (label, work) => {
+        const button = el("button", { type: "button", class: "quiet" }, label);
+        button.addEventListener("click", () => {
+          try {
+            work();
+          } catch (error) {
+            button.textContent = errorText(error);
+          }
+        });
+        return button;
+      };
+      const actions = el(
+        "div",
+        { class: "actions" },
+        action("Use in panel 3", () => {
+          $("package").value = next();
+          if (spend) $("spend").value = spendHex;
+          packageChanged();
+          $("panel-build").scrollIntoView();
+        }),
+      );
+      if (!spend) {
+        actions.append(
+          action("Save updated recovery data", () => saveText(next(), `glaux-recovery-${draft.account}.json`)),
+          action("Continue from the new configuration", () => {
+            $("sign-data").value = next();
+            $("sign-salt").value = "";
+            signChanged();
+          }),
+        );
+      }
+      return [
+        note("good", "Signed, and both signatures and any new key proof were checked here. Nothing was sent."),
+        el("div", { class: "field" }, el("div", { class: "row" }, el("span", {}, "Calldata"), copyButton(output)), output),
+        actions,
+      ];
+    }
+
+    $("sign-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      signChanged();
+      run("sign", $("sign"), $("sign-output"), async () => renderDraft(draftFromForm()));
+    });
+    const handoffConflicts = new Map();
+    $("handoff-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      signChanged();
+      run("handoff", $("handoff-review"), $("handoff-output"), async (signal) => {
+        const entered = $("handoff-input").value.trim();
+        const text = entered.startsWith("GLXH1:") ? G.reassembleHandoffQr(entered) : entered;
+        const data = $("sign-data").value;
+        const pack = G.parsePackage(data);
+        const options = {
+          expectedAccount: $("account").value.trim() || undefined,
+          resolveSpendChain: chosenChainId,
+          crypto: window.crypto,
+          conflicts: handoffConflicts,
+          signal,
+        };
+        const { handoff, draft } = await G.reviewSigningHandoff(text, pack, options);
+        const spend = draft.type === "spend";
+        const pendingUpdates = spend ? G.parseDecimal($("handoff-updates").value.trim() || "0", "pending updates", {
+          max: Math.min(pack.blocks.length, 255),
+        }) : 0;
+        const details = [
+          ["Handoff digest", mono(handoff.digest_check)],
+          ...(pendingUpdates ? [["Pending updates", `${draft.updateNonce - pendingUpdates + 1} through ${draft.updateNonce}`]] : []),
+        ];
+        return [
+          note("good", "The first signature and opening were verified locally."),
+          ...reviewDraft(draft, $("sign-rp-id").value.trim(), [draft.signers[1]]),
+          pairs(details),
+          ...signingActions([["Sign as the second voter", async (env) => renderSigned(data, draft,
+            await G.completeSigningHandoff(text, pack, { ...options, ...env, pendingUpdates }))]],
+          (controller) => { handoffSigning = controller; }),
+        ];
+      });
+    });
+    $("handoff-input").addEventListener("input", handoffChanged);
+    $("handoff-updates").addEventListener("input", handoffChanged);
+    $("sign-op").addEventListener("change", signOpChanged);
+    for (const id of ["sign-voter-a", "sign-voter-b", "sign-seat", "sign-new-kind"]) {
+      $(id).addEventListener("change", signChanged);
+    }
+    for (const id of [
+      "sign-data", "sign-voter-a", "sign-voter-b", "sign-seat", "sign-new-kind", "sign-new-key", "sign-salt",
+      "sign-nonce", "sign-valid-until", "sign-calls", "sign-credential-a", "sign-credential-b", "sign-credential-new",
+      "sign-rp-id",
+    ]) $(id).addEventListener("input", signChanged);
+    $("sign-use-package").addEventListener("click", () => {
+      $("sign-data").value = $("package").value;
+      signChanged();
+    });
+
+    // -------------------------------------------------------------- panel 7: recovery capsule
+
+    /** The capsule that passed the offline check, if any. */
+    let capsule;
+
+    const FRESHNESS = {
+      live_fresh: ["good", "The chain is exactly where the capsule ends, at the block read."],
+      // Never returned by the comparison. The page shows it in place of live_fresh when the read itself is in doubt.
+      live_unconfirmed: ["warn", "The account stands where the capsule ends at the block read, but that read does not " +
+        "show the capsule to be current. The warnings below say why."],
+      chain_lagging: ["warn", "The chain is at an earlier step of the capsule."],
+      unanchored_counterfactual: ["warn", "The account is not initialised on this chain."],
+      offline_unverified_freshness: ["warn", "Checked offline only. The capsule may be out of date."],
+      stale_against_chain: ["bad", "The chain is ahead of the history in the capsule."],
+      diverged_from_chain: ["bad", "The chain disagrees with the history or snapshots in the capsule."],
+      mismatch: ["bad", "The two RPCs disagree. No freshness is reported."],
+    };
+    const freshness = (status) => {
+      const [tone, text] = FRESHNESS[status];
+      return el("p", {}, badge(tone, status), " ", text);
+    };
+    const signatureNote = () =>
+      note("info", "signatures_checked: false. Framing, hashes and commitments were checked here, signatures were not.");
+
+    // A capsule names its own account and deployment, and whoever made the file chose both. The account is therefore
+    // held against panel 1, and only the pinned deployment can be reported as fresh.
+    const panelAccount = () => ($("account").value ?? "").trim();
+    const OTHER_ACCOUNT = "This capsule was made for another account than the one in panel 1, so it is refused. " +
+      "Correct the account in panel 1, or clear it, to check this capsule.";
+    const NO_PANEL_ACCOUNT = "No account is entered in panel 1, so nothing ties this capsule to your account: the " +
+      "capsule itself names the account shown here. Enter your account in panel 1 to refuse a capsule made for another one.";
+    const CUSTOM_DEPLOYMENT = `This capsule uses a custom deployment, not the pinned v${G.PROTOCOL_VERSION} deployment. ` +
+      `The page cannot check those contracts, so nothing here shows a glaux v${G.PROTOCOL_VERSION} account and the ` +
+      "capsule is never reported as fresh.";
+
+    /** "bound" when panel 1 holds the account of the capsule, "unbound" when it holds none, "other" in every other case. */
+    function capsuleBinding(verified) {
+      const entered = panelAccount();
+      if (!entered) return "unbound";
+      try {
+        return G.parseAddress(entered, "account address") === verified.account ? "bound" : "other";
+      } catch {
+        return "other";
+      }
+    }
+    const bindingNotes = (binding) => binding === "unbound" ? [note("warn", NO_PANEL_ACCOUNT)] : [];
+    const pinnedDeployment = (verified) => G.isPinnedDeployment(verified.descriptor.deployment);
+
+    function renderCapsule(verified) {
+      const binding = capsuleBinding(verified);
+      if (binding === "other") return [note("bad", OTHER_ACCOUNT)];
+      const use = el("button", { type: "button", class: "quiet" }, "Use in panel 3");
+      use.addEventListener("click", () => {
+        if (capsule !== verified) return;
+        if (capsuleBinding(verified) === "other") {
+          $("capsule-output").replaceChildren(note("bad", OTHER_ACCOUNT));
+          return;
+        }
+        $("package").value = G.canonicalJson(verified.descriptor);
+        packageChanged();
+        $("panel-build").scrollIntoView();
+      });
+      const pinned = pinnedDeployment(verified);
+      return [
+        freshness(verified.status),
+        pairs([
+          ["Account", mono(G.checksumAddress(verified.account))],
+          ["Deployment", pinned ? `pinned v${G.PROTOCOL_VERSION}` : "custom, not pinned"],
+          ["Capsule digest", mono(verified.capsule_digest)],
+          ["Head digest", mono(verified.head_digest)],
+          ["Steps after the birth", String(verified.lineage.length - 1)],
+          ["Newest update", String(verified.head.update_nonce)],
+          ["Newest PQ epoch", String(verified.head.pq_epoch)],
+        ]),
+        ...bindingNotes(binding),
+        ...(pinned ? [] : [note("warn", CUSTOM_DEPLOYMENT)]),
+        signatureNote(),
+        el("div", { class: "actions" }, use),
+      ];
+    }
+
+    function blockTime(age) {
+      const time = age.time ?? "not a calendar date";
+      return age.seconds < 0
+        ? `${time} (${G.formatDuration(-age.seconds)} ahead of the clock of this device)`
+        : `${time} (${G.formatDuration(age.seconds)} ago)`;
+    }
+
+    /** Why a read is no evidence of the present state of a glaux account. With any of these, nothing is shown as fresh. */
+    function liveCautions(verified, anchor, age) {
+      const cautions = [];
+      if (age.status === "stale") {
+        cautions.push(`The block read is ${G.formatDuration(age.seconds)} old. A ${age.blockTag} block is expected to be ` +
+          `at most ${G.formatDuration(age.limitSeconds)} old, so the RPC may be stuck or behind and its answer is not ` +
+          "taken as current. Check the clock of this device as well.");
+      }
+      if (age.status === "future") {
+        cautions.push(`The block read is dated ${G.formatDuration(-age.seconds)} ahead of the clock of this device. ` +
+          "The clock or the RPC is wrong, so the answer is not taken as current.");
+      }
+      if (verified && (!pinnedDeployment(verified) || anchor.implementation !== G.IMPLEMENTATION)) {
+        cautions.push(CUSTOM_DEPLOYMENT);
+      }
+      return cautions;
+    }
+
+    /** `rpcs` names the two RPCs that agreed on the anchor. Without it, one RPC answered. */
+    function renderLive(verified, anchor, { blockTag, rpcs }) {
+      const binding = verified && capsuleBinding(verified);
+      if (binding === "other") G.fail("other-account", OTHER_ACCOUNT);
+      const age = G.blockAge(anchor.block, blockTag, Date.now());
+      const cautions = liveCautions(verified, anchor, age);
+      const warnings = cautions.map((text) => note("warn", text));
+      // Two RPCs can agree on an old block or on unchecked contracts. That is not shown in green either.
+      const lead = rpcs ? [note(cautions.length ? "info" : "good", `Both RPCs gave the same answers: ${rpcs.join(" and ")}.`)] : [];
+      const trail = rpcs ? [] : [note("warn", "One RPC answered, and an RPC can lie.")];
+      const rows = [
+        ["Chain", `${G.chainName(anchor.chainId)} (${anchor.chainId})`],
+        ["Block", String(anchor.block.number)],
+        ["Block hash", mono(anchor.block.hash)],
+        ["Block time", blockTime(age)],
+        ["Account", mono(G.checksumAddress(anchor.account))],
+        ["Status", anchor.anchored ? "initialised" : "not initialised"],
+        ...(anchor.anchored
+          ? [
+              ["Update nonce", String(anchor.state.updateNonce)],
+              ["Mode", anchor.state.modePq ? "post-quantum" : "classical"],
+              ["PQ key root", mono(anchor.pqRoot)],
+            ]
+          : []),
+      ];
+      if (!verified) {
+        return [...lead, pairs(rows), ...warnings, note("info", "No capsule is loaded, so freshness is not judged."), ...trail];
+      }
+      const verdict = G.judgeCapsuleAgainstAnchor(verified, anchor);
+      if (verdict.reason) rows.push(["Reason", verdict.reason]);
+      if (verdict.status === "chain_lagging") {
+        rows.push(["Last applied checkpoint", String(verdict.matchedLineageIndex)],
+          ["Pending updates", String(verdict.aheadByUpdates)], ["Pending PQ epochs", String(verdict.aheadByPqEpochs)]);
+      }
+      const status = verdict.status === "live_fresh" && cautions.length ? "live_unconfirmed" : verdict.status;
+      return [...lead, freshness(status), pairs(rows), ...warnings, ...bindingNotes(binding), signatureNote(), ...trail];
+    }
+
+    function renderMismatch({ diffs, rpcs, reason }) {
+      const drift = reason === "block-drift"
+        ? [note("bad", `The two RPCs resolved the block more than ${G.MAX_DUAL_RPC_BLOCK_DRIFT} blocks apart. One of them ` +
+            "is out of date or does not tell the truth, so nothing was compared. If the block was just moving, try again.")]
+        : [];
+      return [
+        freshness("mismatch"),
+        pairs([["RPC A", rpcs[0]], ["RPC B", rpcs[1]]]),
+        list(diffs.map(({ field, a, b }) => `${field}: ${a ?? "none"} on A, ${b ?? "none"} on B`)),
+        ...drift,
+      ];
+    }
+
+    // The offline result names the account it was held against, so it follows the account in panel 1.
+    $("account").addEventListener("input", () => {
+      if (capsule) $("capsule-output").replaceChildren(...renderCapsule(capsule));
+    });
+
+    $("capsule-file").addEventListener("change", () => {
+      const input = $("capsule-file");
+      const file = input.files[0];
+      if (!file) return;
+      input.value = "";
+      capsule = undefined;
+      liveChanged();
+      run("capsule", input, $("capsule-output"), async (signal) => {
+        if (file.size > G.MAX_CAPSULE_FRAME_BYTES) return [note("bad", "The file is too large for a capsule.")];
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (signal.aborted) return [];
+        try {
+          capsule = G.verifyCapsuleOffline(bytes, { expectedAccount: panelAccount() || undefined });
+        } catch (error) {
+          throw error?.code === "other-account" ? new G.InputError("other-account", OTHER_ACCOUNT) : error;
+        }
+        liveChanged();
+        return renderCapsule(capsule);
+      });
+    });
+
+    $("capsule-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      run("capsule-live", $("capsule-check"), $("capsule-live-output"), async (signal) => {
+        const verified = capsule;
+        // The account in panel 1 may have changed since the file was checked.
+        if (verified && capsuleBinding(verified) === "other") G.fail("other-account", OTHER_ACCOUNT);
+        const { rpc, expectedChainId } = connection();
+        const blockTag = $("capsule-tag").value || "finalized";
+        const options = {
+          account: verified?.account ?? panelAccount(),
+          implementation: verified?.descriptor.deployment.implementation,
+          policyThrough: verified?.head.update_nonce,
+          expectedChainId,
+          blockTag,
+          signal,
+        };
+        const second = ($("capsule-rpc-b").value ?? "").trim();
+        if (!second) return renderLive(verified, await G.readAnchor(rpc, options), { blockTag });
+        const dual = await G.verifyDualRpc(rpc, G.createRpc(second), options);
+        if (!dual.ok) return renderMismatch(dual);
+        return renderLive(verified, dual.anchor, { blockTag, rpcs: dual.rpcs });
+      });
+    });
+    $("capsule-rpc-b").addEventListener("input", liveChanged);
+    $("capsule-tag").addEventListener("change", liveChanged);
+
+    signOpChanged();
     chainChanged();
     showBackupFields(G.isEncryptedBackup($("package").value));
     $("loading").hidden = true;
     for (const control of document.querySelectorAll("fieldset[data-app]")) control.disabled = false;
   }
 
-  Object.assign(G, { formatEther, describeCode, startUi });
+  Object.assign(G, { formatEther, formatDuration, describeCode, startUi });
 })(globalThis);

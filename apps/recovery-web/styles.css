@@ -144,6 +144,10 @@ fieldset {
   gap: 0 1rem;
 }
 
+.grid.two {
+  grid-template-columns: repeat(2, 1fr);
+}
+
 .grid.three {
   grid-template-columns: repeat(3, 1fr);
 }
@@ -240,6 +244,21 @@ button:disabled {
   border-top: 1px solid var(--line);
 }
 
+.handoff {
+  margin-top: 1.25rem;
+}
+
+.handoff-qr {
+  margin-top: 1rem;
+}
+
+.handoff-qr svg {
+  display: block;
+  width: min(100%, 32rem);
+  height: auto;
+  shape-rendering: crispEdges;
+}
+
 .muted {
   color: var(--muted);
   font-size: 0.9rem;
@@ -258,7 +277,8 @@ button:disabled {
   color: var(--good);
 }
 
-.note.warn {
+.note.warn,
+.badge.warn {
   color: var(--warn);
 }
 
@@ -356,6 +376,7 @@ footer {
 
 @media (max-width: 40rem) {
   .grid,
+  .grid.two,
   .grid.three,
   .pairs {
     grid-template-columns: 1fr;

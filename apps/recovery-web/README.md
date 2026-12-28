@@ -3,7 +3,7 @@
 > Unaudited research software — testnets only; do not use with real funds.
 
 A static page to inspect a glaux v0.6.0 account and to bring it to another chain from public data. There is no
-server, no build step and no dependency. The only network traffic goes to the RPC URL in the page.
+server, no build step and no dependency. The only network traffic goes to the RPC URLs entered in the page.
 
 ## Run it
 
@@ -32,6 +32,10 @@ pages opened that way.
 5. **All chains.** Compares exported data of one account from several chains, finds the ones that lag behind, and
    builds the transactions each one still needs. A whole history can be saved as one merged recovery descriptor. It
    works offline.
+6. **Sign with two keys.** Signs a `REPLACE` of one key, or a spend for one chain, with two keys the account still has.
+   See [Sign with two keys](#sign-with-two-keys).
+7. **Recovery capsule.** Checks a `glaux.recovery-capsule.v1` file offline and compares it with the chain, through one
+   RPC or two. See [Recovery capsules](#recovery-capsules).
 
 ### Other EVM chains
 
@@ -40,8 +44,11 @@ chain ID. Enter the block that deployed the v0.6.0 contracts as the first block 
 
 An account can only be recovered where the six v0.6.0 contracts exist at their pinned addresses. Account inspection,
 history scans, planning from live state and dry runs check all six before reading account state on a custom chain.
-An offline plan carries a deployment warning. The page builds calldata and a cast command for these chains. Wallet
-sending is available on the four recorded testnets.
+The page builds calldata and a cast command for these chains. Wallet sending becomes available after panel 4 matches
+all six contracts. Before sending, the page checks the wallet's active chain and reads all six runtimes through the
+wallet. For an unknown chain (wallet error 4902), the optional wallet details in panel 1 supply the chain name,
+currency and RPC URL for EIP-3085. The wallet may reject those details, including a loopback HTTP URL. The wallet
+stores the URL, so this field is intended for public endpoints.
 
 An RPC URL must use `https`, or `http` on `localhost` and `127.0.0.1`. A URL with a username or password is refused.
 The app masks the URL field, drops fragments before sending requests, and redacts paths, queries and host labels
@@ -165,18 +172,94 @@ The file is not encrypted. It holds no key, but it shows the history of the acco
 signatures in it: check it with `validateRecoveryDescriptor`, and seal it with `encryptRecoveryBackup` if it should stay
 private.
 
+### Sign with two keys
+
+Panel 6 reads recovery data with the birth segment and every signed update, finds the key behind each seat, and asks
+two of them to sign.
+
+- **Keys it can use:** wallet accounts (kind 4, `eth_signTypedData_v4`) and passkeys (kind 2, WebAuthn with user
+  verification). Kinds 1 and 3 sign raw digests, so the page refuses them: use the SDK.
+- **`REPLACE`** needs both votes and a proof from the new key. The result is valid on every chain. It can be added to
+  the recovery data and taken to panel 3.
+- **Spend** is signed for the network in panel 1, one spend nonce and one expiry. A connected wallet must be on that
+  network. A time that has already passed is refused.
+- Every signature is verified in the page before it is used. Nothing is sent from panel 6.
+- **Signing journal.** Before it asks for a signature, the page records the change in `localStorage`, by account and
+  update nonce, or by account, chain and spend nonce. It then signs that content again if asked, but nothing else at
+  the same place, even if the first attempt was declined or the spend has expired. To repeat a `REPLACE`, use the same
+  salt. The journal uses Web Locks to coordinate tabs on the same origin. Signing requires a browser with Web Locks
+  and access to local storage. The journal can only track what was signed in that browser on that origin.
+- Signing requires HTTPS or localhost. Open the app on the domain where the passkey was enrolled, or on a subdomain
+  that the browser allows to use that enrollment domain. Enter that domain in the RP ID field when needed. A passkey
+  enrolled on another site generally cannot sign from localhost or from a file. The browser enforces this domain
+  rule. The account contract checks the signature and ignores the RP ID hash, so a valid signature that produces
+  a domain warning can still be used.
+- The page does not read the chain before signing. Check in panel 1 that the data is current, and dry-run the result.
+
+#### Sign across two devices
+
+1. On the first device, review the operation in panel 6 and choose **Sign first vote and export handoff**. For a
+   replacement or addition, the first device also collects the new key's proof.
+2. Transfer the downloaded JSON, or scan every numbered QR frame. The handoff contains the operation and signatures.
+3. On the second device, load the same recovery data in panel 6. For a spend, select its network in panel 1. Paste
+   the JSON or one scanned frame per line in any order under **Import Handoff (JSON / QR frames)**.
+   Choose **Verify and review handoff**, check the operation, then choose **Sign as the second voter** to get the calldata.
+
+The handoff transfer and verification work offline. The page checks the first signature and opening against the
+recovery data and refuses a different handoff for the same nonce during the current page session.
+
+### Recovery capsules
+
+A `glaux.recovery-capsule.v1` file starts with the four bytes `GLXC`, followed by the JSON body length as an unsigned
+32-bit big-endian integer. The entire frame can occupy up to 2 MiB. The body is ASCII JSON with sorted keys, decimal
+integers and no whitespace between tokens. It contains a recovery descriptor and one SHA-256 checkpoint for the birth
+and for each of up to 256 additional updates or PQ reserve changes. Each checkpoint binds the previous one, and the
+envelope digest covers the descriptor and lineage. Panel 7 checks framing, digests and structural replay, and reports
+`signatures_checked: false`. Use the SDK to authenticate imported signatures and pin a trusted deployment.
+
+| Status | Meaning |
+| --- | --- |
+| `offline_unverified_freshness` | Checked offline only. |
+| `live_fresh` | The observed state agrees with the capsule head at the block read. |
+| `live_unconfirmed` | The observed state agrees with the capsule head, but the block read is too old or dated in the future, or the capsule uses a deployment other than the pinned v0.6.0 one. The page shows this in place of `live_fresh`, with the reason. |
+| `chain_lagging` | The observed state is reachable but still behind the capsule. The result gives the last complete checkpoint and remaining update and PQ epoch counts. |
+| `unanchored_counterfactual` | The account is not initialised on the chain. |
+| `stale_against_chain` | The chain has a newer update or core upgrade, or a migration absent from the capsule. |
+| `diverged_from_chain` | The chain disagrees with the capsule's reachable history, signed policy or snapshots. An unknown PQ root can produce this status. |
+| `mismatch` | With two RPCs, their answers differ. No freshness is reported. |
+
+The RPC must support canonical block-hash references (EIP-1898) for storage and code. The page resolves one
+`finalized`, `safe` or `latest` block and checks its header again after the reads. It compares the state word, PQ
+root, signed classical policy and active core where applicable. With two RPCs the chain ID, header, code and relevant
+storage must agree. Equivalent endpoint URLs are refused. Endpoint independence depends on the operators.
+
+With two RPCs, each one resolves the block tag by itself. If the two blocks are more than 64 blocks apart the result
+is `mismatch` and nothing is compared. Otherwise both RPCs are read at the lower of the two blocks, so one RPC alone
+cannot choose an old block for the other to confirm.
+
+The result shows the time of the block read and its age by the clock of the device. A `latest` block older than 10
+minutes, a `safe` block older than 30 minutes, a `finalized` block older than 60 minutes, or a block dated more than 5
+minutes in the future is reported with a warning, and `live_fresh` is replaced by `live_unconfirmed`.
+
+When panel 1 holds an account, a capsule made for another account is refused, both when the file is loaded and when
+the chain is read. With no account in panel 1 the page warns that the capsule itself names the account. A capsule
+whose deployment block differs from the pinned v0.6.0 deployment can be inspected, but its contracts are not checked
+and it is shown as `live_unconfirmed` at best.
+
 ### Send the transactions
 
 To use a generated command, set `PAYER` to a cast keystore account and `RPC_URL` to an RPC of the target chain. The
-payer only pays gas.
+payer only pays gas. Before sending a spend, the browser wallet's RPC simulates the exact transaction on the selected
+chain. Spends signed in the current page session also retain their signing chain when copied back into the planner.
 
 ## Limits
 
-- **It never asks for a private key or a seed phrase, and it cannot sign.** All signatures must already be in the
-  data. New updates and spends are signed elsewhere, for example with the SDK. The only secret it ever asks for is the
-  passphrase of an encrypted backup file, and only when one is loaded.
-- **It does not verify signatures,** including those of PQ certificates and MIGRA. It checks framing, key hashes and
-  commitments. The account contract checks the signatures, and the dry run shows whether it would accept them.
+- **It never asks for a private key or a seed phrase.** It signs only through a wallet or a passkey (panel 6). Other
+  signatures must already be in the data, or be made with the SDK. The only secret it ever asks for is the passphrase
+  of an encrypted backup file, and only when one is loaded.
+- **Local signature verification covers panel 6 signatures and signing handoffs.** For imported recovery data such
+  as PQ certificates and MIGRA, the app checks framing, key hashes and commitments. The account contract checks
+  those signatures, and the dry run shows whether it would accept them.
 - **An RPC can lie or leave out logs.** Compare two independent RPCs for anything that matters. The RPC operator also
   sees the IP address and the account being looked up.
 - **A spend is signed for one chain and one nonce.** Calldata does not show which, so dry-run it first.
@@ -186,13 +269,14 @@ payer only pays gas.
   with the SDK or `scripts/recovery`. Upgraded accounts are only inspected.
 - **Panel 5 is as good as its data.** It cannot see changes that happened after an export, or logs that an RPC left
   out at the end. Dry-run each transaction. The dry run uses the network and RPC of panel 1.
-- **Sending is limited to the four recorded testnets:** Ethereum, Arbitrum, Base and OP Sepolia. The v0.6.0
-  deployment there is a candidate and may be replaced.
+- **Sending is meant for testnets.** The four recorded ones are Ethereum, Arbitrum, Base and OP Sepolia. Another chain
+  needs the six pinned contracts. The v0.6.0 deployment is a candidate and may be replaced.
 
 ## Test
 
 The tests run offline on Node.js 22 with no installation. They compare the app with the deployment manifests, the
-shared test vectors and a recorded recovery from Ethereum Sepolia to Arbitrum Sepolia.
+shared test vectors and a recorded recovery from Ethereum Sepolia to Arbitrum Sepolia. Test wallets and passkeys are
+made with the curves of Node. The offline bundle test also requires `python3`.
 
 ```bash
 node --test apps/recovery-web/test/recovery-web.test.mjs
