@@ -131,7 +131,7 @@ contract SrcBranchCoverageTest is Test {
     address internal constant P256_SOFT_ADDR = 0xA8Aa7d6525aB427D1A4a51cE2a4b2ad7D97d6EF3;
     address internal constant SLH_VERIFIER_ADDR = 0x8E54Ce06A80620061bf0c54251F5F888b800CAf9;
     address internal constant CHECKS_ADDR = 0xD09dfd9DAEF8A1c6b89b54c759351913917D3a2d;
-    address internal constant COLD_ADDR = 0x3b7A0Ba150d21F5081Ad382E325D26a9536882da;
+    address internal constant COLD_ADDR = 0x751d12235d348543E8e1E565653D6A9Af6487909;
 
     uint256 internal constant RESERVE_BODY_MAX = PQ_OPENING_LEN + 128 + 4 * PQ_PROOF_LEN;
 
@@ -395,7 +395,13 @@ contract SrcBranchCoverageTest is Test {
             )
         );
 
-        // 1. length > RESERVE_BODY_MAX branch (GlauxCold.sol:228): revert inside checkReserve after clamping.
+        // 1. length > RESERVE_BODY_MAX branch (GlauxCold.sol:364): one byte over the cap, checkReserve must receive
+        // exactly RESERVE_BODY_MAX bytes. The mock revert only ends the operation after that call.
+        vm.expectCall(
+            CHECKS_ADDR,
+            abi.encodeCall(GlauxChecks.checkReserve, (st, bytes32(0), bytes32(0), new bytes(RESERVE_BODY_MAX))),
+            1
+        );
         mock.setRevert(GlauxChecks.checkReserve.selector);
         (bool okCap, bytes memory retCap) =
             coldFrame.call(abi.encodePacked(SEL_CONFIG, prefix, new bytes(RESERVE_BODY_MAX + 1)));

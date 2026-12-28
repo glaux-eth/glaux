@@ -205,7 +205,7 @@ test("deployment trust and expectations bind the claim, descriptor and independe
 });
 
 const KNOWN_TEST_HASHES: readonly Hex[] = [
-  "0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6", // v0.6.0 candidate
+  "0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6", // superseded v0.6.0 candidate
   "0x1d5c6df05a9a8e4d1cc106e752f92a7f1b0a1289804033a861ee312b9c440da3", // superseded v0.6.0 draft (a31ce15)
   "0xe7aa4c93f7865c4eabfa5d1c7c58b2daea3024f58bb060142f3e83c6b274bd7a", // v0.5.0 candidate
   "0xe69d9c52a1a0b2399091e19a04441cd563c78e1dba278dd28cebdb5b5e428952", // v0.4.0 Sepolia candidate
@@ -257,7 +257,10 @@ function syntheticManifest(canonical: boolean, runtimeI: Hex) {
 const freshRuntime: Hex = `0x${"ab".repeat(32)}`;
 
 test("every superseded test candidate stays on the permanent known-deployment lists", () => {
-  assert.equal(KNOWN_TEST_INIT_HASHES.size, KNOWN_TEST_HASHES.length);
+  // The list above plus the current v0.15.0 candidate.
+  const current = TESTNET_CANDIDATE_MANIFESTS["0.15.0"].addresses.I;
+  assert.ok(!KNOWN_TEST_HASHES.includes(initHash(current)));
+  assert.equal(KNOWN_TEST_INIT_HASHES.size, KNOWN_TEST_HASHES.length + 1);
   for (const known of KNOWN_TEST_HASHES) assert.ok(KNOWN_TEST_INIT_HASHES.has(known), known);
   assert.equal(initHash(draftImpl), KNOWN_TEST_HASHES[1]);
   assert.equal(initHash(preV040Impl), KNOWN_TEST_HASHES[4]);

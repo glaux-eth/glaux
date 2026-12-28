@@ -243,6 +243,12 @@ def keccak256(message: bytes) -> bytes:
     return b"".join(lane.to_bytes(8, "little") for lane in lanes[:4])
 
 
+def clone_hash(implementation: bytes) -> bytes:
+    head = bytes.fromhex("3d603480600a3d3981f33615603257363d3d373d3d3d363d73")
+    tail = bytes.fromhex("5af43d82803e903d91603057fd5bf35b00")
+    return keccak256(head + implementation + tail)
+
+
 NICK = bytes.fromhex("4e59b44847b379578588920ca78fbf26c0b4956c")
 ZERO = bytes(32)
 EMPTY_HASH = bytes.fromhex("c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470")
@@ -250,8 +256,10 @@ BIRTH = keccak256(b"GlauxBirth(bytes32 config,uint8 index,bytes32 subject)")
 BIRTHPQ = keccak256(b"GlauxBirthPq(bytes32 config,uint8 index,bytes32 subject)")
 DOMAIN = keccak256(b"EIP712Domain(string name,string version,address verifyingContract)")
 DOMAIN_PREFIX = DOMAIN + keccak256(b"Glaux") + keccak256(b"1")
-DEFAULT_PROTOCOL_VERSION = "0.6.0"
-CANDIDATE_INIT_HASH = bytes.fromhex("bd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6")
+DEFAULT_PROTOCOL_VERSION = "0.15.0"
+# The current v0.15.0 candidate, derived from its implementation address.
+CANDIDATE_INIT_HASH = clone_hash(bytes.fromhex("1f69833dbcf9b90e6aee54c9a4544b5ec10f5e1d"))
+V060_CANDIDATE_INIT_HASH = bytes.fromhex("bd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6")
 V060_DRAFT_CANDIDATE_INIT_HASH = bytes.fromhex("1d5c6df05a9a8e4d1cc106e752f92a7f1b0a1289804033a861ee312b9c440da3")
 V050_CANDIDATE_INIT_HASH = bytes.fromhex("e7aa4c93f7865c4eabfa5d1c7c58b2daea3024f58bb060142f3e83c6b274bd7a")
 V040_CANDIDATE_INIT_HASH = bytes.fromhex("e69d9c52a1a0b2399091e19a04441cd563c78e1dba278dd28cebdb5b5e428952")
@@ -259,7 +267,8 @@ PRE_V040_CANDIDATE_INIT_HASH = bytes.fromhex("8447dabf3bee9808548b9786b3c393767b
 KNOWN_PROTOCOL_VERSIONS = {
     V040_CANDIDATE_INIT_HASH: "0.4.0",
     V050_CANDIDATE_INIT_HASH: "0.5.0",
-    V060_DRAFT_CANDIDATE_INIT_HASH: DEFAULT_PROTOCOL_VERSION,
+    V060_DRAFT_CANDIDATE_INIT_HASH: "0.6.0",
+    V060_CANDIDATE_INIT_HASH: "0.6.0",
     CANDIDATE_INIT_HASH: DEFAULT_PROTOCOL_VERSION,
 }
 # Clone init hashes of every published test deployment (SDK `KNOWN_TEST_INIT_HASHES`). Never canonical, and a
@@ -270,7 +279,12 @@ KNOWN_TEST_INIT_HASHES = frozenset((*KNOWN_PROTOCOL_VERSIONS, PRE_V040_CANDIDATE
 KNOWN_TEST_IDENTIFIERS = frozenset(
     bytes.fromhex(value)
     for value in (
-        # testnet candidate (v0.6.0)
+        # current v0.15.0 candidate (the runtime hash of `C` is the v0.6.0 one)
+        "1f69833dbcf9b90e6aee54c9a4544b5ec10f5e1d",
+        "67c2feeba3fcb8754a837dd12add4f33497c886d",
+        "7b694b0b144a6b8bbc080f81fae2a5e00ee4f4e611aa87e96a3c75e8c85e51b0",
+        "13de6ed88fcab6a7e1d0c620eae419728a9bb8f97bc0abbc3c53bdb55df36297",
+        # superseded v0.6.0 candidate, deployed on four Sepolia testnets
         "91cc8b13a3860f6b35ddb2e6860825e833b0dc06",
         "1338667649bbfb818ee6d9f938cf34c3f722b79f",
         "b08ebf8c79fb1ce79dd4013face5b96bc148674ab6a6b3a09df7d916bb5ec351",
@@ -313,12 +327,6 @@ ADDRESS_ROLE: Final = {"F": "F", "V": "V", "C": "C", "R": "R", "I": "I", "E": "E
 # Ancillary contracts of a descriptor deployment, by the address-map role of the manifest.
 DESCRIPTOR_ROLES: Final = {"entry": "Entry", "cold": "R", "checks": "C", "p256_soft": "F", "slh_verifier": "V"}
 ADDRESS_NODE_INDEX: Final = {role: index for index, (role, _, _) in enumerate(DAG)}
-
-
-def clone_hash(implementation: bytes) -> bytes:
-    head = bytes.fromhex("3d603480600a3d3981f33615603257363d3d373d3d3d363d73")
-    tail = bytes.fromhex("5af43d82803e903d91603057fd5bf35b00")
-    return keccak256(head + implementation + tail)
 
 
 @dataclass(frozen=True)

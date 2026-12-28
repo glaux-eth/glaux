@@ -35,7 +35,7 @@ contract ReplayPropertiesTest is ReplayCorpus {
     address internal constant SECOND = 0x2222222222222222222222222222222222222222;
     address internal constant TARGET = 0x39e00c8a138E952680F3328ca5187272d25473D6;
 
-    // =================================================================================== external probes
+    // ----------------------------------------------------------------------------------- external probes
 
     function parseDoc(bytes memory b, uint256 depth) external pure returns (uint256) {
         return J.parse(b, depth).n;
@@ -76,7 +76,7 @@ contract ReplayPropertiesTest is ReplayCorpus {
         assertEq(_rule(data), rule, "ReplayFormat rule");
     }
 
-    // ======================================================================================= JSON reader
+    // --------------------------------------------------------------------------------------- JSON reader
 
     function test_json_duplicateKeyRejectedAtEveryDepth() public {
         _expectRule(abi.encodeCall(this.parseDoc, (bytes('{"a":"0x1","a":"0x2"}'), J.FULL)), "key.duplicate");
@@ -210,7 +210,7 @@ contract ReplayPropertiesTest is ReplayCorpus {
         out = string(b);
     }
 
-    // ======================================================================================== inventory
+    // ---------------------------------------------------------------------------------------- inventory
 
     function _inv(string memory name, uint256 shards) internal view returns (bytes memory) {
         return abi.encodeCall(this.inventoryAll, (string.concat(FIXTURES, "inventory/", name, "/"), shards));
@@ -296,7 +296,7 @@ contract ReplayPropertiesTest is ReplayCorpus {
         _expectRule(_inv("seed", 2), "shard.seed");
     }
 
-    // ==================================================================================== reconstruction
+    // ------------------------------------------------------------------------------------ reconstruction
 
     function _vector(string memory name) internal view returns (bytes memory) {
         return vm.readFileBinary(string.concat(FIXTURES, name));
@@ -365,7 +365,7 @@ contract ReplayPropertiesTest is ReplayCorpus {
         assertEq(got, reason, "post-world cause");
     }
 
-    // ================================================================================ closed list and gate
+    // -------------------------------------------------------------------------------- closed list and gate
 
     function test_list_parsesTheClosedList() public view {
         RpList memory l = _list();
@@ -395,28 +395,38 @@ contract ReplayPropertiesTest is ReplayCorpus {
     }
 
     function test_list_requiresAnExactKnownPair() public {
-        bytes32[5] memory implementations = [
+        bytes32[8] memory implementations = [
             bytes32(0xbdf5dd786f9285fe956b25aed961e8524ded10130dafffbfa56ecd5aefe2fe0f),
             0xdc978dbd1bef24ee771070e3a2c631621875ebeb6e90dcca5d106953dbba8166,
             0x96abc312eed6099c2c2f4aca9e0e6048e24edc6bbb986ae40986d7d09f0c92de,
             0xab36a3c4bc14f7aa2cac2f0a3a619b129db724e2c6cfd1d534ea7945b0b94503,
-            0x1e307d65e7fa0bc05ab34dbecd1697609d39d00ebd858631a27a438c4d1b7604
+            0x1e307d65e7fa0bc05ab34dbecd1697609d39d00ebd858631a27a438c4d1b7604,
+            0xc6401ee6887542e541e87783c1e21b884dac49e24debb19100ea37f8b3665083,
+            0x52292de1d9ab80cf8039b63e7a5277b53b041ef2320ffd843a0480caa2ed8052,
+            0x8b261b012caa003d8c47269518b867113901a2484ad22b7e747ee0b980732457
         ];
-        bytes32[4] memory corpora = [
+        bytes32[7] memory corpora = [
             bytes32(0xab830eadde4b409518edc918f433a6c14e48d26fb4dc6b6a0e1922c9ef1e829c),
             0x6e0202e4149da88d2157961ba600d2275fac977fb148cd9ef18d3afb8059920f,
             0x2926feb1fee79502381b9ad453983cc99ea3a303f0101d5097550f6942f722c2,
-            0xa1cffda4819aec5097ebc41b0db0c6b5764eb2c058fb59432d72050c5c146aa5
+            0xa1cffda4819aec5097ebc41b0db0c6b5764eb2c058fb59432d72050c5c146aa5,
+            0xb69330d8a409931f613d9c0363524c15c076fc39ea3437dfbfce29c08f68c0da,
+            0x6d9973d19d7ba8d74e2185c852e075ea57fc539bbc437b8b7deb151c19aa42f6,
+            0xfa5cec6f4ea8e2db2fdcd55ccbcb4b44f1045fc420c78b93a1ee22bb359e1fea
         ];
-        uint256[5] memory corpusIndex = [uint256(0), 1, 2, 2, 3];
-        uint256[5] memory expectedCounts = [uint256(229), 116, 116, 108, 0];
+        uint256[8] memory corpusIndex = [uint256(0), 1, 2, 2, 3, 4, 5, 6];
+        uint256[8] memory expectedCounts = [uint256(229), 116, 116, 108, 0, 0, 0, 0];
         // Keccak-256 of the list text each pair selects. The candidate and budget bases share one list.
-        bytes32[5] memory listHashes = [
+        bytes32 emptyListHash = keccak256("");
+        bytes32[8] memory listHashes = [
             bytes32(0x7dfb352d7f542f588d13db4159e6c16b7dbb2bfe4785972192a8103c4cbd2b28),
             0x0fb69caaceeb9c0a1f578e3b0240a40fbaf24c7c253a0c8612f81a02a118a81c,
             0x0fb69caaceeb9c0a1f578e3b0240a40fbaf24c7c253a0c8612f81a02a118a81c,
             0x5a508a39623a5962989a232e8f20c2e6b9e52a94ee7a3e89c2b7a3b81fa49a01,
-            0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470
+            emptyListHash,
+            emptyListHash,
+            emptyListHash,
+            emptyListHash
         ];
         for (uint256 i; i < implementations.length; ++i) {
             _expectKnownBase(implementations[i], corpora[corpusIndex[i]], expectedCounts[i], listHashes[i]);

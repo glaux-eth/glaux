@@ -8,8 +8,10 @@ import {VoteOp} from "../lib/Vote.sol";
 
 /// @notice Chain B leg of scripts/e8/adapters/glaux.py. Run with --isolate for transaction gas.
 contract UntouchedRecoveryTest is BirthKit {
-    address private constant IMPLEMENTATION = 0x91cc8B13A3860F6b35DDb2E6860825E833b0dC06;
-    address private constant ENTRY = 0x1338667649bBfb818ee6d9F938CF34C3f722b79f;
+    address private constant IMPLEMENTATION = 0x1F69833dbcf9B90e6aeE54c9a4544b5ec10F5e1d;
+    address private constant ENTRY = 0x67c2fEEBa3FcB8754A837dD12aDd4F33497c886D;
+    /// @dev The implementation of scripts/e8/manifest.json. The recorded calldata hashes sign for its clones.
+    address private constant V060_IMPLEMENTATION = 0x91cc8B13A3860F6b35DDb2E6860825E833b0dC06;
     address private constant PAYEE = address(uint160(type(uint160).max / 255 * 0xb0));
     uint40 private constant EXPIRY = 1_700_003_607;
 
@@ -38,14 +40,14 @@ contract UntouchedRecoveryTest is BirthKit {
         return BKey(3, scalar, abi.encodePacked(vm.addr(scalar)));
     }
 
-    function _birth(uint8 n) private pure returns (BBirth memory b) {
+    function _birth(uint8 n, address implementation) private pure returns (BBirth memory b) {
         b.n = n;
         for (uint8 i; i < n; ++i) {
             b.keys[i] = _secp(i);
         }
         b.h = birthOpening(n, b.keys);
         b.c = commitmentOf(b.h);
-        b.acct = cloneAddressOf(IMPLEMENTATION, b.c);
+        b.acct = cloneAddressOf(implementation, b.c);
         for (uint8 i; i < n; ++i) {
             bytes32 message = birthStructHash(b.c, i, b.h.slotHashes[i]);
             b.proofs[i] = curveProof(b.keys[i], signStruct(b.keys[i], b.acct, message));
@@ -77,15 +79,28 @@ contract UntouchedRecoveryTest is BirthKit {
         return abi.encodePacked(sigPrefix(b, 0, 1, EXPIRY, op), GlauxEncoder.calls(calls));
     }
 
-    function _recover(uint8 n, bytes32 expectedHash) private {
-        BBirth memory b = _birth(n);
-        bytes memory stale = abi.encodePacked(SEL_SPEND, _spend(b, 1));
+    /// @return b The account with the keys and salt it has after both replacements.
+    /// @return stale A spend signed with the birth keys.
+    /// @return data The GlauxEntry calldata of the recovery.
+    function _recovery(uint8 n, address implementation)
+        private
+        view
+        returns (BBirth memory b, bytes memory stale, bytes memory data)
+    {
+        b = _birth(n, implementation);
+        stale = abi.encodePacked(SEL_SPEND, _spend(b, 1));
         // B+C then D+C replace A and B in the three-key case. C+D sign both in the four-key case.
         bytes memory first = _replace(b, 0, n - 2, n - 1, 0xa1);
         bytes memory second = _replace(b, 1, n == 3 ? 0 : 2, n - 1, 0xb2);
         bytes memory tail = abi.encodePacked(SEL_UPDATE_SPEND, uint8(2), first, second, _spend(b, 0));
-        bytes memory data = entryCalldata(b.c, b.segment, tail);
-        assertEq(keccak256(data), expectedHash, "Python recovery codec parity");
+        data = entryCalldata(b.c, b.segment, tail);
+    }
+
+    function _recover(uint8 n, bytes32 expectedHash) private {
+        (,, bytes memory recorded) = _recovery(n, V060_IMPLEMENTATION);
+        assertEq(keccak256(recorded), expectedHash, "Python recovery codec parity");
+        (BBirth memory b, bytes memory stale, bytes memory data) = _recovery(n, IMPLEMENTATION);
+        assertEq(data.length, recorded.length, "calldata length differs from the recorded recovery");
         assertEq(b.acct.code.length, 0);
         assertEq(PAYEE.balance, 0);
         // A plain deposit costs 21,000 gas only when Forge meters complete transactions.

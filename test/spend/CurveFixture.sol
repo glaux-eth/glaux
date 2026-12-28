@@ -736,7 +736,7 @@ abstract contract CurveFixture is Test {
     address internal constant SLH_VERIFIER = 0x8E54Ce06A80620061bf0c54251F5F888b800CAf9;
 
     address internal constant CHECKS = 0xD09dfd9DAEF8A1c6b89b54c759351913917D3a2d;
-    address internal constant COLD = 0x3b7A0Ba150d21F5081Ad382E325D26a9536882da;
+    address internal constant COLD = 0x751d12235d348543E8e1E565653D6A9Af6487909;
 
     string internal constant ACCOUNT_ARTIFACT = "GlauxAccount.sol:GlauxAccount";
     string internal constant P256_ARTIFACT = "P256Verifier.sol:P256Verifier";

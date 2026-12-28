@@ -584,7 +584,7 @@ abstract contract DailyModuleTestBase is Test {
     address internal constant P256_SOFT_ADDR = 0xA8Aa7d6525aB427D1A4a51cE2a4b2ad7D97d6EF3;
     address internal constant SLH_VERIFIER_ADDR = 0x8E54Ce06A80620061bf0c54251F5F888b800CAf9;
     address internal constant CHECKS_ADDR = 0xD09dfd9DAEF8A1c6b89b54c759351913917D3a2d;
-    address internal constant COLD_ADDR = 0x3b7A0Ba150d21F5081Ad382E325D26a9536882da;
+    address internal constant COLD_ADDR = 0x751d12235d348543E8e1E565653D6A9Af6487909;
     address internal constant ORIGIN = address(0xB001);
     address internal constant COINBASE = address(0xB002);
     address internal constant RECIPIENT = address(0xB003);
@@ -1186,7 +1186,9 @@ contract GlauxPqDailyAggregationTest is DailyModuleTestBase {
 
         vm.etch(address(dAggregator), "");
         assertEq(_validateAsEntryPoint(ops[0]), 1, "empty aggregator");
-        vm.expectRevert();
+        // The EntryPoint's code-size check before `try aggregator.validateSignatures` reverts with no data, outside the
+        // catch clause that would give SignatureValidationFailed.
+        vm.expectRevert(bytes(""));
         _handleAggregated(ops, address(dAggregator), "");
     }
 }
@@ -1404,7 +1406,7 @@ contract GlauxPqDailyExecutionTest is DailyModuleTestBase {
         _executeAsEntryPoint(calls, nonce + 1, validUntil);
 
         // Only the EntryPoint may redeem.
-        vm.expectRevert();
+        vm.expectRevert(GlauxPqDailyModule.NotEntryPoint.selector);
         IDailyAccount(dAccount).executeDaily(calls, nonce, validUntil);
 
         // Expiry is re-checked at execution time.

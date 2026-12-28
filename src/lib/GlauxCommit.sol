@@ -55,7 +55,7 @@ library GlauxCommit {
     }
 
     /// @dev Checks the stored high 192-bit commitment of a classical configuration (spec §5.4).
-    function checkCommitment(uint256 st, bytes32 c, bytes32) internal pure {
+    function checkCommitment(uint256 st, bytes32 c) internal pure {
         if (st & ROTATED == 0 || (uint256(c) ^ st) >> 64 != 0) revert BadConfig();
     }
 

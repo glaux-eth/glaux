@@ -14,7 +14,7 @@ import {GlauxVerify} from "./lib/GlauxVerify.sol";
 import {GlauxState} from "./lib/GlauxState.sol";
 
 // Runtime hash of GlauxCold with the testnet-candidate NICK addresses (canonical: false). Recompute at the canonical ceremony.
-bytes32 constant COLD_HASH = 0x52d43c7c23cb019b86bef9188ba50fcb8cdc098f630e9a5214e6647b273a4cba;
+bytes32 constant COLD_HASH = 0x7b694b0b144a6b8bbc080f81fae2a5e00ee4f4e611aa87e96a3c75e8c85e51b0;
 
 /// @notice Account implementation for deterministic clones.
 contract GlauxAccount is GlauxChecksBridge {
@@ -178,13 +178,13 @@ contract GlauxAccount is GlauxChecksBridge {
 
     function _moduleFrameFault(ModuleFrame memory f, bool scheme) private view returns (bool) {
         ModuleFrame memory z = _snapshot(GlauxState.loadState());
-        if (z.word != f.word || z.hash != f.hash || z.published != f.published || z.initPolicy != f.initPolicy) {
+        if (z.word != f.word || z.hash != f.hash || z.published != f.published) {
             return true;
         }
         bool fixedScheme = z.scheme == f.scheme && z.schemeHash == f.schemeHash;
         uint256 delta = z.st ^ f.st;
         if (f.st & G.UPGRADED == 0) {
-            if (!fixedScheme || z.root != f.root) return true;
+            if (!fixedScheme || z.root != f.root || z.initPolicy != f.initPolicy) return true;
             if (f.st & G.LOCK != 0) return delta != 0;
             unchecked {
                 return delta >> 40 != 0 || z.st - f.st > STEP_MAX;
@@ -192,31 +192,28 @@ contract GlauxAccount is GlauxChecksBridge {
         }
         if (delta & (0xfe00000000000000 | (f.st & G.MODE_PQ)) != 0 || z.root == 0) return true;
         unchecked {
-            if (f.st & G.MODE_PQ != 0 && (delta >> 40 != 0 || uint40(z.st - f.st) > STEP_MAX)) return true;
+            if (f.st & G.MODE_PQ != 0 && (delta >> 40 != 0 || z.st - f.st > STEP_MAX)) return true;
         }
-        if (scheme) return !fixedScheme || z.root != f.root;
-        return _recordFault(f.scheme, f.schemeHash, z.scheme, z.schemeHash);
+        if (scheme) return !fixedScheme || z.root != f.root || z.initPolicy != f.initPolicy;
+        return _recordFault(f, z);
     }
 
     /// @dev An upgraded core may advance its scheme record within one bounded step.
-    function _recordFault(uint256 beforeWord, bytes32 beforeHash, uint256 word, bytes32 hash)
-        private
-        pure
-        returns (bool)
-    {
-        uint32 step;
+    function _recordFault(ModuleFrame memory f, ModuleFrame memory z) private pure returns (bool) {
+        if (z.scheme >> 192 != 0) return true;
+        uint256 step;
         unchecked {
-            step = uint32((word >> 160) - (beforeWord >> 160));
+            step = (z.scheme >> 160) - (f.scheme >> 160);
         }
-        if (word >> 192 != 0 || step > STEP_MAX) return true;
-        if (step == 0) return word != beforeWord || hash != beforeHash;
-        return !GlauxState.validModulePair(address(uint160(word)), hash);
+        if (step > STEP_MAX) return true;
+        if (step == 0) return z.scheme != f.scheme || z.schemeHash != f.schemeHash || z.initPolicy != f.initPolicy;
+        return !GlauxState.validModuleTriple(address(uint160(z.scheme)), z.schemeHash, z.initPolicy);
     }
 
     function _openPair(uint256 st, uint256 p) private view returns (CurvePair memory pair) {
         uint256 limit = msg.data.length;
         pair.opening = GlauxCodec.curveOpening(p, limit);
-        GlauxCommit.checkCommitment(st, pair.opening.c, INIT_HASH);
+        GlauxCommit.checkCommitment(st, pair.opening.c);
         pair.sig0 = GlauxCodec.curveSig(pair.opening.key0.kind, pair.opening.end, limit);
         pair.sig1 = GlauxCodec.curveSig(pair.opening.key1.kind, pair.sig0.end, limit);
     }
@@ -288,7 +285,7 @@ contract GlauxAccount is GlauxChecksBridge {
         (bytes32 callsHash, uint256 end) = GlauxCodec.callsHash(PQ_CALLS_AT, msg.data.length);
         bytes32 digest = GlauxDigest.pqSpendDigest(root, uint64(GlauxState.nonceOf(st)), expiry, callsHash);
         if (end != msg.data.length || digest != authenticated) revert G.BadState();
-        _executeSpend(st + 1, PQ_CALLS_AT, digest);
+        _executeSpend(GlauxState.bumpNonce(st), PQ_CALLS_AT, digest);
     }
 
     /// @dev The cold runtime applies the blocks without writing and returns the staged state, the staged root
@@ -482,7 +479,7 @@ contract GlauxAccount is GlauxChecksBridge {
         if (st & (G.ANCHORED | G.LOCK | G.MODE_PQ | G.UPGRADED) != G.ANCHORED) revert G.BadState();
         (bytes32 config, uint16 updateNonce, uint256 callsAt) = _executionBody(4, msg.data.length);
         if (updateNonce != GlauxState.updateNonceOf(st)) revert G.BadConfig();
-        GlauxCommit.checkCommitment(st, config, INIT_HASH);
+        GlauxCommit.checkCommitment(st, config);
 
         _runCalls(callsAt | STOP_ON_MODE_CHANGE);
     }
@@ -656,7 +653,7 @@ contract GlauxAccount is GlauxChecksBridge {
         private
         view
     {
-        GlauxCommit.checkCommitment(st, p.opening.c, INIT_HASH);
+        GlauxCommit.checkCommitment(st, p.opening.c);
         if (GlauxCodec.sameKey(p.opening.key0, p.opening.key1, limit)) revert G.BadAuth();
         bytes32 digest =
             userOp ? GlauxDigest.userOpDigest(hash, p.validUntil) : GlauxDigest.messageDigest(hash, p.validUntil);

@@ -424,7 +424,7 @@ The status line of each entry names what remains open for that mechanism. The au
 **Guarantees.**
 
 - While `UPGRADED` is clear, built-in post-quantum spending stays available as a fallback if the optional module is missing, un-deployed on a network, or removed, as long as the state word and reserve root are intact ([Specification §6.5](spec/spec-part-02.md#65-spending-after-migra), [Specification §10.4](spec/spec-part-04.md#104-limits-and-qualification-gates)).
-- The account checks non-empty code, exact `EXTCODEHASH`, and the absence of an EIP-7702 `0xef0100` designator prefix on every call forwarded to the module, and fails closed on every port when any check fails (`NoModule()`, ERC-4337 validation `1` with zero prefund, ERC-1271 `0xffffffff`) ([Specification §5.10](spec/spec-part-02.md#510-dispatch-and-standard-interfaces), [Specification §6.5](spec/spec-part-02.md#65-spending-after-migra)).
+- The account checks non-empty code, exact `EXTCODEHASH`, and the absence of the `0xef01` delegation prefix in `v0.15.0` on every call forwarded to the module, and fails closed on every port when any check fails (`NoModule()`, ERC-4337 validation `1` with zero prefund, ERC-1271 `0xffffffff`) ([Specification §5.10](spec/spec-part-02.md#510-dispatch-and-standard-interfaces), [Specification §6.5](spec/spec-part-02.md#65-spending-after-migra)).
 
 **Declared limits.**
 

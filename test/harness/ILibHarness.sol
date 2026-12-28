@@ -152,7 +152,7 @@ interface ILibHarness {
     function commitX(bytes32 root, bytes32 salt) external pure returns (bytes32);
     function commitC(uint8 n, bytes32[4] calldata slotHashes, bytes32 x) external pure returns (bytes32);
     function create2Address(bytes32 c, bytes32 initHash) external pure returns (address);
-    function checkCommitment(uint256 st, bytes32 c, bytes32 initHash) external view;
+    function checkCommitment(uint256 st, bytes32 c) external view;
     function withCommitment(uint256 st, bytes32 c) external pure returns (uint256);
     function cloneInitCode(address impl) external pure returns (bytes memory);
     function initHash(address impl) external pure returns (bytes32);

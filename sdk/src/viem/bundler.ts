@@ -126,7 +126,12 @@ export interface GlauxBundlerClientOptions {
   readonly timeoutMs?: number;
 }
 
-/** The answer of `eth_estimateUserOperationGas`. Spread it over the operation that was estimated. */
+/**
+ * The answer of `eth_estimateUserOperationGas`. Spread it over the operation that was estimated.
+ *
+ * Every quantity is below `2 ** 64`. The bundler still chooses these numbers: the account refuses to sign an
+ * unsponsored operation that they let pay more than its `maxOperationFeeWei`.
+ */
 export interface GlauxUserOperationGasEstimate {
   readonly preVerificationGas: bigint;
   readonly verificationGasLimit: bigint;
@@ -306,16 +311,23 @@ function requirePinnedEntryPoint(value: unknown): Address {
   return entryPoint;
 }
 
+/**
+ * The width of an estimated gas quantity. Gas is a `uint64` in every EVM client, so a larger estimate is not one that
+ * a block could hold: it is refused instead of being spread over the operation to sign. This bounds the shape of an
+ * answer only. What an operation may pay is bounded by `maxOperationFeeWei` of the account.
+ */
+const ESTIMATE_GAS_BITS = 64;
+
 function readEstimate(value: unknown): GlauxUserOperationGasEstimate {
   const fields = requireRecord(value, "the estimate");
   const estimate: Mutable<GlauxUserOperationGasEstimate> = {
-    preVerificationGas: quantity(fields["preVerificationGas"], 256, "preVerificationGas"),
-    verificationGasLimit: quantity(fields["verificationGasLimit"], 128, "verificationGasLimit"),
-    callGasLimit: quantity(fields["callGasLimit"], 128, "callGasLimit"),
+    preVerificationGas: quantity(fields["preVerificationGas"], ESTIMATE_GAS_BITS, "preVerificationGas"),
+    verificationGasLimit: quantity(fields["verificationGasLimit"], ESTIMATE_GAS_BITS, "verificationGasLimit"),
+    callGasLimit: quantity(fields["callGasLimit"], ESTIMATE_GAS_BITS, "callGasLimit"),
   };
   for (const field of ["paymasterVerificationGasLimit", "paymasterPostOpGasLimit"] as const) {
     if (!isAbsent(fields[field])) {
-      estimate[field] = quantity(fields[field], 128, field);
+      estimate[field] = quantity(fields[field], ESTIMATE_GAS_BITS, field);
     }
   }
   return estimate;

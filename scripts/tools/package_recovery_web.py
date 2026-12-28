@@ -24,12 +24,14 @@ import argparse
 import hashlib
 import io
 import json
+import os
 import posixpath
 import re
 import stat
 import struct
 import sys
 import tarfile
+import tempfile
 import zlib
 from html.parser import HTMLParser
 from pathlib import Path
@@ -88,7 +90,12 @@ JS_UNESCAPE = re.compile(
 )
 JS_ESCAPED_CHARS = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
 JS_REGEX_CONTEXT = frozenset({"", "(", "[", ",", "=", "!", ":", "?", ";", "{", "return", "throw", ">"})
-JS_LOADERS = frozenset({"import", "importScripts", "load", "fetch", "Worker", "SharedWorker", "URL"})
+JS_LOADERS = frozenset(
+    {
+        "import", "importScripts", "load", "fetch", "Worker", "SharedWorker", "URL",
+        "WebSocket", "EventSource", "sendBeacon",
+    }
+)
 
 
 class InputError(Exception):
@@ -180,6 +187,7 @@ def _is_call_argument_end(source: str, offset: int) -> bool:
 def _js_references(source: str) -> list[tuple[str, bool, bool]]:
     """Return literal loads with flags for module resolution and complete local paths."""
     references: list[tuple[str, bool, bool]] = []
+    groups: list[str] = []
     previous = before_previous = ""
     skip = 0
     for match in JS_TOKENS.finditer(source):
@@ -194,13 +202,21 @@ def _js_references(source: str) -> list[tuple[str, bool, bool]]:
         in_call = previous == "(" and before_previous in JS_LOADERS
         is_module = previous in ("import", "from") or (in_call and before_previous == "import")
         is_assignment = previous == "=" and before_previous in ("src", "href")
-        if (is_module or in_call or is_assignment) and token[0] in ("'", '"', "\x60"):
+        xhr_url = previous == "," and groups and groups[-1] == "open-url"
+        if (is_module or in_call or is_assignment or xhr_url) and token[0] in ("'", '"', "\x60"):
             value = token[1:-1]
             complete = not in_call or _is_call_argument_end(source, match.end())
             if token[0] == "\x60":
                 value, *substitution = re.split(r"(?<!\\)\$\{", value, maxsplit=1)
                 complete = complete and not substitution
             references.append((_js_unescape(value), is_module, complete and (is_module or before_previous == "load")))
+        if token in ("(", "[", "{"):
+            # XMLHttpRequest.open takes its URL after the method, which can be an expression.
+            groups.append("open-method" if token == "(" and previous == "open" and before_previous == "." else token)
+        elif token in (")", "]", "}") and groups:
+            groups.pop()
+        elif token == "," and groups and groups[-1] in ("open-method", "open-url"):
+            groups[-1] = "open-url" if groups[-1] == "open-method" else "("
         before_previous, previous = previous, token
     return references
 
@@ -400,6 +416,24 @@ def _gzip_stored(data: bytes) -> bytes:
     return b"".join(parts)
 
 
+def _write_atomically(path: Path, data: bytes) -> None:
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "wb", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def build(root: Path, out_dir: Path, version: str) -> dict:
     """Write the archive and its manifest to `out_dir` and return a report."""
     if VERSION_TAG.fullmatch(version) is None:
@@ -423,8 +457,8 @@ def build(root: Path, out_dir: Path, version: str) -> dict:
     if len(manifest_data) > MAX_MANIFEST_BYTES:
         raise InputError("TOO_LARGE: the bundle manifest exceeds the size limit")
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / ARCHIVE_NAME).write_bytes(archive)
-    (out_dir / MANIFEST_NAME).write_bytes(manifest_data)
+    _write_atomically(out_dir / ARCHIVE_NAME, archive)
+    _write_atomically(out_dir / MANIFEST_NAME, manifest_data)
     return {
         "status": "BUILT",
         "archive": str(out_dir / ARCHIVE_NAME),

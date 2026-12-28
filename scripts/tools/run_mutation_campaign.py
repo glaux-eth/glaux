@@ -1316,8 +1316,8 @@ CORE_CATALOG: tuple[Mutant, ...] = (
     Mutant(
         mutant_id="account-module-frame-fault",
         path="src/GlauxAccount.sol",
-        original=_i(12, "if (!fixedScheme || z.root != f.root) return true;"),
-        replacement=_i(12, "if (!fixedScheme) return true;"),
+        original=_i(12, "if (!fixedScheme || z.root != f.root || z.initPolicy != f.initPolicy) return true;"),
+        replacement=_i(12, "if (!fixedScheme || z.initPolicy != f.initPolicy) return true;"),
         guard="a base account's module cannot change the PQ root",
         test_path="test/account/ModuleFrameTransitions.t.sol",
         test_contracts=("ModuleFrameTransitionsTest",),
@@ -1556,6 +1556,20 @@ CORE_CATALOG: tuple[Mutant, ...] = (
         test_path="test/modules/Glaux7579AdapterPreseed.t.sol",
         test_contracts=("Glaux7579AdapterPreseedTest",),
         test_names=("testOpeningRevealedOnAnotherChainCannotActivate",),
+    ),
+    Mutant(
+        mutant_id="activation-delegated-pq-account",
+        path="src/lib/GlauxActivation.sol",
+        original=_i(8, "return prefix == 0xef01;"),
+        replacement=_i(8, "return false;"),
+        guard="PQ delegated EOAs require activation even when ROTATED is clear",
+        test_path="test/modules/eip7851/Glaux7851ActivationPreseed.t.sol",
+        test_contracts=("Glaux7851ActivationPreseedTest",),
+        test_names=(
+            "test_preseededDailyStorageBlockedAfterEip7851Migration",
+            "test_preseededPolicyStorageBlockedAfterEip7851Migration",
+            "test_preseeded7579AdapterBlockedAfterEip7851Migration",
+        ),
     ),
     # GlauxState
     Mutant(

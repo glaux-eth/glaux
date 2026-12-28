@@ -4,6 +4,82 @@ pragma solidity =0.8.28;
 import {Vm, VmSafe} from "forge-std/Vm.sol";
 import {StateWordPlan} from "../base/fixtures/StateWordModule.sol";
 import {UpgradedKit, UpgradedGuardModel, PortCall, Photo} from "./UpgradedKit.sol";
+import {SEL_UPGRADE} from "../../src/lib/GlauxConstants.sol";
+
+contract FrameSlotFixture {
+    function write(uint256 slot, bytes32 value, uint256 otherSlot, bytes32 otherValue) external {
+        assembly ("memory-safe") {
+            sstore(slot, value)
+            sstore(otherSlot, otherValue)
+        }
+    }
+}
+
+contract UpgradedFramePrecisionTest is UpgradedKit {
+    function test_policyChangeRequiresSchemeEpochAdvance() public {
+        address acct = upgradedAccount(true);
+        address core = address(new FrameSlotFixture());
+        installModule(acct, core, 1);
+        installPqScheme(acct, core, 1);
+        expectGuardBadState(acct, core, _policyWrite(pqSchemeOf(acct)), UPG_INIT_POLICY_SLOT, "unchanged scheme epoch");
+    }
+
+    function test_schemeFrameCannotChangePolicy() public {
+        address acct = upgradedAccount(true);
+        address scheme = address(new FrameSlotFixture());
+        installPqScheme(acct, scheme, 1);
+        PortCall memory pc = _policyWrite(pqSchemeOf(acct));
+        pc.data = abi.encodePacked(SEL_UPGRADE, uint8(1), pc.data);
+        expectGuardBadState(acct, scheme, pc, UPG_INIT_POLICY_SLOT, "scheme frame");
+    }
+
+    function test_classicalModuleCannotChangePolicy() public {
+        address acct = upgradedAccount(false);
+        setWord(acct, stateOf(acct) & ~UPGRADED);
+        address module = address(new FrameSlotFixture());
+        installModule(acct, module, 1);
+        expectGuardBadState(acct, module, _policyWrite(0), UPG_INIT_POLICY_SLOT, "classical module frame");
+    }
+
+    function test_policyChangeRequiresValidSchemeTriple() public {
+        address acct = upgradedAccount(true);
+        address core = address(new FrameSlotFixture());
+        installModule(acct, core, 1);
+        expectGuardBadState(acct, core, _policyWrite(1 << 160), UPG_INIT_POLICY_SLOT, "policy without a scheme");
+    }
+
+    function test_pqNonceCannotWrap() public {
+        address acct = upgradedAccount(true);
+        setWord(acct, stateOf(acct) | NONCE_FIELD);
+        StateWordPlan memory plan;
+        plan.writeFinal = true;
+        plan.finalAnd = ~NONCE_FIELD;
+        address core = deployModule(plan);
+        installModule(acct, core, 1);
+        expectGuardBadState(acct, core, PORT_UNKNOWN, "PQ nonce wrap");
+    }
+
+    function test_schemeEpochCannotWrap() public {
+        address acct = upgradedAccount(true);
+        address core = address(new FrameSlotFixture());
+        installModule(acct, core, 1);
+        installPqScheme(acct, core, type(uint32).max);
+        bytes memory input = abi.encodeCall(
+            FrameSlotFixture.write,
+            (PQ_SCHEME_SLOT, bytes32(uint256(uint160(core))), PQ_SCHEME_HASH_SLOT, core.codehash)
+        );
+        expectGuardBadState(acct, core, PortCall(address(this), input), PQ_SCHEME_SLOT, "scheme epoch wrap");
+    }
+
+    function _policyWrite(uint256 schemeWord) private view returns (PortCall memory) {
+        return PortCall(
+            address(this),
+            abi.encodeCall(
+                FrameSlotFixture.write, (PQ_SCHEME_SLOT, bytes32(schemeWord), UPG_INIT_POLICY_SLOT, bytes32(uint256(1)))
+            )
+        );
+    }
+}
 
 /// @notice Fix UPGRADED and vary the other seven flag bits, including synthetic reserved bits and unanchored states.
 contract UpgradedDispatchMatrixTest is UpgradedKit {

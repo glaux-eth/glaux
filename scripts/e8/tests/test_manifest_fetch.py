@@ -178,11 +178,15 @@ def test_default_manifest_loads_and_contains_no_license_keys() -> None:
 
 
 def test_glaux_manifest_matches_codehash_lock_and_deploy_manifest() -> None:
-    """The E8 pins are the v0.6.0 values of ``codehash.lock`` and of the Nick DAG in the deploy manifest."""
+    """The E8 pins are the v0.6.0 build and Nick DAG values of the deploy manifest.
+
+    That manifest records no template for GlauxEntry, whose creation code is unchanged in ``codehash.lock``.
+    """
     manifest = load_manifest()
     lock = json.loads((REPO_ROOT / "codehash.lock").read_text(encoding="utf-8"))
-    lock_by_name = {entry["name"]: entry for entry in lock["contracts"]}
     deploy = json.loads((REPO_ROOT / "deploy" / "glaux-k1-testnet-candidate.json").read_text(encoding="utf-8"))
+    templates = {entry["name"]: entry for entry in lock["contracts"] if entry["name"] == "GlauxEntry"}
+    templates.update(deploy["checks_hash"]["contracts"])
     assert deploy["nick_dag"]["deployer"] == manifest.glaux.deployer
     deploy_nodes = deploy["nick_dag"]["nodes"]
     assert [n["role"] for n in deploy_nodes] == list(GLAUX_DAG_ROLES)
@@ -190,8 +194,8 @@ def test_glaux_manifest_matches_codehash_lock_and_deploy_manifest() -> None:
     addresses = {node.role: node.address for node in manifest.glaux.dag}
     for node, deployed in zip(manifest.glaux.dag, deploy_nodes, strict=True):
         assert node.contract == deployed["contract"]
-        assert node.runtime_keccak == lock_by_name[node.contract]["runtime_keccak"]
-        assert node.initcode_keccak == lock_by_name[node.contract]["initcode_keccak"]
+        assert node.runtime_keccak == templates[node.contract]["runtime_keccak"]
+        assert node.initcode_keccak == templates[node.contract]["initcode_keccak"]
         assert node.address == deployed["address"]
         assert node.salt == deployed["salt"]
         assert node.deployed_initcode_keccak == deployed["initcode_keccak"]

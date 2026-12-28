@@ -34,7 +34,7 @@ SDK version `0.14.0` includes `@glaux-eth/sdk/viem`, `FileEip5792Store`, `FileCa
 
 This offline software-signing demonstration uses `WebAuthnP256Signer` with a local P-256 key. For browser passkeys use `BrowserWebAuthnSigner` with `navigator.credentials.get`.
 
-Derive the counterfactual address of a fresh 2-of-3 account offline. The candidate implementation is `0x91cc8b13a3860f6b35ddb2e6860825e833b0dc06` and its entry contract is `0x1338667649bbfb818ee6d9f938cf34c3f722b79f`. Both `CANDIDATE_INIT_HASH` and `deploymentInitHash(manifest)` give `0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6` for this candidate.
+Derive the counterfactual address of a fresh 2-of-3 account offline. The example uses `TESTNET_CANDIDATE_K1_MANIFEST` (`v0.6.0`), whose implementation is `0x91cc8b13a3860f6b35ddb2e6860825e833b0dc06` and whose entry contract is `0x1338667649bbfb818ee6d9f938cf34c3f722b79f`. Both `V060_CANDIDATE_INIT_HASH` and `deploymentInitHash(manifest)` give `0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6` for it. `TESTNET_CANDIDATE_K2_MANIFEST` and `CANDIDATE_INIT_HASH` describe the current `v0.15.0` candidate, which has no recorded deployment.
 
 ```ts
 import {

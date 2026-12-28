@@ -21,7 +21,8 @@ from scripts.tools import verify_address
 ROOT = Path(__file__).resolve().parents[3]
 CLI = "scripts/tools/verify_address.py"
 CORPUS = ROOT / "test/birthpq-vectors"
-CANDIDATE = ROOT / "deploy/glaux-k1-testnet-candidate.json"
+CANDIDATE = ROOT / "deploy/glaux-k2-testnet-candidate.json"
+V060_CANDIDATE = ROOT / "deploy/glaux-k1-testnet-candidate.json"
 ZERO = bytes(32)
 ZERO_ADDR = bytes(20)
 
@@ -89,7 +90,7 @@ class Birth:
     def descriptor(self):
         return {
             "schema": "glaux.recovery-descriptor.v1",
-            "protocol_version": "0.6.0",
+            "protocol_version": "0.15.0",
             "account": hx(self.account),
             "deployment": {
                 "deployer": hx(NICK),
@@ -535,9 +536,21 @@ def test_known_test_manifest_cannot_be_relabelled_canonical(tmp_path):
     rejected(run_cli("--claim", path, "--manifest", manifest_path, *birth.pins(), "--json"))
 
 
-def test_candidate_init_hash_is_on_the_known_test_list():
-    impl = raw(json.loads(CANDIDATE.read_bytes())["addresses"]["I"])
-    assert verify_address.clone_hash(impl) in verify_address.KNOWN_TEST_INIT_HASHES
+@pytest.mark.parametrize(
+    "path,name,version",
+    [(CANDIDATE, "CANDIDATE_INIT_HASH", "0.15.0"), (V060_CANDIDATE, "V060_CANDIDATE_INIT_HASH", "0.6.0")],
+    ids=["current", "v060"],
+)
+def test_candidate_manifests_are_on_the_known_test_lists(path, name, version):
+    manifest = json.loads(path.read_bytes())
+    init_hash = keccak(clone_init_code(raw(manifest["addresses"]["I"])))
+    assert getattr(verify_address, name) == init_hash
+    assert init_hash in verify_address.KNOWN_TEST_INIT_HASHES
+    assert verify_address.KNOWN_PROTOCOL_VERSIONS[init_hash] == version
+    nodes = {node["role"]: node for node in manifest["nick_dag"]["nodes"]}
+    identifiers = {raw(nodes[role]["address"]) for role in "IE"}
+    identifiers |= {raw(nodes[role]["runtime_codehash"]) for role in "CRI"}
+    assert len(identifiers) == 5 and identifiers <= verify_address.KNOWN_TEST_IDENTIFIERS
 
 
 # Every test deployment ever published, each as (init hash, implementation `I`, `Entry`, runtime hash of `I`).
@@ -550,6 +563,9 @@ PRE_V040 = (
     "1a999ba7d65eb904f8ff6769dbab16c02bcb27b7",
 )
 DRAFT_RUNTIME = "b6eadb92bcecc61d66f7b5eaa05a9b1d6b9f89cfcabefc7088625caf1afe6738"
+CURRENT_IMPL = "1f69833dbcf9b90e6aee54c9a4544b5ec10f5e1d"
+CURRENT_COLD_RUNTIME = "7b694b0b144a6b8bbc080f81fae2a5e00ee4f4e611aa87e96a3c75e8c85e51b0"
+# The superseded candidates. The current one is derived from its implementation.
 KNOWN_INIT_HASHES = (
     "bd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6",
     SUPERSEDED_DRAFT[0],
@@ -578,11 +594,19 @@ KNOWN_IDENTIFIERS = (
     DRAFT_RUNTIME,
     PRE_V040[1],
     "8075ec877039ba54ae3931c98c6f2014e0e18ede",
+    # The current v0.15.0 candidate. Its runtime hash of `C` is the v0.6.0 one.
+    CURRENT_IMPL,
+    "67c2feeba3fcb8754a837dd12add4f33497c886d",
+    "13de6ed88fcab6a7e1d0c620eae419728a9bb8f97bc0abbc3c53bdb55df36297",
+    CURRENT_COLD_RUNTIME,
 )
 
 
 def test_every_superseded_test_candidate_stays_on_the_permanent_lists():
-    assert verify_address.KNOWN_TEST_INIT_HASHES == {bytes.fromhex(value) for value in KNOWN_INIT_HASHES}
+    current = keccak(clone_init_code(bytes.fromhex(CURRENT_IMPL)))
+    superseded = {bytes.fromhex(value) for value in KNOWN_INIT_HASHES}
+    assert current not in superseded
+    assert verify_address.KNOWN_TEST_INIT_HASHES == superseded | {current}
     assert verify_address.KNOWN_TEST_IDENTIFIERS == {bytes.fromhex(value) for value in KNOWN_IDENTIFIERS}
     for known, impl in (SUPERSEDED_DRAFT, PRE_V040):
         assert verify_address.clone_hash(bytes.fromhex(impl)) == bytes.fromhex(known)
@@ -672,9 +696,9 @@ def test_descriptor_requires_matching_string_version(version, tmp_path):
         doc["protocol_version"] = version
     result = run_cli("--claim", write_claim(tmp_path, doc), "--json")
     assert result.returncode == 2
-    expected = (
-        "protocol_version must match deployment 0.6.0" if version == "0.5.0" else "descriptor requires protocol_version"
-    )
+    expected = "descriptor requires protocol_version"
+    if version == "0.5.0":
+        expected = "protocol_version must match deployment 0.15.0"
     assert json.loads(result.stdout)["error"] == expected
 
 
@@ -751,8 +775,13 @@ def run_synthetic(tmp_path, manifest, *flags):
 def test_full_manifest_cannot_carry_a_known_test_identifier_as_canonical(tmp_path):
     result = run_synthetic(tmp_path, synthetic_manifest(True))
     assert result.returncode == 0, result
-    # The runtime hash of `I` of the superseded draft, and the pinned hashes of the current candidate.
-    for role, value in (("I", DRAFT_RUNTIME), ("C", KNOWN_IDENTIFIERS[3]), ("R", KNOWN_IDENTIFIERS[4])):
+    # The runtime hash of `I` of the superseded draft, and the pinned hashes of the v0.6.0 and current candidates.
+    for role, value in (
+        ("I", DRAFT_RUNTIME),
+        ("C", KNOWN_IDENTIFIERS[3]),
+        ("R", KNOWN_IDENTIFIERS[4]),
+        ("R", CURRENT_COLD_RUNTIME),
+    ):
         manifest = synthetic_manifest(True, **{role: "0x" + value})
         for flags in ((), ("--allow-non-canonical",)):
             result = run_synthetic(tmp_path, manifest, *flags)

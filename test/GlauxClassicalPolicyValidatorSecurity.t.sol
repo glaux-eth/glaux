@@ -386,7 +386,7 @@ contract GlauxClassicalPolicyValidatorCurvesTest is PolicyFixture {
         assertEq(_validate(op), 1);
         (bytes32 r, bytes32 s) = vm.signCompact(11, GlauxDigest.eip712TypedDigestFor(account, _digest(op, 2)));
         op.signature = abi.encodePacked(uint8(1), NOW, NOW + 1, key.material, r, s);
-        assertNotEq(_validate(op), 1);
+        assertEq(_validate(op), uint256(NOW) << 208 | uint256(NOW + 1) << 160);
         _rotate(key);
         assertEq(_validate(op), 1);
     }
@@ -403,7 +403,7 @@ contract GlauxClassicalPolicyValidatorCurvesTest is PolicyFixture {
         _rotate(PolicyKey(1, material));
         (bytes32 r, bytes32 s) = vm.signP256(20, GlauxDigest.wrapFor(account, _digest(op, 2)));
         op.signature = abi.encodePacked(header, r, s);
-        assertNotEq(_validate(op), 1);
+        assertEq(_validate(op), uint256(NOW) << 208 | uint256(NOW + 1) << 160);
         _rotate(PolicyKey(2, material));
         assertEq(_validate(op), 1);
         bytes memory ad = new bytes(37);
@@ -411,7 +411,7 @@ contract GlauxClassicalPolicyValidatorCurvesTest is PolicyFixture {
         bytes memory fields = bytes('"origin":"https://example.org"');
         (r, s) = vm.signP256(20, this.webauthn(GlauxDigest.wrapFor(account, _digest(op, 3)), ad, fields));
         op.signature = abi.encodePacked(header, uint8(ad.length), ad, uint16(fields.length), fields, r, s);
-        assertNotEq(_validate(op), 1);
+        assertEq(_validate(op), uint256(NOW) << 208 | uint256(NOW + 1) << 160);
     }
 }
 
@@ -448,8 +448,19 @@ contract GlauxClassicalPolicyValidatorEntryPointTest is PolicyFixture {
         assertTrue(ok);
         assertEq(PAYEE.balance, 0);
         assertEq(_read(_slot(ns, 0) + 5) >> 48, FEE);
-        (ok,) = _handle(_single(PAYEE, 1, ""), 1, NOW, NOW + 1);
+        bytes memory reason;
+        (ok, reason) = _handle(_single(PAYEE, 1, ""), 1, NOW, NOW + 1);
         assertFalse(ok);
+        assertEq(reason, abi.encodeWithSignature("FailedOp(uint256,string)", 0, "AA24 signature error"));
+
+        // AA24 covers every validator rejection. The same operation passes once only the 24h operating cap is raised.
+        uint256 snapshot = vm.snapshotState();
+        _admin(abi.encodeCall(Policy.setFeeCaps, (FEE, 2 * FEE, 2 * FEE)));
+        (ok,) = _handle(_single(PAYEE, 1, ""), 1, NOW, NOW + 1);
+        assertTrue(ok);
+        assertEq(PAYEE.balance, 1);
+        assertTrue(vm.revertToState(snapshot));
+
         (ok,) = _handle(_freeze(), 2, NOW, NOW + 1);
         assertTrue(ok);
         _reject(payload, Policy.Frozen.selector);
@@ -464,8 +475,9 @@ contract GlauxClassicalPolicyValidatorEntryPointTest is PolicyFixture {
         (bool ok, bytes memory reason) = _handle(pay, 1, NOW + 1, NOW + 2);
         assertFalse(ok);
         assertEq(reason, abi.encodeWithSignature("FailedOp(uint256,string)", 0, "AA22 expired or not due"));
-        (ok,) = _handle(pay, 1, NOW - 2, NOW - 1);
+        (ok, reason) = _handle(pay, 1, NOW - 2, NOW - 1);
         assertFalse(ok);
+        assertEq(reason, abi.encodeWithSignature("FailedOp(uint256,string)", 0, "AA22 expired or not due"));
         (ok,) = _handle(pay, 1, NOW, NOW);
         assertTrue(ok);
         assertEq(PAYEE.balance, 1);

@@ -1415,7 +1415,8 @@ def _stale_mutation_totals(prose: str, expected: int) -> list[int]:
 COUNT_CLAIMS = (
     (("README.md", "docs/evidence.md", "docs/milestones.md"), "size tests",
      r"\b(\d+)/(\d+)\s+(?:strict Osaka size checks|tests\s*\|\s*$|passed\s+\(\d+\s+GlauxSizeTest)"
-     r"|size checks\s+\((\d+)/(\d+)\)|\b(\d+)-test strict Osaka size suite"),
+     r"|size checks\s+\((\d+)/(\d+)\)|\b(\d+)-test strict Osaka size suite"
+     r"|\bstrict Osaka size suite runs\s+(\d+)\s+checks\b"),
     (("CONTRIBUTING.md",), "size tests", r"\b(\d+)\s+tests\b"),
     (("CONTRIBUTING.md",), "size contracts", r"(?<![-\w])([0-9]+)\s+contracts\b"),
     (("CONTRIBUTING.md", "docs/evidence.md"), "non-core size entries",

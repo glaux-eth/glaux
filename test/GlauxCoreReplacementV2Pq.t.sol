@@ -5,11 +5,25 @@ import {ReplacementFixture} from "./GlauxCoreReplacementV2.t.sol";
 import {GlauxAccount} from "../src/GlauxAccount.sol";
 import {GlauxChecks} from "../src/GlauxChecks.sol";
 import {GlauxSlhVerifier} from "../src/GlauxSlhVerifier.sol";
+import {GlauxActivation} from "../src/lib/GlauxActivation.sol";
 import {GlauxCommit} from "../src/lib/GlauxCommit.sol";
 import {GlauxDigest as D} from "../src/lib/GlauxDigest.sol";
 import {GlauxState} from "../src/lib/GlauxState.sol";
 import "../src/lib/GlauxConstants.sol" as G;
 import "../src/upgrades/GlauxCoreReplacementV2.sol" as U;
+
+contract SchemeActivationFixture {
+    function activate(bytes32 opening) external {
+        if (!GlauxActivation.reveal(GlauxState.loadWord(G.INIT_POLICY_SLOT), opening)) {
+            revert GlauxActivation.NotActivated();
+        }
+    }
+
+    function activeSpace() external view returns (bytes32) {
+        (, uint32 epoch) = GlauxState.unpackModule(uint256(GlauxState.loadWord(G.PQ_SCHEME_SLOT)));
+        return GlauxActivation.space(epoch);
+    }
+}
 
 // Stateless stand-in for a larger SLH parameter set. The test proof is the independently derived digest.
 contract ExtensionVerifier is U.IPqCoreVerifier {
@@ -77,8 +91,48 @@ contract GlauxCoreReplacementV2ReserveTest is ReserveFixture {
     function checkScheme(uint32 n, bytes32 policy) private view {
         assertEq(uint256(read(G.PQ_SCHEME_SLOT)), GlauxState.packModule(MOD, n));
         assertEq(read(G.PQ_SCHEME_HASH_SLOT), MOD.codehash);
-        assertEq(read(U.V2_SCHEME_POLICY_SLOT), policy);
-        moduleRecord(a, core, 1, core.codehash, 0);
+        moduleRecord(a, core, 1, core.codehash, policy);
+    }
+
+    function testMigrationActivatesSchemeAndRotationRequiresNewOpening() public {
+        address scheme = address(new SchemeActivationFixture());
+        setWord(a, G.STATE_SLOT, state() | G.ROTATED);
+        assertEq(state() & G.MODE_PQ, 0);
+        assertEq(read(G.INIT_POLICY_SLOT), bytes32(0));
+
+        bytes32 opening = keccak256("migration opening");
+        bytes32 policy = activationPolicy(opening);
+        guarded(migration(scheme, policy));
+        assertEq(read(G.INIT_POLICY_SLOT), policy);
+        bytes memory query = schemeCall(abi.encodeCall(SchemeActivationFixture.activeSpace, ()));
+        bytes memory activate = schemeCall(abi.encodeCall(SchemeActivationFixture.activate, (opening)));
+        failed(a, query, GlauxActivation.NotActivated.selector);
+        guarded(activate);
+        bytes32 initialSpace = abi.decode(invoke(a, query), (bytes32));
+
+        bytes32 nextOpening = keccak256("rotation opening");
+        bytes32 nextPolicy = activationPolicy(nextOpening);
+        bytes32 d = D.pqModuleDigestFor(a, root, 2, scheme, scheme.codehash, nextPolicy);
+        guarded(abi.encodePacked(G.SEL_PQ_MODULE, pq(), scheme, scheme.codehash, nextPolicy, pair(d)));
+        assertEq(read(G.INIT_POLICY_SLOT), nextPolicy);
+        failed(a, query, GlauxActivation.NotActivated.selector);
+        failed(a, activate, GlauxActivation.NotActivated.selector);
+        guarded(schemeCall(abi.encodeCall(SchemeActivationFixture.activate, (nextOpening))));
+        assertNotEq(abi.decode(invoke(a, query), (bytes32)), initialSpace);
+
+        d = D.pqModuleDigestFor(a, root, 3, address(0), bytes32(0), bytes32(0));
+        guarded(abi.encodePacked(G.SEL_PQ_MODULE, pq(), address(0), bytes32(0), bytes32(0), pair(d)));
+        assertEq(read(G.PQ_SCHEME_SLOT), bytes32(GlauxState.packModule(address(0), 3)));
+        assertEq(read(G.PQ_SCHEME_HASH_SLOT), bytes32(0));
+        assertEq(read(G.INIT_POLICY_SLOT), bytes32(0));
+    }
+
+    function activationPolicy(bytes32 opening) private view returns (bytes32) {
+        return keccak256(abi.encode("glaux.module.activation.v1", block.chainid, a, opening));
+    }
+
+    function schemeCall(bytes memory data) private pure returns (bytes memory) {
+        return abi.encodePacked(G.SEL_UPGRADE, uint8(1), data);
     }
 
     function testClassicalCertificate() public {

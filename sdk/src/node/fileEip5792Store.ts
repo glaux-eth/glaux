@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import { createHash } from "node:crypto";
-import { closeSync, lstatSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pid } from "node:process";
 
@@ -238,18 +238,31 @@ export class FileEip5792Store implements Eip5792BundleStore {
   }
 
   #load(): Records {
+    let fd: number | undefined;
     let raw: string;
     try {
-      const stat = lstatSync(this.#path);
+      fd = openSync(this.#path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       this.#requireExisting = true;
-      if (!stat.isFile() || stat.nlink !== 1) {
+      const stat = fstatSync(fd, { bigint: true });
+      if (!stat.isFile() || stat.nlink !== 1n) {
         throw new GlauxError("The bundle store must be a regular file with a single link");
       }
-      raw = readFileSync(this.#path, "utf8");
+      const current = lstatSync(this.#path, { bigint: true });
+      if (current.dev !== stat.dev || current.ino !== stat.ino) {
+        throw new GlauxError("The bundle store path changed while opening the file");
+      }
+      raw = readFileSync(fd, "utf8");
     } catch (cause) {
-      if (!(cause instanceof Error && "code" in cause && cause.code === "ENOENT")) throw cause;
+      if (!(cause instanceof Error && "code" in cause)) throw cause;
+      if (cause.code === "ELOOP") {
+        this.#requireExisting = true;
+        throw new GlauxError("The bundle store cannot be a symbolic link", { cause });
+      }
+      if (cause.code !== "ENOENT") throw cause;
       if (this.#requireExisting) throw new GlauxError("EIP-5792 bundle store file not found", { cause });
       return new Map();
+    } finally {
+      if (fd !== undefined) closeSync(fd);
     }
     return decode(raw);
   }

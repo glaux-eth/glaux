@@ -49,6 +49,8 @@
       <a href="#panel-build">3. Calldata</a>
       <a href="#panel-deployment">4. Deployment</a>
       <a href="#panel-catch-up">5. All chains</a>
+      <a href="#panel-sign">6. Sign</a>
+      <a href="#panel-capsule">7. Capsule</a>
     </nav>
 
     <main>
@@ -70,6 +72,26 @@
               ><span>Chain ID (the RPC must report the same one)</span
               ><input id="chain-id" type="text" inputmode="numeric" maxlength="16" autocomplete="off" placeholder="17000"
             /></label>
+            <details id="wallet-chain" class="handoff" hidden>
+              <summary>Wallet details for this chain, optional</summary>
+              <p class="muted">
+                Used only to add the chain to a browser wallet that does not know it. The wallet stores the URL, so do not
+                enter one that holds an access key.
+              </p>
+              <div class="grid three">
+                <label class="field"
+                  ><span>Chain name</span><input id="wallet-chain-name" type="text" maxlength="100" autocomplete="off"
+                /></label>
+                <label class="field"
+                  ><span>Native coin symbol (18 decimals)</span
+                  ><input id="wallet-chain-symbol" type="text" maxlength="11" autocomplete="off"
+                /></label>
+                <label class="field"
+                  ><span>RPC URL for the wallet</span
+                  ><input id="wallet-chain-rpc" type="text" inputmode="url" autocomplete="off" spellcheck="false"
+                /></label>
+              </div>
+            </details>
             <label class="field"
               ><span>Account address</span
               ><input
@@ -224,6 +246,197 @@
           </fieldset>
         </form>
         <div id="catch-up-output" class="output" aria-live="polite"></div>
+      </section>
+
+      <section id="panel-sign" class="panel">
+        <h2><span class="number">6</span> Sign with two keys</h2>
+        <p>
+          Changes the account's keys, or signs a spend for the network in panel 1, with two keys the account still
+          has: a wallet account or a passkey. Your wallet or authenticator keeps the key. Nothing is sent from this
+          panel. Signing needs <code>https</code> or <code>localhost</code>.
+        </p>
+        <form id="sign-form">
+          <fieldset data-app disabled>
+            <label class="field"
+              ><span>Recovery data of the account, with its birth segment and every signed update</span
+              ><textarea
+                id="sign-data"
+                class="code"
+                rows="6"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder='{"birth": "0x…", "blocks": ["0x…"]}'
+              ></textarea>
+            </label>
+            <div class="actions"><button id="sign-use-package" type="button" class="quiet">Copy from panel 3</button></div>
+            <label class="field"
+              ><span>What to sign</span
+              ><select id="sign-op">
+                <option value="replace">Replace one key (REPLACE, valid on every chain)</option>
+                <option value="add">Add a fourth key (ADD, valid on every chain)</option>
+                <option value="remove">Remove the fourth key (REMOVE, valid on every chain)</option>
+                <option value="spend">Spend on the network in panel 1</option>
+              </select>
+            </label>
+            <div class="grid two">
+              <label class="field"
+                ><span>First signing seat</span
+                ><select id="sign-voter-a">
+                  <option value="0" selected>Seat 0</option>
+                  <option value="1">Seat 1</option>
+                  <option value="2">Seat 2</option>
+                  <option value="3">Seat 3</option>
+                </select>
+              </label>
+              <label class="field"
+                ><span>Second signing seat</span
+                ><select id="sign-voter-b">
+                  <option value="0">Seat 0</option>
+                  <option value="1" selected>Seat 1</option>
+                  <option value="2">Seat 2</option>
+                  <option value="3">Seat 3</option>
+                </select>
+              </label>
+            </div>
+            <div id="sign-replace">
+              <label class="field"
+                ><span>Seat to replace</span
+                ><select id="sign-seat">
+                  <option value="0">Seat 0</option>
+                  <option value="1">Seat 1</option>
+                  <option value="2" selected>Seat 2</option>
+                  <option value="3">Seat 3</option>
+                </select>
+              </label>
+              <div id="sign-candidate">
+                <label class="field"
+                  ><span>Kind of the new key</span
+                  ><select id="sign-new-kind">
+                    <option value="4">Wallet account (secp256k1, EIP-712)</option>
+                    <option value="2">Passkey (P-256, WebAuthn)</option>
+                  </select>
+                </label>
+                <label class="field"
+                  ><span>New key: the wallet address, or the passkey public key (x then y, 64 bytes of hex)</span
+                  ><input id="sign-new-key" class="code" type="text" autocomplete="off" spellcheck="false" placeholder="0x…"
+                /></label>
+                <label class="field"
+                  ><span>Credential ID of the new passkey, hex, optional</span
+                  ><input id="sign-credential-new" class="code" type="text" autocomplete="off" spellcheck="false"
+                /></label>
+              </div>
+              <label class="field"
+                ><span>New salt, 32 bytes. Leave empty for a random one</span
+                ><input id="sign-salt" class="code" type="text" autocomplete="off" spellcheck="false" placeholder="0x…"
+              /></label>
+            </div>
+            <div id="sign-spend" hidden>
+              <div class="grid two">
+                <label class="field"
+                  ><span>Spend nonce on this network (panel 1 shows it)</span
+                  ><input id="sign-nonce" type="text" inputmode="numeric" autocomplete="off"
+                /></label>
+                <label class="field"
+                  ><span>Valid until, in Unix seconds</span
+                  ><input id="sign-valid-until" type="text" inputmode="numeric" autocomplete="off"
+                /></label>
+              </div>
+              <label class="field"
+                ><span>Calls, as JSON. <code>value</code> is in wei</span
+                ><textarea
+                  id="sign-calls"
+                  class="code"
+                  rows="5"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder='[{"to": "0x…", "value": "0", "minCallGas": 100000, "data": "0x"}]'
+                ></textarea>
+              </label>
+            </div>
+            <div class="grid two">
+              <label class="field"
+                ><span>Credential ID of the first seat, hex, optional</span
+                ><input id="sign-credential-a" class="code" type="text" autocomplete="off" spellcheck="false"
+              /></label>
+              <label class="field"
+                ><span>Credential ID of the second seat, hex, optional</span
+                ><input id="sign-credential-b" class="code" type="text" autocomplete="off" spellcheck="false"
+              /></label>
+            </div>
+            <label class="field"
+              ><span>Domain the passkeys were enrolled on (RP ID), optional</span
+              ><input id="sign-rp-id" type="text" autocomplete="off" spellcheck="false" placeholder="example.org"
+            /></label>
+            <div class="actions"><button id="sign" type="submit">Review</button></div>
+          </fieldset>
+        </form>
+        <div id="sign-output" class="output" aria-live="polite"></div>
+        <details class="handoff">
+          <summary>Import Handoff (JSON / QR frames)</summary>
+          <form id="handoff-form">
+            <fieldset data-app disabled>
+              <p class="muted">
+                Use the recovery data and optional second-seat credential ID and RP ID above. For a spend, select its
+                network in panel 1.
+              </p>
+              <label class="field" for="handoff-input">
+                <span>Handoff JSON or scanned frame text, one frame per line in any order</span>
+                <textarea id="handoff-input" class="code" rows="6" autocomplete="off" spellcheck="false"></textarea>
+              </label>
+              <label class="field" for="handoff-updates">
+                <span>Pending updates to include before a spend (leave blank if already applied)</span>
+                <input id="handoff-updates" type="text" inputmode="numeric" autocomplete="off" />
+              </label>
+              <div class="actions"><button id="handoff-review" type="submit">Verify and review handoff</button></div>
+            </fieldset>
+          </form>
+          <div id="handoff-output" class="output" aria-live="polite"></div>
+        </details>
+      </section>
+
+      <section id="panel-capsule" class="panel">
+        <h2><span class="number">7</span> Recovery capsule and live check</h2>
+        <p>
+          Checks a <code>glaux.recovery-capsule.v1</code> file offline: its framing, hashes and commitments, not its
+          signatures. Then compares it with the account on the network in panel 1. Only a read of the chain can say how
+          current a capsule is.
+        </p>
+        <p class="muted">
+          Enter your account in panel 1 first: a capsule made for any other account is then refused. Without an account
+          there, the capsule itself names the account that is read. A capsule that uses another deployment than the pinned
+          v0.6.0 one is never reported as fresh.
+        </p>
+        <form id="capsule-form">
+          <fieldset data-app disabled>
+            <label class="field"
+              ><span>Recovery capsule file (.glxc or .bin)</span><input id="capsule-file" type="file" accept=".glxc,.bin"
+            /></label>
+            <div class="grid two">
+              <label class="field"
+                ><span>Second independent RPC URL, optional</span
+                ><input id="capsule-rpc-b" type="password" inputmode="url" autocomplete="off" spellcheck="false"
+              /></label>
+              <label class="field"
+                ><span>Block to read</span
+                ><select id="capsule-tag">
+                  <option value="finalized" selected>finalized</option>
+                  <option value="safe">safe</option>
+                  <option value="latest">latest</option>
+                </select>
+              </label>
+            </div>
+            <p class="muted">
+              With a second URL, each RPC chooses the block by itself. The two choices must lie within 64 blocks of each
+              other, and both RPCs must give the same answers at the lower of them. Use two providers: the page cannot
+              tell whether two URLs are run by the same one. A finalized block can be some minutes old. The page shows the
+              time of the block, and reports nothing as fresh when a latest block is older than 10 minutes, a safe block
+              older than 30 minutes or a finalized block older than 60 minutes by the clock of this device.
+            </p>
+            <div class="actions"><button id="capsule-check" type="submit">Read the chain and compare</button></div>
+          </fieldset>
+        </form>
+        <div id="capsule-output" class="output" aria-live="polite"></div>
+        <div id="capsule-live-output" class="output" aria-live="polite"></div>
       </section>
     </main>
 

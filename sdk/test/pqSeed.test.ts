@@ -650,7 +650,8 @@ describe("memory clearing", () => {
 });
 
 describe("packaging", () => {
-  it("re-exports every runtime symbol from the package entry point", () => {
+  it("re-exports the public runtime symbols from the package entry point", () => {
+    const internal = new Set(["passphraseKdfInput", "passphraseKdfInputsToOpen"]);
     const aliases: Readonly<Record<string, string>> = {
       DEFAULT_GAP_LIMIT: "PQ_SEED_DEFAULT_GAP_LIMIT",
       MAX_GAP_LIMIT: "PQ_SEED_MAX_GAP_LIMIT",
@@ -671,6 +672,10 @@ describe("packaging", () => {
     };
     const entry = sdk as Readonly<Record<string, unknown>>;
     for (const [name, value] of Object.entries(pqSeed)) {
+      if (internal.has(name)) {
+        assert.equal(Object.hasOwn(entry, name), false, name);
+        continue;
+      }
       const publicName = aliases[name] ?? name;
       assert.ok(Object.hasOwn(entry, publicName), publicName);
       assert.equal(entry[publicName], value, publicName);

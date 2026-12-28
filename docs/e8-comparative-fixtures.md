@@ -65,7 +65,7 @@ E8_UPSTREAM_DIR=/tmp/e8-upstream GLAUX_OUT_DIR=out pytest scripts/e8/tests -v -r
 
 ## Isolated Chain B recovery
 
-The [Foundry fixture](../test/gas/UntouchedRecovery.t.sol) deploys all six `v0.6.0` contracts through Nick at the candidate addresses. It uses the [two-chain fixture keys and recipient](../scripts/e8/anvil_world.py), the same [replacement votes and salts](../scripts/e8/adapters/glaux.py), and a fixed `validUntil = 1700003607` on chain `31338`. Each calldata hash matches the [Python codec](../scripts/recovery/codec.py) at that expiry.
+The [Foundry fixture](../test/gas/UntouchedRecovery.t.sol) deploys the six contracts of the unbroadcast `v0.15.0` candidate ([`glaux-k2-testnet-candidate.json`](../deploy/glaux-k2-testnet-candidate.json)) through Nick at its candidate addresses. The gas figures below were measured on the `v0.6.0` (`k1`) core pinned by `scripts/e8/manifest.json` and have not yet been re-measured on `v0.15.0`. The fixture uses the [two-chain fixture keys and recipient](../scripts/e8/anvil_world.py), the same [replacement votes and salts](../scripts/e8/adapters/glaux.py), and a fixed `validUntil = 1700003607` on chain `31338`. Each calldata hash, computed for a `v0.6.0` clone, matches the [Python codec](../scripts/recovery/codec.py) at that expiry.
 
 | Chain B scenario | Final signers | Transactions | Calldata | Prague gas | Osaka gas |
 |---|---|---:|---:|---:|---:|

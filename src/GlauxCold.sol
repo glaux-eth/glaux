@@ -178,7 +178,7 @@ contract GlauxCold is GlauxChecksBridge {
         GlauxState.requireClear(st, G.LOCK);
         GlauxCodec.HashOpening memory opening = GlauxCodec.hashOpening(4, msg.data.length);
         if (opening.end != msg.data.length) revert G.BadEncoding();
-        GlauxCommit.checkCommitment(st, opening.c, bytes32(0));
+        GlauxCommit.checkCommitment(st, opening.c);
         GlauxCommit.requireHashRoot(opening.pqRoot, GlauxState.loadPqRoot());
 
         // Bit 48 distinguishes the published birth state (0, 0) from an untouched slot.
@@ -255,10 +255,10 @@ contract GlauxCold is GlauxChecksBridge {
         }
     }
 
-    function _openPair(uint256 st, uint256 p, bytes32 creationHash) private view returns (CurvePair memory pair) {
+    function _openPair(uint256 st, uint256 p) private view returns (CurvePair memory pair) {
         uint256 limit = msg.data.length;
         pair.opening = GlauxCodec.curveOpening(p, limit);
-        GlauxCommit.checkCommitment(st, pair.opening.c, creationHash);
+        GlauxCommit.checkCommitment(st, pair.opening.c);
         pair.sig0 = GlauxCodec.curveSig(pair.opening.key0.kind, pair.opening.end, limit);
         pair.sig1 = GlauxCodec.curveSig(pair.opening.key1.kind, pair.sig0.end, limit);
     }
@@ -271,7 +271,7 @@ contract GlauxCold is GlauxChecksBridge {
     /// storage or a log is taken on trust from the reply of another contract.
     function _applyUpdate(Stage memory s, bytes32 creationHash) private {
         _requireUpdateState(s.st);
-        CurvePair memory pair = _openPair(s.st, s.p, creationHash);
+        CurvePair memory pair = _openPair(s.st, s.p);
         GlauxCodec.UpdateFields memory f = GlauxCodec.updateFields(pair.sig1.end, msg.data.length);
         if (f.op == G.OP_SET_MODULE && msg.sig != G.SEL_CONFIG) revert G.BadEncoding();
         bytes32[7] memory reply = _checkChange(s, creationHash);

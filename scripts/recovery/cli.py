@@ -334,15 +334,15 @@ def _discover_by_slot_hash(
         raise ValueError(f"min_matching_keys must be >= 1, got {args.min_matching_keys}")
     wanted = list(dict.fromkeys(slot_hashes))
     # Every lookup authenticates its emitters at the same fixed block (Specification §7.9).
-    to_block = rpc.latest_block()[0] if args.to_block is None else args.to_block
+    target_to, target_hash = chain._resolve_target_block(rpc, args.to_block)
     results = [
         chain.discover_accounts_by_slot_hash(
-            rpc, dep, slot_hash, from_block=args.from_block, to_block=to_block, chunk_size=args.chunk_size
+            rpc, dep, slot_hash, from_block=args.from_block, to_block=target_to, chunk_size=args.chunk_size
         )
         for slot_hash in wanted
     ]
     if release is not None:
-        chain.verify_release_code(rpc, release, block_number=to_block)
+        chain.verify_release_code(rpc, release, block_number=target_to)
 
     logs_by_account: dict[bytes, list[chain.SlotHashCandidate]] = {}
     for res in results:
@@ -355,6 +355,7 @@ def _discover_by_slot_hash(
             matched.append((account, held, sorted(logs, key=lambda cand: (cand.block_number, cand.log_index))))
     matched.sort(key=lambda item: (item[2][0].block_number, item[2][0].log_index, item[0]))
 
+    chain._verify_pinned_block(rpc, target_to, target_hash)
     _emit_json(
         {
             "candidates": [
@@ -375,8 +376,8 @@ def _discover_by_slot_hash(
             ],
             "metrics": {
                 "from_block": args.from_block,
-                "to_block": to_block,
-                "blocks_scanned": to_block - args.from_block + 1,
+                "to_block": target_to,
+                "blocks_scanned": target_to - args.from_block + 1,
                 "rpc_chunks": sum(res.metrics.rpc_chunks for res in results),
                 "total_discover_logs": sum(res.metrics.total_discover_logs for res in results),
                 "rejected_malformed_logs": sum(res.metrics.rejected_malformed_logs for res in results),
@@ -521,11 +522,25 @@ def _check_live_update(
     if release is not None:
         chain.verify_release_code(rpc, release, block_number=block)
     _, live = chain.read_live_state(rpc, intent.account, desc.deployment, block_number=block)
-    if live is not None and live.update_nonce >= intent.update_nonce:
-        raise signers.SignerError(
-            f"refusing to sign update_nonce {intent.update_nonce}: "
-            f"live updateNonce={live.update_nonce} at block {block}"
-        )
+    if live is not None:
+        if live.mode_pq or live.upgraded or live.lock:
+            raise signers.SignerError(
+                f"refusing to sign a classical update: live MODE_PQ, UPGRADED or LOCK at block {block}"
+            )
+        if live.update_nonce >= intent.update_nonce:
+            raise signers.SignerError(
+                f"refusing to sign update_nonce {intent.update_nonce}: "
+                f"live updateNonce={live.update_nonce} at block {block}"
+            )
+        if (
+            live.anchored
+            and live.update_nonce == intent.update_nonce - 1
+            and live.pq_root == intent.pq_root
+            and not crypto.check_commitment(
+                live.raw_word, intent.base_commitment, intent.account, desc.deployment.init_hash
+            )
+        ):
+            raise signers.SignerError(f"refusing to sign a classical update: live commitment mismatch at block {block}")
     if config is not None and config.module != crypto.ZERO_ADDRESS:
         code = rpc.get_code(config.module, block_number=block)
         if not code:
@@ -543,6 +558,11 @@ def _cmd_sign_update(args: argparse.Namespace, rpc_factory: RpcFactory) -> int:
     release = _release_from_args(args)
     desc = _load_descriptor_file(Path(args.descriptor))
     _pin_deployment(desc.deployment, release)
+    if desc.migra is not None or any(
+        snap.mode_pq or snap.migra is not None or isinstance(snap.upgrade, descriptor.UpgradeSnapshot)
+        for snap in desc.snapshots
+    ):
+        raise signers.SignerError("refusing to sign a classical update: descriptor records MIGRA, MODE_PQ or UPGRADED")
     state = descriptor.validate_descriptor(desc)
     op_code = crypto.NAME_TO_OP.get(args.op.upper())
     if op_code is None or op_code == crypto.OP_INIT_RESERVE:

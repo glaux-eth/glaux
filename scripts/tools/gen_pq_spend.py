@@ -50,7 +50,8 @@ def calls(count, token):
 def generate(signer, chain_id=DEFAULT_CHAIN_ID):
     require_chain_id(chain_id)
     nick = bytes.fromhex("4e59b44847b379578588920ca78fbf26c0b4956c")
-    impl = bytes.fromhex("91cc8B13A3860F6b35DDb2E6860825E833b0dC06")
+    # GlauxAccount (I) from deploy/glaux-k2-testnet-candidate.json.
+    impl = bytes.fromhex("1F69833dbcf9B90e6aeE54c9a4544b5ec10F5e1d")
     init = bytes.fromhex("3d603480600a3d3981f33615603257363d3d373d3d3d363d73") + impl
     init += bytes.fromhex("5af43d82803e903d91603057fd5bf35b00")
     init_hash = keccak(init)

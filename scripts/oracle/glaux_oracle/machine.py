@@ -909,7 +909,7 @@ def check_config(
     writes: tuple[Effect, ...] = (Store(consts.STATE_SLOT, update.st),)
     if update.root != current_root:
         writes += (Store(consts.PQ_ROOT_SLOT, int.from_bytes(update.root, "big")),)
-    return Plan((*writes, *update.effects))
+    return Plan((*update.effects, *writes))
 
 
 def check_update_spend(
@@ -1269,9 +1269,9 @@ def _code_entry(world: WorldState, module: bytes) -> AccountEntry:
         raise OracleModelError(f"UNDECLARED: module 0x{module.hex()}")
     if entry.code_size <= 0:
         raise fail(ErrorCode.NO_MODULE)
-    if entry.code_size >= 3 and entry.runtime_code is None and entry.kind != "glaux_account":
+    if entry.code_size >= 2 and entry.runtime_code is None and entry.kind != "glaux_account":
         raise OracleModelError(f"UNDECLARED: missing runtimeCode for 0x{module.hex()}")
-    if entry.runtime()[:3].ljust(3, b"\x00") == bytes.fromhex("ef0100"):
+    if entry.runtime().startswith(bytes.fromhex("ef01")):
         raise fail(ErrorCode.NO_MODULE)
     return entry
 
