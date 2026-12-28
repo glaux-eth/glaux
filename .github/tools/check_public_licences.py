@@ -40,7 +40,7 @@ TOKEN = re.compile(
 )
 SPDX_DIRECTIVE = re.compile(rf"\b{SPDX}[ \t]*:[ \t\r\n*]*([^\r\n*]*)", re.IGNORECASE)
 BARE_DECLARATION = re.compile(
-    rf"^[ \t]*(?:(?:--|;|%|<!--)[ \t]*)?{SPDX}[ \t]*:[ \t]*([^\r\n]*)",
+    rf"^[ \t]*(?:(?:--|;|%|<!--|\*)[ \t]*)?{SPDX}[ \t]*:[ \t]*([^\r\n]*?)(?:\*/[ \t]*)?(?=[\r\n]|\Z)",
     re.IGNORECASE | re.MULTILINE,
 )
 MANIFEST_EXTENSIONS = (".toml", ".yaml", ".yml", ".cfg", ".ini")
@@ -49,10 +49,11 @@ MANIFEST_DECLARATION = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 JSON_DECLARATION = re.compile(
-    rf'(?:{SPDX}[ \t]*:[ \t]*|"license(?:Expression|Declared|Concluded)?"\s*:\s*")([^"\\\r\n]*)',
+    rf'(?:{SPDX}[ \t]*:[ \t]*|"license(?:s|Expression|Declared|Concluded)?"\s*:\s*")([^"\\\r\n]*)',
     re.IGNORECASE,
 )
-JSON_LICENSE_KEYS = {"license", "licenseexpression", "licensedeclared", "licenseconcluded", "spdx"}
+JSON_LICENSE_KEYS = {"license", "licenses", "licenseexpression", "licensedeclared", "licenseconcluded", "spdx"}
+JSON_LICENSE_VALUE_KEYS = {"type", "text", "name", "id"}
 FORBIDDEN_ID = re.compile(r"(?<![\w.-])[AL]?GPL(?:[-_]?v?[0-9][\w.+-]*)?(?![\w.-])", re.IGNORECASE)
 ALLOWED_LICENSES = frozenset({"MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC"})
 EXPRESSION_TOKEN = re.compile(r"[()]|[^\s()]+")
@@ -111,25 +112,23 @@ def _decode_blob(data: bytes) -> str:
     return data.decode(encoding, errors="replace")
 
 
-def _scan_json_object(obj: object, *, approved: bool) -> str | None:
+def _scan_json_object(obj: object, *, approved: bool, licence_value: bool = False) -> str | None:
     """Check decoded licence metadata and source embedded in JSON strings."""
     if isinstance(obj, dict):
         for key, value in obj.items():
-            if isinstance(key, str) and key.lower() in JSON_LICENSE_KEYS:
-                candidate = value if isinstance(value, str) else value.get("type") if isinstance(value, dict) else None
-                if isinstance(candidate, str):
-                    reason = _check_expression(candidate, approved=approved)
-                    if reason:
-                        return reason
-            reason = _scan_json_object(value, approved=approved)
+            key = key.lower()
+            is_licence_value = key in JSON_LICENSE_KEYS or (licence_value and key in JSON_LICENSE_VALUE_KEYS)
+            reason = _scan_json_object(value, approved=approved, licence_value=is_licence_value)
             if reason:
                 return reason
     elif isinstance(obj, list):
         for item in obj:
-            reason = _scan_json_object(item, approved=approved)
+            reason = _scan_json_object(item, approved=approved, licence_value=licence_value)
             if reason:
                 return reason
     elif isinstance(obj, str):
+        if licence_value and (reason := _check_expression(obj, approved=approved)):
+            return reason
         for directive in SPDX_DIRECTIVE.finditer(obj):
             reason = _check_expression(directive[1], approved=approved)
             if reason:

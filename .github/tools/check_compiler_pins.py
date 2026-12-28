@@ -1,4 +1,4 @@
-"""Check the SOL-2026-7 compiler pins in the Foundry settings, pinned sources and CI workflow.
+"""Check the SOL-2026-7 compiler pins in the Foundry settings, pinned sources and CI workflows.
 
 The yulOptimizer advisory requires 0.8.28 without via IR. Only the pinned
 P-256 verifier unit and its three import anchors use 0.8.21 via IR.
@@ -14,7 +14,8 @@ from hashlib import sha256
 from pathlib import Path
 
 CONFIGS = (Path("foundry.toml"), Path("foundry.osaka.toml"))
-WORKFLOW = Path(".github/workflows/ci.yml")
+FUZZ_WORKFLOW = Path(".github/workflows/fuzz-assurance.yml")
+WORKFLOWS = (Path(".github/workflows/ci.yml"), FUZZ_WORKFLOW)
 ORACLE_DIR = Path("lib/p256-verifier/src")
 ORACLE_SHA256 = {
     ORACLE_DIR / "P256.sol": "61a70eab3662d1900543e2ab0beaab71f8cf8b09014248d022671454dc83c622",
@@ -50,6 +51,10 @@ WORKFLOW_OVERRIDES = (
     "FOUNDRY_OUT",
     "DAPP_OUT",
     "--via-ir",
+    "--evm-version",
+    "--optimizer-runs",
+    "--optimize",
+    "--no-optimize",
     "--use",
     "--profile",
     "--root",
@@ -71,8 +76,9 @@ OSAKA_LINE = re.compile(
 PROFILES_KEY = "additional_compiler_profiles"
 RESTRICTIONS_KEY = "compilation_restrictions"
 APPROVED_DIRS = {"src": "src", "script": "script"}
+PROFILE_PINS = {"evm_version": "prague", "optimizer": True, "optimizer_runs": 10000, "bytecode_hash": "none"}
 PIN_KEYS = ("via_ir", PROFILES_KEY, RESTRICTIONS_KEY, "solc", "solc_version", "auto_detect_solc", "src", "script")
-PIN_KEYS += ("out", "ast", "build_info")
+PIN_KEYS += ("out", "ast", "build_info", *PROFILE_PINS)
 CANONICAL_KEYS: dict[str, str | None] = {
     "buildinfopath": "build_info_path",
     "buildinfo": "build_info",
@@ -87,6 +93,7 @@ CANONICAL_KEYS: dict[str, str | None] = {
     "compilationrestrictions": RESTRICTIONS_KEY,
     "src": "src",
     "script": "script",
+    **{key.replace("_", ""): key for key in PROFILE_PINS},
 }
 
 # SOL-2026-7 (yulOptimizer): 0.8.28 never via IR; only the pinned 0.8.21 P-256 unit.
@@ -135,6 +142,11 @@ def tables(settings: dict[str, object], key: str, location: str) -> list[dict[st
 def check_scope(settings: dict[str, object], location: str, *, require_source_pin: bool) -> None:
     """Validate settings declared at the top level or in one named profile."""
     check_version_overrides(settings, location)
+    for key, expected in PROFILE_PINS.items():
+        if require_source_pin or key in settings:
+            actual = settings.get(key)
+            if type(actual) is not type(expected) or actual != expected:
+                raise ValueError(f"{location}{key} must be {expected!r}")
     if "build_info_path" in settings:
         raise ValueError(f"{location}build_info_path is disallowed")
     if settings.get("out", "out") != "out":
@@ -301,26 +313,35 @@ def check_test_pragmas() -> int:
 
 
 def check_ci_workflow() -> None:
-    """Catch accidental textual overrides outside the exact Osaka shell assignment."""
-    try:
-        workflow = WORKFLOW.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as error:
-        raise ValueError(f"{WORKFLOW}: cannot read CI workflow: {error}") from error
-
-    # CI selects Osaka only as a command-scoped shell prefix directly before forge build/test.
-    # YAML env/with keys, export, GITHUB_ENV, and case variants remain subject to the check.
-    # This is a regression guardrail. The post-build gate checks the actual compiler input.
-    for lineno, line in enumerate(workflow.splitlines(), start=1):
-        remainder = OSAKA_LINE.sub(r"\g<prefix>", line, count=1)
-        lowered = remainder.lower()
-        for override in WORKFLOW_OVERRIDES:
-            if override.lower() in lowered:
-                raise ValueError(f"{WORKFLOW}:{lineno}: disallowed compiler override {override!r}")
-
-    lines = [line.strip() for line in workflow.splitlines()]
+    """Check the download pins and scan for compiler overrides in each workflow."""
     required = (f"for build in {SOLC_BUILDS}; do", *SOLC_LINUX_SHA256)
-    if workflow.count(SOLC_URL) != 1 or any(lines.count(line) != 1 for line in required):
-        raise ValueError(f"{WORKFLOW}: solc download pin mismatch")
+    for path in WORKFLOWS:
+        try:
+            workflow = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            raise ValueError(f"{path}: cannot read CI workflow: {error}") from error
+
+        # CI selects Osaka as a command-scoped shell prefix directly before forge build/test.
+        # The post-build gate checks the actual compiler input.
+        lines = workflow.splitlines()
+        for index, line in enumerate(lines):
+            # The seeded fuzz runner selects the execution fork through its own argument array.
+            if (
+                path == FUZZ_WORKFLOW
+                and line.strip() == '--profile "$PROFILE" --include-invariants'
+                and index > 0
+                and lines[index - 1].strip() == "args=("
+            ):
+                continue
+            remainder = OSAKA_LINE.sub(r"\g<prefix>", line, count=1)
+            lowered = remainder.lower()
+            for override in WORKFLOW_OVERRIDES:
+                if override.lower() in lowered:
+                    raise ValueError(f"{path}:{index + 1}: disallowed compiler override {override!r}")
+
+        stripped = [line.strip() for line in lines]
+        if workflow.count(SOLC_URL) != 1 or any(stripped.count(line) != 1 for line in required):
+            raise ValueError(f"{path}: solc download pin mismatch")
 
 
 def main() -> int:
@@ -339,7 +360,8 @@ def main() -> int:
         return 1
     print(
         f"check_compiler_pins: OK SOL-2026-7 {CONFIGS[0]}, {CONFIGS[1]}, "
-        f"{len(ORACLE_SHA256)} oracle sources, {len(ANCHOR_SHA256)} anchors, {count} test pragmas, and {WORKFLOW}"
+        f"{len(ORACLE_SHA256)} oracle sources, {len(ANCHOR_SHA256)} anchors, {count} test pragmas, "
+        f"and {', '.join(path.as_posix() for path in WORKFLOWS)}"
     )
     return 0
 
