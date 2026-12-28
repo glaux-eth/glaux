@@ -274,6 +274,7 @@ interface Observed {
   readonly modePq?: boolean;
   readonly anchored?: boolean;
   readonly code?: Hex;
+  readonly blockNumber?: bigint;
   readonly core?: { readonly epoch: number; readonly target: Hex; readonly codeHash: Hex };
   readonly coreCode?: Hex;
   readonly policy?: { readonly epoch: number; readonly target: Hex; readonly codeHash: Hex; readonly initPolicyHash: Hex };
@@ -289,6 +290,7 @@ function chainOf(account: Hex, observed: Observed): Eip1193Provider & { readonly
   const { core, policy } = observed;
   const routing = core ?? policy;
   const selector = { blockHash: BLOCK_HASH, requireCanonical: true };
+  const blockQuantity = `0x${(observed.blockNumber ?? BLOCK_NUMBER).toString(16)}`;
   const state = observed.anchored === false ? 0n :
     ((BigInt(observed.commitment) >> 64n) << 64n) | ANCHORED | (BigInt(observed.updateNonce) << UPDATE_NONCE_SHIFT) | 7n |
     (observed.commitment === ZERO_WORD ? 0n : ROTATED) | (observed.modePq ? MODE_PQ : 0n) | (core ? UPGRADED : 0n);
@@ -302,10 +304,10 @@ function chainOf(account: Hex, observed: Observed): Eip1193Provider & { readonly
         case "eth_chainId":
           return "0x1";
         case "eth_getBlockByNumber":
-          assert.ok(["finalized", "safe", "latest", "0x2a"].includes(String(list[0])));
+          assert.ok(["finalized", "safe", "latest", blockQuantity].includes(String(list[0])));
           assert.equal(list[1], false);
           return {
-            number: "0x2a", timestamp: "0x64",
+            number: blockQuantity, timestamp: "0x64",
             hash: ++blockReads > (observed.reorgAfter ?? Infinity) ? word(0xb2) : BLOCK_HASH,
           };
         case "eth_getCode":
@@ -783,6 +785,34 @@ test("a chain that has to catch up is reported with its distance and does not th
   assert.deepEqual(await lagging(full, commuted), [5, 0, 1]);
 });
 
+test("same-chain snapshots constrain anchors at older and newer blocks", async () => {
+  const { two } = await fixture;
+  const head = two.capsule.lineage[2]!;
+  const prev = two.capsule.lineage[1]!;
+  const snapshot = {
+    chain_id: 1n, block_number: 1000n, block_hash: word(0xa0), update_nonce: 2, pq_epoch: 0,
+    commitment: head.commitment, pq_root: head.pq_root, mode_pq: false,
+  };
+  const withSnapshot = (changes?: Partial<typeof snapshot>) =>
+    packed({ ...two.capsule.descriptor, snapshots: [{ ...snapshot, ...changes }] });
+  const verified = withSnapshot();
+  const current = appliedTo(two.capsule);
+  const earlier = appliedTo(two.capsule, 1);
+  const cases = [
+    ["lost anchor", verified, { ...current, anchored: false, blockNumber: 1001n }, "diverged_from_chain"],
+    ["cleared MODE_PQ", withSnapshot({ mode_pq: true }), { ...current, blockNumber: 1001n }, "diverged_from_chain"],
+    ["regressed nonce", verified, { ...earlier, blockNumber: 1001n }, "diverged_from_chain"],
+    ["ahead of newer snapshot", withSnapshot({ update_nonce: 1, commitment: prev.commitment }),
+      { ...current, blockNumber: 999n }, "diverged_from_chain"],
+    ["older and behind", verified, { ...earlier, blockNumber: 999n }, "chain_lagging"],
+    ["newer and current", verified, { ...current, blockNumber: 1001n }, "live_fresh"],
+  ] as const;
+  for (const [label, capsule, observed, expected] of cases) {
+    const { freshness } = await verifyLive(capsule, observed, { failOnStaleOrDiverged: false });
+    assert.equal(freshness.status, expected, label);
+  }
+});
+
 test("module settings are bound to the lineage and checked against live storage", async () => {
   const { full, history, offline } = await fixture;
   const otherPolicy = word(0xc6);
@@ -903,8 +933,32 @@ test("a core upgrade must be the one the capsule records", async () => {
     await assert.rejects(verifyLive(recording(moduleCodeHash), { ...upgraded, coreCode }), CommitmentError);
   }
   await assert.rejects(verifyLive(recording(word(0xc0)), upgraded), EquivocationError);
-  // The same network was already seen upgraded, so a block without the upgrade is an earlier one.
-  assert.equal((await verifyLive(recording(moduleCodeHash), appliedTo(four.capsule))).freshness.status, "chain_lagging");
+  const base = appliedTo(four.capsule);
+  await assert.rejects(verifyLive(recording(moduleCodeHash), base), EquivocationError);
+  assert.equal((await verifyLive(recording(moduleCodeHash), { ...base, blockNumber: 9n })).freshness.status, "chain_lagging");
+  const snap1 = {
+    chain_id: 1n, block_number: 10n, block_hash: word(0xa0), update_nonce: 4, pq_epoch: 1,
+    commitment: head.commitment, pq_root: head.pq_root, mode_pq: false,
+    upgrade: {
+      epoch: 1, target, code_hash: moduleCodeHash, scheme: ZERO_ADDRESS, scheme_epoch: 0, scheme_code_hash: ZERO_WORD,
+      publication_key: ZERO_WORD,
+    },
+  };
+  const snap2 = { ...snap1, block_number: BLOCK_NUMBER, block_hash: BLOCK_HASH, upgrade: { ...snap1.upgrade, epoch: 2 } };
+  const upgradedTwice = packed({ ...four.capsule.descriptor, snapshots: [snap1, snap2] });
+  await assert.rejects(verifyLive(upgradedTwice, upgraded), EquivocationError);
+  await assert.rejects(
+    verifyLive(recording(moduleCodeHash), { ...upgraded, blockNumber: 10n, core: { ...core, epoch: 2 } }),
+    EquivocationError,
+  );
+  const { upgrade: _omitted, ...legacyNewer } = { ...snap1, block_number: BLOCK_NUMBER + 10n, block_hash: word(0xa2) };
+  const withLegacy = packed({ ...four.capsule.descriptor, snapshots: [snap1, legacyNewer] });
+  assert.equal((await verifyLive(withLegacy, upgraded)).freshness.status, "live_fresh");
+  const withExplicitBase = packed({
+    ...four.capsule.descriptor,
+    snapshots: [{ ...snap1, chain_id: 84532n }, { ...legacyNewer, upgrade: null }],
+  });
+  await assert.rejects(verifyLive(withExplicitBase, upgraded), EquivocationError);
 });
 
 // ---------------------------------------------------------------------------------------------------------------

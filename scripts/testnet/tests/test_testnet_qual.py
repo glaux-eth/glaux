@@ -919,6 +919,7 @@ class FakeNode:
         self.sha256: Any = "0x" + hashlib.sha256(b"").hexdigest()
         self.block: Any = {"number": hex(HEAD), "gasLimit": hex(30_000_000)}
         self.call_probe: Any = REFERENCE_CALL_PROBE_REPLY
+        self.creation_estimate: Any = hex(4_647_447)
         self.funded: set[bytes] = set()
         self.probe_targets: list[bytes] = []
         self.logs: Callable[[int], Any] = _answer([])
@@ -937,6 +938,8 @@ class FakeNode:
             reply = self.code.get(params[0], "0x")
         elif method == "eth_call":
             reply = self._call(params[0].get("to"), params[0]["data"])
+        elif method == "eth_estimateGas":
+            reply = self.creation_estimate
         elif method == "eth_getLogs":
             reply = self.logs(int(params[0]["toBlock"], 16) - int(params[0]["fromBlock"], 16) + 1)
         else:
@@ -3302,6 +3305,58 @@ def test_a_block_gas_limit_below_the_minimum_is_blocked(gas_limit: int) -> None:
     node.block = {"gasLimit": hex(gas_limit)}
 
     assert _assert_blocks(node, "block_gas_limit")["gas_limit"] == gas_limit
+
+
+@pytest.mark.parametrize("gas_limit", [35_708_411, 37_002_552, 37_002_553, 37_002_554])
+def test_repriced_deployment_requires_a_higher_block_gas_limit(gas_limit: int) -> None:
+    node = FakeNode()
+    node.block = {"gasLimit": hex(gas_limit)}
+    node.call_probe = _probe_reply(REFERENCE_WINDOWS[0], REFERENCE_WINDOWS[1] + 400)
+    node.creation_estimate = hex(35_650_000)
+
+    entry = _qualify(node)
+
+    assert entry["qualified"] is (gas_limit >= 37_002_553)
+    assert _failed(entry) == (["block_gas_limit"] if gas_limit < 37_002_553 else [])
+    assert _detail(entry, "block_gas_limit") == {
+        "gas_limit": gas_limit,
+        "minimum": 37_002_553,
+        "full_recovery": 16_777_216,
+        "creation_estimate": 35_650_000,
+    }
+    assert node.sent("eth_estimateGas") == [{"data": "0x6159ac5ff3"}]
+
+
+def test_repriced_call_with_reference_creation_cost_keeps_reference_floor() -> None:
+    node = FakeNode()
+    node.block = {"gasLimit": hex(6_000_000)}
+    node.call_probe = _probe_reply(REFERENCE_WINDOWS[0], REFERENCE_WINDOWS[1] + 400)
+    node.creation_estimate = hex(4_647_447)
+
+    entry = _qualify(node)
+
+    assert entry["qualified"] is True
+    assert _failed(entry) == []
+    assert _detail(entry, "block_gas_limit") == {
+        "gas_limit": 6_000_000,
+        "minimum": 6_000_000,
+        "full_recovery": 16_777_216,
+        "creation_estimate": 4_647_447,
+    }
+
+
+def test_repriced_deployment_with_an_unavailable_estimate_is_blocked() -> None:
+    node = FakeNode()
+    node.call_probe = _probe_reply(REFERENCE_WINDOWS[0] + 12_500, REFERENCE_WINDOWS[1])
+    node.creation_estimate = Refused("gas required exceeds allowance")
+
+    entry = _qualify(node)
+
+    assert entry["qualified"] is False
+    assert _failed(entry) == ["block_gas_limit"]
+    assert _detail(entry, "block_gas_limit")["error"] == (
+        "deployment gas estimate unavailable (eth_estimateGas: gas required exceeds allowance)"
+    )
 
 
 @pytest.mark.parametrize(("reply", "error"), BLOCK_FAILURES)

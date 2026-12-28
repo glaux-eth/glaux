@@ -61,6 +61,8 @@ class DeployDagTests(unittest.TestCase):
         self.code = {NICK: "0x" + NICK_RUNTIME_HEX}
         self.chain_id = hex(CHAIN_ID)
         self.requests: list[tuple[str, list[Any]]] = []
+        self.chain_pin = ("--chain-id", str(CHAIN_ID))
+        self.sleep = self.enterContext(patch.object(deploy, "sleep"))
 
     def write_manifest(self) -> None:
         self.manifest_path.write_text(json.dumps(self.manifest), encoding="utf-8")
@@ -129,7 +131,7 @@ class DeployDagTests(unittest.TestCase):
     def test_runtime_mismatch_at_a_later_node_blocks_all_broadcast(self) -> None:
         self.code[self.steps["R"]["address"]] = "0xdead"
         with patch.object(deploy.subprocess, "run") as cast:
-            result, output, error = self.cli("--rpc", RPC, "--broadcast", "--ledger")
+            result, output, error = self.cli("--rpc", RPC, "--broadcast", "--ledger", *self.chain_pin)
             cast.assert_not_called()
         self.assertEqual((result, output), (1, ""))
         self.assertIn("R: runtime codehash mismatch", error)
@@ -137,9 +139,9 @@ class DeployDagTests(unittest.TestCase):
 
     def test_preflight_rejects_bad_factory_or_chain_id(self) -> None:
         for factory_code, chain_id, pin, message in (
-            ("0x", hex(CHAIN_ID), [], "NICK factory"),
-            ("0x" + "00" * 69, hex(CHAIN_ID), [], "NICK factory"),
-            ("0x" + NICK_RUNTIME_HEX, "0x0", [], "chain ID must be positive"),
+            ("0x", hex(CHAIN_ID), self.chain_pin, "NICK factory"),
+            ("0x" + "00" * 69, hex(CHAIN_ID), self.chain_pin, "NICK factory"),
+            ("0x" + NICK_RUNTIME_HEX, "0x0", self.chain_pin, "chain ID must be positive"),
             ("0x" + NICK_RUNTIME_HEX, hex(CHAIN_ID), ["--chain-id", "1"], "expected chain ID 1"),
         ):
             with self.subTest(message=message):
@@ -151,6 +153,35 @@ class DeployDagTests(unittest.TestCase):
                 self.assertEqual((result, output), (1, ""))
                 self.assertIn(message, error)
                 self.assertTrue(all(params == [] or params[0] == NICK for _, params in self.requests))
+
+    def test_broadcast_requires_chain_id_before_rpc(self) -> None:
+        with patch.object(deploy.subprocess, "run") as cast:
+            result, output, error = self.cli("--rpc", RPC, "--broadcast", "--ledger")
+            cast.assert_not_called()
+        self.assertEqual((result, output, self.requests), (2, "", []))
+        self.assertIn("--broadcast requires --chain-id", error)
+
+    def test_broadcast_refuses_noncanonical_manifest_on_known_mainnets(self) -> None:
+        for chain_id in (1, 10, 42161, 8453, 137, 534352, 59144, 324, 100, 43114, 56):
+            with self.subTest(chain_id=chain_id), patch.object(deploy.subprocess, "run") as cast:
+                self.chain_id = hex(chain_id)
+                self.requests.clear()
+                result, output, error = self.cli("--rpc", RPC, "--broadcast", "--ledger", "--chain-id", str(chain_id))
+                cast.assert_not_called()
+                self.assertEqual((result, output, self.requests), (1, "", [("eth_chainId", [])]))
+                self.assertIn(f"non-canonical manifest on mainnet chain ID {chain_id}", error)
+
+    def test_broadcast_allows_testnets_and_canonical_mainnet(self) -> None:
+        self.mark_deployed(*ROLES)
+        for chain_id, canonical in ((31337, False), (11155111, False), (421614, False),
+                                    (84532, False), (11155420, False), (1, True)):
+            with self.subTest(chain_id=chain_id):
+                self.chain_id = hex(chain_id)
+                self.manifest["canonical"] = canonical
+                self.write_manifest()
+                code, output, error = self.cli("--rpc", RPC, "--broadcast", "--ledger", "--chain-id", str(chain_id))
+                self.assertEqual((code, error), (0, ""))
+                self.assertEqual(json.loads(output)["chain_id"], chain_id)
 
     def test_invalid_calldata_is_rejected_before_rpc(self) -> None:
         self.steps["E"]["calldata"] = self.steps["F"]["calldata"]
@@ -175,17 +206,20 @@ class DeployDagTests(unittest.TestCase):
 
     def test_broadcast_uses_keystore_and_writes_a_valid_record_then_reruns_without_cast(self) -> None:
         self.mark_deployed("F", "V")
-        args = ["--rpc", RPC, "--broadcast", "--account", "deployer", "--record-out", str(self.record_path)]
+        args = ["--rpc", RPC, "--broadcast", *self.chain_pin, "--account", "deployer",
+                "--record-out", str(self.record_path)]
         env = {"ETH_PRIVATE_KEY": "unused-synthetic-value", "ETH_KEYSTORE_ACCOUNT": "ignored"}
         with (
             patch.object(deploy.os, "environ", env),
             patch.object(deploy.subprocess, "run", side_effect=self.mock_cast) as cast,
         ):
-            self.assertEqual(self.cli(*args), (0, "", ""))
+            code, output, error = self.cli(*args)
+            self.assertEqual((code, output), (0, ""))
+            self.assertEqual(error.splitlines(), [self.progress_line(role) for role in ROLES[2:]])
             self.assertEqual([item.args[0][4] for item in cast.call_args_list],
                              [self.steps[role]["calldata"] for role in ROLES[2:]])
             self.assertTrue(all(item.args[0][-2:] == ["--account", "deployer"] for item in cast.call_args_list))
-            self.assertEqual(self.cli("--rpc", RPC, "--broadcast", "--trezor")[0], 0)
+            self.assertEqual(self.cli("--rpc", RPC, "--broadcast", "--trezor", *self.chain_pin)[0], 0)
             self.assertEqual(cast.call_count, 4)
         expected = {
             "chain_id": CHAIN_ID,
@@ -220,22 +254,77 @@ class DeployDagTests(unittest.TestCase):
         tx = _codehash(b"transaction")
         for status, message in [("0x0", "did not confirm success"), ("0x1", "runtime code is missing")]:
             with self.subTest(status=status):
+                self.sleep.reset_mock()
                 receipt = json.dumps({"status": status, "transactionHash": tx}).encode()
                 result = subprocess.CompletedProcess([], 0, stdout=receipt)
                 with patch.object(deploy.subprocess, "run", return_value=result) as cast:
-                    args = ["--rpc", RPC, "--broadcast", "--ledger", "--record-out", str(self.record_path)]
+                    args = ["--rpc", RPC, "--broadcast", *self.chain_pin, "--ledger",
+                            "--record-out", str(self.record_path)]
                     code, output, error = self.cli(*args)
                 self.assertEqual((code, output), (1, ""))
                 self.assertIn(message, error)
+                self.assertIn(tx, error)
                 self.assertEqual(cast.call_count, 1)
+                self.assertEqual(self.sleep.call_count, 0 if status == "0x0" else 2)
                 self.assertIn("--ledger", cast.call_args.args[0])
                 self.assertFalse(self.record_path.exists())
+
+    def progress_entry(self, role: str) -> dict[str, str]:
+        return {"node": role, "address": self.steps[role]["address"], "tx_hash": _codehash(role.encode())}
+
+    def progress_line(self, role: str) -> str:
+        return "deploy_dag: broadcast " + json.dumps({"chain_id": CHAIN_ID, **self.progress_entry(role)})
+
+    def test_lagging_rpc_retries_empty_post_receipt_code(self) -> None:
+        self.mark_deployed(*ROLES[1:])
+        address = self.steps["F"]["address"]
+        confirmed_reads = []
+
+        def delayed_code(url: str, method: str, params: list[Any]) -> str:
+            code = self.rpc(url, method, params)
+            if method == "eth_getCode" and params[0] == address and code != "0x":
+                confirmed_reads.append(code)
+                if len(confirmed_reads) == 1:
+                    return "0x"
+            return code
+
+        with patch.object(deploy.subprocess, "run", side_effect=self.mock_cast) as cast:
+            result, output, error = self.cli("--rpc", RPC, "--broadcast", "--ledger", *self.chain_pin,
+                                             rpc_call=delayed_code)
+        self.assertEqual(result, 0)
+        self.assertEqual(json.loads(output)["tx_hashes"], {"F": _codehash(b"F")})
+        self.assertEqual(error.splitlines(), [self.progress_line("F")])
+        self.assertEqual(len(confirmed_reads), 2)
+        self.sleep.assert_called_once()
+        cast.assert_called_once()
+
+    def test_partial_broadcast_reports_all_hashes_and_leaves_no_record(self) -> None:
+        def mismatching_cast(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+            result = self.mock_cast(command, **kwargs)
+            if command[4] == self.steps["C"]["calldata"]:
+                self.code[self.steps["C"]["address"]] = "0xdead"
+            return result
+
+        with patch.object(deploy.subprocess, "run", side_effect=mismatching_cast) as cast:
+            args = ["--rpc", RPC, "--broadcast", *self.chain_pin, "--ledger", "--record-out", str(self.record_path)]
+            code, output, error = self.cli(*args)
+        self.assertEqual((code, output, cast.call_count), (1, "", 3))
+        lines = error.splitlines()
+        self.assertEqual(lines[:3], [self.progress_line(role) for role in ROLES[:3]])
+        self.assertIn("C: runtime codehash mismatch", lines[3])
+        prefix = "deploy_dag: recovery "
+        self.assertTrue(lines[4].startswith(prefix))
+        self.assertEqual(json.loads(lines[4].removeprefix(prefix)), {
+            "chain_id": CHAIN_ID, "transactions": [self.progress_entry(role) for role in ROLES[:3]],
+        })
+        self.sleep.assert_not_called()
+        self.assertFalse(self.record_path.exists())
 
     def test_broadcast_refuses_missing_signer_and_raw_key_arguments(self) -> None:
         synthetic = "a" * 64
         for args in ([], ["--private-key", synthetic], ["--private-key=" + synthetic], ["--account", "0x" + synthetic]):
             with self.subTest(args=args):
-                result, output, error = self.cli("--rpc", RPC, "--broadcast", *args)
+                result, output, error = self.cli("--rpc", RPC, "--broadcast", *self.chain_pin, *args)
                 self.assertEqual((result, output), (2, ""))
                 self.assertNotIn(synthetic, error)
                 self.assertEqual(self.requests, [])
@@ -303,9 +392,9 @@ class DeployDagTests(unittest.TestCase):
             ["--cast-script", str(dangling)],
             ["--cast-script", str(self.directory)],
             ["--cast-script", str(self.manifest_path)],
-            ["--broadcast", "--ledger", "--record-out", str(link)],
-            ["--broadcast", "--ledger", "--record-out", str(self.directory)],
-            ["--broadcast", "--ledger", "--record-out", str(self.manifest_path)],
+            ["--broadcast", *self.chain_pin, "--ledger", "--record-out", str(link)],
+            ["--broadcast", *self.chain_pin, "--ledger", "--record-out", str(self.directory)],
+            ["--broadcast", *self.chain_pin, "--ledger", "--record-out", str(self.manifest_path)],
         )
         for flags in cases:
             with self.subTest(flags=flags):
