@@ -3,7 +3,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
-  closeSync, existsSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync,
+  closeSync, existsSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -145,6 +146,23 @@ test("a missing file is an empty store before first use and an error afterwards"
     assert.throws(() => instance.save(userOp), /store file not found/);
   }
   assert.deepEqual(readdirSync(join(path, "..")), []);
+});
+
+test("the bundle store refuses a symbolic link and cannot be reinitialized after it disappears", t => {
+  const path = storePath(t);
+  const target = join(path, "..", "original.json");
+  new FileEip5792Store(target).save(native);
+  const before = readFileSync(target);
+  symlinkSync(target, path);
+
+  const store = new FileEip5792Store(path);
+  assert.throws(() => store.get(native.id), /symbolic link/);
+  assert.throws(() => store.delete(native.id), /symbolic link/);
+  assert.deepEqual(readFileSync(target), before);
+  assert.equal(existsSync(`${path}.lock`), false);
+
+  unlinkSync(path);
+  assert.throws(() => store.list(), /store file not found/);
 });
 
 test("a corrupt or altered file is refused and left as it is", t => {

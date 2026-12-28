@@ -3,7 +3,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs, {
-  closeSync, existsSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync,
+  closeSync, existsSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -163,6 +164,23 @@ test("requireExisting refuses first use until the journal is initialized", t => 
   new FileJournalStore(path).reserveOrVerify(update);
   assert.equal(store.reserveOrVerify(update).status, "existing");
   assert.equal(store.reserveOrVerify({ ...update, updateNonce: 2 }).status, "reserved");
+});
+
+test("the journal refuses a symbolic link and cannot be reinitialized after it disappears", t => {
+  const path = journalPath(t);
+  const target = join(path, "..", "original.json");
+  const { key } = new FileJournalStore(target).reserveOrVerify(update);
+  const before = readFileSync(target);
+  symlinkSync(target, path);
+
+  const store = new FileJournalStore(path);
+  assert.throws(() => store.get(key), /symbolic link/);
+  assert.throws(() => store.reserveOrVerify({ ...update, updateNonce: 2 }), /symbolic link/);
+  assert.deepEqual(readFileSync(target), before);
+  assert.equal(existsSync(`${path}.lock`), false);
+
+  unlinkSync(path);
+  assert.throws(() => store.get(key), /journal not found, refusing to sign/);
 });
 
 test("atomic replacement preserves the previous open snapshot and cleans up the lock", t => {
