@@ -423,21 +423,19 @@
   }
 
   /** Updates and certificates commute, except INIT_RESERVE which advances both counters. */
-  function findReserve(states, live, root) {
-    const reserve = states.find((state) => state.pqRoot === root);
+  function reachesLiveState(states, live, reserve) {
     const config = states.find((state) => state.nonce === live.updateNonce);
-    if (!reserve || !config) return undefined;
+    if (!config) return false;
     for (let i = 1; i < states.length; i++) {
       const before = states[i - 1];
       const after = states[i];
       if (after.nonce !== before.nonce && after.pqEpoch !== before.pqEpoch &&
-          (live.updateNonce >= after.nonce) !== (reserve.pqEpoch >= after.pqEpoch)) return undefined;
+          (live.updateNonce >= after.nonce) !== (reserve.pqEpoch >= after.pqEpoch)) return false;
     }
-    if (!live.modePq || config.n === 0) return holdsCommitment(live, config, root) ? reserve : undefined;
+    if (!live.modePq || config.n === 0) return holdsCommitment(live, config, reserve.pqRoot);
     // MIGRA freezes the classical commitment before any certificates bundled in the migration.
     return states.some((state) => state.pqEpoch > 0 && state.pqEpoch <= reserve.pqEpoch &&
-      state.keyIds.filter((id) => id !== G.ZERO32).length >= 2 && holdsCommitment(live, config, state.pqRoot))
-      ? reserve : undefined;
+      state.keyIds.filter((id) => id !== G.ZERO32).length >= 2 && holdsCommitment(live, config, state.pqRoot));
   }
 
   function judgeCapsuleAgainstAnchor(verified, anchor) {
@@ -452,6 +450,8 @@
     const { state: live, pqRoot: root } = anchor;
     const { snapshots, migra } = verified.descriptor;
     const head = states.at(-1);
+    const blockNumber = BigInt(anchor.block.number);
+    const chainSnapshots = snapshots.filter((snapshot) => BigInt(snapshot.chain_id) === BigInt(anchor.chainId));
     if (live.lock || live.reserved !== 0 || (!live.anchored && live.nonce !== 0)) {
       fail("wrong-state", "the account has an invalid state word at the pinned block");
     }
@@ -459,7 +459,32 @@
       if (live.updateNonce || root !== G.ZERO32 || live.rotated || live.modePq || live.upgraded || BigInt(live.commitmentHigh)) {
         fail("wrong-state", "the account is not anchored, yet its state shows a history");
       }
+      if (chainSnapshots.some((snapshot) => BigInt(snapshot.block_number) <= blockNumber)) {
+        return diverged("the live account is unanchored after the capsule records it anchored on this chain");
+      }
       return verdict("unanchored_counterfactual");
+    }
+    const reserve = states.find((state) => state.pqRoot === root);
+    const coreEpoch = anchor.module?.epoch ?? 0;
+    for (const snapshot of chainSnapshots) {
+      const snapshotBlock = BigInt(snapshot.block_number);
+      if (snapshotBlock === blockNumber) {
+        if (snapshot.block_hash !== anchor.block.hash) return diverged("the capsule and provider disagree on the pinned block hash");
+        if (snapshot.mode_pq !== live.modePq || snapshot.update_nonce !== live.updateNonce || snapshot.pq_root !== root ||
+            (snapshot.upgrade !== undefined && (Boolean(snapshot.upgrade) !== live.upgraded || (snapshot.upgrade?.epoch ?? 0) !== coreEpoch))) {
+          return diverged("the capsule and provider disagree on the state at the pinned block");
+        }
+      } else if (snapshotBlock < blockNumber) {
+        if (live.updateNonce < snapshot.update_nonce || (reserve && reserve.pqEpoch < snapshot.pq_epoch) ||
+            (snapshot.mode_pq && !live.modePq) || (snapshot.upgrade && !live.upgraded) ||
+            coreEpoch < (snapshot.upgrade?.epoch ?? 0)) {
+          return diverged("the live state regresses from an older snapshot on this chain");
+        }
+      } else if (live.updateNonce > snapshot.update_nonce || (reserve && reserve.pqEpoch > snapshot.pq_epoch) ||
+          (live.modePq && !snapshot.mode_pq) ||
+          (snapshot.upgrade !== undefined && ((live.upgraded && !snapshot.upgrade) || coreEpoch > (snapshot.upgrade?.epoch ?? 0)))) {
+        return diverged("the live state is ahead of a newer snapshot on this chain");
+      }
     }
     if (live.updateNonce > head.nonce) return stale("on-chain updateNonce is ahead of capsule head");
     if (head.n === 0 && (!live.modePq || live.rotated || BigInt(live.commitmentHigh))) {
@@ -467,15 +492,6 @@
     }
     if (head.n !== 0 && !live.rotated) return diverged("the live state word is missing the classical commitment flag");
 
-    const chainSnapshots = snapshots.filter((snapshot) => BigInt(snapshot.chain_id) === BigInt(anchor.chainId));
-    for (const snapshot of chainSnapshots) {
-      if (BigInt(snapshot.block_number) !== BigInt(anchor.block.number)) continue;
-      if (snapshot.block_hash !== anchor.block.hash) return diverged("the capsule and provider disagree on the pinned block hash");
-      if (snapshot.mode_pq !== live.modePq || snapshot.update_nonce !== live.updateNonce || snapshot.pq_root !== root ||
-          (snapshot.upgrade !== undefined && Boolean(snapshot.upgrade) !== live.upgraded)) {
-        return diverged("the capsule and provider disagree on the state at the pinned block");
-      }
-    }
     const configuration = states.find((state) => state.nonce === live.updateNonce);
     if (anchor.policy && configuration && live.updateNonce > 0) {
       const { module, moduleEpoch } = configuration;
@@ -485,8 +501,9 @@
         return diverged("the on-chain policy module differs from the signed configuration");
       }
     }
-    let copyIsBehind = chainSnapshots.some((snapshot) =>
-      (snapshot.mode_pq && !live.modePq) || (snapshot.upgrade?.epoch ?? 0) > (anchor.module?.epoch ?? 0));
+    const copyIsBehind = chainSnapshots.some((snapshot) => BigInt(snapshot.block_number) > blockNumber &&
+      ((snapshot.mode_pq && !live.modePq) || (snapshot.upgrade?.epoch ?? 0) > coreEpoch));
+    let coreIsRecorded = true;
     if (live.upgraded) {
       const { epoch, address, codeHash } = anchor.module;
       const upgrades = snapshots.flatMap((snapshot) => snapshot.upgrade ? [snapshot.upgrade] : []);
@@ -497,12 +514,11 @@
       if (recorded.some((upgrade) => upgrade.target !== address || upgrade.code_hash !== codeHash)) {
         return diverged("the on-chain core differs from the one the capsule records at the same upgrade epoch");
       }
-      copyIsBehind ||= recorded.length === 0;
+      coreIsRecorded = recorded.length > 0;
     }
     const atHead = live.updateNonce === head.nonce;
-    const reserve = findReserve(states, live, root);
-    if (!reserve) {
-      const unknownRoot = root !== G.ZERO32 && !states.some((state) => state.pqRoot === root);
+    if (!reserve || !reachesLiveState(states, live, reserve)) {
+      const unknownRoot = root !== G.ZERO32 && !reserve;
       return atHead && unknownRoot && (live.modePq || holdsCommitment(live, head, root))
         ? diverged("the chain holds a PQ root that the capsule does not know at its head updateNonce")
         : diverged("the chain holds a state that the signed history of the capsule does not reach");
@@ -512,7 +528,7 @@
         !snapshots.some((snapshot) => snapshot.mode_pq || snapshot.migra !== undefined)) {
       return stale("the account migrated to PQ mode on-chain and the capsule records no migration");
     }
-    if (atHead && root === head.pqRoot && !copyIsBehind) return verdict("live_fresh");
+    if (atHead && root === head.pqRoot && !copyIsBehind && coreIsRecorded) return verdict("live_fresh");
     return verdict("chain_lagging", {
       matchedLineageIndex: states.filter((state) => state.nonce <= live.updateNonce && state.pqEpoch <= reserve.pqEpoch).length - 1,
       aheadByUpdates: head.nonce - live.updateNonce,
