@@ -1186,7 +1186,9 @@ contract GlauxPqDailyAggregationTest is DailyModuleTestBase {
 
         vm.etch(address(dAggregator), "");
         assertEq(_validateAsEntryPoint(ops[0]), 1, "empty aggregator");
-        vm.expectRevert();
+        // The EntryPoint's code-size check before `try aggregator.validateSignatures` reverts with no data, outside the
+        // catch clause that would give SignatureValidationFailed.
+        vm.expectRevert(bytes(""));
         _handleAggregated(ops, address(dAggregator), "");
     }
 }
@@ -1404,7 +1406,7 @@ contract GlauxPqDailyExecutionTest is DailyModuleTestBase {
         _executeAsEntryPoint(calls, nonce + 1, validUntil);
 
         // Only the EntryPoint may redeem.
-        vm.expectRevert();
+        vm.expectRevert(GlauxPqDailyModule.NotEntryPoint.selector);
         IDailyAccount(dAccount).executeDaily(calls, nonce, validUntil);
 
         // Expiry is re-checked at execution time.

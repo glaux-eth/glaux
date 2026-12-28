@@ -149,9 +149,16 @@ contract GlauxCoreReplacementV2PreseedTest is MigraPreseedKit {
     /// @notice An enrollment signed for one account cannot be registered by another caller.
     function testRegistryBindsTheCallingAccount() public {
         bytes memory wire = bytes.concat(enrollment(1, root, pq(), true), root);
-        vm.mockCall(V, abi.encodePacked(GlauxSlhVerifier.verifyPure.selector), abi.encode(false));
+        // Only the digest wrapped for `a` is mocked. The digest of another caller reaches the real verifier.
         vm.prank(address(0xbeef));
         failed(core, wire, G.BadAuth.selector);
+        assertEq(registeredRoot(root), bytes32(0));
+
+        // Positive control: the same bytes are accepted from the account that the reserve signed for.
+        vm.prank(a);
+        invoke(core, wire);
+        assertEq(registeredRoot(root), root);
+
         failed(core, abi.encodePacked(U.SEL_V2_ENROLL_PQ_EXT), G.BadEncoding.selector);
     }
 

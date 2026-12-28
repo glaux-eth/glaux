@@ -956,11 +956,11 @@ contract StarkBatchAggregatorEncodingTest is StarkBatchAggregatorTestBase {
         _expectMalformed(op, _withByte(good, 96, 0x01), 7);
         _expectMalformed(op, _withByte(good, 101, 0x01), 7);
 
-        // A packed (non-ABI) encoding of the same fields is rejected.
+        // A packed (non-ABI) encoding of the same fields is 107 bytes, shorter than the static head.
         bytes memory packed = abi.encodePacked(h, uint32(0), uint8(1), VALID_UNTIL, _keys(1)[0], bytes32(0));
         PackedUserOperation memory c = _clone(op);
         c.signature = packed;
-        vm.expectRevert();
+        vm.expectRevert(abi.encodeWithSelector(StarkBatchAggregator.MalformedSignature.selector, uint8(1)));
         agg.validateUserOpSignature(c);
 
         // The same rejection reaches the aggregate hooks.
