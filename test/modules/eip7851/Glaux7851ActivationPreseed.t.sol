@@ -248,6 +248,15 @@ contract Glaux7851ActivationPreseedTest is ActivationPreseedFixture {
 contract Glaux7851PolicyActivationPreseedTest is ActivationPreseedFixture {
     uint256 private constant QUEUE_ID = 7;
 
+    struct PolicySeed {
+        bytes32 queue;
+        bytes32 aggregate;
+        bytes32 pair;
+        bytes32 plantedHash;
+        uint256 plantedEta;
+        bytes32 windowEntry;
+    }
+
     function _deployPolicy() private returns (address) {
         PolicyRule[] memory rules = new PolicyRule[](2);
         rules[0] = PolicyRule(address(0), address(0), 1 ether);
@@ -276,6 +285,28 @@ contract Glaux7851PolicyActivationPreseedTest is ActivationPreseedFixture {
     /// @notice Pre-migration EOA storage in GlauxPqPolicyModule epoch-1 slots is isolated after EIP-7851 migration.
     function test_preseededPolicyStorageBlockedAfterEip7851Migration() public {
         address module = _deployPolicy();
+        PolicySeed memory seed = _seedPolicyStorage();
+
+        _migrate(_vector("birth"));
+        bytes32 policy = _activationPolicy(A, OPENING);
+        _setPqModule(A, module, 1, policy);
+
+        failed(A, abi.encodeCall(GlauxPqPolicyModule.policyState, ()), GlauxActivation.NotActivated.selector);
+
+        GlauxPqPolicyModule(A).activate(OPENING);
+        _assertPristinePolicyState();
+
+        bytes32 owned = keccak256("post-migration owner authority");
+        _reserveSelfCall(A, 1, abi.encodeCall(GlauxPqPolicyModule.setAuthority, (owned)));
+        (, uint64 generation, bytes32 authority,) = GlauxPqPolicyModule(A).policyState();
+        assertEq(generation, 1);
+        assertEq(authority, owned);
+
+        _exerciseFreshPolicyStorage();
+        _assertPolicySeedUntouched(seed);
+    }
+
+    function _seedPolicyStorage() private returns (PolicySeed memory seed) {
         bytes32 planted = keccak256("pre-migration thief authority");
 
         vm.store(A, keccak256(abi.encode(keccak256("glaux.pqPolicy.authority"), bytes32(uint256(1)))), planted);
@@ -287,39 +318,29 @@ contract Glaux7851PolicyActivationPreseedTest is ActivationPreseedFixture {
         );
 
         // Seed the queue for generation 1, which is the generation the legitimate authority will use.
-        (bytes32 queue, bytes32 aggregate, bytes32 pair) = _policySlots();
-        bytes32 plantedHash = keccak256("pre-migration queued calls");
-        uint256 plantedEta = block.timestamp + 2 hours;
-        bytes32 windowEntry = bytes32((block.timestamp << 192) | uint256(1 ether));
-        vm.store(A, queue, plantedHash);
-        vm.store(A, bytes32(uint256(queue) + 1), bytes32(plantedEta));
-        vm.store(A, aggregate, windowEntry);
-        vm.store(A, pair, windowEntry);
+        (seed.queue, seed.aggregate, seed.pair) = _policySlots();
+        seed.plantedHash = keccak256("pre-migration queued calls");
+        seed.plantedEta = block.timestamp + 2 hours;
+        seed.windowEntry = bytes32((block.timestamp << 192) | uint256(1 ether));
+        vm.store(A, seed.queue, seed.plantedHash);
+        vm.store(A, bytes32(uint256(seed.queue) + 1), bytes32(seed.plantedEta));
+        vm.store(A, seed.aggregate, seed.windowEntry);
+        vm.store(A, seed.pair, seed.windowEntry);
+    }
 
-        _migrate(_vector("birth"));
-        bytes32 policy = _activationPolicy(A, OPENING);
-        _setPqModule(A, module, 1, policy);
-
-        failed(A, abi.encodeCall(GlauxPqPolicyModule.policyState, ()), GlauxActivation.NotActivated.selector);
-
-        GlauxPqPolicyModule(A).activate(OPENING);
+    function _assertPristinePolicyState() private view {
         (uint32 epoch, uint64 generation, bytes32 authority, bool frozen) = GlauxPqPolicyModule(A).policyState();
         assertEq(epoch, 1);
         assertEq(generation, 0);
         assertEq(authority, bytes32(0));
         assertFalse(frozen);
+    }
 
-        bytes32 owned = keccak256("post-migration owner authority");
-        _reserveSelfCall(A, 1, abi.encodeCall(GlauxPqPolicyModule.setAuthority, (owned)));
-        (, generation, authority,) = GlauxPqPolicyModule(A).policyState();
-        assertEq(generation, 1);
-        assertEq(authority, owned);
-
-        _exerciseFreshPolicyStorage();
-        assertEq(vm.load(A, queue), plantedHash);
-        assertEq(vm.load(A, bytes32(uint256(queue) + 1)), bytes32(plantedEta));
-        assertEq(vm.load(A, aggregate), windowEntry);
-        assertEq(vm.load(A, pair), windowEntry);
+    function _assertPolicySeedUntouched(PolicySeed memory seed) private view {
+        assertEq(vm.load(A, seed.queue), seed.plantedHash);
+        assertEq(vm.load(A, bytes32(uint256(seed.queue) + 1)), bytes32(seed.plantedEta));
+        assertEq(vm.load(A, seed.aggregate), seed.windowEntry);
+        assertEq(vm.load(A, seed.pair), seed.windowEntry);
     }
 
     function _exerciseFreshPolicyStorage() private {
