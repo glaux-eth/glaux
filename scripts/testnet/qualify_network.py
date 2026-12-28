@@ -150,7 +150,7 @@ MIN_BLOCK_GAS_LIMIT = 6_000_000
 #: PUSH2 22956 PUSH0 RETURN deposits 22,956 zero bytes, the largest core runtime in the candidate manifest.
 DEPLOYMENT_GAS_PROBE = "0x6159ac5ff3"
 #: Reference gas of the probe, including transaction creation, calldata, initcode, memory expansion and code deposit.
-REFERENCE_DEPLOYMENT_PROBE_GAS = 4_644_447
+REFERENCE_DEPLOYMENT_PROBE_GAS = 4_647_447
 #: Block gas limit that fits a full 16-signature post-quantum recovery; a lower one is a warning.
 FULL_RECOVERY_BLOCK_GAS_LIMIT = 16_777_216
 
