@@ -2,6 +2,8 @@
 pragma solidity =0.8.28;
 
 import {Test} from "forge-std/Test.sol";
+import {GlauxCommit} from "../../src/lib/GlauxCommit.sol";
+import {GlauxKeystoreAnchor} from "../../src/modules/GlauxKeystoreAnchor.sol";
 import {GlauxL1Header} from "../../src/modules/GlauxL1Header.sol";
 import {GlauxOpStackL1StateRootOracle, IL1Block} from "../../src/modules/GlauxOpStackL1StateRootOracle.sol";
 import {
@@ -15,7 +17,7 @@ import {
     GlauxL2KeystoreAdapter,
     IL1StateRootOracle
 } from "../../src/modules/GlauxL2KeystoreAdapter.sol";
-import {KeystoreRlp, KeystoreProofFixture} from "./GlauxKeystoreL1L2.t.sol";
+import {KeystoreRlp, KeystoreProofFixture, KeystoreOracleDouble, KeystoreSlhDouble} from "./GlauxKeystoreL1L2.t.sol";
 
 library ExecutionHeaderFixture {
     function fields(uint256 count, bytes32 root, uint64 number, uint64 timestamp)
@@ -124,6 +126,29 @@ contract GlauxOpStackOracleTest is L1OracleFixture {
         vm.expectRevert(GlauxOpStackL1StateRootOracle.HeaderMismatch.selector);
         oracle.cacheL1Origin(header);
         assertEq(oracle.l1StateRoot(NUMBER), bytes32(0));
+    }
+
+    function test_originRejectsWellFormedHeaderWithForgedStateRoot() public {
+        bytes memory header = ExecutionHeaderFixture.header(ROOT, NUMBER, TIME);
+        bytes32 forgedRoot = keccak256("different state root");
+        bytes memory forged = ExecutionHeaderFixture.header(forgedRoot, NUMBER, TIME);
+        (bytes32 root, uint64 number, uint64 timestamp) = this.readHeader(forged);
+        assertEq(root, forgedRoot);
+        assertEq(number, NUMBER);
+        assertEq(timestamp, TIME);
+        assertNotEq(keccak256(forged), keccak256(header));
+
+        _opOrigin(header, NUMBER, TIME);
+        GlauxOpStackL1StateRootOracle oracle = new GlauxOpStackL1StateRootOracle();
+        vm.expectRevert(GlauxOpStackL1StateRootOracle.HeaderHashMismatch.selector);
+        oracle.cacheL1Origin(forged);
+        assertEq(oracle.l1StateRoot(NUMBER), bytes32(0));
+        oracle.cacheL1Origin(header);
+        assertEq(oracle.l1StateRoot(NUMBER), ROOT);
+    }
+
+    function readHeader(bytes calldata header) external pure returns (bytes32, uint64, uint64) {
+        return GlauxL1Header.read(header);
     }
 }
 
@@ -355,6 +380,20 @@ contract GlauxArbitrumPusherTest is L1OracleFixture {
 }
 
 contract GlauxKeystoreRealOracleFlowTest is KeystoreProofFixture, L1OracleFixture {
+    function setUp() public override {
+        vm.warp(START);
+        l1ChainId = block.chainid;
+        initHash = GlauxCommit.initHash(IMPLEMENTATION);
+        verifier = new KeystoreSlhDouble();
+        anchor = GlauxKeystoreAnchor(
+            vm.deployCode(
+                "GlauxKeystoreAnchor.sol:GlauxKeystoreAnchor",
+                abi.encode(verifier, address(verifier).codehash, IMPLEMENTATION, PROFILE_HASH)
+            )
+        );
+        oracle = new KeystoreOracleDouble();
+    }
+
     function test_opOriginHeaderAuthenticatesMirrorProof() public {
         (CheckpointOpening memory opening, Proofs memory proof, bytes memory header) = _world();
         _opOrigin(header, NUMBER, TIME);
@@ -384,8 +423,11 @@ contract GlauxKeystoreRealOracleFlowTest is KeystoreProofFixture, L1OracleFixtur
     }
 
     function _useOracle(IL1StateRootOracle realOracle) private {
-        adapter = new GlauxL2KeystoreAdapter(
-            realOracle, l1ChainId, address(anchor), address(anchor).codehash, PROFILE_HASH, initHash
+        adapter = GlauxL2KeystoreAdapter(
+            vm.deployCode(
+                "GlauxL2KeystoreAdapter.sol:GlauxL2KeystoreAdapter",
+                abi.encode(realOracle, l1ChainId, address(anchor), address(anchor).codehash, PROFILE_HASH, initHash)
+            )
         );
     }
 

@@ -909,7 +909,7 @@ def check_config(
     writes: tuple[Effect, ...] = (Store(consts.STATE_SLOT, update.st),)
     if update.root != current_root:
         writes += (Store(consts.PQ_ROOT_SLOT, int.from_bytes(update.root, "big")),)
-    return Plan((*writes, *update.effects))
+    return Plan((*update.effects, *writes))
 
 
 def check_update_spend(

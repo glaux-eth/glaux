@@ -443,6 +443,33 @@ def test_CONFIG_14_success_exactWritesAndEvents(op: int, index: int) -> None:
     assert {x.slot for x in result.writes if not x.reverted} == set(slots)
 
 
+def test_config_set_module_writes_module_record_before_state() -> None:
+    cfg = w.Config()
+    pre = _world(cfg)
+    op = 5
+    salt = w.word(22)
+    module_record = w.MODULE + pre.accounts[w.MODULE].code_hash + w.word(1)
+    d = w.digest(
+        w.CONFIG_TYPE,
+        cfg.address,
+        ["uint16", "uint8", "uint8", "bytes32", "bytes32"],
+        [1, op, 0, keccak(module_record), salt],
+    )
+    votes = b"".join(
+        key.sign(w.vote_digest(cfg.address, d, i, key.slot_hash), cfg.address)
+        for i, key in enumerate(cfg.keys[:2])
+    )
+    data = (
+        w.sel("config") + cfg.curve_opening() + votes
+        + bytes([op, 0]) + cfg.pq_root + cfg.salt + salt + module_record
+    )
+    result = w.run(pre, data)
+    assert result.status == "success"
+    assert [write.slot for write in result.writes] == [
+        w.MODULE_SLOT, w.MODULE_HASH_SLOT, w.INIT_POLICY_SLOT, w.STATE_SLOT,
+    ]
+
+
 @pytest.mark.parametrize("deployed", [False, True])
 @pytest.mark.parametrize("birth_length", [260, 262])
 def test_ENTRY_1_badEncoding_birthLength_noCalls(deployed: bool, birth_length: int) -> None:

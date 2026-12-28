@@ -35,7 +35,7 @@ contract ReplayPropertiesTest is ReplayCorpus {
     address internal constant SECOND = 0x2222222222222222222222222222222222222222;
     address internal constant TARGET = 0x39e00c8a138E952680F3328ca5187272d25473D6;
 
-    // =================================================================================== external probes
+    // ----------------------------------------------------------------------------------- external probes
 
     function parseDoc(bytes memory b, uint256 depth) external pure returns (uint256) {
         return J.parse(b, depth).n;
@@ -76,7 +76,7 @@ contract ReplayPropertiesTest is ReplayCorpus {
         assertEq(_rule(data), rule, "ReplayFormat rule");
     }
 
-    // ======================================================================================= JSON reader
+    // --------------------------------------------------------------------------------------- JSON reader
 
     function test_json_duplicateKeyRejectedAtEveryDepth() public {
         _expectRule(abi.encodeCall(this.parseDoc, (bytes('{"a":"0x1","a":"0x2"}'), J.FULL)), "key.duplicate");
@@ -210,7 +210,7 @@ contract ReplayPropertiesTest is ReplayCorpus {
         out = string(b);
     }
 
-    // ======================================================================================== inventory
+    // ---------------------------------------------------------------------------------------- inventory
 
     function _inv(string memory name, uint256 shards) internal view returns (bytes memory) {
         return abi.encodeCall(this.inventoryAll, (string.concat(FIXTURES, "inventory/", name, "/"), shards));
@@ -296,7 +296,7 @@ contract ReplayPropertiesTest is ReplayCorpus {
         _expectRule(_inv("seed", 2), "shard.seed");
     }
 
-    // ==================================================================================== reconstruction
+    // ------------------------------------------------------------------------------------ reconstruction
 
     function _vector(string memory name) internal view returns (bytes memory) {
         return vm.readFileBinary(string.concat(FIXTURES, name));
@@ -365,7 +365,7 @@ contract ReplayPropertiesTest is ReplayCorpus {
         assertEq(got, reason, "post-world cause");
     }
 
-    // ================================================================================ closed list and gate
+    // -------------------------------------------------------------------------------- closed list and gate
 
     function test_list_parsesTheClosedList() public view {
         RpList memory l = _list();

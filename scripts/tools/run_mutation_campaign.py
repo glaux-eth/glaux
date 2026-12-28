@@ -1557,6 +1557,20 @@ CORE_CATALOG: tuple[Mutant, ...] = (
         test_contracts=("Glaux7579AdapterPreseedTest",),
         test_names=("testOpeningRevealedOnAnotherChainCannotActivate",),
     ),
+    Mutant(
+        mutant_id="activation-delegated-pq-account",
+        path="src/lib/GlauxActivation.sol",
+        original=_i(8, "return prefix == 0xef01;"),
+        replacement=_i(8, "return false;"),
+        guard="PQ delegated EOAs require activation even when ROTATED is clear",
+        test_path="test/modules/eip7851/Glaux7851ActivationPreseed.t.sol",
+        test_contracts=("Glaux7851ActivationPreseedTest",),
+        test_names=(
+            "test_preseededDailyStorageBlockedAfterEip7851Migration",
+            "test_preseededPolicyStorageBlockedAfterEip7851Migration",
+            "test_preseeded7579AdapterBlockedAfterEip7851Migration",
+        ),
+    ),
     # GlauxState
     Mutant(
         mutant_id="state-update-nonce-overflow",

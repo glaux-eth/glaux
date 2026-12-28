@@ -395,7 +395,13 @@ contract SrcBranchCoverageTest is Test {
             )
         );
 
-        // 1. length > RESERVE_BODY_MAX branch (GlauxCold.sol:228): revert inside checkReserve after clamping.
+        // 1. length > RESERVE_BODY_MAX branch (GlauxCold.sol:364): one byte over the cap, checkReserve must receive
+        // exactly RESERVE_BODY_MAX bytes. The mock revert only ends the operation after that call.
+        vm.expectCall(
+            CHECKS_ADDR,
+            abi.encodeCall(GlauxChecks.checkReserve, (st, bytes32(0), bytes32(0), new bytes(RESERVE_BODY_MAX))),
+            1
+        );
         mock.setRevert(GlauxChecks.checkReserve.selector);
         (bool okCap, bytes memory retCap) =
             coldFrame.call(abi.encodePacked(SEL_CONFIG, prefix, new bytes(RESERVE_BODY_MAX + 1)));

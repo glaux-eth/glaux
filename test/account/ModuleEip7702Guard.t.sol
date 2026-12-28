@@ -116,7 +116,7 @@ contract ModuleEip7702GuardTest is UpgradedKit {
         vm.label(delegateImpl, "delegate behind the designator");
     }
 
-    // =================================================================================================== controls
+    // --------------------------------------------------------------------------------------------------- controls
 
     /// @notice What the guard prevents. With the code and code hash checks alone the pair is admissible, and the
     /// delegation runs the code of the delegate in the storage of the account: any signature is accepted.
@@ -199,7 +199,7 @@ contract ModuleEip7702GuardTest is UpgradedKit {
         }
     }
 
-    // ============================================================================== designator as the module
+    // ------------------------------------------------------------------------------ designator as the module
 
     /// @notice An unknown selector at value zero: NoModule(), no delegation, nothing written.
     function test_designator_unknownSelector_valueZero_NoModule() public {
@@ -287,7 +287,7 @@ contract ModuleEip7702GuardTest is UpgradedKit {
         assertPhoto(acct, before, "handleOps");
     }
 
-    // ==================================================================================== order of the checks
+    // ------------------------------------------------------------------------------------ order of the checks
 
     /// @notice The module code is read only after the code and code hash checks passed: with another stored hash,
     /// and with an address without code, the answer is NoModule() and no code is copied. The same designator with
@@ -324,7 +324,7 @@ contract ModuleEip7702GuardTest is UpgradedKit {
         }
     }
 
-    // ============================================================================================ prefix boundary
+    // -------------------------------------------------------------------------------------------- prefix boundary
     //
     // Code that starts with 0xef and is not a 23-byte designator cannot be deployed on a chain (EIP-3541), and a
     // test EVM may refuse to hold it. The cases below use vm.etch to exercise the prefix comparison.
@@ -357,7 +357,7 @@ contract ModuleEip7702GuardTest is UpgradedKit {
         _expectPrefixDelegates(abi.encodePacked(hex"ef0000", delegateImpl), "prefix 0xef0000");
     }
 
-    // ================================================================================================= short code
+    // ------------------------------------------------------------------------------------------------- short code
 
     /// @notice Modules of one and two bytes are reached on the four ports and their empty answer comes back: the
     /// zero padding of the copy does not turn them into a designator.
@@ -446,7 +446,7 @@ contract ModuleEip7702GuardTest is UpgradedKit {
         assertTrue(prefix != 0xef01, "code without the 0xef byte read as a designator");
     }
 
-    // ==================================================================================================== helpers
+    // ---------------------------------------------------------------------------------------------------- helpers
 
     function _freshAddress() private returns (address) {
         placedCount++;
@@ -744,7 +744,7 @@ contract ModuleEip7702GuardMigraTest is MigraKit {
         assertEq(ret, abi.encode(GUARD_MAGIC_WORD), "isValidSignature: not the module's word");
     }
 
-    // ==================================================================================================== helpers
+    // ---------------------------------------------------------------------------------------------------- helpers
 
     /// @dev MIGRA with no certificate and the pair (`module`, its code hash). Mock only the authentication reply.
     function _guardMigrate(address module) private {

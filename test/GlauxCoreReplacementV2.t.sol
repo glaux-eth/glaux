@@ -149,8 +149,16 @@ contract GlauxCoreReplacementV2Test is ReplacementFixture {
         assertEq(U.GlauxCoreReplacementV2(payable(core)).validateUserOp(op, HASH, 1), 1);
         bytes memory init = bytes.concat(vm.getCode(ART), abi.encode(F, C, address(0)));
         address deployed;
-        assembly ("memory-safe") { deployed := create(0, add(init, 32), mload(init)) }
+        bytes memory reason;
+        assembly ("memory-safe") {
+            deployed := create(0, add(init, 32), mload(init))
+            reason := mload(0x40)
+            mstore(reason, returndatasize())
+            returndatacopy(add(reason, 32), 0, returndatasize())
+            mstore(0x40, add(add(reason, 32), and(add(returndatasize(), 31), not(31))))
+        }
         assertEq(deployed, address(0));
+        assertEq(reason, abi.encodePacked(G.BadState.selector));
     }
 
     function testDirectPqExtensionReverts() public {

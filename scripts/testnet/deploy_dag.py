@@ -10,6 +10,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from time import sleep
 from typing import Any
 
 from eth_utils import keccak
@@ -33,6 +34,10 @@ from scripts.tools.rpc_url import redact, validate_rpc_url
 from scripts.tools.strict_json import loads
 
 ROLES = (*DAG_ROLES, "E")
+# Ethereum, Optimism, Arbitrum One, Base, Polygon, Scroll, Linea, ZKsync Era, Gnosis, Avalanche and BNB Smart Chain.
+KNOWN_MAINNET_CHAIN_IDS = frozenset({1, 10, 42161, 8453, 137, 534352, 59144, 324, 100, 43114, 56})
+POST_RECEIPT_CODE_ATTEMPTS = 3
+POST_RECEIPT_CODE_RETRY_DELAY = 0.25
 RECORD_FIELDS = {"chain_id", "manifest_schema", "canonical", "addresses", "tx_hashes", "verified_codehashes"}
 HASH = re.compile(r"0x[0-9a-fA-F]{64}")
 ACCOUNT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
@@ -161,7 +166,9 @@ def _plan(
     return plan
 
 
-def _send(chain_id: int, node: dict[str, str], rpc: str, signer: list[str]) -> str:
+def _send(
+    chain_id: int, node: dict[str, str], rpc: str, signer: list[str], progress: list[dict[str, str]]
+) -> None:
     role = node["role"]
     # Pass only the environment Cast needs. A standalone project root avoids Foundry's dotenv discovery.
     env = {key: os.environ[key] for key in ("PATH", "HOME", "TERM", "LANG") if key in os.environ}
@@ -179,17 +186,23 @@ def _send(chain_id: int, node: dict[str, str], rpc: str, signer: list[str]) -> s
             )
         except FileNotFoundError:
             raise DeploymentError("cast executable was not found") from None
-    if result.returncode:
-        raise DeploymentError(f"{role}: cast send exited with code {result.returncode}")
     try:
         receipt = loads(result.stdout.decode("utf-8"))
     except (ValueError, RecursionError):
-        raise DeploymentError(f"{role}: cast send returned an invalid receipt") from None
-    if not isinstance(receipt, dict) or not _is_hash(receipt.get("transactionHash")):
+        receipt = None
+    tx_hash = receipt.get("transactionHash") if isinstance(receipt, dict) else None
+    if _is_hash(tx_hash):
+        entry = {"node": role, "address": node["address"], "tx_hash": tx_hash.lower()}
+        progress.append(entry)
+        print(f"deploy_dag: broadcast {json.dumps({'chain_id': chain_id, **entry})}", file=sys.stderr, flush=True)
+    if result.returncode:
+        raise DeploymentError(f"{role}: cast send exited with code {result.returncode}")
+    if not isinstance(receipt, dict):
+        raise DeploymentError(f"{role}: cast send returned an invalid receipt")
+    if not _is_hash(tx_hash):
         raise DeploymentError(f"{role}: cast send returned an invalid transaction hash")
     if receipt.get("status") != "0x1":
         raise DeploymentError(f"{role}: cast send receipt did not confirm success")
-    return receipt["transactionHash"].lower()
 
 
 def _broadcast(
@@ -199,17 +212,22 @@ def _broadcast(
     planned: list[dict[str, Any]],
     rpc: str,
     signer: list[str],
+    progress: list[dict[str, str]],
 ) -> dict[str, Any]:
-    hashes = {}
     for node, entry in zip(nodes, planned, strict=True):
         if entry["status"] == "deployed" or _read_node(call, node)["status"] == "deployed":
             continue
-        hashes[node["role"]] = _send(metadata["chain_id"], node, rpc, signer)
-        if _read_node(call, node)["status"] != "deployed":
+        _send(metadata["chain_id"], node, rpc, signer, progress)
+        for attempt in range(POST_RECEIPT_CODE_ATTEMPTS):
+            if attempt:
+                sleep(POST_RECEIPT_CODE_RETRY_DELAY)
+            if _read_node(call, node)["status"] == "deployed":
+                break
+        else:
             raise DeploymentError(f"{node['role']}: runtime code is missing after the receipt")
     return metadata | {
         "addresses": {node["role"]: node["address"] for node in nodes},
-        "tx_hashes": hashes,
+        "tx_hashes": {entry["node"]: entry["tx_hash"] for entry in progress},
         "verified_codehashes": {node["role"]: node["runtime_codehash"] for node in nodes},
     }
 
@@ -280,7 +298,7 @@ def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> in
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--manifest", required=True, type=_local_path, help="CREATE2 DAG manifest")
     parser.add_argument("--rpc", metavar="URL", help="RPC endpoint for on-chain checks")
-    parser.add_argument("--chain-id", metavar="INT", help="expected chain ID (default: auto-detect)")
+    parser.add_argument("--chain-id", metavar="INT", help="expected chain ID (required with --broadcast)")
     parser.add_argument("--allow-insecure-rpc", action="store_true", help="allow a plain http:// endpoint")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--dry-run", action="store_true", help="plan deployments without sending (default)")
@@ -303,6 +321,8 @@ def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> in
         parser.error("--chain-id must be a positive integer")
     if expected_chain_id is not None and expected_chain_id <= 0:
         parser.error("--chain-id must be a positive integer")
+    if args.broadcast and expected_chain_id is None:
+        parser.error("--broadcast requires --chain-id")
     if args.account is not None and (not ACCOUNT_NAME.fullmatch(args.account) or RAW_KEY.fullmatch(args.account)):
         parser.error("--account requires a Foundry keystore name")
     signer = []
@@ -345,10 +365,13 @@ def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> in
     def call(method: str, params: list[Any]) -> Any:
         return rpc_call(rpc, method, params)
 
+    progress: list[dict[str, str]] = []
     try:
         chain_id = read_chain_id(call)
         if expected_chain_id is not None and chain_id != expected_chain_id:
             raise DeploymentError(f"expected chain ID {expected_chain_id}, found {chain_id}")
+        if args.broadcast and not manifest.get("canonical", False) and chain_id in KNOWN_MAINNET_CHAIN_IDS:
+            raise DeploymentError(f"refusing to broadcast a non-canonical manifest on mainnet chain ID {chain_id}")
         if not _check_code(call, NICK, NICK_RUNTIME_BYTES, NICK_RUNTIME_KECCAK)[0]:
             raise DeploymentError("NICK factory is missing or has an unexpected runtime codehash")
         metadata = {
@@ -360,7 +383,7 @@ def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> in
         if args.broadcast:
             if args.record_out is not None:
                 args.record_out.parent.mkdir(parents=True, exist_ok=True)
-            record = _broadcast(call, metadata, nodes, planned, rpc, signer)
+            record = _broadcast(call, metadata, nodes, planned, rpc, signer, progress)
             _write_json(record, args.record_out)
         else:
             _write_json(metadata | {"nodes": planned}, None, script_stdout=args.cast_script == "-")
@@ -374,6 +397,9 @@ def main(argv: list[str] | None = None, rpc_call: RpcCall = http_rpc_call) -> in
                     _write_text_atomic(script, script_path)
     except (DeploymentError, OSError, RpcError, ValueError) as exc:
         print(f"deploy_dag: {redact(str(exc), rpc)}", file=sys.stderr)
+        if progress:
+            recovery = {"chain_id": expected_chain_id, "transactions": progress}
+            print(f"deploy_dag: recovery {json.dumps(recovery)}", file=sys.stderr, flush=True)
         return 1
     return 0
 

@@ -4,26 +4,32 @@ pragma solidity =0.8.28;
 import "./GlauxConstants.sol" as G;
 import {GlauxState} from "./GlauxState.sol";
 
-/// @notice Commit and reveal for the storage of a module on an account that reached PQ mode through MIGRA.
-/// @dev Before MIGRA, two classical keys can install a module that writes any unguarded slot. Inside its own frame it
-/// can even forge the eight guarded ones. The next epoch and `initPolicyHash` are public once MIGRA is signed, so no
-/// marker and no namespace derived from them proves that a word was written after MIGRA.
-/// `initPolicyHash` therefore commits to a secret `opening`, and the module reveals it only after MIGRA. Module state
+/// @notice Commit and reveal for module storage on an account that migrated to PQ mode.
+/// @dev Before MIGRA, two classical keys can install a module that writes account storage. Before EIP-7851 migration,
+/// a delegated EOA can also write its own storage. Public values such as the next epoch and `initPolicyHash` cannot
+/// prove that a word was written after migration.
+/// `initPolicyHash` therefore commits to a secret `opening`, and the module reveals it only after migration. Module state
 /// lives under the opening, which nobody could know while the account was classical. The stored opening is not
 /// trusted: every frame checks it against the guarded policy word.
 /// The opening MUST derive from a fresh 256-bit random secret, distinct per account and chain. It MUST NOT be
-/// published before MIGRA is final on this chain, so never in the same transaction or bundle.
+/// published before migration is final on this chain, so never in the same transaction or bundle.
 library GlauxActivation {
     bytes32 private constant OPENING_SLOT = keccak256("glaux.module.activation.opening.v1");
     bytes32 private constant SPACE_TAG = keccak256("glaux.module.activation.space.v1");
 
     error NotActivated();
 
-    /// @dev Every classical birth sets ROTATED and nothing clears it. A native PQ birth leaves it clear: that account
-    /// never had a classical authority, and its address already commits to its policy.
-    function migrated(uint256 st) internal pure returns (bool) {
-        uint256 mask = G.MODE_PQ | G.ROTATED;
-        return st & mask == mask;
+    /// @dev Classical births set ROTATED. EIP-7851 migration leaves it clear but keeps the account's delegation
+    /// indicator. In the account's delegatecall frame, EXTCODECOPY reads that indicator or the native clone's code.
+    function migrated(uint256 st) internal view returns (bool) {
+        if (st & G.MODE_PQ == 0) return false;
+        if (st & G.ROTATED != 0) return true;
+        uint256 prefix;
+        assembly ("memory-safe") {
+            extcodecopy(address(), 0, 0, 2)
+            prefix := shr(240, mload(0))
+        }
+        return prefix == 0xef01;
     }
 
     /// @notice The `initPolicyHash` that the reserve signs for `opening`.

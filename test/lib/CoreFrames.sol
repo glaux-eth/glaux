@@ -53,7 +53,7 @@ library CoreFrames {
         uint256[] parent;
     }
 
-    // ================================================================================================ tree
+    // ------------------------------------------------------------------------------------------------ tree
 
     /// @dev An entry that opens a frame. Resume, the BALANCE and EXTCODE reads and SELFDESTRUCT do not.
     function opensFrame(VmSafe.AccountAccess memory x) internal pure returns (bool) {
@@ -177,7 +177,7 @@ library CoreFrames {
         return uint8(f.issuer[i]) == I || uint8(f.opened[i]) == SELF_READ;
     }
 
-    // ============================================================================================= checks
+    // --------------------------------------------------------------------------------------------- checks
 
     /// @notice Every entry issued by a core frame of the account has the shape of spec §5.1 and of the "GlauxChecks"
     /// roles, and every operation of the clone (every I frame) jumps to R as many times as `jumpBounds` of its
@@ -335,7 +335,7 @@ library CoreFrames {
         return (0, 0);
     }
 
-    // ============================================================================================ internals
+    // -------------------------------------------------------------------------------------------- internals
 
     /// @dev Entry `i` is the jump of spec §5.1, lines 1365-1366: a DELEGATECALL to COLD issued by I, whose call data
     /// is the whole calldata of the clone's frame, untransformed, with the sender and the value of that frame, for an

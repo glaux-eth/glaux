@@ -328,6 +328,34 @@ describe("element-level codec vectors", () => {
 });
 
 describe("top-level operation vectors across codec-operation-1..11", () => {
+  it("round-trips classical UserOp birth suffixes and rejects PQ-only suffixes", () => {
+    const userOp = loadCodec("codec-operation-4.json").find(v => v.id === "codec-operation/user-op/00048");
+    assert.ok(userOp);
+    const { birth: _, ...authorization } = decodeUserOpSignature(userOp.calldata);
+    const prefix = encodeUserOpSignature(authorization);
+
+    const classicalBirths = loadCodec("codec-birthSegment-1.json");
+    for (const n of [3, 4]) {
+      const vector = classicalBirths.find(v => v.id === `codec-birthsegment/n${n}/mask0`);
+      assert.ok(vector);
+      const suffix = exactSlice(vector);
+      const birth = decodeBirthSegment(suffix);
+      assert.equal(birth.opening.n, n);
+      const signature = { ...authorization, birth };
+      const encoded = encodeUserOpSignature(signature);
+      assert.deepEqual(encoded, concatBytes(prefix, suffix));
+      assert.deepEqual(decodeUserOpSignature(encoded), signature);
+    }
+
+    const pqVector = loadCodec("codec-birthSegment-2.json").find(v => v.id === "codec-birthsegment/pqproof/n0/mask9");
+    assert.ok(pqVector);
+    const suffix = exactSlice(pqVector);
+    const pqBirth = decodeBirthSegment(suffix);
+    assert.equal(pqBirth.opening.n, 0);
+    assert.throws(() => encodeUserOpSignature({ ...authorization, birth: pqBirth }), CodecError);
+    assert.throws(() => decodeUserOpSignature(concatBytes(prefix, suffix)), CodecError);
+  });
+
   it("round-trips every valid operation calldata and rejects malformed or obsolete forms", () => {
     let checkedOk = 0;
     let checkedErr = 0;

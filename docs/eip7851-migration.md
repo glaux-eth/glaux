@@ -1,6 +1,6 @@
 # Same-address EOA migration (draft EIP-7851 and EIP-8151)
 
-These contracts are experimental R&D, off by default and outside both the deployed `v0.6.0` core and the `v0.15.0` core cut audit scope.
+These contracts are experimental R&D, off by default and outside both the proposed frozen `v0.6.0` core audit scope and the `v0.15.0` core cut audit scope.
 
 This page describes the opt-in contracts that move an existing externally owned account (EOA) to a post-quantum-only glaux account at the same address. They depend on two draft protocol changes, [EIP-7851](https://eips.ethereum.org/EIPS/eip-7851) and [EIP-8151](https://eips.ethereum.org/EIPS/eip-8151), which have yet to activate on Ethereum mainnet. Every measurement below comes from a local EVM simulation of those drafts.
 
@@ -68,6 +68,15 @@ With the two-key test vectors in [`vectors.py`](../test/modules/eip7851/vectors.
 The account delegates to the anchor clone, not to `GlauxAccount`. The clone's 52-byte runtime returns before any `DELEGATECALL` on empty calldata, so 2,300-gas ETH transfers succeed, and every other call reaches `GlauxAccount` the same way it does on a native clone. A delegation straight to `GlauxAccount` would behave differently on zero-value calls ([threat model](threat-model.md#guarantees-and-trust-boundaries)).
 
 After migration the account behaves as a native `n = 0` account in `MODE_PQ`. In the tests, classical `SEL_INIT` and `SEL_SPEND` revert with `BadState()`, plain ETH transfers in succeed, and a third party relays a two-key `pqSpend` that moves funds and advances the nonce. The account cannot originate transactions, so a relayer or bundler submits every operation, and the signed batch can reimburse it ([built-in post-quantum spend](post-quantum.md#built-in-post-quantum-spend)).
+
+### Activating modules after migration
+
+EIP-7851 migration overwrites the eight protected glaux slots. Other EOA storage persists. When installing `GlauxPqDailyModule`, `GlauxPqPolicyModule` or `Glaux7579Adapter` on the migrated EOA with `pqSetModule`, set `initPolicyHash` to `keccak256(abi.encode("glaux.module.activation.v1", chainId, account, opening))`. Use a fresh 256-bit random secret per account and chain, and keep it private until migration is final on that chain.
+
+- For the daily and policy modules, call `activate(opening)` on the account. The modules check the opening against `initPolicyHash` and bind their storage to the opening and module epoch.
+- For the ERC-7579 adapter, derive the opening from the `glaux.7579.bootstrap.v2` domain, a fresh secret salt and the hash of the initial module list. Call `bootstrapModules(salt, inits)` on the account to reveal the opening and initialize the adapter's `erc7579.glaux.v2` namespace.
+
+These modules require a valid opening before using their post-migration storage. The opening-bound namespaces isolate state left by earlier delegates. Native `n = 0` CREATE2 clones use their existing initialization paths without this activation step.
 
 ### `Glaux8151VouchModule`
 
@@ -139,7 +148,7 @@ The Solidity lens suite and the SDK use the same nine [detector vectors](../test
 - **No ECDSA fallback afterwards.** Losing the reserve keys loses the account on that chain. Two keys are the minimum. Three or four tolerate the loss of one ([how many fingerprints](post-quantum.md#how-many-fingerprints-and-why)).
 - **Old signatures stop working.** Unused `permit` signatures and signed orders from the EOA stop verifying under EIP-8151 (`Glaux8151VouchTest.test_permitBeforeAndAfter`). On-chain token allowances are storage in the token contract. They survive, and the holder revokes them separately if needed.
 - **Code running in the account frame can reach `0xA7`.** In the modeled draft, an account already carrying `0xef0101` can still execute `SETSELFDELEGATE` and re-point its delegate (`Eip7851VmTest.test_replacementAndRollback`). A module runs by `DELEGATECALL` in the account frame, so a module containing `0xA7` could move the delegate away from the anchor. The eight-slot return guard covers storage, not the delegation indicator. `test_bytecode` walks the runtimes of `Glaux7851Migration`, `Glaux7851AccountFactsLens` and `Glaux8151VouchModule` and asserts they contain no `0xA7` instruction. Any module installed on a migrated EOA needs the same check.
-- **`0xef0101` and admissibility checks.** The `v0.15.0` core refuses any target with the two-byte `0xef01` prefix, including draft EIP-7851 indicators. Clients should apply the same check before authorizing a target, including when interacting with earlier cores.
+- **`0xef0101` and admissibility checks.** The `v0.15.0` k2 core refuses any target whose code starts with the two-byte `0xef01` prefix, including the draft EIP-7851 indicator `0xef0101`. Clients should apply the same check before authorizing a target, including when interacting with earlier cores.
 - **Discovery.** The migrated account emits no `Discover` log, and recovery tools that require the canonical clone runtime at the address do not list it. The holder keeps the address and the birth segment. The facts lens identifies the account from chain state.
 
 ## Notes for EIP-7851 and EIP-8151 implementers

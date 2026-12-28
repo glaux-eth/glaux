@@ -2,7 +2,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import {
-  closeSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync,
+  closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { pid } from "node:process";
@@ -185,16 +185,29 @@ export class FileJournalStore implements JournalStore {
   }
 
   #load(): Snapshot {
+    let fd: number | undefined;
     let raw: string;
     try {
-      const stat = lstatSync(this.#path);
+      fd = openSync(this.#path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       this.#requireExisting = true;
-      if (!stat.isFile() || stat.nlink !== 1) throw new GlauxError("Journal must be a regular file with a single link");
-      raw = readFileSync(this.#path, "utf8");
+      const stat = fstatSync(fd, { bigint: true });
+      if (!stat.isFile() || stat.nlink !== 1n) throw new GlauxError("Journal must be a regular file with a single link");
+      const current = lstatSync(this.#path, { bigint: true });
+      if (current.dev !== stat.dev || current.ino !== stat.ino) {
+        throw new GlauxError("Journal path changed while opening the file");
+      }
+      raw = readFileSync(fd, "utf8");
     } catch (cause) {
-      if (!(cause instanceof Error && "code" in cause && cause.code === "ENOENT")) throw cause;
+      if (!(cause instanceof Error && "code" in cause)) throw cause;
+      if (cause.code === "ELOOP") {
+        this.#requireExisting = true;
+        throw new GlauxError("Journal cannot be a symbolic link", { cause });
+      }
+      if (cause.code !== "ENOENT") throw cause;
       if (this.#requireExisting) throw new GlauxError("journal not found, refusing to sign", { cause });
       return new Snapshot();
+    } finally {
+      if (fd !== undefined) closeSync(fd);
     }
     return decode(raw);
   }

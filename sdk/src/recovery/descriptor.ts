@@ -78,8 +78,8 @@ import {
   ZERO_WORD,
 } from "../constants.js";
 import {
-  type DeploymentManifest, type DeploymentRole, DEPLOYMENT_MANIFEST_SCHEMA, PRE_V040_CANDIDATE_INIT_HASH,
-  isLegacyProtocol, requireBirthProtocol,
+  type DeploymentManifest, type DeploymentRole, DEPLOYMENT_MANIFEST_SCHEMA,
+  requireBirthProtocol, usesLegacyDeploymentProtocol,
 } from "../deployments.js";
 import {
   birthStructHash,
@@ -843,8 +843,17 @@ interface EmitObject {
 }
 
 const INDENT = "  ";
+
 /** Printable ASCII without the quote and the backslash: text that is written as it is. */
-const PLAIN_TEXT_PATTERN = /^[ !#-[\]-~]*$/;
+function isPlainAscii(text: string): boolean {
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index);
+    if (code < 0x20 || code > 0x7e || code === 0x22 || code === 0x5c) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function list(items: readonly Emit[]): EmitList {
   return { kind: "list", items };
@@ -856,7 +865,7 @@ function object(members: readonly (readonly [string, Emit])[]): EmitObject {
 
 /** A JSON string in ASCII: every character outside printable ASCII is written as a `\u` escape of its code unit. */
 function quote(text: string): string {
-  if (PLAIN_TEXT_PATTERN.test(text)) {
+  if (isPlainAscii(text)) {
     return `"${text}"`;
   }
   let out = '"';
@@ -1423,7 +1432,7 @@ function verifyUpdateSignatures(
 
 /** @internal The pre-v0.4.0 deployment predates the policy word regardless of its version label. */
 export function usesLegacyProtocol(descriptor: RecoveryDescriptor): boolean {
-  return descriptor.deployment.init_hash === PRE_V040_CANDIDATE_INIT_HASH || isLegacyProtocol(descriptor.protocol_version);
+  return usesLegacyDeploymentProtocol(descriptor.deployment.init_hash, descriptor.protocol_version);
 }
 
 /** The state after one update block, once the block opens `state` and every rule of its operation holds. */

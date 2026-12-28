@@ -26,24 +26,38 @@ STACK = {op: effect for effect, ops in EFFECTS.items() for op in ops}
 FORBIDDEN = {0x42: "TIMESTAMP", 0x5D: "TSTORE"}
 
 
-def entry_point(code: bytes) -> int:
+def jump_destinations(code: bytes) -> set[int]:
+    """Find instruction boundaries that are valid EVM jump targets."""
+    destinations = set()
+    pc = 0
+    while pc < len(code):
+        op = code[pc]
+        if op == 0x5B:
+            destinations.add(pc)
+        pc += 1 + (op - 0x5F if 0x60 <= op <= 0x7F else 0)
+    return destinations
+
+
+def entry_point(code: bytes, *, destinations: set[int] | None = None) -> int:
     """Follow the pinned compiler's binary search on msg.sig for calldata of at least four bytes."""
-    if not code.startswith(bytes.fromhex("60806040526004361061")) or code[12:17] != bytes.fromhex("575f3560e0"):
+    if not code.startswith(bytes.fromhex("60806040526004361061")) or code[12:18] != bytes.fromhex("575f3560e01c"):
         raise ValueError("unexpected dispatch prefix")
-    if code[17] != 0x1C:
-        raise ValueError("expected SHR to extract msg.sig")
+    if destinations is None:
+        destinations = jump_destinations(code)
+    if int.from_bytes(code[10:12], "big") not in destinations:
+        raise ValueError("invalid short-calldata dispatch target")
     pc = 18
     visited = set()
     while pc not in visited:
         visited.add(pc)
-        if code[pc] == 0x5B:
+        if pc in destinations:
             pc += 1
-        if code[pc : pc + 2] != b"\x80\x63" or code[pc + 7] != 0x61 or code[pc + 10] != 0x57:
+        if pc + 11 > len(code) or code[pc : pc + 2] != b"\x80\x63" or code[pc + 7] != 0x61 or code[pc + 10] != 0x57:
             raise ValueError(f"unexpected selector dispatch at {pc:#x}")
         pivot = code[pc + 2 : pc + 6]
         comparison = code[pc + 6]
         target = int.from_bytes(code[pc + 8 : pc + 10], "big")
-        if comparison not in (0x11, 0x14) or code[target] != 0x5B:
+        if comparison not in (0x11, 0x14) or target not in destinations:
             raise ValueError(f"unexpected selector comparison at {pc:#x}")
         if comparison == 0x14 and pivot == SELECTOR:
             return target
@@ -53,7 +67,8 @@ def entry_point(code: bytes) -> int:
 
 def reachable(code: bytes) -> set[int]:
     """Follow the selector's entry and all internal jumps, including shared subroutines."""
-    entry = entry_point(code)
+    destinations = jump_destinations(code)
+    entry = entry_point(code, destinations=destinations)
     # solc leaves the selector on the stack on entry. Only PUSH literals
     # pointing at JUMPDEST can be internal jump addresses.
     pending = [(entry, (None,))]
@@ -66,11 +81,17 @@ def reachable(code: bytes) -> set[int]:
         seen.add((pc, incoming))
         stack = list(incoming)
         while True:
+            if pc >= len(code):
+                raise ValueError("validation path runs past the bytecode")
+            if len(stack) > 1024:
+                raise ValueError(f"stack overflow at {pc:#x}")
             op = code[pc]
             visited.add(pc)
             if op in FORBIDDEN:
                 raise ValueError(f"{FORBIDDEN[op]} reachable at {pc:#x}")
             if op in (0x00, 0xF3, 0xFD, 0xFE):
+                if op in (0xF3, 0xFD) and len(stack) < 2:
+                    raise ValueError(f"stack underflow at {pc:#x}")
                 break
             if op in (0x56, 0x57):
                 target = stack.pop()
@@ -83,8 +104,10 @@ def reachable(code: bytes) -> set[int]:
                     break
             elif 0x5F <= op <= 0x7F:
                 size = op - 0x5F
+                if pc + size >= len(code):
+                    raise ValueError(f"truncated PUSH at {pc:#x}")
                 literal = int.from_bytes(code[pc + 1 : pc + 1 + size], "big")
-                stack.append(literal if literal < len(code) and code[literal] == 0x5B else None)
+                stack.append(literal if literal in destinations else None)
                 pc += size
             elif 0x80 <= op <= 0x8F:
                 stack.append(stack[-(op - 0x7F)])

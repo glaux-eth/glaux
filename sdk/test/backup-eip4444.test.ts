@@ -132,12 +132,12 @@ test("decryption diagnostics do not disclose the authenticated plaintext", async
 
 test("passphrase backups interoperate with PBKDF2-SHA256 and AES-256-GCM", async () => {
   const descriptor = await history;
-  const passphrase = "κλειδί 🗝";
+  const passphrase = "κλειδί για το αρχείο 🗝";
   const backup = await encryptRecoveryBackup(descriptor, passphrase);
   assert.equal(backup.kdf, "pbkdf2-sha256");
   assert.equal(backup.iterations, 600_000);
   assert.match(backup.salt, /^0x[0-9a-f]{32}$/);
-  const key = pbkdf2Sync(passphrase, Buffer.from(backup.salt.slice(2), "hex"), backup.iterations, 32, "sha256");
+  const key = pbkdf2Sync(passphrase.normalize("NFKD"), Buffer.from(backup.salt.slice(2), "hex"), backup.iterations, 32, "sha256");
   const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(backup.iv.slice(2), "hex"));
   const ciphertext = Buffer.from(backup.ciphertext.slice(2), "hex");
   decipher.setAuthTag(ciphertext.subarray(-16));
@@ -151,6 +151,48 @@ test("passphrase backups interoperate with PBKDF2-SHA256 and AES-256-GCM", async
   assert.deepEqual(await decryptRecoveryBackup(JSON.stringify(second), passphrase), descriptor);
   await assert.rejects(decryptRecoveryBackup(second, "different"), SignerError);
   await assert.rejects(decryptRecoveryBackup({ ...second, iterations: 100_001 }, passphrase), SignerError);
+});
+
+test("passphrase backups open across NFC and NFD spellings", async () => {
+  const descriptor = await history;
+  const nfc = "Caf\u00e9 \ufb01reflies orbit the harbor";
+  const nfd = nfc.normalize("NFD");
+  assert.notEqual(nfc, nfd);
+  for (const [written, entered] of [[nfc, nfd], [nfd, nfc]] as const) {
+    const backup = await encryptRecoveryBackup(descriptor, written, { kdfIterations: 100_000 });
+    assert.deepEqual(await decryptRecoveryBackup(backup, entered), descriptor);
+    assert.deepEqual(await decryptRecoveryBackup(backup, entered.normalize("NFKD")), descriptor);
+  }
+});
+
+test("passphrase backups made with legacy raw UTF-8 still open", async () => {
+  const descriptor = await history;
+  const passphrase = "Cafe\u0301 \ufb01reflies orbit the harbor";
+  assert.notEqual(passphrase, passphrase.normalize("NFKD"));
+  assert.notEqual(passphrase, passphrase.normalize("NFC"));
+  const salt = Buffer.alloc(16, 0x37);
+  const iv = Buffer.alloc(12, 0x67);
+  const iterations = 100_000;
+  const key = pbkdf2Sync(Buffer.from(passphrase, "utf8"), salt, iterations, 32, "sha256");
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  cipher.setAAD(Buffer.from(`${ENCRYPTED_BACKUP_SCHEMA}:${descriptor.account}`));
+  const ciphertext = Buffer.concat([cipher.update(serializeRecoveryDescriptor(descriptor)), cipher.final(), cipher.getAuthTag()]);
+  const backup = {
+    schema: ENCRYPTED_BACKUP_SCHEMA, version: 1, account: descriptor.account, kdf: "pbkdf2-sha256",
+    salt: bytesToHex(salt), iv: bytesToHex(iv), iterations, ciphertext: bytesToHex(ciphertext),
+  } as const;
+  assert.deepEqual(await decryptRecoveryBackup(JSON.stringify(backup), passphrase), descriptor);
+});
+
+test("backup encryption requires a strong passphrase unless explicitly waived", async () => {
+  const descriptor = await history;
+  const pin = "123456";
+  const options = { kdfIterations: 100_000 };
+  await assert.rejects(encryptRecoveryBackup(descriptor, pin, options), {
+    name: "CodecError", message: /passphrase refused/,
+  });
+  const backup = await encryptRecoveryBackup(descriptor, pin, { ...options, allowWeakPassphrase: true });
+  assert.deepEqual(await decryptRecoveryBackup(backup, pin), descriptor);
 });
 
 test("malformed fields fail decoding and validly shaped tampering fails authentication", async () => {
@@ -177,7 +219,7 @@ test("malformed fields fail decoding and validly shaped tampering fails authenti
   for (const invalidSecret of ["", new Uint8Array(31), new Uint8Array(33)]) {
     await assert.rejects(encryptRecoveryBackup(descriptor, invalidSecret), CodecError);
   }
-  await assert.rejects(encryptRecoveryBackup(descriptor, "example", { kdfIterations: 1 }), CodecError);
+  await assert.rejects(encryptRecoveryBackup(descriptor, "example backup passphrase", { kdfIterations: 1 }), CodecError);
 });
 
 test("descriptor validation defaults on and the authenticated outer account must match the plaintext", async () => {

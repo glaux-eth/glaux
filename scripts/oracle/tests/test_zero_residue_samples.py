@@ -87,7 +87,7 @@ def test_sample_matrix(curve):
 
 
 @pytest.mark.parametrize(("curve", "index"), [(c, i) for c, (_, _, size) in TABLES.items() for i in range(size)])
-def test_guard_against_raw_backend(curve, index):
+def test_zero_residue_verdict_matches_direct_curve_verify(curve, index):
     row = read_fixture()[curve][index]
     h, r, s, x, y = (bytes.fromhex(row[field][2:]) for field in WORDS)
     if curve == "p256":
@@ -98,8 +98,8 @@ def test_guard_against_raw_backend(curve, index):
         vs = (row["v"] - 27) << 255 | int.from_bytes(s, "big")
         s = vs.to_bytes(32, "big")
     sig = encoding.CurveSig(kind, r, s, b"", b"")
-    assert backend.verify(key, h, r, s), row["label"]
     expected = int.from_bytes(h, "big") % order != 0
+    assert backend.verify(key, h, r, s) is expected, row["label"]
     assert signatures.verify(kind, key, h, sig, ACCOUNT) is expected, row["label"]
 
 

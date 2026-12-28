@@ -71,6 +71,7 @@ class FakeRunner:
 class CatalogTest(unittest.TestCase):
     def test_catalog_is_valid_against_the_tree(self) -> None:
         self.assertEqual(len(campaign.CATALOG), 104)
+        self.assertEqual(len(campaign.ALL_MUTANTS), 142)
         self.assertEqual(campaign.ALL_MUTANTS, (*campaign.CATALOG, *campaign.CORE_CATALOG, *campaign.UPGRADE_CATALOG))
         for scope in ("modules", "core", "upgrades", "all"):
             with self.subTest(scope=scope):
@@ -104,7 +105,7 @@ class CatalogTest(unittest.TestCase):
             for path in (root / directory).glob("*.sol")
         }
         self.assertEqual(set(core), core_paths)
-        self.assertIn(len(campaign.CORE_CATALOG), range(25, 31))
+        self.assertEqual(len(campaign.CORE_CATALOG), 31)
         for path, minimum in {
             "src/GlauxAccount.sol": 6,
             "src/GlauxCold.sol": 5,
