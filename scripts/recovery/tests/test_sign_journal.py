@@ -856,17 +856,88 @@ def test_accepted_rpc_url_reaches_the_default_client(birth_descriptor, monkeypat
     assert seen == [url]
 
 
-def _live_rpc(account, nonce):
+def _live_rpc(desc_path: Path, nonce: int, *, flags: int = 0, commitment: bytes | None = None) -> FakeRpcClient:
+    desc = descriptor.load_descriptor_json(desc_path.read_text(encoding="utf-8"))
+    account = desc.account
     rpc = FakeRpcClient(head_block=42)
-    rpc.codes[account] = crypto.clone_runtime(_deployment().implementation)
-    rpc.calls[account, crypto.ABI_STATE] = _pack_state_word(crypto.ZERO_WORD, update_nonce=nonce).to_bytes(32, "big")
+    rpc.codes[account] = crypto.clone_runtime(desc.deployment.implementation)
+    state_word = _pack_state_word(commitment or desc.birth.commitment, update_nonce=nonce, rotated=True) | flags
+    rpc.calls[account, crypto.ABI_STATE] = state_word.to_bytes(32, "big")
     rpc.calls[account, crypto.ABI_PQ_ROOT] = crypto.ZERO_WORD
     return rpc
 
 
+@pytest.mark.parametrize("record", ["mode_pq", "upgrade", "migra", "snapshot_migra", "lock"])
+def test_descriptor_refuses_classical_signing_before_reservation(
+    birth_descriptor, tmp_path, monkeypatch, capsys, record
+):
+    desc_path, _ = birth_descriptor
+    doc = json.loads(desc_path.read_text(encoding="utf-8"))
+    snapshot = {
+        "chain_id": 1,
+        "block_number": 42,
+        "block_hash": "0x" + SALT_1.hex(),
+        "update_nonce": 0,
+        "pq_epoch": 0,
+        "commitment": doc["birth"]["commitment"],
+        "pq_root": "0x" + crypto.ZERO_WORD.hex(),
+        "mode_pq": record == "mode_pq",
+    }
+    if record == "upgrade":
+        snapshot["upgrade"] = {
+            "epoch": 1,
+            "target": "0x" + "11" * 20,
+            "code_hash": "0x" + SALT_1.hex(),
+            "scheme": "0x" + crypto.ZERO_ADDRESS.hex(),
+            "scheme_epoch": 0,
+            "scheme_code_hash": "0x" + crypto.ZERO_WORD.hex(),
+            "publication_key": "0x" + crypto.ZERO_WORD.hex(),
+        }
+    elif record == "migra":
+        doc["migra"] = "0x01"
+    elif record == "snapshot_migra":
+        snapshot["migra"] = "0x01"
+    elif record == "lock":
+        snapshot["lock"] = True
+    doc["snapshots"] = [snapshot]
+    desc_path.write_text(json.dumps(doc), encoding="utf-8")
+
+    calls = _count_signatures(monkeypatch)
+    out = tmp_path / "bad"
+    assert _sign(desc_path, out) == 2
+    reason = "lock" if record == "lock" else "descriptor records MIGRA, MODE_PQ or UPGRADED"
+    assert reason in capsys.readouterr().err
+    assert not calls and not _default_journal(desc_path).parent.exists() and not out.exists()
+
+
+@pytest.mark.parametrize("flag", [crypto.MODE_PQ, crypto.UPGRADED, crypto.LOCK])
+def test_rpc_refuses_nonclassical_or_locked_state_before_reservation(
+    birth_descriptor, tmp_path, monkeypatch, capsys, flag
+):
+    desc, _ = birth_descriptor
+    calls = _count_signatures(monkeypatch)
+    out = tmp_path / "bad"
+    assert _sign(desc, out, rpc=_live_rpc(desc, 0, flags=flag)) == 2
+    assert "live MODE_PQ, UPGRADED or LOCK" in capsys.readouterr().err
+    assert not calls and not _default_journal(desc).parent.exists() and not out.exists()
+
+
+def test_rpc_refuses_wrong_base_commitment_before_reservation(birth_descriptor, tmp_path, monkeypatch, capsys):
+    desc, _ = birth_descriptor
+    journal_path = _default_journal(desc)
+    assert _sign(desc, tmp_path / "signed") == 0
+    before = journal_path.read_bytes()
+    calls = _count_signatures(monkeypatch)
+    out = tmp_path / "bad"
+    assert _sign(desc, out, rpc=_live_rpc(desc, 0, commitment=crypto.ZERO_WORD)) == 2
+    assert "live commitment mismatch" in capsys.readouterr().err
+    assert not calls and not out.exists()
+    assert journal_path.read_bytes() == before
+
+
 def test_rpc_reorg_prevents_reservation(birth_descriptor, tmp_path, monkeypatch, capsys):
-    desc, account = birth_descriptor
-    rpc = _live_rpc(account, 0)
+    desc, _ = birth_descriptor
+    rpc = _live_rpc(desc, 0)
     monkeypatch.setattr(rpc, "get_block", lambda block: (block, b"R" * 32))
     calls = _count_signatures(monkeypatch)
     assert _sign(desc, tmp_path / "bad", rpc=rpc) == 2
@@ -876,9 +947,9 @@ def test_rpc_reorg_prevents_reservation(birth_descriptor, tmp_path, monkeypatch,
 
 @pytest.mark.parametrize("nonce", [1, 2])
 def test_rpc_refuses_spent_nonce(birth_descriptor, tmp_path, nonce, monkeypatch, capsys):
-    desc, account = birth_descriptor
+    desc, _ = birth_descriptor
     calls = _count_signatures(monkeypatch)
-    assert _sign(desc, tmp_path / "bad", rpc=_live_rpc(account, nonce)) == 2
+    assert _sign(desc, tmp_path / "bad", rpc=_live_rpc(desc, nonce)) == 2
     assert "updateNonce" in capsys.readouterr().err
     assert not calls and not _default_journal(desc).exists()
 
@@ -892,8 +963,8 @@ def test_rpc_refuses_spent_nonce(birth_descriptor, tmp_path, nonce, monkeypatch,
     ],
 )
 def test_rpc_refuses_invalid_module(birth_descriptor, tmp_path, code, reason, monkeypatch, capsys):
-    desc, account = birth_descriptor
-    rpc = _live_rpc(account, 0)
+    desc, _ = birth_descriptor
+    rpc = _live_rpc(desc, 0)
     runtime = bytes.fromhex(code)
     module = crypto.ModuleConfig(b"M" * 20, crypto.keccak(runtime) if code.startswith("ef") else SALT_2)
     rpc.codes[module.module] = runtime
@@ -913,8 +984,8 @@ def test_offline_module_warning(birth_descriptor, tmp_path, capsys, clear):
 
 @pytest.mark.parametrize("clear", [False, True])
 def test_rpc_module_checks_pin_one_block(birth_descriptor, tmp_path, clear):
-    desc, account = birth_descriptor
-    rpc = _live_rpc(account, 0)
+    desc, _ = birth_descriptor
+    rpc = _live_rpc(desc, 0)
     code = bytes.fromhex("6000")
     module = crypto.ModuleConfig() if clear else crypto.ModuleConfig(b"M" * 20, crypto.keccak(code))
     if not clear:
