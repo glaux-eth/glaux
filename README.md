@@ -19,7 +19,7 @@ A stolen seed phrase stays valid even after recovery. An app-managed wallet can 
 
 ## How a key replacement works
 
-If a phone is lost, two surviving keys can sign its replacement and deliver it immediately on Ethereum Sepolia. On the first spend on Arbitrum Sepolia, the wallet can create the account at the same address and use `updateAndSpend` to apply the already-signed change and spend in the same transaction. Anyone can deploy the core contracts needed on an additional compatible network. [Add a chain](docs/add-a-chain.md) · [Live recovery proof](docs/proofs/issue-46/README.md)
+If a phone is lost, two surviving keys sign its replacement once and deliver it immediately on any active network. On the first spend on another network, the wallet creates the account at the same address and uses `updateAndSpend` to apply the already-signed change and spend in the same transaction. Anyone can deploy the core contracts needed on an additional compatible network. [Add a chain](docs/add-a-chain.md) · [Live recovery proof](docs/proofs/issue-46/README.md)
 
 A classical account can start with three or four equal keys, or enroll a fourth later. With a four-key setup, `A+B` can serve as the daily pair and `C+D` as an independent exit pair. All six pairs have equal authority. If one unlocked device or sync account can access both daily keys, those keys form a **single compromise domain**. [Fourth-key rules](docs/spec/spec-part-03.md#76-fourth-key-addition-and-removal)
 
@@ -107,7 +107,7 @@ See [BUILDING.md](BUILDING.md), [docs/assurance-status.md](docs/assurance-status
 - **DeFi sessions:** [Set up and manage session keys](docs/defi-sessions.md).
 - **Core design:** [overview](docs/overview.md), [concepts](docs/concepts.md), [primitives](docs/primitives.md), [keys and signatures](docs/keys-and-signatures.md), [multichain](docs/multichain.md), [FAQ](docs/faq.md), [glossary](docs/glossary.md), [whitepaper](docs/whitepaper.md), [survival simulator](docs/survival-simulator/).
 - **Recovery and builders:** [recovery walkthrough](docs/recovery-walkthrough.md), [zero-server recovery page](apps/recovery-web/README.md), [TypeScript SDK](docs/sdk.md), [client guidance](docs/client-guidance.md), [Agent Pocket recipe](docs/recipes/agent-pocket.md), [add a chain](docs/add-a-chain.md), [recovery proof runbook](docs/recovery-proof-runbook.md), [replay cost curve](docs/replay-cost-curve.md).
-- **Reserve keys and modules** · [Daily signing modules](docs/pq-daily-aggregation.md), [ERC-7579 interop](docs/erc7579-interop.md), [L1–L2 keystore proofs](docs/l1-l2-keystore-proofs.md), [EIP-7851/8151 EOA migration](docs/eip7851-migration.md), [Hegotá runbook](docs/hegota-devnet1-runbook.md), [STARK batch aggregator](docs/pq-stark-aggregator-spec.md), [Poseidon2 DEEP-FRI verifier](docs/poseidon2-deep-fri.md).
+- **Reserve keys and modules:** [Daily signing modules](docs/pq-daily-aggregation.md), [ERC-7579 interop](docs/erc7579-interop.md), [L1–L2 keystore proofs](docs/l1-l2-keystore-proofs.md), [EIP-7851/8151 EOA migration](docs/eip7851-migration.md), [Hegotá runbook](docs/hegota-devnet1-runbook.md), [STARK batch aggregator](docs/pq-stark-aggregator-spec.md), [Poseidon2 DEEP-FRI verifier](docs/poseidon2-deep-fri.md).
 - **Specification, security, and comparisons:** [protocol specification](docs/spec/README.md), [threat model](docs/threat-model.md), [quorum and r-value analysis](docs/quorum-and-r-value-analysis.md), [assurance status](docs/assurance-status.md), [evidence](docs/evidence.md), [device testing](docs/device-testing.md), [wallet comparison](docs/comparison.md), [comparative recovery fixtures](docs/e8-comparative-fixtures.md), [milestones](docs/milestones.md), [licences](docs/licences.md).
 
 ### Related repositories
@@ -115,7 +115,7 @@ See [BUILDING.md](BUILDING.md), [docs/assurance-status.md](docs/assurance-status
 - [slh-dsa-verifier](https://github.com/glaux-eth/slh-dsa-verifier) — standalone Solidity verifier package (`v0.2.0`; core `GlauxSlhVerifier.sol` unchanged from `v0.1.0`).
 - [leansphincs-verifier](https://github.com/glaux-eth/leansphincs-verifier) — standalone Keccak-256 `leanSPHINCS-160` Solidity and Yul verifier (`v0.1.0`; about 93.1k execution gas, unaudited, testnets and local tests only, not a FIPS 205 parameter set).
 - [fips205-evm-bench](https://github.com/glaux-eth/fips205-evm-bench) — FIPS 205 verification benchmarks on the EVM.
-- Hash-only STARKs batch signature verification and prove threshold approval across independent signers without distributed key generation. [Prover repository](https://github.com/glaux-eth/pq-stark-prover)
+- [pq-stark-prover](https://github.com/glaux-eth/pq-stark-prover) — hash-only recursive STARK prover that batches signature verification and proves threshold approval across independent signers without distributed key generation.
 - [glaux-eth/.github](https://github.com/glaux-eth/.github) — organization profile and repository index.
 
 ## Operational limits
