@@ -19,6 +19,7 @@ import {
   ROTATED,
   SignerError,
   TESTNET_CANDIDATE_K1_MANIFEST,
+  ZERO_ADDRESS,
   ZERO_WORD,
   buildCurveOpening,
   buildUserOperation,
@@ -334,11 +335,44 @@ describe("toGlauxViemSmartAccount", () => {
     await assert.rejects(unknownBirth.signMessage({ message: "hello" }), /options\.birth/);
   });
 
+  it("enforces the maximum unsponsored fee before requesting a signature", async () => {
+    const fee = (GAS.callGasLimit + GAS.verificationGasLimit + GAS.preVerificationGas) * GAS.maxFeePerGas;
+    const account = await open(INITIALIZED, { maxOperationFeeWei: fee });
+    const operation = await prepare(account);
+    assert.match(await account.signUserOperation(operation), /^0x[0-9a-f]+$/);
+    assert.match(await account.signUserOperation({ ...operation, preVerificationGas: GAS.preVerificationGas - 1n }),
+      /^0x[0-9a-f]+$/);
+
+    const aboveCeiling = { ...operation, preVerificationGas: GAS.preVerificationGas + 1n };
+    const guarded = await open(INITIALIZED, {
+      maxOperationFeeWei: fee,
+      validUntil: () => assert.fail("the signing path must not run above the fee ceiling"),
+    });
+    const error = { name: "CommitmentError", message: /exceeds maxOperationFeeWei/ };
+    await assert.rejects(guarded.signUserOperation(aboveCeiling), error);
+    const packed = {
+      ...PACKED, nonce: operation.nonce, initCode: "0x", callData: operation.callData,
+      preVerificationGas: aboveCeiling.preVerificationGas, paymasterAndData: "0x",
+    } as const;
+    await assert.rejects(guarded.signUserOperation(packed), error);
+
+    const sponsored = {
+      ...aboveCeiling, paymaster: TARGET, paymasterVerificationGasLimit: 70_000n, paymasterPostOpGasLimit: 1n,
+    };
+    assert.match(await account.signUserOperation(sponsored), /^0x[0-9a-f]+$/);
+    await assert.rejects(guarded.signUserOperation({ ...sponsored, paymaster: ZERO_ADDRESS }), {
+      name: "CommitmentError", message: /nonzero paymaster/,
+    });
+    const zeroCeiling = await open(INITIALIZED, { maxOperationFeeWei: 0 });
+    await assert.rejects(zeroCeiling.signUserOperation(operation), error);
+  });
+
   it("checks its options before any key is used", async () => {
     await assert.rejects(open(INITIALIZED, { chainId: 1 }), CommitmentError);
     await assert.rejects(open(INITIALIZED, { signer1: signer2 }), SignerError);
     await assert.rejects(open(INITIALIZED, { birth }), /options\.entry/);
     await assert.rejects(open(INITIALIZED, { address: TARGET, birth, entry: ENTRY }), CommitmentError);
+    await assert.rejects(open(INITIALIZED, { maxOperationFeeWei: -1n }), CodecError);
     const misspelt = { nonceKeys: 1 };
     await assert.rejects(open(INITIALIZED, misspelt as object), CodecError);
   });
@@ -463,6 +497,24 @@ describe("createGlauxBundlerClient", () => {
       },
       ENTRYPOINT,
     ]);
+  });
+
+  it("rejects estimates outside uint64 for every gas field", async () => {
+    const limit = (1n << 64n) - 1n;
+    const gas = {
+      preVerificationGas: "0xffffffffffffffff", verificationGasLimit: "0xffffffffffffffff",
+      callGasLimit: "0xffffffffffffffff", paymasterVerificationGasLimit: "0xffffffffffffffff",
+      paymasterPostOpGasLimit: "0xffffffffffffffff",
+    };
+    const { client } = bundler(() => result(gas));
+    assert.deepEqual(await client.estimateUserOperationGas(OPERATION), {
+      preVerificationGas: limit, verificationGasLimit: limit, callGasLimit: limit,
+      paymasterVerificationGasLimit: limit, paymasterPostOpGasLimit: limit,
+    });
+    for (const field of Object.keys(gas)) {
+      const { client } = bundler(() => result({ ...gas, [field]: "0x10000000000000000" }));
+      await assert.rejects(client.estimateUserOperationGas(OPERATION), fails("response"), field);
+    }
   });
 
   it("submits the unpacked and the packed form alike and checks the hash", async () => {

@@ -543,6 +543,46 @@ export function validateBackupPassphrase(passphrase: string): void {
   }
 }
 
+/**
+ * The KDF input of a new passphrase: the UTF-8 bytes of its NFKD form, as BIP-39 normalizes its passphrase.
+ *
+ * The NFC and NFD spellings of one text give the same bytes on every platform. The text must lie in the Unicode 15.0
+ * repertoire, which keeps its NFKD form the same in every runtime: a lone surrogate, a code point outside that
+ * repertoire and one this runtime does not know throw `RangeError`. The caller owns and clears the bytes.
+ */
+export function passphraseKdfInput(passphrase: string, name = "passphrase"): Uint8Array {
+  if (typeof passphrase !== "string") {
+    throw new TypeError(`${name} must be a string`);
+  }
+  if (hasLoneSurrogate(passphrase)) {
+    throw new RangeError(`${name} contains invalid lone Unicode surrogate`);
+  }
+  const characters = Array.from(passphrase);
+  checkUnicodeRepertoire(characters, name);
+  if (characters.some((char) => !/\p{Assigned}/u.test(char))) {
+    throw new RangeError(`${name} contains a code point unsupported by this runtime`);
+  }
+  return utf8ToBytes(passphrase.normalize("NFKD"));
+}
+
+/**
+ * The KDF inputs to try for the passphrase of an existing backup, in order and without duplicates.
+ *
+ * The first is the UTF-8 of the NFKD form, which `passphraseKdfInput` gives to a new backup. A backup written before
+ * passphrases were normalized holds the UTF-8 of the text as it was typed: that text is tried next, then its NFC form,
+ * the one most platforms type. No policy applies to an existing backup, so nothing is refused, and a lone surrogate
+ * becomes U+FFFD as `TextEncoder` encoded it. The caller owns and clears the bytes.
+ */
+export function passphraseKdfInputsToOpen(passphrase: string): Uint8Array[] {
+  if (typeof passphrase !== "string") {
+    throw new TypeError("passphrase must be a string");
+  }
+  // In Unicode mode a valid surrogate pair is one code point, so only a lone surrogate is replaced.
+  const text = passphrase.replace(/\p{Surrogate}/gu, "\ufffd");
+  const forms = new Set([text.normalize("NFKD"), text, text.normalize("NFC")]);
+  return Array.from(forms, (form) => utf8ToBytes(form));
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Master PRK.
 // ---------------------------------------------------------------------------------------------------------------
@@ -609,12 +649,7 @@ export function deriveMasterPrk(
 
   let extractSalt: Uint8Array;
   if (passphrase.length > 0) {
-    const characters = Array.from(passphrase);
-    checkUnicodeRepertoire(characters, "bip39_passphrase");
-    if (characters.some((char) => !/\p{Assigned}/u.test(char))) {
-      throw new RangeError("bip39_passphrase contains a code point unsupported by this runtime");
-    }
-    const normalized = utf8ToBytes(passphrase.normalize("NFKD"));
+    const normalized = passphraseKdfInput(passphrase, "bip39_passphrase");
     const stretchSalt = sha256Parts(utf8ToBytes(`${SPEC_VERSION}:bip39-pw-salt:`), root);
     const stretched = pbkdf2(sha512, normalized, stretchSalt, { c: BIP39_PBKDF2_ITERATIONS, dkLen: PRK_BYTES });
     extractSalt = sha256Parts(

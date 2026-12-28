@@ -19,8 +19,11 @@ Every check is a read-only JSON-RPC request. For each requested network:
 - `evm_opcodes`: a read-only creation `eth_call` runs `PUSH0` and `MCOPY` and
   returns the word one, so a network without either opcode does not pass;
 - `sha256_precompile`: `0x02` returns the SHA-256 digest of the empty input;
-- `block_gas_limit`: the `gasLimit` of the latest block is at least 6,000,000,
-  the minimum to deploy the core and create an account. Below 16,777,216, the
+- `block_gas_limit`: the `gasLimit` of the latest block is at least 6,000,000.
+  When the `CALL` probe detects repricing, a read-only creation estimate
+  measures the extra gas to deposit a runtime the size of `GlauxAccount`.
+  Its increase over reference pricing raises the floor. An unavailable
+  estimate in this case fails the check. Below 16,777,216, the
   capacity of a full 16-signature post-quantum recovery, the network passes with
   a warning. A transaction gas cap below the block limit is not detected.
 
@@ -142,8 +145,12 @@ EVM_OPCODES_INITCODE = "0x5f5f5f5e60015f5260205ff3"
 SHA256_PRECOMPILE = "0x0000000000000000000000000000000000000002"
 #: SHA-256 digest of the empty input.
 SHA256_EMPTY_DIGEST = "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-#: Smallest block gas limit that fits the core deployment and an account creation.
+#: Smallest block gas limit for the core deployment and an account creation at reference pricing.
 MIN_BLOCK_GAS_LIMIT = 6_000_000
+#: PUSH2 22956 PUSH0 RETURN deposits 22,956 zero bytes, the largest core runtime in the candidate manifest.
+DEPLOYMENT_GAS_PROBE = "0x6159ac5ff3"
+#: Reference gas of the probe, including transaction creation, calldata, initcode, memory expansion and code deposit.
+REFERENCE_DEPLOYMENT_PROBE_GAS = 4_647_447
 #: Block gas limit that fits a full 16-signature post-quantum recovery; a lower one is a warning.
 FULL_RECOVERY_BLOCK_GAS_LIMIT = 16_777_216
 
@@ -440,7 +447,7 @@ def _check_sha256(call: Callable[[str, list[Any]], Any]) -> Check:
 
 
 def _check_block_gas_limit(call: Callable[[str, list[Any]], Any]) -> Check:
-    """Require the gas limit of the latest block to reach `MIN_BLOCK_GAS_LIMIT`."""
+    """Read the latest block gas limit and check the reference floor."""
     block = call("eth_getBlockByNumber", ["latest", False])
     if not isinstance(block, dict):
         raise ValueError("malformed block result")
@@ -454,6 +461,24 @@ def _check_block_gas_limit(call: Callable[[str, list[Any]], Any]) -> Check:
         "minimum": MIN_BLOCK_GAS_LIMIT,
         "full_recovery": FULL_RECOVERY_BLOCK_GAS_LIMIT,
     }
+
+
+def _scale_block_gas_floor(
+    call: Callable[[str, list[Any]], Any], detail: dict[str, Any], call_overhead: dict[str, Any]
+) -> bool:
+    """Add the measured change in creation gas to the reference deployment budget."""
+    prices = (call_overhead.get(name) for name in ("state_creation_call_gas", "cold_access_gas"))
+    if any(price and price["measured"] > price["reference"] for price in prices):
+        try:
+            estimate = _quantity(call("eth_estimateGas", [{"data": DEPLOYMENT_GAS_PROBE}]))
+            if estimate == 0:
+                raise ValueError("gas estimate must be positive")
+        except (RpcError, ValueError) as exc:
+            detail["error"] = f"deployment gas estimate unavailable ({exc})"
+            return False
+        detail["creation_estimate"] = estimate
+        detail["minimum"] += max(0, estimate - REFERENCE_DEPLOYMENT_PROBE_GAS)
+    return detail["gas_limit"] >= detail["minimum"]
 
 
 def extract_manifest_nodes(manifest: dict[str, Any]) -> tuple[list[dict[str, str]], str]:
@@ -800,7 +825,6 @@ def qualify_network(
         ("logs_window", lambda: _check_logs(call, head)),
         ("evm_opcodes", lambda: _check_evm_opcodes(call)),
         ("sha256_precompile", lambda: _check_sha256(call)),
-        ("block_gas_limit", lambda: _check_block_gas_limit(call)),
     )
     checks = []
     warnings = []
@@ -816,19 +840,27 @@ def qualify_network(
             if (allow_software_p256 or core_only) and not strict_p256:
                 ok = True
                 warnings.append("p256_precompile: 0x100 returned empty replies, using the Glaux software verifier")
-        if name == "block_gas_limit" and ok and detail["gas_limit"] < FULL_RECOVERY_BLOCK_GAS_LIMIT:
-            warnings.append(
-                f"block_gas_limit: the block gas limit of {detail['gas_limit']} is below "
-                f"{FULL_RECOVERY_BLOCK_GAS_LIMIT}, the capacity of a full 16-signature post-quantum recovery"
-            )
         if core_only and name in OPTIONAL_CHECKS and not ok:
             warnings.append(f"{name}: optional check failed in core-only qualification")
         checks.append({"name": name, "ok": ok, "detail": detail})
-    # The probe runs last; an exceeded bound and an unavailable probe both fail the check.
+    try:
+        gas_ok, gas_detail = _check_block_gas_limit(call)
+    except (RpcError, ValueError) as exc:
+        gas_ok, gas_detail = False, {"error": redact(str(exc), url)}
+
     try:
         call_overhead, overhead_warnings = _probe_call_overhead(call)
     except (RpcError, ValueError) as exc:
         call_overhead, overhead_warnings = unavailable_call_overhead(redact(str(exc), url))
+
+    if "gas_limit" in gas_detail:
+        gas_ok = _scale_block_gas_floor(call, gas_detail, call_overhead)
+    if gas_ok and gas_detail["gas_limit"] < FULL_RECOVERY_BLOCK_GAS_LIMIT:
+        warnings.append(
+            f"block_gas_limit: the block gas limit of {gas_detail['gas_limit']} is below "
+            f"{FULL_RECOVERY_BLOCK_GAS_LIMIT}, the capacity of a full 16-signature post-quantum recovery"
+        )
+    checks.append({"name": "block_gas_limit", "ok": gas_ok, "detail": gas_detail})
     checks.append(
         {"name": "call_overhead", "ok": call_overhead["status"] == STATUS_WITHIN, "detail": call_overhead}
     )

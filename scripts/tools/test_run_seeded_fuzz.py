@@ -42,7 +42,7 @@ def campaign_args(report, *extra):
 
 
 @pytest.fixture
-def campaign(monkeypatch, tmp_path):
+def mocked_campaign(monkeypatch, tmp_path):
     monkeypatch.setattr(fuzz, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(fuzz, "monotonic", Mock(return_value=0.0))
     command = Mock()
@@ -58,6 +58,14 @@ def campaign(monkeypatch, tmp_path):
     return run, command, report
 
 
+@pytest.fixture
+def campaign(monkeypatch, mocked_campaign):
+    # Keep fixtures for individual Forge outcomes small.
+    monkeypatch.setattr(fuzz, "MIN_FUZZ_TESTS", dict.fromkeys(fuzz.PROFILES, 1))
+    monkeypatch.setattr(fuzz, "MIN_INVARIANT_TESTS", 1)
+    return mocked_campaign
+
+
 @pytest.mark.parametrize("seed", [SEED, "0x" + "0" * 64, "0x" + "F" * 64])
 def test_seed_preserves_exact_hex(seed):
     assert fuzz.parse_seed(seed) == seed
@@ -69,14 +77,17 @@ def test_invalid_seed(seed):
         fuzz.parse_seed(seed)
 
 
-@pytest.mark.parametrize("runs", [1, fuzz.DEFAULT_RUNS, fuzz.MAX_RUNS])
+@pytest.mark.parametrize("runs", [2, fuzz.DEFAULT_RUNS, fuzz.MAX_RUNS])
 def test_valid_run_count(runs):
     assert fuzz.parse_runs(str(runs)) == runs
 
 
 @pytest.mark.parametrize(
     "runs",
-    ["", "0", "00008", "-1", str(fuzz.MAX_RUNS + 1), "1.5", "1e3", " 8", pytest.param("9" * 5000, id="oversized")],
+    [
+        "", "0", "1", "00008", "-1", str(fuzz.MAX_RUNS + 1), "1.5", "1e3", " 8",
+        pytest.param("9" * 5000, id="oversized"),
+    ],
 )
 def test_invalid_run_count(runs):
     with pytest.raises(argparse.ArgumentTypeError):
@@ -127,11 +138,11 @@ def test_both_offline_profiles(campaign, monkeypatch, tmp_path):
 
 def test_report_is_deterministic_and_preserves_inline_runs(campaign):
     run, _, report = campaign
-    assert run(BUILD_OK, forge_result("Success"), BUILD_OK, forge_result("Success", "Skipped", runs=4096)) == 0
+    assert run(BUILD_OK, forge_result("Success"), BUILD_OK, forge_result("Success", runs=4096)) == 0
     first = report.read_bytes()
     assert run(
         BUILD_OK, forge_result("Success", duration="2ms"),
-        BUILD_OK, forge_result("Success", "Skipped", runs=4096, duration="3ms"),
+        BUILD_OK, forge_result("Success", runs=4096, duration="3ms"),
     ) == 0
     assert report.read_bytes() == first
     assert first.endswith(b"\n")
@@ -146,11 +157,52 @@ def test_report_is_deterministic_and_preserves_inline_runs(campaign):
                 "duration_seconds": 0.0,
             },
             "osaka": {
-                "passed": 1, "failed": 0, "skipped": 1, "returncode": 0, "status": "passed",
+                "passed": 1, "failed": 0, "skipped": 0, "returncode": 0, "status": "passed",
                 "run_overrides": {f"{SUITE} testFuzz_case0(uint256)": 4096}, "duration_seconds": 0.0,
             },
         },
     }
+
+
+@pytest.mark.parametrize("phase", ["fuzz", "invariant"])
+def test_unexpected_skip_fails_even_with_a_pass(campaign, capsys, phase):
+    run, _, report = campaign
+    arguments = campaign_args(report, "--profile", "prague", "--include-invariants")
+    fuzzed = forge_result("Success", "Skipped") if phase == "fuzz" else forge_result("Success")
+    invariants = invariant_result("Success", "Skipped") if phase == "invariant" else invariant_result("Success")
+    assert run(BUILD_OK, fuzzed, invariants, arguments=arguments) == 1
+    profile = json.loads(report.read_bytes())["profiles"]["prague"]
+    result = profile if phase == "fuzz" else profile["invariants"]
+    assert (result["status"], result["passed"], result["skipped"], result["returncode"]) == ("failed", 1, 1, 0)
+    assert f"{SUITE} " in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("profile", "fuzz_tests"), [("prague", 147), ("osaka", 144)])
+def test_ci_phase_minimums(mocked_campaign, capsys, profile, fuzz_tests):
+    run, _, report = mocked_campaign
+    summary = report.with_suffix(".md")
+    arguments = [
+        "--profile", profile, "--include-invariants", "--persist-failures-dir", str(report.parent / "failures"),
+        "--out-json", str(report), "--out-summary", str(summary), "--fuzz-runs=1024", f"--fuzz-seed={SEED}",
+    ]
+    fuzzed = forge_result(*(["Success"] * fuzz_tests), runs=1024)
+    invariants = invariant_result(*(["Success"] * 4))
+    assert run(BUILD_OK, fuzzed, invariants, arguments=arguments) == 0
+    missing_fuzz_test = forge_result(*(["Success"] * (fuzz_tests - 1)), runs=1024)
+    assert run(BUILD_OK, missing_fuzz_test, invariants, arguments=arguments) == 1
+    assert json.loads(report.read_bytes())["profiles"][profile]["status"] == "error"
+    assert run(BUILD_OK, fuzzed, invariant_result("Success", "Success", "Success"), arguments=arguments) == 1
+    assert json.loads(report.read_bytes())["profiles"][profile]["invariants"]["status"] == "error"
+    stderr = capsys.readouterr().err
+    assert f"{fuzz_tests - 1} fuzz tests passed (minimum {fuzz_tests})" in stderr
+    assert "3 invariant tests passed (minimum 4)" in stderr
+
+
+def test_one_reported_fuzz_run_fails_closed(campaign, capsys):
+    run, _, report = campaign
+    arguments = campaign_args(report, "--profile", "prague")
+    assert run(BUILD_OK, forge_result("Success", runs=1), arguments=arguments) == 1
+    assert "must report at least 2 fuzz runs" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("statuses, returncode, failed", [(("Success",), 7, 0), (("Success", "Failure"), 1, 1)])
@@ -180,7 +232,7 @@ def test_all_skipped_profile_is_an_error(campaign):
     assert run(BUILD_OK, skipped, BUILD_OK, forge_result("Success")) == 1
     profiles = json.loads(report.read_bytes())["profiles"]
     assert profiles["prague"] == {
-        "status": "error", "returncode": 0, "passed": 0, "failed": 0, "skipped": 2, "run_overrides": {},
+        "status": "failed", "returncode": 0, "passed": 0, "failed": 0, "skipped": 2, "run_overrides": {},
         "duration_seconds": 0.0,
     }
     assert profiles["osaka"]["status"] == "passed"
@@ -233,7 +285,7 @@ def test_dry_run_uses_commit_seed_and_does_not_invoke_forge(campaign, capsys):
     assert f"forge test --offline --fuzz-runs {fuzz.DEFAULT_RUNS} --fuzz-seed {seed}" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("args", [["--fuzz-runs", "0"], ["--fuzz-seed", "0x1234"]])
+@pytest.mark.parametrize("args", [["--fuzz-runs", "0"], ["--fuzz-runs", "1"], ["--fuzz-seed", "0x1234"]])
 def test_invalid_cli_arguments_exit_two(campaign, args):
     run, command, report = campaign
     with pytest.raises(SystemExit) as exc:
@@ -401,7 +453,7 @@ def test_invariant_depth_is_recorded_when_forge_reports_it(campaign):
     [
         pytest.param(subprocess.CompletedProcess(["forge"], 0, stdout="{}"), "error", 0, id="no-match"),
         pytest.param(subprocess.CompletedProcess(["forge"], 0, stdout="No tests"), "error", 0, id="not-json"),
-        pytest.param(invariant_result("Skipped"), "error", 1, id="all-skipped"),
+        pytest.param(invariant_result("Skipped"), "failed", 1, id="all-skipped"),
         pytest.param(invariant_result("Success", runs=0), "error", 0, id="zero-runs"),
         pytest.param(invariant_result("Success", calls=None), "error", 0, id="invalid-calls"),
         pytest.param(invariant_result("Success", reverts=-1), "error", 0, id="invalid-reverts"),

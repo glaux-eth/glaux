@@ -87,6 +87,31 @@ def test_allowlist_scopes_exact_regex_and_target_rule() -> None:
     assert set(entry) <= {"description", "targetRules", "regexTarget", "regexes"}
 
 
+def assert_path_allowlist(allowlists: list[dict[str, object]]) -> None:
+    """Require the two approved blocks and the exact generated-vector paths."""
+    assert len(allowlists) == 2
+    path_allowlists = [entry for entry in allowlists if "paths" in entry]
+    assert len(path_allowlists) == 1
+    entry = path_allowlists[0]
+    assert entry["paths"] == [r"^test/vectors/.*\.json$", r"^test/birthpq-vectors/.*\.json$", r"^test/sequences/"]
+    assert set(entry) <= {"description", "paths"}
+
+
+def test_allowlist_scopes_exact_generated_vector_paths() -> None:
+    config = tomllib.loads(CONFIG.read_text(encoding="utf-8"))
+    assert_path_allowlist(config["allowlists"])
+
+
+def test_rejects_an_extra_allowlisted_path() -> None:
+    config = tomllib.loads(CONFIG.read_text(encoding="utf-8"))
+    allowlists = config["allowlists"]
+    entry = next(entry for entry in allowlists if "paths" in entry)
+    entry["paths"].append(r"^src/")
+
+    with pytest.raises(AssertionError, match=r"\^src/"):
+        assert_path_allowlist(allowlists)
+
+
 def test_ignores_only_the_exact_solidity_constant(gitleaks: str, tmp_path: Path) -> None:
     status, rules = scan_fixture(gitleaks, tmp_path, "G.KIND_SECP256K1_RAW")
 

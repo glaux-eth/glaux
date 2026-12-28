@@ -290,7 +290,8 @@ contract HandlerMock is NonceFault {
 
 contract FalconVerifierMock {
     function verify(bytes32 digest, bytes calldata key, bytes calldata signature) external pure returns (bool) {
-        return key.length == 1024 && signature.length == 666 && bytes32(signature[:32]) == digest;
+        return key.length == 1024 && signature.length == 666 && bytes32(signature[:32]) == digest
+            && bytes32(signature[32:64]) == keccak256(key);
     }
 }
 
@@ -338,6 +339,12 @@ abstract contract ModuleFixture is Test {
         op.nonce = uint256(uint160(address(smart))) << 96;
         op.callData = wrap ? abi.encodePacked(IUserOpExecution.executeUserOp.selector, payload) : payload;
         op.signature = abi.encodePacked(smart, ns, gen, hex"42");
+    }
+
+    function _expectConstructorRevert(string memory artifact, bytes memory args, bytes4 reason) internal {
+        bytes memory init = bytes.concat(vm.getCode(artifact), args);
+        vm.expectRevert(reason);
+        assembly ("memory-safe") { pop(create(0, add(init, 32), mload(init))) }
     }
 }
 
@@ -650,7 +657,7 @@ contract AdapterLifecycleTest is ModuleFixture {
     }
 }
 
-contract FalconPolicyTest is ModuleFixture {
+abstract contract FalconPolicyFixture is ModuleFixture {
     FalconSessionValidator internal falcon;
     bytes32 internal constant SESSION = keccak256("session");
     address internal constant SPONSOR = address(0x9876);
@@ -667,50 +674,57 @@ contract FalconPolicyTest is ModuleFixture {
         _configure(true, 1, _inits(true));
     }
 
-    function _inits(bool active) private view returns (ModuleInit[] memory inits) {
+    function _inits(bool active) internal view returns (ModuleInit[] memory inits) {
         FalconSessionValidator.SessionConfig[] memory configs =
             new FalconSessionValidator.SessionConfig[](active ? 1 : 0);
         if (active) {
             FalconSessionValidator.Permission[] memory perms = new FalconSessionValidator.Permission[](2);
             perms[0] = FalconSessionValidator.Permission(address(target), target.ping.selector);
             perms[1] = FalconSessionValidator.Permission(address(target), target.reject.selector);
-            bytes32[32] memory words;
-            for (uint256 i; i < words.length; ++i) {
-                words[i] = bytes32(i + 1);
-            }
-            configs[0] =
-                FalconSessionValidator.SessionConfig(SESSION, abi.encode(words), EXPIRY, 100, 150, SPONSOR, perms);
+            configs[0] = FalconSessionValidator.SessionConfig(SESSION, _publicKey(1), EXPIRY, 100, 150, SPONSOR, perms);
         }
         inits = new ModuleInit[](1);
         inits[0] = _init(1, address(falcon), abi.encode(configs));
     }
 
+    function _publicKey(uint256 firstWord) internal pure returns (bytes memory) {
+        bytes32[32] memory words;
+        for (uint256 i; i < words.length; ++i) {
+            words[i] = bytes32(firstWord + i);
+        }
+        return abi.encode(words);
+    }
+
+    function _sessionSignature(bytes32 ns, uint64 gen, bytes32 hash, bytes32 keyHash)
+        internal
+        view
+        returns (bytes memory)
+    {
+        bytes32 digest = keccak256(
+            abi.encode(
+                "erc7579.glaux.falcon-session.v1", block.chainid, address(core), address(falcon), ns, gen, SESSION, hash
+            )
+        );
+        return abi.encodePacked(SESSION, digest, keyHash, new bytes(602));
+    }
+
     function _op(bytes memory payload, bool wrapped, uint256 hash)
-        private
+        internal
         view
         returns (PackedUserOperation memory op)
     {
         (bytes32 ns, uint64 gen) = account.validatorContext(address(falcon));
         op.sender = address(core);
         op.callData = wrapped ? abi.encodePacked(IUserOpExecution.executeUserOp.selector, payload) : payload;
-        bytes32 digest = keccak256(
-            abi.encode(
-                "erc7579.glaux.falcon-session.v1",
-                block.chainid,
-                address(core),
-                address(falcon),
-                ns,
-                gen,
-                SESSION,
-                bytes32(hash)
-            )
-        );
-        op.signature = abi.encodePacked(falcon, ns, gen, SESSION, digest, new bytes(634));
+        op.signature =
+            abi.encodePacked(falcon, ns, gen, _sessionSignature(ns, gen, bytes32(hash), keccak256(_publicKey(1))));
         op.accountGasLimits = bytes32((uint256(2) << 128) | 3);
         op.preVerificationGas = 5;
         op.gasFees = bytes32(uint256(1));
     }
+}
 
+contract FalconPolicyTest is FalconPolicyFixture {
     function testZeroValueGasBudgetAndLaneEnforced() public {
         PackedUserOperation memory op = _op(_native(abi.encodeCall(target.ping, ()), 0), false, 1);
         op.gasFees = bytes32(uint256(type(uint128).max));
@@ -824,6 +838,49 @@ contract FalconPolicyTest is ModuleFixture {
         assertEq(ep.validate(op, bytes32(uint256(1)), 0), 1);
     }
 
+    function testFalconSessionRefusesErc1271DirectlyAndThroughAdapter() public {
+        bytes32 hash = bytes32(uint256(1));
+        PackedUserOperation memory op = _op(_native(abi.encodeCall(target.ping, ()), 0), false, uint256(hash));
+        assertEq(ep.validate(op, hash, 0), uint256(EXPIRY) << 160);
+
+        (bytes32 ns, uint64 gen) = account.validatorContext(address(falcon));
+        bytes memory sig = _sessionSignature(ns, gen, hash, keccak256(_publicKey(1)));
+        assertEq(falcon.isValidSignatureWithSender(address(this), hash, sig), bytes4(0xffffffff));
+        vm.expectCall(address(falcon), abi.encodeCall(falcon.isValidSignatureWithSender, (address(this), hash, sig)), 1);
+        assertEq(
+            ISignatureAccount(address(account)).isValidSignature(hash, abi.encodePacked(falcon, sig)),
+            bytes4(0xffffffff)
+        );
+    }
+
+    function testFalconVerificationBindsTheRegisteredSessionKey() public {
+        bytes32 hash = bytes32(uint256(1));
+        bytes32 otherKeyHash = keccak256(_publicKey(101));
+        bytes memory payload = _native(abi.encodeCall(target.ping, ()), 0);
+        PackedUserOperation memory op = _op(payload, false, uint256(hash));
+        assertEq(ep.validate(op, hash, 0), uint256(EXPIRY) << 160);
+
+        (bytes32 ns, uint64 gen) = account.validatorContext(address(falcon));
+        op.signature = abi.encodePacked(falcon, ns, gen, _sessionSignature(ns, gen, hash, otherKeyHash));
+        assertEq(ep.validate(op, hash, 0), 1, "different key");
+        op.signature = abi.encodePacked(falcon, ns, gen, _sessionSignature(ns, gen, hash, keccak256(new bytes(1024))));
+        assertEq(ep.validate(op, hash, 0), 1, "zero key");
+
+        ModuleInit[] memory inits = _inits(true);
+        FalconSessionValidator.SessionConfig[] memory configs =
+            abi.decode(inits[0].initData, (FalconSessionValidator.SessionConfig[]));
+        configs[0].publicKey = _publicKey(101);
+        inits[0].initData = abi.encode(configs);
+        _configure(true, 2, inits);
+        op = _op(payload, false, uint256(hash));
+        assertEq(ep.validate(op, hash, 0), 1, "key from the previous namespace");
+        (ns, gen) = account.validatorContext(address(falcon));
+        op.signature = abi.encodePacked(falcon, ns, gen, _sessionSignature(ns, gen, hash, otherKeyHash));
+        assertEq(ep.validate(op, hash, 0), uint256(EXPIRY) << 160);
+    }
+}
+
+contract FalconLifecycleTest is FalconPolicyFixture {
     function _assertContextCleared(address module) private view {
         (bytes32 ns, uint64 generation) = impl.installContext(address(core), module);
         assertEq(ns, bytes32(0));
@@ -1119,8 +1176,9 @@ contract ReentrantAndRevertingHandler {
 contract AdapterAndFalconBranchCoverageTest is ModuleFixture {
     function testAdapterAdminRegistryHookAndFallbackBranches() public {
         // Constructor zero checks.
-        vm.expectRevert(Glaux7579Adapter.Unauthorized.selector);
-        new Glaux7579Adapter(address(0));
+        _expectConstructorRevert(
+            "Glaux7579Adapter.sol:Glaux7579Adapter", abi.encode(address(0)), Glaux7579Adapter.Unauthorized.selector
+        );
 
         // Direct call to isValidSignature (msg.sender != CHECKS) and _frame (address(this) == SELF).
         vm.expectRevert(Glaux7579Adapter.Unauthorized.selector);
@@ -1207,7 +1265,9 @@ contract AdapterAndFalconBranchCoverageTest is ModuleFixture {
             bytes4(0xffffffff)
         );
     }
+}
 
+contract AdapterValidationBranchCoverageTest is ModuleFixture {
     function testAdapterValidationTicketAndExecutionBranches() public {
         SmartSessionsMock smart2 = new SmartSessionsMock();
         BadReturnValidator badVal = new BadReturnValidator();
@@ -1279,14 +1339,23 @@ contract AdapterAndFalconBranchCoverageTest is ModuleFixture {
         vm.expectRevert(Glaux7579Adapter.InvalidTicket.selector);
         account.executeUserOp(opA, bytes32(0));
     }
+}
 
+contract FalconBranchCoverageTest is ModuleFixture {
     function testFalconDefensiveBranches() public {
         // Constructor inadmissible verifier.
-        vm.expectRevert(FalconSessionValidator.InvalidSession.selector);
-        new FalconSessionValidator(address(0), bytes32(0));
+        _expectConstructorRevert(
+            "FalconSessionValidator.sol:FalconSessionValidator",
+            abi.encode(address(0), bytes32(0)),
+            FalconSessionValidator.InvalidSession.selector
+        );
 
         FalconVerifierMock verifier = new FalconVerifierMock();
-        FalconSessionValidator falcon = new FalconSessionValidator(address(verifier), address(verifier).codehash);
+        FalconSessionValidator falcon = FalconSessionValidator(
+            vm.deployCode(
+                "FalconSessionValidator.sol:FalconSessionValidator", abi.encode(verifier, address(verifier).codehash)
+            )
+        );
 
         bytes32 session = keccak256("cov-session");
         bytes32[32] memory pkWords;

@@ -13,6 +13,7 @@ ROOT = CHECK.resolve().parents[2]
 DEFAULT = "foundry.toml"
 OSAKA = "foundry.osaka.toml"
 WORKFLOW = ".github/workflows/ci.yml"
+FUZZ_WORKFLOW = ".github/workflows/fuzz-assurance.yml"
 ORACLE = "lib/p256-verifier/src/P256Verifier.sol"
 ORACLE_SOURCES = (
     ORACLE,
@@ -27,6 +28,7 @@ ANCHORS = (
 )
 TEST_PRAGMA = "pragma solidity =0.8.28;\n"
 HEADER = "[profile.default]\n"
+PROFILE_SETTINGS = 'evm_version = "prague"\noptimizer = true\noptimizer_runs = 10000\nbytecode_hash = "none"\n'
 SOURCE_PIN = """[[profile.default.compilation_restrictions]]
 paths = "{src,script}/**"
 version = "=0.8.28"
@@ -40,7 +42,7 @@ name = "via-ir"
 via_ir = true
 
 """
-CONFIG = HEADER + IR_PROFILE + SOURCE_PIN + "\n" + ORACLE_PIN
+CONFIG = HEADER + PROFILE_SETTINGS + IR_PROFILE + SOURCE_PIN + "\n" + ORACLE_PIN
 WORKFLOW_HEADER = "name: CI\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n"
 SOLC_BUILDS = "for build in 0.8.21+commit.d9974bed 0.8.28+commit.7893614a; do"
 SOLC_URL = "https://binaries.soliditylang.org/linux-amd64/solc-linux-amd64-v$build"
@@ -82,6 +84,7 @@ def repo(tmp_path: Path) -> Path:
     (tmp_path / "test/A.t.sol").write_text(TEST_PRAGMA, encoding="utf-8")
     (tmp_path / WORKFLOW).parent.mkdir(parents=True)
     write_workflow(tmp_path, "forge build --offline")
+    (tmp_path / FUZZ_WORKFLOW).write_bytes((ROOT / FUZZ_WORKFLOW).read_bytes())
     return tmp_path
 
 
@@ -102,6 +105,38 @@ def test_approved_compiler_pins_pass(repo: Path) -> None:
     result = check(repo)
     assert result.returncode == 0, result.stderr
     assert "OK" in result.stdout
+
+
+@pytest.mark.parametrize("filename", [DEFAULT, OSAKA])
+@pytest.mark.parametrize(
+    ("original", "replacement"),
+    [
+        ('evm_version = "prague"', 'evm_version = "osaka"'),
+        ("optimizer = true", "optimizer = false"),
+        ("optimizer = true", "optimizer = 1"),
+        ("optimizer_runs = 10000", "optimizer_runs = 200"),
+        ("optimizer_runs = 10000", "optimizer_runs = 10000.0"),
+        ('bytecode_hash = "none"', 'bytecode_hash = "ipfs"'),
+        ('bytecode_hash = "none"', ""),
+    ],
+)
+def test_rejects_changes_to_default_profile_pins(
+    repo: Path, filename: str, original: str, replacement: str
+) -> None:
+    path = repo / filename
+    path.write_text(path.read_text(encoding="utf-8").replace(original, replacement), encoding="utf-8")
+    assert_rejected(repo, filename, f"profile.default.{original.split()[0]} must be")
+
+
+@pytest.mark.parametrize("prefix", ["", "[profile.release]\n"])
+def test_rejects_profile_pin_overrides_even_when_both_configs_agree(repo: Path, prefix: str) -> None:
+    for filename in (DEFAULT, OSAKA):
+        path = repo / filename
+        config = path.read_text(encoding="utf-8")
+        override = 'evm_version = "osaka"\n'
+        config = f"{config}\n{prefix}{override}" if prefix else override + config
+        path.write_text(config, encoding="utf-8")
+    assert_rejected(repo, DEFAULT, "evm_version must be")
 
 
 @pytest.mark.parametrize(
@@ -411,7 +446,7 @@ def test_rejects_overrides_in_yaml_env_with_and_github_env(repo: Path, workflow_
         (CONFIG.replace(ORACLE_PIN, ""), "compilation_restrictions"),
         (CONFIG.replace(HEADER, HEADER + "auto_detect_solc = true\n"), "auto_detect_solc"),
         (
-            HEADER + IR_PROFILE + ORACLE_PIN + "\n" + SOURCE_PIN,
+            HEADER + PROFILE_SETTINGS + IR_PROFILE + ORACLE_PIN + "\n" + SOURCE_PIN,
             "compilation_restrictions",
         ),
     ],
@@ -432,7 +467,7 @@ def test_rejects_removing_approved_ir_from_both_profiles(repo: Path, block: str,
     assert_rejected(repo, DEFAULT, key)
 
 
-@pytest.mark.parametrize("filename", [DEFAULT, OSAKA, *ORACLE_SOURCES, *ANCHORS, WORKFLOW])
+@pytest.mark.parametrize("filename", [DEFAULT, OSAKA, *ORACLE_SOURCES, *ANCHORS, WORKFLOW, FUZZ_WORKFLOW])
 def test_missing_required_input_fails(repo: Path, filename: str) -> None:
     (repo / filename).unlink()
     assert_rejected(repo, filename, "cannot read")
@@ -458,8 +493,11 @@ def test_malformed_toml_fails(repo: Path, filename: str) -> None:
         (CONFIG.replace(HEADER, HEADER + "auto_detect_solc = 1\n"), "auto_detect_solc"),
         (CONFIG.replace(HEADER, HEADER + 'auto_detect_solc = "true"\n'), "auto_detect_solc"),
         (CONFIG.replace(HEADER, HEADER + "via_ir = true\nvia_ir = false\n"), "invalid TOML"),
-        (HEADER + 'additional_compiler_profiles = "via-ir"\n' + SOURCE_PIN, "additional_compiler_profiles"),
-        (HEADER + 'compilation_restrictions = ["src/**"]\n', "compilation_restrictions"),
+        (
+            HEADER + PROFILE_SETTINGS + 'additional_compiler_profiles = "via-ir"\n' + SOURCE_PIN,
+            "additional_compiler_profiles",
+        ),
+        (HEADER + PROFILE_SETTINGS + 'compilation_restrictions = ["src/**"]\n', "compilation_restrictions"),
         (CONFIG.replace('name = "via-ir"\n', ""), "additional_compiler_profiles"),
     ],
 )
@@ -489,9 +527,9 @@ def write_workflow_text(repo: Path, body: str, *, header: str = STEPS_HEADER) ->
     (repo / WORKFLOW).write_text(header + SOLC_STEP + body, encoding="utf-8")
 
 
-def replace_in_workflow(repo: Path, old: str, new: str) -> None:
+def replace_in_workflow(repo: Path, old: str, new: str, *, filename: str = WORKFLOW) -> None:
     """Change the fixture workflow after requiring the old text to be present."""
-    path = repo / WORKFLOW
+    path = repo / filename
     text = path.read_text(encoding="utf-8")
     assert old in text
     path.write_text(text.replace(old, new, 1), encoding="utf-8")
@@ -502,9 +540,8 @@ def test_ok_message_names_the_pin_set(repo: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert "SOL-2026-7" in result.stdout
     assert "4 oracle sources, 3 anchors, 1 test pragmas" in result.stdout
-    assert CHECK.read_text(encoding="utf-8").startswith(
-        '"""Check the SOL-2026-7 compiler pins in the Foundry settings, pinned sources and CI workflow.'
-    )
+    assert WORKFLOW in result.stdout
+    assert FUZZ_WORKFLOW in result.stdout
 
 
 @pytest.mark.parametrize(
@@ -754,10 +791,11 @@ def test_rejects_case_aliases_of_an_anchor(repo: Path, monkeypatch: pytest.Monke
         (f"          {SOLC_BUILDS}\n", f"          {SOLC_BUILDS}\n          {SOLC_BUILDS}\n"),
     ],
 )
-def test_rejects_altered_solc_download_pins(repo: Path, old: str, new: str) -> None:
-    replace_in_workflow(repo, old, new)
+@pytest.mark.parametrize("filename", [WORKFLOW, FUZZ_WORKFLOW])
+def test_rejects_altered_solc_download_pins(repo: Path, old: str, new: str, filename: str) -> None:
+    replace_in_workflow(repo, old, new, filename=filename)
 
-    assert_rejected(repo, WORKFLOW, "solc download pin")
+    assert_rejected(repo, filename, "solc download pin")
 
 
 def test_rejects_a_workflow_without_any_download_pin(repo: Path) -> None:
@@ -771,6 +809,25 @@ def test_download_pin_check_does_not_hide_the_override_scan(repo: Path, run: str
     write_workflow(repo, f"{run} --via-ir")
 
     assert_rejected(repo, WORKFLOW, "--via-ir")
+
+
+@pytest.mark.parametrize(
+    ("run", "marker"),
+    [
+        ("forge test --via-ir", "--via-ir"),
+        ("forge test --evm-version=osaka", "--evm-version"),
+        ("forge test --optimize", "--optimize"),
+        ("forge test --optimizer-runs=1", "--optimizer-runs"),
+        ("forge test --no-optimize", "--no-optimize"),
+        ("FOUNDRY_SOLC=0.8.21 forge test", "FOUNDRY_SOLC"),
+        ("DAPP_SOLC_VERSION=0.8.21 forge test", "DAPP_SOLC_VERSION"),
+        ('forge test --profile "$PROFILE" --include-invariants', "--profile"),
+    ],
+)
+def test_rejects_compiler_overrides_in_fuzz_assurance(repo: Path, run: str, marker: str) -> None:
+    replace_in_workflow(repo, 'python -B scripts/tools/run_seeded_fuzz.py "${args[@]}"', run, filename=FUZZ_WORKFLOW)
+
+    assert_rejected(repo, FUZZ_WORKFLOW, marker)
 
 
 def test_checks_the_live_tree() -> None:
