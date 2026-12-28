@@ -480,6 +480,7 @@ export {
   type PqReserveCustodySlot,
   type PqSeedEnvelope,
   type PqWrappingKey,
+  type SealPqSeedOptions,
   PQ_HEALTHCHECK_CONTEXT,
   createPqHealthcheckChallenge,
   openCustodiedSlhSigner,
@@ -873,8 +874,10 @@ export * from "./recovery/fanout.js";
 export * from "./guards/rpId.js";
 export * from "./intent/verifier.js";
 export {
-  type CompactPolicy, type ModuleInit, COMPACT_V2_SELECTORS, compute7579BootstrapPolicyHash,
-  compute7579Namespace, computeCompactPolicyHash, encodeCompactEnrollment,
+  type AddressLike, type CompactPolicy, type ModuleInit, COMPACT_V2_SELECTORS,
+  compute7579BootstrapOpeningV2, compute7579BootstrapPolicyHash, compute7579MigratedBootstrapPolicyHash,
+  compute7579Namespace, compute7579NamespaceV2, computeCompactPolicyHash, computeModuleActivationCommitment,
+  computeModuleActivationSpace, encodeCompactEnrollment,
 } from "./policy.js";
 export {
   type AddressCertificate, type AddressExpectations, type BirthProofMode, type VerifyAddressOptions,

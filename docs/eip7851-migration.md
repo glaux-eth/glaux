@@ -1,6 +1,6 @@
 # Same-address EOA migration (draft EIP-7851 and EIP-8151)
 
-These contracts are experimental R&D, off by default and outside the frozen `v0.6.0` core audit scope.
+These contracts are experimental R&D, off by default and outside the proposed frozen `v0.6.0` core audit scope.
 
 This page describes the opt-in contracts that move an existing externally owned account (EOA) to a post-quantum-only glaux account at the same address. They depend on two draft protocol changes, [EIP-7851](https://eips.ethereum.org/EIPS/eip-7851) and [EIP-8151](https://eips.ethereum.org/EIPS/eip-8151), which have yet to activate on Ethereum mainnet. Every measurement below comes from a local EVM simulation of those drafts.
 
@@ -68,6 +68,15 @@ With the two-key test vectors in [`vectors.py`](../test/modules/eip7851/vectors.
 The account delegates to the anchor clone, not to `GlauxAccount`. The clone's 52-byte runtime returns before any `DELEGATECALL` on empty calldata, so 2,300-gas ETH transfers succeed, and every other call reaches `GlauxAccount` the same way it does on a native clone. A delegation straight to `GlauxAccount` would behave differently on zero-value calls ([threat model](threat-model.md#guarantees-and-trust-boundaries)).
 
 After migration the account behaves as a native `n = 0` account in `MODE_PQ`. In the tests, classical `SEL_INIT` and `SEL_SPEND` revert with `BadState()`, plain ETH transfers in succeed, and a third party relays a two-key `pqSpend` that moves funds and advances the nonce. The account cannot originate transactions, so a relayer or bundler submits every operation, and the signed batch can reimburse it ([built-in post-quantum spend](post-quantum.md#built-in-post-quantum-spend)).
+
+### Activating modules after migration
+
+EIP-7851 migration overwrites the eight protected glaux slots. Other EOA storage persists. When installing `GlauxPqDailyModule`, `GlauxPqPolicyModule` or `Glaux7579Adapter` on the migrated EOA with `pqSetModule`, set `initPolicyHash` to `keccak256(abi.encode("glaux.module.activation.v1", chainId, account, opening))`. Use a fresh 256-bit random secret per account and chain, and keep it private until migration is final on that chain.
+
+- For the daily and policy modules, call `activate(opening)` on the account. The modules check the opening against `initPolicyHash` and bind their storage to the opening and module epoch.
+- For the ERC-7579 adapter, derive the opening from the `glaux.7579.bootstrap.v2` domain, a fresh secret salt and the hash of the initial module list. Call `bootstrapModules(salt, inits)` on the account to reveal the opening and initialize the adapter's `erc7579.glaux.v2` namespace.
+
+These modules require a valid opening before using their post-migration storage. The opening-bound namespaces isolate state left by earlier delegates. Native `n = 0` CREATE2 clones use their existing initialization paths without this activation step.
 
 ### `Glaux8151VouchModule`
 

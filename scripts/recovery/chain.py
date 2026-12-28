@@ -536,17 +536,26 @@ class Web3RpcClient:
             raw_logs = self._with_retry(lambda: self._w3.eth.get_logs(filter_params))  # type: ignore[arg-type]
         except (Web3Exception, OSError, ValueError, TypeError) as exc:
             raise _translate_rpc_error(exc, "eth_getLogs", self._rpc_url) from None
-        logs = [
-            RpcLog(
-                address=_to_bytes(entry["address"], "log.address", crypto.ADDRESS_LEN),
-                topics=tuple(_to_bytes(t, "log.topic", crypto.WORD_LEN) for t in entry["topics"]),
-                data=_to_bytes(entry["data"], "log.data"),
-                block_number=int(entry["blockNumber"]),
-                tx_hash=_to_bytes(entry["transactionHash"], "log.tx_hash", crypto.WORD_LEN),
-                log_index=int(entry["logIndex"]),
+        logs = []
+        for entry in raw_logs:
+            if entry.get("removed") is True:
+                raise ReorgError("eth_getLogs returned a removed log")
+            block_number = int(entry["blockNumber"])
+            if not from_block <= block_number <= to_block:
+                raise MalformedLogError(f"eth_getLogs returned block {block_number} outside [{from_block}, {to_block}]")
+            log_address = _to_bytes(entry["address"], "log.address", crypto.ADDRESS_LEN)
+            if address is not None and log_address != address:
+                raise MalformedLogError("eth_getLogs returned a log from outside the requested address")
+            logs.append(
+                RpcLog(
+                    address=log_address,
+                    topics=tuple(_to_bytes(t, "log.topic", crypto.WORD_LEN) for t in entry["topics"]),
+                    data=_to_bytes(entry["data"], "log.data"),
+                    block_number=block_number,
+                    tx_hash=_to_bytes(entry["transactionHash"], "log.tx_hash", crypto.WORD_LEN),
+                    log_index=int(entry["logIndex"]),
+                )
             )
-            for entry in raw_logs
-        ]
         logs.sort(key=lambda item: (item.block_number, item.log_index))
         return logs
 
@@ -993,36 +1002,127 @@ def _entry_payload_artifacts(
     return birth_out, updates, publish_count, pq_calls
 
 
-def _decode_entrypoint_user_ops(tx: RpcTx) -> tuple[_UserOp, ...] | None:
-    """Decode the user operations of an EntryPoint v0.7 bundle in execution order; `None` for any other call.
+_WORD_MODULUS: Final = 1 << (8 * crypto.WORD_LEN)
+_UINT64_MAX: Final = (1 << 64) - 1
+# ABI head sizes of a `PackedUserOperation` (nine words) and of a `UserOpsPerAggregator` (three words).
+_USER_OP_HEAD_LEN: Final = 9 * crypto.WORD_LEN
+_OPS_GROUP_HEAD_LEN: Final = 3 * crypto.WORD_LEN
+# Head words of the `bytes` members of a `PackedUserOperation`: initCode, callData, paymasterAndData, signature.
+_USER_OP_BYTES_WORDS: Final = (2, 3, 7, 8)
+# The byte strings of the user operations of the account are copied out of the bundle. A layout may point several
+# of them at the same calldata, so their total is capped at this many times the size of the bundle.
+_MAX_USER_OP_BYTES_FACTOR: Final = 8
+
+
+def _signed_word(value: int) -> int:
+    """Read a 256-bit word as the two's complement integer that the EVM compares with `slt` and `sgt`."""
+    return value - _WORD_MODULUS if value >> 255 else value
+
+
+def _calldata_word(data: bytes, position: int) -> int:
+    """Return the word that `calldataload(position)` reads: the bytes past the end of `data` read as zero."""
+    return int.from_bytes(data[position : position + crypto.WORD_LEN].ljust(crypto.WORD_LEN, b"\x00"), "big")
+
+
+def _calldata_tail(data: bytes, base: int, pointer: int, needed: int) -> int | None:
+    """Follow the tail pointer at `pointer` as Solidity follows it for a dynamic member read from calldata.
+
+    The pointer is a signed offset from `base`, and `needed` bytes must fit between the tail and the end of the
+    calldata. The tail position wraps at 2**256 as on the EVM. `None` when the access reverts.
+    """
+    offset = _calldata_word(data, pointer)
+    if _signed_word(offset) >= _signed_word((len(data) - base - needed + 1) % _WORD_MODULUS):
+        return None
+    return (base + offset) % _WORD_MODULUS
+
+
+def _calldata_sequence(data: bytes, base: int, pointer: int, item_len: int) -> tuple[int, int] | None:
+    """Return `(start, count)` of the `bytes` or the dynamic array whose tail pointer is at `pointer`.
+
+    `item_len` is 1 for `bytes` and one word for an array of dynamic elements. A sequence with a non-zero `count`
+    lies whole inside `data`. `None` when the access reverts.
+    """
+    position = _calldata_tail(data, base, pointer, crypto.WORD_LEN)
+    if position is None:
+        return None
+    count = _calldata_word(data, position)
+    start = (position + crypto.WORD_LEN) % _WORD_MODULUS
+    if count > _UINT64_MAX or _signed_word(start) > len(data) - count * item_len:
+        return None
+    return start, count
+
+
+def _decode_entrypoint_user_ops(tx: RpcTx, account: bytes) -> tuple[_UserOp, ...] | None:
+    """Decode the user operations of `account` in an EntryPoint v0.7 bundle, in execution order.
 
     `handleAggregatedOps` runs its aggregator groups in order and the operations of each group in order, so the
-    groups are flattened. Calldata that carries a bundle selector and does not decode raises
-    `MalformedCalldataError`.
+    groups are flattened. `None` for any other call.
+
+    The calldata is read as the EntryPoint reads it, not as a strict ABI decoder does. Anyone can send a bundle
+    and a bundler lays out the operations it relays, so a layout the EVM accepts must never fail the read: padding
+    bytes are not inspected, a tail pointer is a signed offset that may point anywhere inside the calldata, and
+    trailing bytes are ignored. A strict decoder refuses such bundles, and one of them that only called
+    `publishConfig` on the account would make every later read of that account fail.
+
+    Only the operations whose sender word is `account` are decoded: no byte string of another sender is read or
+    copied, whatever length it declares. A bundle whose arrays the EntryPoint cannot walk reverts there and
+    carries nothing, so it returns `None`, as a Multicall3 body that does not decode. So does a bundle whose groups
+    name more operations than the calldata has words: an executed bundle never repeats an operation. An operation
+    of `account` with a byte string that leaves the calldata, or whose byte strings exceed
+    `_MAX_USER_OP_BYTES_FACTOR` times the calldata, raises `MalformedCalldataError`.
     """
-    selector = tx.input_data[: crypto.SELECTOR_LEN]
-    body = tx.input_data[crypto.SELECTOR_LEN :]
-    try:
-        if selector == crypto.SEL_HANDLE_OPS:
-            raw_ops, _ = eth_abi.decode(crypto.HANDLE_OPS_ABI, body)
-        elif selector == crypto.SEL_HANDLE_AGGREGATED_OPS:
-            groups, _ = eth_abi.decode(crypto.HANDLE_AGGREGATED_OPS_ABI, body)
-            raw_ops = tuple(op for group in groups for op in group[0])
-        else:
-            return None
-    except (DecodingError, ValueError, TypeError, OverflowError) as exc:
-        raise MalformedCalldataError(f"malformed EntryPoint calldata in tx 0x{tx.tx_hash.hex()}: {exc}") from exc
-    # PackedUserOperation: sender, nonce, initCode, callData, accountGasLimits, preVerificationGas, gasFees,
-    # paymasterAndData, signature.
-    return tuple(
-        _UserOp(
-            sender=_to_bytes(op[0], "userOp.sender", crypto.ADDRESS_LEN),
-            init_code=bytes(op[2]),
-            call_data=bytes(op[3]),
-            signature=bytes(op[8]),
-        )
-        for op in raw_ops
-    )
+    data = tx.input_data
+    selector = data[: crypto.SELECTOR_LEN]
+    if selector not in (crypto.SEL_HANDLE_OPS, crypto.SEL_HANDLE_AGGREGATED_OPS):
+        return None
+    # Both calls take one dynamic array first: its tail pointer is the first word after the selector.
+    outer = _calldata_sequence(data, crypto.SELECTOR_LEN, crypto.SELECTOR_LEN, crypto.WORD_LEN)
+    if outer is None:
+        return None
+    op_arrays = [outer]
+    if selector == crypto.SEL_HANDLE_AGGREGATED_OPS:
+        op_arrays = []
+        groups_start, group_count = outer
+        for index in range(group_count):
+            group = _calldata_tail(data, groups_start, groups_start + index * crypto.WORD_LEN, _OPS_GROUP_HEAD_LEN)
+            # `userOps` is the first member of a `UserOpsPerAggregator`: its tail pointer is the first head word.
+            ops = None if group is None else _calldata_sequence(data, group, group, crypto.WORD_LEN)
+            if ops is None:
+                return None
+            op_arrays.append(ops)
+    if sum(count for _, count in op_arrays) > len(data) // crypto.WORD_LEN:
+        return None
+
+    sender_word = int.from_bytes(account, "big")
+    byte_budget = _MAX_USER_OP_BYTES_FACTOR * len(data)
+    own_ops: list[_UserOp] = []
+    for start, count in op_arrays:
+        for index in range(count):
+            op = _calldata_tail(data, start, start + index * crypto.WORD_LEN, _USER_OP_HEAD_LEN)
+            if op is None:
+                return None
+            # A sender word with dirty high bytes reverts in the EntryPoint: it is no operation of the account.
+            if _calldata_word(data, op) != sender_word:
+                continue
+            members: list[bytes] = []
+            for head_word in _USER_OP_BYTES_WORDS:
+                member = _calldata_sequence(data, op, op + head_word * crypto.WORD_LEN, 1)
+                if member is None:
+                    raise MalformedCalldataError(
+                        f"malformed EntryPoint calldata in tx 0x{tx.tx_hash.hex()}: a byte string of user "
+                        f"operation {len(own_ops)} of the account lies outside the calldata"
+                    )
+                member_start, member_len = member
+                byte_budget -= member_len
+                if byte_budget < 0:
+                    raise MalformedCalldataError(
+                        f"malformed EntryPoint calldata in tx 0x{tx.tx_hash.hex()}: the byte strings of the user "
+                        f"operations of the account exceed {_MAX_USER_OP_BYTES_FACTOR} times the calldata"
+                    )
+                members.append(data[member_start : member_start + member_len])
+            init_code, call_data, _, signature = members
+            own_ops.append(_UserOp(sender=account, init_code=init_code, call_data=call_data, signature=signature))
+    return tuple(own_ops)
 
 
 def _userop_signature_birth(
@@ -1089,7 +1189,7 @@ def _entrypoint_artifacts(
     runs `initCode` (a `GlauxEntry` payload creates and initializes the account, then forwards its account call)
     and `validateUserOp`, which initializes an untouched account from the `BirthSegment` appended to the
     signature. Execution runs `callData`. The artifacts are returned in that order, the order of the logs the
-    account emitted. User operations of other senders are ignored.
+    account emitted. User operations of other senders are ignored: their byte strings are not even decoded.
 
     A bundle succeeds even when the `callData` of an operation reverts: the validation of that operation stays
     committed and its execution leaves no log. `op_success` carries the `success` flag of the `UserOperationEvent`
@@ -1097,10 +1197,9 @@ def _entrypoint_artifacts(
     A count of flags other than the count of those operations raises `StateMismatchError`. Without `op_success`
     the outcome is unknown and every `callData` is read.
     """
-    user_ops = _decode_entrypoint_user_ops(tx)
-    if user_ops is None:
+    own_ops = _decode_entrypoint_user_ops(tx, account)
+    if own_ops is None:
         return _NO_ARTIFACTS
-    own_ops = [op for op in user_ops if op.sender == account]
     if op_success is not None and len(op_success) != len(own_ops):
         raise StateMismatchError(
             f"tx 0x{tx.tx_hash.hex()} carries {len(own_ops)} user operations of the account, "
@@ -2513,7 +2612,7 @@ def discover_accounts_by_topic0(
         if min_matching_keys <= 0:
             raise ValueError(f"min_matching_keys must be >= 1, got {min_matching_keys}")
         wanted_set = {crypto.require_bytes("candidate_slot_hash", h, crypto.WORD_LEN) for h in candidate_slot_hashes}
-    target_to, _ = _resolve_target_block(rpc, to_block)
+    target_to, target_hash = _resolve_target_block(rpc, to_block)
 
     logs, rpc_chunks = _query_logs_chunked(
         rpc,
@@ -2602,6 +2701,7 @@ def discover_accounts_by_topic0(
         rejected_unverified_clones=sum(1 for seats in emitter_seats.values() if seats is None),
         matched_accounts=len({c.account for c in candidates}),
     )
+    _verify_pinned_block(rpc, target_to, target_hash)
     return DiscoveryResult(candidates=tuple(candidates), metrics=metrics)
 
 
@@ -2636,7 +2736,7 @@ def discover_accounts_by_slot_hash(
     crypto.require_bytes("slot_hash", slot_hash, crypto.WORD_LEN)
     if slot_hash == crypto.ZERO_WORD:
         raise ValueError("slot_hash must be non-zero: the account never emits Discover for an empty slot")
-    target_to, _ = _resolve_target_block(rpc, to_block)
+    target_to, target_hash = _resolve_target_block(rpc, to_block)
 
     logs, rpc_chunks = _query_logs_chunked(
         rpc,
@@ -2700,4 +2800,5 @@ def discover_accounts_by_slot_hash(
         rejected_unverified_clones=sum(1 for ok in emitter_authenticated.values() if not ok),
         matched_accounts=sum(1 for ok in emitter_authenticated.values() if ok),
     )
+    _verify_pinned_block(rpc, target_to, target_hash)
     return SlotHashDiscoveryResult(candidates=tuple(candidates), metrics=metrics)

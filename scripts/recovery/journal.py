@@ -352,10 +352,12 @@ def _locked(path: Path) -> Iterator[None]:
         raise JournalError("sign journal locking requires POSIX fcntl") from exc
     lock_path = path.with_name(path.name + ".lock")
     try:
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     except OSError as exc:
         raise JournalError(f"failed opening sign journal lock {lock_path}: {exc}") from exc
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise JournalError(f"sign journal lock {lock_path} must be a regular file")
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
