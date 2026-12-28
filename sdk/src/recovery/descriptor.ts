@@ -78,8 +78,8 @@ import {
   ZERO_WORD,
 } from "../constants.js";
 import {
-  type DeploymentManifest, type DeploymentRole, DEPLOYMENT_MANIFEST_SCHEMA, PRE_V040_CANDIDATE_INIT_HASH,
-  isLegacyProtocol, requireBirthProtocol,
+  type DeploymentManifest, type DeploymentRole, DEPLOYMENT_MANIFEST_SCHEMA,
+  requireBirthProtocol, usesLegacyDeploymentProtocol,
 } from "../deployments.js";
 import {
   birthStructHash,
@@ -1432,7 +1432,7 @@ function verifyUpdateSignatures(
 
 /** @internal The pre-v0.4.0 deployment predates the policy word regardless of its version label. */
 export function usesLegacyProtocol(descriptor: RecoveryDescriptor): boolean {
-  return descriptor.deployment.init_hash === PRE_V040_CANDIDATE_INIT_HASH || isLegacyProtocol(descriptor.protocol_version);
+  return usesLegacyDeploymentProtocol(descriptor.deployment.init_hash, descriptor.protocol_version);
 }
 
 /** The state after one update block, once the block opens `state` and every rule of its operation holds. */

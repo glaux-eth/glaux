@@ -39,6 +39,7 @@ import {
   encodeConfigCalldata,
   encodeInitializeCalldata,
 } from "../codec/index.js";
+import { decodeLegacyMigra } from "../codec/operations.js";
 import { cloneRuntime, create2Address, decodeStateWord, hasDelegationPrefix } from "../commitment.js";
 import {
   ABI_MODULE,
@@ -67,6 +68,7 @@ import {
   ZERO_ADDRESS,
   ZERO_WORD,
 } from "../constants.js";
+import { usesLegacyDeploymentProtocol } from "../deployments.js";
 import { CodecError, CommitmentError, EquivocationError, GlauxError } from "../errors.js";
 import type { Eip1193Provider } from "../signers/types.js";
 import { pinBlockTag, requireBlockTag, requireRecord, rpcData, rpcRead } from "../support.js";
@@ -843,7 +845,10 @@ function collector(target: Address, deployment: DeploymentRef): Collector {
     } else if (selector === SEL_PQ_CERT) {
       certificates.push(...decodePqCertCertificates(data).map(certificatePqForm));
     } else if (selector === SEL_MIGRA) {
-      certificates.push(...decodeMigraCalldata(data).certificates.map(certificatePqForm));
+      const migra = usesLegacyDeploymentProtocol(deployment.init_hash)
+        ? decodeLegacyMigra(data)
+        : decodeMigraCalldata(data);
+      certificates.push(...migra.certificates.map(certificatePqForm));
     }
   };
   const dispatch = (to: Address, data: Uint8Array): void => {

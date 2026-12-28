@@ -16,6 +16,7 @@ import {
   type BirthSegment,
   type CurveKey,
   type CurveSigner,
+  type DeploymentManifest,
   type Eip1193Provider,
   type HashCertificate,
   type Hex,
@@ -45,9 +46,11 @@ import {
   OP_INIT_RESERVE,
   OP_REPLACE,
   P256RawSigner,
+  PQ_PAIR_LEN,
   ROTATED,
   Secp256k1RawSigner,
   TESTNET_CANDIDATE_K1_MANIFEST,
+  TESTNET_CANDIDATE_MANIFESTS,
   TOPIC_CONFIGURED,
   TOPIC_DISCOVER,
   TOPIC_KEY_CHANGED,
@@ -56,6 +59,7 @@ import {
   ZERO_ADDRESS,
   ZERO_WORD,
   birthDigest,
+  birthCommitment,
   bytesToHex,
   cloneRuntime,
   commitC,
@@ -74,6 +78,7 @@ import {
   encodeMigraCalldata,
   encodePqCertCalldata,
   encodePqCertificate,
+  encodePqBirthSegment,
   encodePublishConfigCalldata,
   encodeUpdateBlock,
   encodeUserOpSignature,
@@ -92,6 +97,7 @@ import {
   utf8ToBytes,
   voterSigningHash,
 } from "../src/index.js";
+import { legacyMigraDigest } from "../src/digests.js";
 import {
   DEFAULT_PROTOCOL_VERSION,
   DESCRIPTOR_SCHEMA,
@@ -142,16 +148,16 @@ function slhSeed48(tag: number): Uint8Array {
   return new Uint8Array(48).fill(tag);
 }
 
-function manifestDeployment(): DeploymentRef {
+function manifestDeployment(manifest: DeploymentManifest = TRUSTED_MANIFEST): DeploymentRef {
   return {
-    deployer: TRUSTED_MANIFEST.nick_dag.deployer,
-    implementation: TRUSTED_MANIFEST.addresses.I,
-    entry: TRUSTED_MANIFEST.addresses.Entry,
-    p256_soft: TRUSTED_MANIFEST.addresses.F,
-    slh_verifier: TRUSTED_MANIFEST.addresses.V,
-    checks: TRUSTED_MANIFEST.addresses.C,
-    cold: TRUSTED_MANIFEST.addresses.R,
-    init_hash: deploymentInitHash(TRUSTED_MANIFEST),
+    deployer: manifest.nick_dag.deployer,
+    implementation: manifest.addresses.I,
+    entry: manifest.addresses.Entry,
+    p256_soft: manifest.addresses.F,
+    slh_verifier: manifest.addresses.V,
+    checks: manifest.addresses.C,
+    cold: manifest.addresses.R,
+    init_hash: deploymentInitHash(manifest),
   };
 }
 
@@ -348,8 +354,7 @@ function configuredData(
   );
 }
 
-async function buildSignedChainFixture() {
-  const deployment = manifestDeployment();
+async function buildSignedChainFixture(deployment = manifestDeployment()) {
   const s0 = new P256RawSigner(seed(1));
   const s1 = new WebAuthnP256Signer(seed(2));
   const s2 = new Secp256k1RawSigner(seed(3));
@@ -492,6 +497,8 @@ async function buildSignedChainFixture() {
     pqCertificate,
     pqCertCalldata,
     certificateHex,
+    pq0,
+    pq2,
   };
 }
 
@@ -1002,6 +1009,76 @@ describe("Recovery events and Multicall3 extraction", () => {
 });
 
 describe("Recovery chain reconstruction and authenticated discovery", () => {
+  for (const version of ["0.4.0", "0.5.0"] as const) {
+    it(`reconstructs the certificate bundled in a legacy v${version} MIGRA`, async () => {
+      const deployment = manifestDeployment(TESTNET_CANDIDATE_MANIFESTS[version]);
+      const f = await buildSignedChainFixture(deployment);
+      const { account } = f;
+      const digest = legacyMigraDigest(account, f.pqRoot2, ZERO_ADDRESS, ZERO_WORD);
+      const migra = encodeMigraCalldata({
+        certificates: [f.pqCertificate],
+        opening: { pqEpoch: 2, keyIds: f.keyIds2 },
+        module: ZERO_ADDRESS, moduleCodeHash: ZERO_WORD, initPolicyHash: ZERO_WORD,
+        pair: { a: await f.pq0.signPqLeg(0, digest), b: await f.pq2.signPqLeg(1, digest) },
+      });
+      // The legacy tail has no initPolicyHash word before the PQ pair.
+      const legacyMigra = concatBytes(migra.subarray(0, -PQ_PAIR_LEN - 32), migra.subarray(-PQ_PAIR_LEN));
+      const birthInput = bytesToHex(encodeInitializeCalldata({ birth: f.birthSegment }));
+      const blockNumber = "0xa";
+      const blockHash = bytesToHex(seed(0xac));
+      const txHashes = [0x71, 0x72, 0x73, 0x74].map(tag => bytesToHex(seed(tag)));
+      const txs = new Map([
+        [txHashes[0], birthInput],
+        [txHashes[1], bytesToHex(encodeConfigCalldata({ block: f.block1 }))],
+        [txHashes[2], bytesToHex(encodeConfigCalldata({ block: f.block2 }))],
+        [txHashes[3], bytesToHex(legacyMigra)],
+      ]);
+      const log = (tx: number, index: number, topic: Hex32, data: Hex) => ({
+        address: account, topics: [topic], data, blockNumber, blockHash,
+        transactionHash: txHashes[tx], logIndex: `0x${index.toString(16)}`,
+      });
+      const keyChange = (nonce: bigint, op: number, subject: Hex32, salt: Hex32) =>
+        bytesToHex(concatBytes(uintToBytes(nonce, 32), uintToBytes(BigInt(op), 32), uintToBytes(0n, 32),
+          hexToBytes(subject), hexToBytes(salt)));
+      const pqChange = (epoch: bigint, ids: readonly Hex32[]) =>
+        bytesToHex(concatBytes(uintToBytes(epoch, 32), ...ids.map(id => hexToBytes(id))));
+      const logs = [
+        log(0, 0, TOPIC_CONFIGURED, configuredData(f.slots0, 0n, [], ZERO_WORD)),
+        log(1, 1, TOPIC_KEY_CHANGED, keyChange(1n, OP_REPLACE, f.candRep.slotHash, f.salt1)),
+        log(2, 2, TOPIC_PQ_CHANGED, pqChange(1n, f.keyIds1)),
+        log(2, 3, TOPIC_KEY_CHANGED, keyChange(2n, OP_INIT_RESERVE, f.pqRoot1, f.salt2)),
+        log(3, 4, TOPIC_PQ_CHANGED, pqChange(2n, f.keyIds2)),
+      ];
+      const state = (BigInt(f.c2) & ~((1n << 64n) - 1n)) | ANCHORED | ROTATED | MODE_PQ | (2n << 40n);
+      const provider: Eip1193Provider = { async request({ method, params }) {
+        if (method === "eth_chainId") return `0x${CHAIN_ID.toString(16)}`;
+        if (method === "eth_getBlockByNumber") return { number: blockNumber, hash: blockHash, timestamp: "0x6553f100" };
+        if (method === "eth_getCode") {
+          if (params?.[0] === account) return bytesToHex(cloneRuntime(deployment.implementation));
+          if (params?.[0] === deployment.implementation) return IMPLEMENTATION_CODE;
+        }
+        if (method === "eth_call") {
+          const [tx] = params as readonly [{ data: Hex }];
+          if (tx.data === ABI_STATE) return bytesToHex(uintToBytes(state, 32));
+          if (tx.data === ABI_PQ_ROOT) return f.pqRoot2;
+          if (tx.data === ABI_MODULE) return bytesToHex(new Uint8Array(96));
+        }
+        if (method === "eth_getLogs") return logs;
+        if (method === "eth_getTransactionByHash") {
+          const [hash] = params as readonly [Hex32];
+          return { to: account, input: txs.get(hash), hash, blockNumber, blockHash };
+        }
+        throw new Error(`unexpected ${method}`);
+      } };
+
+      const view = await reconstructChainState({ provider, account, deployment, toBlock: 10n });
+      assert.equal(view.descriptor?.protocol_version, version);
+      assert.equal(view.state.modePq, true);
+      assert.equal(view.pqEpoch, 2);
+      assert.equal(view.pqChanges[0]?.certificate, f.certificateHex);
+    });
+  }
+
   it("reconstructs full birth -> updates -> pq_changes, merges with descriptor, and enforces discovery authentication", async () => {
     const f = await buildSignedChainFixture();
     const { deployment, account } = f;
@@ -1623,6 +1700,29 @@ describe("Recovery chain reconstruction and authenticated discovery", () => {
       deployment,
     );
     assert.ok(sigBirthArt.birth !== undefined);
+    const pqBirth = {
+      opening: { n: 0, slotHashes: [], pqEpoch: 1, keyIds: f.keyIds1, salt: ZERO_WORD,
+        initialModule: ZERO_ADDRESS, initialModuleCodeHash: ZERO_WORD, initPolicyHash: ZERO_WORD },
+      curveProofs: [],
+      pqProofs: [f.pqCertificate.pair.a, f.pqCertificate.pair.b],
+    } as const;
+    const pqSender = create2Address(birthCommitment(pqBirth), deployment.init_hash);
+    const invalidSig = concatBytes(dummySigBytes, encodePqBirthSegment(pqBirth));
+    const pqBirthArt = extractTxArtifacts(
+      {
+        to: ENTRYPOINT,
+        input: bytesToHex(encodePackedUserOps(
+          [{ sender: pqSender, initCode: new Uint8Array(0), callData: new Uint8Array(0), signature: invalidSig }],
+          foreignAccount,
+        )),
+        txHash: txBundle,
+      },
+      pqSender,
+      deployment,
+    );
+    assert.equal(pqBirthArt.userOps?.length, 1);
+    assert.equal(pqBirthArt.userOps?.[0]?.validation.birth, undefined);
+    assert.equal(pqBirthArt.birth, undefined);
     const bogusSelInit = extractTxArtifacts(
       { to: foreignAccount, input: bytesToHex(encodeInitializeCalldata({ birth: f.birthSegment })), txHash: txBundle },
       foreignAccount,

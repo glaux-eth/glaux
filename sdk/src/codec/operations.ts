@@ -16,7 +16,7 @@
  *     UpdateAndSpend  SEL_UPDATE_SPEND || k(1), 1 to 255 || UpdateBlock x k || the body of a Spend
  *     Config          SEL_CONFIG || UpdateBlock
  *     Execute4337     SEL_EXEC4337 || expectedConfig(32) || expectedUpdateNonce(2) || Calls
- *     UserOpSig       validUntil(5) || CurveOpening || CurveSig || CurveSig || optional BirthSegment
+ *     UserOpSig       validUntil(5) || CurveOpening || CurveSig || CurveSig || optional classical BirthSegment
  *     Erc1271Sig      validUntil(5) || CurveOpening || CurveSig || CurveSig
  *     Certificate     HashOpening or PqOpening || newKeyId(32) x 4 || PqPair || proof list
  *     PqCert          SEL_PQ_CERT || k(1), 1 to 4 || Certificate x k
@@ -298,17 +298,33 @@ export function encodePqBirthSegment(segment: Encodable<PqBirthSegment>): Uint8A
 export function writeBirthSegment(writer: ByteWriter, segment: Encodable<BirthSegment>, name = "birth"): void {
   requireObject(segment, name);
   const opening = requireObject(segment.opening, `${name}.opening`);
-  if ("initialModule" in opening) {
-    checkPqBirth(opening, segment.pqProofs);
-    writer.uint8(0);
-    writePqOpening(writer, { pqEpoch: opening.pqEpoch, keyIds: opening.keyIds }, name);
-    writer.hex32(opening.salt);
-    writeTriple(writer, { module: opening.initialModule, moduleCodeHash: opening.initialModuleCodeHash,
-      initPolicyHash: opening.initPolicyHash }, name);
-  } else {
-    forbidFields(opening, ["initialModuleCodeHash", "initPolicyHash"], name, "a hybrid birth");
-    writeHashOpening(writer, opening, `${name}.opening`);
+  if (!("initialModule" in opening)) {
+    writeClassicalBirthSegment(writer, segment, name);
+    return;
   }
+  checkPqBirth(opening, segment.pqProofs);
+  writer.uint8(0);
+  writePqOpening(writer, { pqEpoch: opening.pqEpoch, keyIds: opening.keyIds }, name);
+  writer.hex32(opening.salt);
+  writeTriple(writer, { module: opening.initialModule, moduleCodeHash: opening.initialModuleCodeHash,
+    initPolicyHash: opening.initPolicyHash }, name);
+  writeBirthProofs(writer, segment, opening, name);
+}
+
+function writeClassicalBirthSegment(writer: ByteWriter, segment: Encodable<BirthSegment>, name: string): void {
+  requireObject(segment, name);
+  const opening = requireObject(segment.opening, `${name}.opening`);
+  if ("initialModule" in opening) {
+    throw new CodecError(`${name} must have a classical birth opening`);
+  }
+  forbidFields(opening, ["initialModuleCodeHash", "initPolicyHash"], name, "a hybrid birth");
+  writeHashOpening(writer, opening, `${name}.opening`);
+  writeBirthProofs(writer, segment, opening, name);
+}
+
+function writeBirthProofs(
+  writer: ByteWriter, segment: Encodable<BirthSegment>, opening: Encodable<HashOpening>, name: string,
+): void {
   const n = smallUint(opening.n, 8, `${name}.opening.n`);
   requireArray(segment.curveProofs, `${name}.curveProofs`);
   if (segment.curveProofs.length !== n) {
@@ -336,6 +352,10 @@ export function readBirthSegment(reader: ByteReader, name = "birth"): BirthSegme
     checkPqBirth(opening, pqProofs);
     return { opening, curveProofs: [], pqProofs };
   }
+  return readClassicalBirthSegment(reader, name);
+}
+
+function readClassicalBirthSegment(reader: ByteReader, name: string): BirthSegment {
   const opening = readHashOpening(reader, `${name}.opening`);
   const curveProofs: BirthCurveProof[] = [];
   for (let position = 0; position < opening.n; position++) {
@@ -723,7 +743,7 @@ export interface Execute4337 {
 
 /**
  * The `signature` of a user operation: `validUntil(5) || CurveOpening || CurveSig || CurveSig`, then nothing or one
- * birth segment that ends exactly at the end. The account initializes itself from the birth segment when it is
+ * classical birth segment that ends exactly at the end. The account initializes itself from the birth segment when it is
  * untouched.
  */
 export interface UserOpSig extends CurveAuthorization {
@@ -769,7 +789,7 @@ export function encodeUserOpSignature(signature: Encodable<UserOpSig>): Uint8Arr
   return encodeWith((writer) => {
     writeAuthorization(writer, signature, "userOpSig");
     if (signature.birth !== undefined) {
-      writeBirthSegment(writer, signature.birth, "userOpSig.birth");
+      writeClassicalBirthSegment(writer, signature.birth, "userOpSig.birth");
     }
   });
 }
@@ -781,7 +801,7 @@ export function decodeUserOpSignature(data: BytesLike): UserOpSig {
   if (reader.isEof()) {
     return authorization;
   }
-  const birth = readBirthSegment(reader, "userOpSig.birth");
+  const birth = readClassicalBirthSegment(reader, "userOpSig.birth");
   reader.assertEof("userOpSig");
   return { ...authorization, birth };
 }
