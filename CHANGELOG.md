@@ -13,7 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - **Seeded fuzz workflow (#184).** The [seeded fuzz workflow](.github/workflows/fuzz-assurance.yml) runs fuzz and invariant tests on Prague and Osaka on pushes to `main` and release tags, nightly and on demand, and keeps reports and counterexamples.
-- **Code scanning, documentation and CI (#188, #189, #197).** Resolved CodeQL findings, synced companion `pq-stark-prover` references to `v1.2.0`, and set CI to cancel superseded pull request runs.
+- **Code scanning, documentation and CI (#188, #189, #197).** Resolved a CodeQL finding, synced companion `pq-stark-prover` references to `v1.2.0`, and set CI to cancel superseded pull request runs.
 
 ### Fixed
 

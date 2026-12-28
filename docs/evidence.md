@@ -51,7 +51,7 @@ Local measurements on 2026-12-16 use the production sources at `7363ab6` and inc
 
 The measured runtimes agree on both profiles. `GlauxClassicalPolicyValidator` uses `24,466 B`, `GlauxCoreReplacementV2` uses `17,989 B`, `GlauxClassicalPolicyModule` uses `16,774 B` and `GlauxPqPolicyModule` uses `14,003 B`.
 
-In an earlier snapshot after `v0.11.0`, the mutation catalog expanded to 124 targets (88 module, 29 core, and 7 `GlauxCoreReplacementV2` upgrade targets). Local Foundry runs killed 29/29 core targets and 7/7 `GlauxCoreReplacementV2` upgrade targets, with zero survivors and zero invalid mutants. The current catalog lists 142 targets (104 module, 31 core, and 7 `GlauxCoreReplacementV2` upgrade targets). The run results above cover the earlier catalog.
+The historical run record (`67d862ae`) describes the `119`-target snapshot and reports results for the `29` core and `7` `GlauxCoreReplacementV2` upgrade targets only. Local Foundry runs killed 29/29 core targets and 7/7 upgrade targets, with zero survivors and zero invalid mutants. Those two groups are identical in the later `124`-target snapshot after `v0.11.0` (`88` module, `29` core and `7` upgrade). The current catalog has `142` targets (`104` module, `31` core and `7` upgrade). The run results above do not cover the module targets or the current catalog as a whole.
 
 ## Experimental capability fragments
 
