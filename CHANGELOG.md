@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **Two-key signing and recovery capsules in the recovery app (#186).** [`apps/recovery-web/`](apps/recovery-web/README.md) can sign a key replacement or a spend with wallet EIP-712 accounts and passkeys, hand a signature over to a second device as JSON or QR frames, and check recovery capsules offline or against live chain state. The offline packager includes the new modules.
+
+### Changed
+
+- **Seeded fuzz workflow (#184).** The [seeded fuzz workflow](.github/workflows/fuzz-assurance.yml) runs fuzz and invariant tests on Prague and Osaka on pushes to `main` and release tags, nightly and on demand, and keeps reports and counterexamples.
+- **Code scanning, documentation and CI (#188, #189, #197).** Resolved CodeQL findings, synced companion `pq-stark-prover` references to `v1.2.0`, and set CI to cancel superseded pull request runs.
+
+### Fixed
+
+- **Recovery and SDK hardening (#190).** Hardened EntryPoint calldata decoding during recovery and bounded the user operation fee fields in the viem adapter. New passphrase backups use the NFKD form and must pass the passphrase policy unless `allowWeakPassphrase` is set. Existing backups are not held to these rules.
+- **EIP-7851 migration detection (#194).** `GlauxActivation.migrated()` matches the two-byte `0xef01` indicator prefix for an account in post-quantum mode with `ROTATED` clear.
+- **Capsule, CLI and discovery checks (#196).** Recovery capsule checks reject live state that conflicts with snapshots from the same chain, the recovery CLI refuses to sign classical updates against unsafe live states, and account discovery rechecks its pinned block for reorganizations.
+- **Atomic writes (#197).** Hardened recovery journal locking and the writes of the recovery app packager.
+
 ## [0.14.0] - 2026-12-27
 
 **Pre-canonical testnet reference release.** The six-contract core stays frozen at `v0.6.0` (`d7dfcb46`, `canonical: false`) on four Sepolia testnets. All opt-in contracts under `src/modules/` remain unaudited, off by default, and for local test benches only. `@glaux-eth/sdk` `0.14.0` is prepared in this checkout while npm currently serves `0.12.0` until `0.14.0` is published. [Release status](README.md#status)
