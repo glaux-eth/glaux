@@ -25,7 +25,7 @@ Use `--strict-p256` to require native P-256 at `0x100`. It overrides the softwar
 
 - `evm_opcodes` runs `PUSH0` and a zero-length `MCOPY` in a creation `eth_call` and requires exactly one 32-byte word equal to 1.
 - `sha256_precompile` calls `0x02` with empty input (`0x`) and requires the exact SHA-256 digest of the empty byte string.
-- `block_gas_limit` fails if the latest block's `gasLimit` is missing, malformed or below 6,000,000. It passes with a warning from 6,000,000 through 16,777,215 and without a warning at 16,777,216 or higher. This check cannot detect a lower per-transaction gas cap.
+- `block_gas_limit` requires at least 6,000,000 gas. When the call probe detects repricing, the qualifier estimates the gas to create a contract with a runtime the size of `GlauxAccount` and adds any increase over the reference cost to the floor. An unavailable estimate fails the check when repricing is detected. A passing block limit below 16,777,216 triggers a warning about full post-quantum recovery. Actual deployments can still be subject to a separate per-transaction gas cap.
 
 **Hard exclusions.** The chain must implement Ethereum CREATE2 address derivation and support the manifest's EVM bytecode, including Cancun `MCOPY`. Deployments using native EraVM CREATE2 on zkSync Era or other ZK Stack chains are outside this workflow. The NICK factory at `0x4e59b44847b379578588920cA78FbF26c0B4956C` must already have the pinned runtime. Check opcode support before broadcasting. [CREATE2](https://eips.ethereum.org/EIPS/eip-1014) · [MCOPY](https://eips.ethereum.org/EIPS/eip-5656) · [EraVM address derivation](https://docs.zksync.io/zksync-protocol/era-vm/differences/evm-instructions)
 
@@ -38,7 +38,9 @@ python3 -m scripts.testnet.deploy_dag --manifest deploy/glaux-k1-testnet-candida
 
 Review the plan, then replace `--dry-run` with `--broadcast --account "$DEPLOYER_ACCOUNT" --record-out "deploy/chains/$CHAIN_ID.json"`. `DEPLOYER_ACCOUNT` is the name of a funded Foundry keystore account. Use `--ledger` or `--trezor` in place of `--account` to sign with a hardware wallet. For local `http://` endpoints, pass `--allow-insecure-rpc` to each command.
 
-The planner skips nodes with matching code, including previously deployed `F` and `V`, and aborts on any mismatch. `--cast-script FILE` exports the planned Cast commands for inspection. Use the deployment CLI to verify the runtime code hash after each receipt and write the chain record. The record lists transaction hashes for the nodes deployed during that run.
+Broadcast requires `--chain-id` and verifies it against the endpoint before signing. It refuses non-canonical manifests on known mainnets.
+
+The planner skips nodes with matching code, including previously deployed `F` and `V`, and aborts on any mismatch. `--cast-script FILE` exports the planned Cast commands for inspection. During broadcast, the CLI prints each hash returned in a receipt to stderr and checks the runtime code. If a later step fails, the CLI prints a `deploy_dag: recovery` JSON summary to stderr and leaves the record path untouched. It writes the chain record only after all runtime checks pass. The record lists transaction hashes for the nodes deployed during that run.
 
 ## 3. Verify the deployed core
 
