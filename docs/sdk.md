@@ -34,8 +34,15 @@ Use `isGlauxErrorLike(error)` to recognize the following `GlauxError` subclasses
 | `EquivocationError` | `EQUIVOCATION` | A journal position that already holds a different payload |
 | `NonCanonicalManifestError` | `NON_CANONICAL_MANIFEST` | A manifest with `canonical: false` loaded without `allowNonCanonical: true` |
 | `Eip5792Error` / `Eip5792RpcError` | `EIP5792` | A refused EIP-5792 request. `rpcCode` carries the JSON-RPC error code. |
+| `StaleCapsuleError` | `STALE_CAPSULE` | A recovery capsule that is stale against the chain or repeats or predates the accepted lineage head. [Recovery capsules](#recovery-capsules) |
 
 `verifyAddressClaim` has a separate `AddressVerificationError` class extending `Error`. Its string `code` identifies the finding. An `exitCode` of `1` indicates a verification finding such as `ACCOUNT_MISMATCH`, and `2` indicates an input problem such as `BAD_INPUT` or `NONCANONICAL_MANIFEST`. Use `isAddressVerificationErrorLike(error)` when catching errors across builds. It checks the error name, string code and exit code because each build defines its own class.
+
+Three other modules throw errors outside `GlauxError`, which `isGlauxErrorLike` does not recognize:
+
+- [`webauthnPqcCose`](#webauthn-credential-codecs-webauthnpqccose) throws `CborError` and `WebAuthnError`. Both extend `Error` and carry no `code`.
+- [`ensipPqDiscovery`](#ensip-5-post-quantum-discovery-ensippqdiscovery) throws `EnsipPqDiscoveryError`, which extends `Error` and has a stable `code` and a `detail` (the message without its code prefix). Its subclasses are `EnsipPqGuardianTopologyLeakError`, `EnsipPqEnvelopeAuthError` and `EnsipPqOnChainMismatchError`. Compare `code`: the runtime `name` of these classes has no `EnsipPq` prefix (for example `DiscoveryError`).
+- [`pqSeed`](#deterministic-pq-seeds-pqseed) uses `TypeError` and `RangeError` for input validation.
 
 For signature checks, `verifyErc1271Onchain` and `verifyErc6492Offchain` return a result with `valid` and an optional `reason`, while signature predicates (`verifyCurveSig`, `verifyPqSig`, `verifyPqPair`, and the per-kind `verify*` functions) return `false`.
 
@@ -361,6 +368,45 @@ The report contains `hasBirthSegment`, `missingUpdateNonces`, `missingPqEpochs`,
 
 `decryptRecoveryBackup(envelopeOrJson, secret, options?)` authenticates, strictly parses and validates the descriptor. A wrong secret or modified ciphertext fails authentication. Supply `trustedManifest` to pin the deployment and `allowNonCanonical: true` to opt into a test manifest. On either operation, `validate: false` skips signed-history replay. The envelope uses built-in WebCrypto in Node.js 20+ or a browser secure context.
 
+## Recovery capsules
+
+A recovery capsule puts a Recovery Descriptor and a hash chain over every state of its history in one binary frame. Its schema is `glaux.recovery-capsule.v1` (`CAPSULE_SCHEMA`). A wallet can compare a capsule with the account's storage at one block without reading logs. [`recovery/capsule.ts`](../sdk/src/recovery/capsule.ts)
+
+The frame is `"GLXC" || uint32 big-endian body length || canonical ASCII JSON body`, and `CAPSULE_MAGIC` holds the four magic bytes. `MAX_CAPSULE_FRAME_BYTES` (2 MiB, including the 8-byte header) bounds the frame. `MAX_CAPSULE_LINEAGE_STEPS` (256) bounds the transitions after birth, so `lineage` has at most 257 entries.
+
+Each lineage entry records the state after the birth, a signed update or a reserve certificate. Its `checkpoint_digest` is a domain-separated SHA-256 digest that covers `prev_digest`, the digest of the entry before it (the zero word at birth). `head_digest` is the last checkpoint digest, and `capsule_digest` covers every other field of the capsule.
+
+| Export | Purpose |
+| --- | --- |
+| `buildRecoveryCapsule(descriptor, options?)` | Replay the history with every signature verified and return a `RecoveryCapsule`. Options are `trustedManifest` and `allowNonCanonical`. |
+| `encodeRecoveryCapsule(capsule)` | Return the frame bytes. It checks the shape and recomputes no derived field. |
+| `decodeRecoveryCapsule(frame)` | Require the exact canonical bytes, replay the history without signatures and recompute every derived field. The result is not authenticated. |
+| `verifyRecoveryCapsuleOffline(frame, options)` | Require `expectedGenesisCommitment` and verify every signature unless `verifySignatures: false`. Returns a `VerifiedRecoveryCapsule` with `capsule`, `derivedState`, `lineageDigests` and `freshness`. |
+| `verifyRecoveryCapsuleLive(frame, options)` | Verify offline, then compare the history with the account at one pinned block. Signature verification cannot be disabled. |
+
+Live verification takes a `provider` that accepts EIP-1898 block hash selectors. Set `toBlock` or `blockTag` to choose the block. The supported tags are `finalized` (the default), `safe` and `latest`. `expectedBlockHash`, `expectedHeadCommitment` and `expectedHeadPqRoot` pin values obtained from another source. `failOnStaleOrDiverged` defaults to `true`.
+
+| `freshness.status` | Meaning |
+| --- | --- |
+| `offline_unverified_freshness` | No chain read. Offline verification always returns this status. |
+| `live_fresh` | The account matches the capsule head. This is the only status with `fresh: true`. |
+| `chain_lagging` | The copy is behind the capsule. It may have applied updates and reserve certificates in a different order. The verdict reports `matchedLineageIndex`, `aheadByUpdates` and `aheadByPqEpochs`. [Multichain catch-up](#multichain-catch-up) can advance the copy. |
+| `unanchored_counterfactual` | The account is not initialized on this chain. |
+| `stale_against_chain` | The chain is ahead of the capsule. Throws `StaleCapsuleError`. |
+| `diverged_from_chain` | The chain state does not fit the signed history. Throws `EquivocationError` or `CommitmentError`, or `StaleCapsuleError` for an unknown PQ root at the head update nonce. |
+
+The last two statuses are returned instead of thrown with `failOnStaleOrDiverged: false`. `live_fresh` covers the configuration, the PQ root and the core upgrade. It also checks the classical policy record for a classical copy with a nonzero update nonce before a core upgrade. In PQ mode, read the installed policy module separately using the `schemeAddress`, `schemeEpoch` and `schemeCodeHash` returned by `verifyCloneAtBlock`. A provider that serves an old block can make an old capsule look fresh, so pin values from an independent source or keep a durable store.
+
+### Accepted capsule heads
+
+`new RecoveryCapsuleGuard(store?)` accepts capsules of an account only in the order of its history. `acceptOffline` and `acceptLive` take the options of the matching verification function, and both refuse `verifySignatures: false`. After verification, a capsule that leaves the stored history raises `EquivocationError`. One that does not extend it, including a second copy of the accepted capsule, raises `StaleCapsuleError`. The stored head stays unchanged in both cases. `acceptLive` never stores a stale or diverged capsule.
+
+The default `InMemoryCapsuleStore` loses its heads when the process exits. A custom `CapsuleLineageStore` provides `get(account)` and `put(head)`, and a durable store must persist the head before `put` completes. Guards sharing a store instance serialize head updates for each account. A store shared by several processes has to compare heads under its own lock.
+
+On Node.js, import `FileCapsuleStore` from `@glaux-eth/sdk/node`. `new FileCapsuleStore(path, options?)` takes `FileCapsuleStoreOptions = { requireExisting?: boolean }`. The file has schema `glaux-capsule-store/v1` and a SHA-256 checksum. Each write takes an exclusive `<path>.lock` containing the writer's PID, compares the stored history again, replaces the file atomically through a synced temporary file with mode `0600` and syncs the directory with `fsync`.
+
+The store refuses a corrupt file, a symbolic link, a file with several hard links and a busy lock with `GlauxError`. A lock left by a crash remains until an operator stops every writer and removes it. By default the first write creates the file, and a file that later disappears is an error for that instance. Pass `{ requireExisting: true }` when reopening a store after a restart. The checksum detects damage. Protect the file against tampering and rollback separately.
+
 ## Multichain catch-up
 
 `planMultichainFanout(descriptor, targets, options?)` verifies the signed descriptor once and returns a plan for each target in input order. Supply the observed `chainId`, `anchored`, `updateNonce`, `pqEpoch`, `modePq`, and optionally `currentRoot` (the PQ root at that epoch) and `commitmentHigh`. Read each copy at a single block. The planner accepts the same manifest pinning options as backup decryption.
@@ -370,6 +416,11 @@ Set `MultichainCopyStatus.commitmentHigh` to `bytesToHex(uintToBytes(decodeState
 For a classical copy, the planner combines the slots and salt at the reported update nonce with the reserve at the reported PQ epoch. A migrated copy freezes the classical commitment before migration, so an earlier installed reserve can also match. Native PQ birth and unanchored copies require a zero word when supplied.
 
 Supply `module`, `moduleCodeHash`, `moduleEpoch`, and `initPolicyHash` for a copy with module history, including after revocation. The planner checks these against the signed history at the reported update nonce. For an `upgraded` copy, supply its core epoch, target and code hash alongside the preserved scheme address and code hash. An upgraded copy needs matching signed tag-0 `upgradeCalldata`. Missing or conflicting authorization yields `diverged`. A copy that reports the base core also yields `diverged` if its snapshot records an upgrade.
+
+`copyStatusFromOnChainState(chainId, state, pqEpoch, initPolicyHash?)` maps an `OnChainState`, such as the result of `verifyCloneAtBlock` at a pinned block, to a frozen `MultichainCopyStatus` without any RPC call. It carries over `anchored`, `updateNonce`, `modePq` and `upgraded`, sets `currentRoot` to `state.pqRoot` and left-pads the 24-byte `commitmentPrefix192` to the 32-byte `commitmentHigh`. `OnChainState` carries no PQ epoch, so establish `pqEpoch` separately.
+
+- **Upgraded copy.** `moduleEpoch`, `moduleAddress` and `moduleCodeHash` become `coreEpoch`, `coreTarget` and `coreCodeHash`. `schemeAddress`, `schemeEpoch` and `schemeCodeHash` are copied, and `initPolicyHash` is ignored.
+- **Other copies.** `moduleAddress`, `moduleEpoch` and `moduleCodeHash` become `module`, `moduleEpoch` and `moduleCodeHash`, with `initPolicyHash` included when supplied.
 
 | Target status | Meaning |
 | --- | --- |
@@ -464,6 +515,32 @@ Exit `0` prints the build, including `gasHash` and `maxOperationFeeWei`. Exit `1
 
 Weights are exact up to `2^64 - 1`. Pass a `bigint` above `Number.MAX_SAFE_INTEGER`, or parse the document with `parseGovernancePolicyJson`.
 
+### Policy gate (coaGate)
+
+[`coaGate`](../sdk/src/coaGate.ts) models a rotation gate for small monotone policies over failure domains. It runs offline and builds calldata for the `checkSmallPolicy` and `checkSmallPolicyExact` verifier calls. This repository includes no on-chain contract that implements them. Malformed input raises `CodecError`.
+
+| Constant | Value | Bound |
+| --- | --- | --- |
+| `COA_MAX_DOMAINS` | 12 | Failure domains |
+| `COA_MAX_NODES` | 32 | Program nodes |
+| `COA_MAX_THRESHOLD_SUM` | 255 | Sum of all thresholds |
+| `COA_MAX_WORK` | 1536 | Sum over threshold nodes of threshold times distinct domains |
+| `COA_MAX_POLICY_BYTES` | 449 | Encoded policy |
+
+A program is a list of nodes in which the last node gives the result and every other node must be referenced. `OP_SEAT` reads the next domain of the seat stream. `OP_AND` and `OP_OR` combine two earlier nodes. `OP_THRESHOLD` needs `k` votes from the next `m` seats. A domain in the coalition contributes one vote for each seat assigned to it.
+
+Use the same domain indices in both policies. A comparison returns a `CoaPolicyVerdict` with `accepted`, `reasonCode` and `witnessMask`, a bit mask of domains. `COA_REASON_OK` accepts the change. `COA_REASON_SAFETY` reports a coalition that wins only under the new policy. `COA_REASON_LOSS`, used by the exact check, reports a coalition that stops winning. `COA_REASON_BLOCKING` reports fewer than `minBlocking` failed domains that block the new policy.
+
+| Export | Purpose |
+| --- | --- |
+| `encodeCoaPolicy({ rosterRoot, domainCount, seats, program })` | Validate and encode a policy. `rosterRoot` must be nonzero. |
+| `decodeCoaPolicy(policy, domainCount)` | Decode a policy and verify its `policyRoot` and `seatRoot`. |
+| `encodeGlauxThresholdPolicy({ rosterRoot, threshold, seatDomains, domainCount })` | Encode a policy with a single threshold node. |
+| `evaluateCoaPolicy(policy, domainCount)` | Return the truth table of winning coalitions, indexed by domain mask. |
+| `checkSmallPolicy(domainCount, oldPolicy, newPolicy, minBlocking)` | Check for new winning coalitions, then the blocking floor. |
+| `checkSmallPolicyExact(domainCount, oldPolicy, newPolicy, minBlocking)` | Check for new winning coalitions, lost ones, then the blocking floor. |
+| `encodeCheckSmallPolicyCalldata(domainCount, oldPolicy, newPolicy, minBlocking, exact?)` | ABI-encode either verifier call. It checks the numeric bounds and policy lengths, not the policy contents. |
+
 ## Opt-in contracts and client checks
 
 Use `encodeErc6538RegisterKeysCall` for registration, `encodeErc5564AnnounceCall` for announcements and `buildClearStealthMetaAddressCall` to retire a scheme with an empty registration. [Stealth key checks](#receiving-and-verifying-results)
@@ -485,13 +562,57 @@ The `v0.14.0` release exports helpers for all three additional opt-in contracts 
 
 | Contract | Client workflow |
 |---|---|
-| `GlauxStagioniEscrow` | [`stagioni`](../sdk/src/stagioni.ts) computes tranche commitments with `stagioniCommitment` and encodes configuration, funding, heartbeat renewal, claim opening, veto, finalization, and revocation/reclaim calls (`encodeStagioni*Calldata`). Helpers reject zero salts and terms the escrow could never open. |
+| `GlauxStagioniEscrow` | [`stagioni`](../sdk/src/stagioni.ts) computes tranche commitments with `stagioniCommitment` and encodes configuration, funding, heartbeat renewal, claim opening, veto, finalization, and revocation/reclaim calls (`encodeStagioni*Calldata`). `stagioniCommitment` rejects a zero salt and terms the escrow could never open. `encodeStagioniOpenClaimCalldata` accepts a zero salt, so an existing commitment made with one can still be opened. |
 | `GlauxCapabilityFragmentAccount` *(experimental)* | [`capabilityFragments`](../sdk/src/capabilityFragments.ts) builds allowlist proofs (`buildCapabilityFragmentProof`), encodes transfers (`encodeCapabilityFragmentExecute`), frames `Calendar-SHRINCS` fast signatures (`encodeCapabilityFragmentFastSignature`) and `leanSPHINCS-160` fallback signatures (`encodeCapabilityFragmentFallbackSignature`), and encodes 2-of-3 guardian rotations (`rotationDigest`, `encodeRotateClassRoot`). The framing helper checks byte layout only: fast signers must durably reserve each leaf before signing, and the contract is for local test benches only. |
 | `GlauxDefiSessionValidator` | [`defiSession`](../sdk/src/defiSession.ts) builds validator and hook init data (`buildDefiSessionModuleInits`, `encodeDefiInstallValidatorCalldata`, `encodeDefiInstallHookCalldata`), validates session configs offline (`validateDefiSessionConfig`, `validateDefiSessionPermission`), encodes session administration and guardian emergency freeze calls (`encodeDefiCreateSessionCalldata`, `encodeDefiRevokeSessionCalldata`, `encodeDefiEmergencyFreezeCalldata`, `encodeDefiUnfreezeCalldata`), and builds EIP-191 (`0x1900`) digests and 156-byte envelopes (`defiSessionDigest`, `encodeDefiSessionSignature`). See [DeFi session keys](defi-sessions.md). |
 
 [`sponsoredSweep`](../sdk/src/sponsoredSweep.ts) provides `planSponsoredVaultSweep` and `verifySponsoredSweepReceipt`. See [destination checks](#before-signing) and [post-sweep accounting](#receiving-and-verifying-results).
 
 The repository-only [EOA sweep example](../sdk/examples/eoa-sweep-demo.ts) uses simulated balances and receipt data. Run it from `sdk/` with `node --import tsx examples/eoa-sweep-demo.ts --dry-run`.
+
+### Deterministic PQ seeds (pqSeed)
+
+[`pqSeed`](../sdk/src/pqSeed.ts) derives post-quantum key generation seeds (`glaux-pq-v1`) offline from 32 bytes of backup entropy. The child derivation functions take `(prk, chainScope, accountIdx, rotationEpoch = 0)`, where `chainScope` is `0` for multichain reserve keys or an EVM chain ID. Backup guidance is in the [package README](../sdk/README.md#seeds-from-a-steel-backup).
+
+| Export | Purpose |
+| --- | --- |
+| `deriveMasterPrk(root32, sourceTag, walletSalt?, options?)` | The 32-byte master PRK. `sourceTag` is `bip39` or `slip39`, and `options.bip39Passphrase` applies to `bip39`. |
+| `deriveArgon2Salt(root32, sourceTag)` | A 32-byte salt for external Argon2id stretching. |
+| `pqSeedHkdfExtract(salt, ikm)`, `pqSeedHkdfExpand(prk, info, length)` | RFC 5869 HKDF with HMAC-SHA-256. |
+| `deriveSlhDsa128sSeed`, `deriveSlhDsa128sPkSeed` | The 48-byte SLH-DSA-SHA2-128s seed and its 16-byte public `PK.seed`. |
+| `deriveMlDsa65Seed` | The 32-byte ML-DSA-65 seed. |
+| `deriveLeansphincs60bSeed`, `deriveLeansphincsKeygenSeeds`, `deriveLeansphincsPkSeed` | The 60-byte leanSPHINCS-160 seed, its three 20-byte parts (`skSeed`, `skPrf`, `pkSeed`) and the public part alone. |
+| `deriveLeansphincsSeed` | The 32-byte leanSPHINCS-160 master subseed. New code should use `deriveLeansphincs60bSeed`. |
+| `scanAccountGap(prk, chainScope, gapLimit?, rotationEpoch?, isActive?)` | List public SLH-DSA seeds for recovery. `gapLimit` is 1 to 64 (default 16). With `isActive`, return active accounts and stop after `gapLimit` consecutive inactive ones or at 1,024 indices. `isActive` must be synchronous and return a boolean. The fourth argument also accepts `PqSeedScanAccountGapOptions` with `rotationEpoch` and `isActive`, which replaces the fifth argument. |
+| `validateBackupPassphrase(passphrase)` | Throw for a passphrase below the backup policy. |
+| `zeroizePqSeedBuffer(buf)`, `ephemeralPqSeedBuffer(buf, fn)` | Clear a buffer now, or after `fn` returns or its promise settles. |
+| `buildPqSeedVectors()` | Known-answer vectors from fixed public inputs. |
+
+### WebAuthn credential codecs (webauthnPqcCose)
+
+[`webauthnPqcCose`](../sdk/src/webauthnPqcCose.ts) encodes and parses WebAuthn credential structures for ML-DSA and ES256 keys. It verifies no signature and no attestation statement.
+
+- **CBOR (RFC 8949).** `encodeCbor` writes core deterministic order. `decodeCbor` reads one strict item and rejects trailing bytes. `decodeCborPrefix` reads one item at an offset and returns the next offset. Tags, floats and indefinite lengths are refused.
+- **COSE.** `COSE_KTY_EC2` is used with `COSE_ALG_ES256` ([RFC 9053](https://www.rfc-editor.org/rfc/rfc9053.html#section-2.1)). `COSE_KTY_AKP` is used with `COSE_ALG_ML_DSA_44`, `COSE_ALG_ML_DSA_65` and `COSE_ALG_ML_DSA_87` ([RFC 9964](https://www.rfc-editor.org/rfc/rfc9964.html)).
+- **Keys and curve checks.** `encodeCoseAkpPublicKey`, `encodeCoseEs256PublicKey`, `parseCosePublicKey` and `parseCosePublicKeyMap` handle COSE keys. `encodeSpkiDerMlDsa` and `decodeSpkiDerMlDsa` wrap and unwrap ML-DSA SubjectPublicKeyInfo. `p256IsOnCurve` checks a P-256 point, and `p256ScalarMultG` derives the point for a test vector scalar.
+- **ES256 signatures.** `es256RawToDer` and `es256DerToRaw` convert between DER and the 64-byte `r || s` form used by EIP-7951. `es256DerToRaw` normalizes a high `s` unless `rejectHighS: true` is set.
+- **Authenticator data and attestation.** `encodeAuthenticatorData`, `parseAuthenticatorData`, `encodeAttestationObject` and `parseAttestationObject` handle the credential containers. The two parsers require attested credential data unless `requireAttestedCredential: false` is set. `generateWebAuthnPqcVectors` returns deterministic test vectors.
+
+### ENSIP-5 post-quantum discovery (ensipPqDiscovery)
+
+[`ensipPqDiscovery`](../sdk/src/ensipPqDiscovery.ts) treats ENS records and gateway answers as untrusted hints. Use them only after `verifyAgainstOnchainState` has checked them against account state that the caller read from an independent source. The module makes no network request.
+
+`ENSIP_PQ_SUPPORTED_SCHEMES` lists the accepted `pq.scheme` values and their `pq.root` lengths: `slh-dsa-sha2-128s:v1` (32 bytes), `erc8569-quorum:0xcf61b5e4` (32 bytes) and `leansphincs-160:v1` (40 bytes). `SCHEME_DOWNGRADE` is raised when the lowercased scheme name equals an entry of `ENSIP_PQ_CLASSICAL_DOWNGRADE_PREFIXES` or starts with one followed by `:` or `-`.
+
+| Export | Purpose |
+| --- | --- |
+| `parseEnsip5Records` | Validate the `pq.scheme`, `pq.root`, `pq.recovery` and `pq.ccip_blob` text records. Guardian lists are refused. |
+| `validateCcipGatewayUrl` | Accept only an opaque HTTPS endpoint. Call it before fetching a blob. |
+| `buildEnsipPqAad` | Bind an envelope to a chain ID, account, PQ root and ENS node. |
+| `sealEnsipPqEnvelope`, `openEnsipPqEnvelope` | Encrypt-then-MAC with a 32-byte shared key. Never reuse a nonce under one key. |
+| `sealCcipSingleBlob`, `verifyCcipReadResponse` | Seal one CCIP-Read blob, then authenticate a gateway answer with `blobCount: 1` and check its bound fields. Supply `expectations.now` in Unix seconds for an expiring blob. |
+| `verifyAgainstOnchainState` | Reject records that disagree with on-chain state. Account values in the result come from that state. Supply `options.ccipEnvelopeKey` when the records reference a blob, and `options.now` in Unix seconds when it expires. |
+| `buildEnsipPqVectors` | Deterministic parity vectors from fixed public inputs. |
 
 ## Multi-testnet example
 
