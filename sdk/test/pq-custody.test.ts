@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import assert from "node:assert/strict";
+import { createCipheriv, pbkdf2Sync } from "node:crypto";
 import { before, describe, it } from "node:test";
 import {
   type Hex, type PqSeedEnvelope, CodecError, EquivocationError, InMemoryJournalStore, InMemorySlhCounterStore,
@@ -14,6 +15,7 @@ const seed = crypto.getRandomValues(new Uint8Array(48));
 const kek = crypto.getRandomValues(new Uint8Array(32));
 const account = bytesToHex(new Uint8Array(20).fill(1));
 const binding = { account, slotIndex: 1, factorKind: "device-enclave" } as const;
+const passphraseBinding = { ...binding, factorKind: "passphrase" } as const;
 const password = "test password for custody";
 const word = (n: number) => bytesToHex(new Uint8Array(32).fill(n));
 
@@ -109,16 +111,63 @@ describe("encrypted PQ custody", () => {
   });
 
   it("rejects unpaired surrogates for new wrapping and can rotate legacy passphrases", async () => {
-    const passphraseBinding = { ...binding, factorKind: "passphrase" } as const;
     for (const invalid of ["a\ud800", "\udfffz"]) {
       await assert.rejects(sealPqSeed(seed, passphraseBinding, invalid), /surrogate/);
       await assert.rejects(rekeyPqSeedEnvelope(envelope, new Uint8Array(32), "passphrase", invalid), /surrogate/);
     }
     // Version 1 encoded unpaired surrogates as U+FFFD. This produces the same PBKDF2 input.
-    const legacy = await sealPqSeed(seed, passphraseBinding, "a\ufffd");
-    assert.deepEqual(await unsealPqSeed(legacy, "a\ud800"), seed);
-    const rotated = await rekeyPqSeedEnvelope(legacy, "a\ud800", "passphrase", "\ud83d\udd10");
-    assert.deepEqual(await unsealPqSeed(rotated, "\ud83d\udd10"), seed);
+    const oldPassword = `${password}\ud800`;
+    const legacy = await sealPqSeed(seed, passphraseBinding, `${password}\ufffd`);
+    assert.deepEqual(await unsealPqSeed(legacy, oldPassword), seed);
+    const newPassword = `${password} \ud83d\udd10`;
+    const rotated = await rekeyPqSeedEnvelope(legacy, oldPassword, "passphrase", newPassword);
+    assert.deepEqual(await unsealPqSeed(rotated, newPassword), seed);
+  });
+
+  it("opens seed envelopes across NFC and NFD spellings", async () => {
+    const nfc = "Caf\u00e9 \ufb01reflies orbit the harbor";
+    const nfd = nfc.normalize("NFD");
+    assert.notEqual(nfc, nfd);
+    for (const [written, entered] of [[nfc, nfd], [nfd, nfc]] as const) {
+      const sealed = await sealPqSeed(seed, passphraseBinding, written);
+      assert.deepEqual(await unsealPqSeed(sealed, entered), seed);
+      assert.deepEqual(await unsealPqSeed(sealed, entered.normalize("NFKD")), seed);
+    }
+  });
+
+  it("opens seed envelopes made with legacy raw UTF-8", async () => {
+    const passphrase = "Cafe\u0301 \ufb01reflies orbit the harbor";
+    assert.notEqual(passphrase, passphrase.normalize("NFKD"));
+    assert.notEqual(passphrase, passphrase.normalize("NFC"));
+    const salt = Buffer.alloc(16, 0x37);
+    const iv = Buffer.alloc(12, 0x67);
+    const iterations = 600_000;
+    const legacy = {
+      ...envelope, ...passphraseBinding, iv: bytesToHex(iv),
+      wrapping: { mode: "pbkdf2-sha256", iterations, salt: bytesToHex(salt) },
+    } as const;
+    const key = pbkdf2Sync(Buffer.from(passphrase, "utf8"), salt, iterations, 32, "sha256");
+    const cipher = createCipheriv("aes-256-gcm", key, iv);
+    cipher.setAAD(Buffer.from(JSON.stringify([
+      "glaux.pq-custody", legacy.version, legacy.account, legacy.slotIndex, legacy.fingerprint, legacy.factorKind,
+    ])));
+    const ciphertext = Buffer.concat([cipher.update(seed), cipher.final(), cipher.getAuthTag()]);
+    assert.deepEqual(await unsealPqSeed({ ...legacy, ciphertext: bytesToHex(ciphertext) }, passphrase), seed);
+  });
+
+  it("requires a strong passphrase for sealing and rekeying unless explicitly waived", async () => {
+    const pin = "123456";
+    const error = { name: "SignerError", message: /passphrase refused/ };
+    await assert.rejects(sealPqSeed(seed, passphraseBinding, pin), error);
+    await assert.rejects(rekeyPqSeedEnvelope(envelope, kek, "passphrase", pin), error);
+
+    const options = { allowWeakPassphrase: true };
+    const sealed = await sealPqSeed(seed, passphraseBinding, pin, options);
+    assert.deepEqual(await unsealPqSeed(sealed, pin), seed);
+    const rotated = await rekeyPqSeedEnvelope(sealed, pin, "passphrase", password);
+    assert.deepEqual(await unsealPqSeed(rotated, password), seed);
+    const optedOut = await rekeyPqSeedEnvelope(rotated, password, "passphrase", pin, options);
+    assert.deepEqual(await unsealPqSeed(optedOut, pin), seed);
   });
 
   it("reports replacement sealing failures after authenticating the old key", async (t) => {
