@@ -536,17 +536,26 @@ class Web3RpcClient:
             raw_logs = self._with_retry(lambda: self._w3.eth.get_logs(filter_params))  # type: ignore[arg-type]
         except (Web3Exception, OSError, ValueError, TypeError) as exc:
             raise _translate_rpc_error(exc, "eth_getLogs", self._rpc_url) from None
-        logs = [
-            RpcLog(
-                address=_to_bytes(entry["address"], "log.address", crypto.ADDRESS_LEN),
-                topics=tuple(_to_bytes(t, "log.topic", crypto.WORD_LEN) for t in entry["topics"]),
-                data=_to_bytes(entry["data"], "log.data"),
-                block_number=int(entry["blockNumber"]),
-                tx_hash=_to_bytes(entry["transactionHash"], "log.tx_hash", crypto.WORD_LEN),
-                log_index=int(entry["logIndex"]),
+        logs = []
+        for entry in raw_logs:
+            if entry.get("removed") is True:
+                raise ReorgError("eth_getLogs returned a removed log")
+            block_number = int(entry["blockNumber"])
+            if not from_block <= block_number <= to_block:
+                raise MalformedLogError(f"eth_getLogs returned block {block_number} outside [{from_block}, {to_block}]")
+            log_address = _to_bytes(entry["address"], "log.address", crypto.ADDRESS_LEN)
+            if address is not None and log_address != address:
+                raise MalformedLogError("eth_getLogs returned a log from outside the requested address")
+            logs.append(
+                RpcLog(
+                    address=log_address,
+                    topics=tuple(_to_bytes(t, "log.topic", crypto.WORD_LEN) for t in entry["topics"]),
+                    data=_to_bytes(entry["data"], "log.data"),
+                    block_number=block_number,
+                    tx_hash=_to_bytes(entry["transactionHash"], "log.tx_hash", crypto.WORD_LEN),
+                    log_index=int(entry["logIndex"]),
+                )
             )
-            for entry in raw_logs
-        ]
         logs.sort(key=lambda item: (item.block_number, item.log_index))
         return logs
 
@@ -2603,7 +2612,7 @@ def discover_accounts_by_topic0(
         if min_matching_keys <= 0:
             raise ValueError(f"min_matching_keys must be >= 1, got {min_matching_keys}")
         wanted_set = {crypto.require_bytes("candidate_slot_hash", h, crypto.WORD_LEN) for h in candidate_slot_hashes}
-    target_to, _ = _resolve_target_block(rpc, to_block)
+    target_to, target_hash = _resolve_target_block(rpc, to_block)
 
     logs, rpc_chunks = _query_logs_chunked(
         rpc,
@@ -2692,6 +2701,7 @@ def discover_accounts_by_topic0(
         rejected_unverified_clones=sum(1 for seats in emitter_seats.values() if seats is None),
         matched_accounts=len({c.account for c in candidates}),
     )
+    _verify_pinned_block(rpc, target_to, target_hash)
     return DiscoveryResult(candidates=tuple(candidates), metrics=metrics)
 
 
@@ -2726,7 +2736,7 @@ def discover_accounts_by_slot_hash(
     crypto.require_bytes("slot_hash", slot_hash, crypto.WORD_LEN)
     if slot_hash == crypto.ZERO_WORD:
         raise ValueError("slot_hash must be non-zero: the account never emits Discover for an empty slot")
-    target_to, _ = _resolve_target_block(rpc, to_block)
+    target_to, target_hash = _resolve_target_block(rpc, to_block)
 
     logs, rpc_chunks = _query_logs_chunked(
         rpc,
@@ -2790,4 +2800,5 @@ def discover_accounts_by_slot_hash(
         rejected_unverified_clones=sum(1 for ok in emitter_authenticated.values() if not ok),
         matched_accounts=sum(1 for ok in emitter_authenticated.values() if ok),
     )
+    _verify_pinned_block(rpc, target_to, target_hash)
     return SlotHashDiscoveryResult(candidates=tuple(candidates), metrics=metrics)

@@ -92,6 +92,35 @@ def test_accepts_tracked_mit(repo: Path) -> None:
     assert "OK" in result.stdout
 
 
+@pytest.mark.parametrize(
+    ("name", "content", "identifier"),
+    [
+        ("package.json", '{"license": {"text": "GPL-3.0-only"}}', "GPL-3.0-only"),
+        ("package.json", '{"license": ["UNLICENSED"]}', "UNLICENSED"),
+        ("package.json", '{"licenses": [{"type": "GPL-3.0-only"}]}', "GPL-3.0-only"),
+        ("package.json", '{"license": {"name": [{"id": ["MIT", "UNLICENSED"]}]}}', "UNLICENSED"),
+        ("example.py", f'"""\n * {SPDX}: GPL-3.0-only\n"""\n', "GPL-3.0-only"),
+    ],
+)
+def test_rejects_nested_json_and_star_prefixed_licences(repo: Path, name: str, content: str, identifier: str) -> None:
+    write(repo, name, content, tracked=True)
+
+    result = check(repo)
+    assert result.returncode == 1, result.stderr
+    assert name in result.stdout
+    assert identifier in result.stdout
+
+
+def test_accepts_allowed_licences_in_json_and_star_prefixed_declarations(repo: Path) -> None:
+    manifest = {"license": {"text": "MIT"}, "licenses": [[{"name": {"id": "Apache-2.0"}}]]}
+    write(repo, "package.json", json.dumps(manifest), tracked=True)
+    write(repo, "example.py", f'"""\n * {SPDX}: Apache-2.0\n"""\n', tracked=True)
+    write(repo, "example.c", f"/*\n * {SPDX}: MIT */\n", tracked=True)
+
+    result = check(repo)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_ignores_fetched_untracked_sources(repo: Path) -> None:
     name = "lib/account-abstraction/contracts/EntryPoint.sol"
     write(repo, name, f"// {SPDX}: GPL-3.0-only\n", tracked=False)
