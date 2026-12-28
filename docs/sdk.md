@@ -403,7 +403,7 @@ The result includes `displayLines`, `risks`, the ordered `digests`, and `callsHa
 
 ## Post-quantum daily modules
 
-These helpers build the off-chain commitments for the opt-in `src/modules/` daily modules of `v0.11.0`. They sign nothing, send nothing, and read no chain state. The modules themselves need their own audit and qualification.
+These helpers build the off-chain commitments for the opt-in `src/modules/` daily modules (introduced in `v0.11.0`, current release `v0.14.0`). They sign nothing, send nothing, and read no chain state. The modules themselves need their own audit and qualification.
 
 `GlauxPqDailyModule`, `GlauxPqPolicyModule`, `GlauxClassicalPolicyModule`, `Glaux8151VouchModule` and `Glaux7579Adapter` occupy the account's `MODULE_SLOT` (one at a time) and run by `DELEGATECALL`. `FalconSessionValidator` is an ERC-7579 validator installed inside the adapter. `StarkBatchAggregator` is an external ERC-7766 aggregator. From `policy.ts`, `compute7579BootstrapPolicyHash` computes the adapter's bootstrap `initPolicyHash` for a module triple, and `compute7579Namespace` derives its active namespace from the account mode, module epoch, and policy hash. `computeCompactPolicyHash` and `encodeCompactEnrollment` encode the policy of the external `CompactModule v2`. Use [`checkModuleCode`](#before-accepting-an-account-or-module) to obtain the code hash to sign for any module route. [Daily aggregation](pq-daily-aggregation.md), [STARK aggregator](pq-stark-aggregator-spec.md)
 

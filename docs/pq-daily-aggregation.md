@@ -1,6 +1,6 @@
 # Stateless post-quantum daily authorization
 
-**Opt-in modules in `v0.11.0`.**
+**Opt-in modules (introduced in `v0.11.0`, current release `v0.14.0`).**
 [`GlauxPqDailyModule`](../src/modules/GlauxPqDailyModule.sol),
 [`GlauxPqPolicyModule`](../src/modules/GlauxPqPolicyModule.sol),
 [`StarkBatchAggregator`](../src/modules/StarkBatchAggregator.sol) and
@@ -24,7 +24,7 @@ its separate two-key SLH-DSA authority. See [PQ recovery](post-quantum.md).
 
 The [STARK batch protocol](pq-stark-aggregator-spec.md#daily-module-integration)
 uses a different signed digest and requires a Merkle witness in each operation.
-Its aggregator cannot directly serve the one-byte daily route in `v0.11.0`.
+Its aggregator cannot directly serve the one-byte daily route introduced in `v0.11.0`.
 [`GlauxStarkDailyValidator`](../src/modules/GlauxStarkDailyValidator.sol) uses
 the separate ERC-7579 adapter route and checks the account’s enrolled keys and threshold.
 STARK registration accepts independent headers with `batchSeq >= 1` and

@@ -32,7 +32,7 @@ pages opened that way.
 5. **All chains.** Compares exported data of one account from several chains, finds the ones that lag behind, and
    builds the transactions each one still needs. A whole history can be saved as one merged recovery descriptor. It
    works offline.
-6. **Sign with two keys.** Signs a `REPLACE` of one key, or a spend for one chain, with two keys the account still has.
+6. **Sign with two keys.** Signs a `REPLACE` of one key, an `ADD` or `REMOVE` of the fourth key, or a spend for one chain, with two keys the account still has.
    See [Sign with two keys](#sign-with-two-keys).
 7. **Recovery capsule.** Checks a `glaux.recovery-capsule.v1` file offline and compares it with the chain, through one
    RPC or two. See [Recovery capsules](#recovery-capsules).
@@ -179,14 +179,15 @@ two of them to sign.
 
 - **Keys it can use:** wallet accounts (kind 4, `eth_signTypedData_v4`) and passkeys (kind 2, WebAuthn with user
   verification). Kinds 1 and 3 sign raw digests, so the page refuses them: use the SDK.
-- **`REPLACE`** needs both votes and a proof from the new key. The result is valid on every chain. It can be added to
+- **`REPLACE` and `ADD`** (adding a fourth key) need both votes and a proof from the new key. **`REMOVE`** (removing
+  the fourth key) needs both votes without a new-key proof. Each result is valid on every chain and can be added to
   the recovery data and taken to panel 3.
 - **Spend** is signed for the network in panel 1, one spend nonce and one expiry. A connected wallet must be on that
   network. A time that has already passed is refused.
 - Every signature is verified in the page before it is used. Nothing is sent from panel 6.
 - **Signing journal.** Before it asks for a signature, the page records the change in `localStorage`, by account and
   update nonce, or by account, chain and spend nonce. It then signs that content again if asked, but nothing else at
-  the same place, even if the first attempt was declined or the spend has expired. To repeat a `REPLACE`, use the same
+  the same place, even if the first attempt was declined or the spend has expired. To repeat a `REPLACE`, `ADD`, or `REMOVE`, use the same
   salt. The journal uses Web Locks to coordinate tabs on the same origin. Signing requires a browser with Web Locks
   and access to local storage. The journal can only track what was signed in that browser on that origin.
 - Signing requires HTTPS or localhost. Open the app on the domain where the passkey was enrolled, or on a subdomain
