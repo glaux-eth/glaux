@@ -4436,6 +4436,19 @@ describe("anchors and freshness", () => {
     assert.deepEqual(await judged(known, upgradedNode({ moduleWord: moduleWordFor(CORE.target, 2) })), stale);
     const conflicting = verify(recorded((d) => (d.snapshots = [{ ...snapshot, upgrade: { ...snapshot.upgrade, code_hash: word(8) } }])));
     assert.equal((await judged(conflicting, upgradedNode()))[0], "diverged_from_chain");
+    const epoch2 = { ...snapshot, block_number: LAST, block_hash: word(LAST), upgrade: { ...snapshot.upgrade, epoch: 2 } };
+    const upgradedTwice = verify(recorded((d) => (d.snapshots = [snapshot, epoch2])));
+    assert.equal((await judged(upgradedTwice, upgradedNode({ head: LAST, blockHash: () => word(LAST) })))[0], "diverged_from_chain");
+    assert.equal((await judged(known, upgradedNode({ head: 1, blockHash: () => word(1), moduleWord: moduleWordFor(CORE.target, 2) })))[0],
+      "diverged_from_chain");
+    const { upgrade: _omitted, ...legacySnapshot } = { ...snapshot, block_number: LAST + 10, block_hash: word(LAST + 10) };
+    const withLegacy = verify(recorded((d) => (d.snapshots = [snapshot, legacySnapshot])));
+    assert.deepEqual(await judged(withLegacy, upgradedNode()), ["live_fresh", undefined]);
+    const withExplicitBase = verify(recorded((d) => (d.snapshots = [
+      { ...snapshot, chain_id: 84532 },
+      { ...legacySnapshot, upgrade: null },
+    ])));
+    assert.equal((await judged(withExplicitBase, upgradedNode()))[0], "diverged_from_chain");
   });
 
   test("a stored core record is refused when the runtime at the pinned block differs", async () => {

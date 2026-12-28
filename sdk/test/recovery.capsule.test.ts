@@ -936,6 +936,29 @@ test("a core upgrade must be the one the capsule records", async () => {
   const base = appliedTo(four.capsule);
   await assert.rejects(verifyLive(recording(moduleCodeHash), base), EquivocationError);
   assert.equal((await verifyLive(recording(moduleCodeHash), { ...base, blockNumber: 9n })).freshness.status, "chain_lagging");
+  const snap1 = {
+    chain_id: 1n, block_number: 10n, block_hash: word(0xa0), update_nonce: 4, pq_epoch: 1,
+    commitment: head.commitment, pq_root: head.pq_root, mode_pq: false,
+    upgrade: {
+      epoch: 1, target, code_hash: moduleCodeHash, scheme: ZERO_ADDRESS, scheme_epoch: 0, scheme_code_hash: ZERO_WORD,
+      publication_key: ZERO_WORD,
+    },
+  };
+  const snap2 = { ...snap1, block_number: BLOCK_NUMBER, block_hash: BLOCK_HASH, upgrade: { ...snap1.upgrade, epoch: 2 } };
+  const upgradedTwice = packed({ ...four.capsule.descriptor, snapshots: [snap1, snap2] });
+  await assert.rejects(verifyLive(upgradedTwice, upgraded), EquivocationError);
+  await assert.rejects(
+    verifyLive(recording(moduleCodeHash), { ...upgraded, blockNumber: 10n, core: { ...core, epoch: 2 } }),
+    EquivocationError,
+  );
+  const { upgrade: _omitted, ...legacyNewer } = { ...snap1, block_number: BLOCK_NUMBER + 10n, block_hash: word(0xa2) };
+  const withLegacy = packed({ ...four.capsule.descriptor, snapshots: [snap1, legacyNewer] });
+  assert.equal((await verifyLive(withLegacy, upgraded)).freshness.status, "live_fresh");
+  const withExplicitBase = packed({
+    ...four.capsule.descriptor,
+    snapshots: [{ ...snap1, chain_id: 84532n }, { ...legacyNewer, upgrade: null }],
+  });
+  await assert.rejects(verifyLive(withExplicitBase, upgraded), EquivocationError);
 });
 
 // ---------------------------------------------------------------------------------------------------------------

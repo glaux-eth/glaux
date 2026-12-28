@@ -970,7 +970,8 @@ function judge(descriptor: RecoveryDescriptor, states: readonly LineageState[], 
       }
       if (snapshot.mode_pq !== live.modePq || snapshot.update_nonce !== live.updateNonce ||
           snapshot.pq_root !== anchor.pqRoot ||
-          (snapshot.upgrade !== undefined && Boolean(snapshot.upgrade) !== live.upgraded)) {
+          (snapshot.upgrade !== undefined &&
+            (Boolean(snapshot.upgrade) !== live.upgraded || (snapshot.upgrade?.epoch ?? 0) !== coreEpoch))) {
         return diverged("the capsule and provider disagree on the state at the pinned block");
       }
     } else if (snapshotBlock < blockNumber) {
@@ -980,8 +981,9 @@ function judge(descriptor: RecoveryDescriptor, states: readonly LineageState[], 
         return diverged("the live state regresses from an older snapshot on this chain");
       }
     } else if (live.updateNonce > snapshot.update_nonce || (reserve && reserve.pqEpoch > snapshot.pq_epoch) ||
-        (live.modePq && !snapshot.mode_pq) || (live.upgraded && !snapshot.upgrade) ||
-        coreEpoch > (snapshot.upgrade?.epoch ?? 0)) {
+        (live.modePq && !snapshot.mode_pq) ||
+        (snapshot.upgrade !== undefined &&
+          ((live.upgraded && !snapshot.upgrade) || coreEpoch > (snapshot.upgrade?.epoch ?? 0)))) {
       return diverged("the live state is ahead of a newer snapshot on this chain");
     }
   }
