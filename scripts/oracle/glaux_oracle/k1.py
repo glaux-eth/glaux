@@ -4,8 +4,8 @@
 selects `y`, and the result is `Q = r^-1 (sR - zG)`; a failure is None (the
 precompile returns no data and Solidity reads `address(0)`). `verify` adds the
 rules of spec §5.2 for EIP-2098 signatures `r ‖ vs`: a 20-byte non-zero address,
-`1 <= r < n`, the parity bit split off `vs` before `1 <= s <= floor(n/2)`, and a
-recovered address equal to the key.
+a digest with a non-zero residue modulo n, `1 <= r < n`, the parity bit split off
+`vs` before `1 <= s <= floor(n/2)`, and a recovered address equal to the key.
 
 The point arithmetic is written here (Jacobian coordinates), independent of the
 signing library; `sign` uses `eth_keys` (RFC 6979, low-s) and checks its output
@@ -132,6 +132,8 @@ def verify(address: bytes, digest32: bytes, r: bytes, vs: bytes) -> bool:
         return False
     if len(r) != SCALAR_LENGTH or len(vs) != SCALAR_LENGTH:
         return False
+    if int.from_bytes(digest32, "big") in (0, N):
+        return False
     r_value = int.from_bytes(r, "big")
     vs_value = int.from_bytes(vs, "big")
     parity, s_value = vs_value >> _PARITY_SHIFT, vs_value & _S_MASK
@@ -162,7 +164,7 @@ def keypair(seed: bytes) -> tuple[bytes, bytes]:
 
 
 def sign(sk: bytes, digest32: bytes) -> tuple[bytes, bytes]:
-    """RFC 6979 low-s signature in EIP-2098 form `(r, vs)`, checked by the library and by `verify`."""
+    """RFC 6979 low-s signature in EIP-2098 form `(r, vs)`, checked by the library and by `recover`."""
     require_bytes("digest32", digest32, 32)
     address = address_of(sk)
     private = keys.PrivateKey(sk)
@@ -171,8 +173,8 @@ def sign(sk: bytes, digest32: bytes) -> tuple[bytes, bytes]:
         raise RuntimeError("the library rejected its own signature")
     if signature.s > HALF_N:
         raise RuntimeError("the library returned a high-s signature")
+    if address == bytes(ADDRESS_LENGTH) or recover(digest32, signature.r, signature.s, signature.v) != address:
+        raise RuntimeError("a fresh secp256k1 signature recovered the wrong address")
     r = signature.r.to_bytes(SCALAR_LENGTH, "big")
     vs = (signature.s | signature.v << _PARITY_SHIFT).to_bytes(SCALAR_LENGTH, "big")
-    if not verify(address, digest32, r, vs):
-        raise RuntimeError("a fresh secp256k1 signature failed the verification rule")
     return r, vs

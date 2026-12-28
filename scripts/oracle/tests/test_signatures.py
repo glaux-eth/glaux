@@ -79,10 +79,12 @@ def test_fixed_kind4_input_is_a_blind_envelope_signature() -> None:
 
 @pytest.mark.parametrize("kind", [1, 3])
 @pytest.mark.parametrize("case", ["zero", "order"])
-def test_fixed_raw_signature_satisfies_curve_backend(kind: int, case: str) -> None:
-    _, key, message, sig, _ = fixed_input(f"sig-verify/kind{kind}/forged-digest-{case}")
+def test_direct_curve_verify_rejects_zero_residue(kind: int, case: str) -> None:
+    _, key, pinned_message, sig, _ = fixed_input(f"sig-verify/kind{kind}/forged-digest-{case}")
     backend = p256 if kind == 1 else k1
-    assert backend.verify(key, message, sig.word0, sig.word1) is True
+    message = bytes(32) if case == "zero" else backend.N.to_bytes(32, "big")
+    assert message == pinned_message
+    assert backend.verify(key, message, sig.word0, sig.word1) is False
 
 
 @pytest.mark.parametrize("vector_id", FIXED_P256_N_MINUS_S)
@@ -90,7 +92,7 @@ def test_fixed_p256_n_minus_s_verdict(vector_id: str) -> None:
     kind, key, message, original, account = fixed_input(vector_id)
     sig = replace(original, word1=FIXED_P256_N_MINUS_S[vector_id])
     assert int.from_bytes(sig.word1) + int.from_bytes(original.word1) == P256_N
-    assert p256.verify(key, message, sig.word0, sig.word1) is True
+    assert p256.verify(key, message, sig.word0, sig.word1) is False
     assert signatures.verify(kind, key, message, sig, account) is False
 
 

@@ -53,7 +53,7 @@ The broadcasts reused the existing matching `F` and `V` deployments on Ethereum,
 
 ### Verify the records and runtime code
 
-From the repository root (with the Python testnet dependencies and Foundry installed), set `CHAIN_ID` and `RPC_URL` for one of the testnets, `ADDRESS` to a contract address above, and `TX` to a deployment hash above. Compare the output of `cast keccak` with that role's `verified_codehashes` entry in the chain record.
+From the repository root (with the Python testnet dependencies and Foundry installed), set `CHAIN_ID` and `RPC_URL` for one of the testnets, `ADDRESS` to a contract address above, and `TX` to a deployment hash above. Compare the output of `cast keccak` with that role's `verified_codehashes` entry in the chain record. In the commands below, `--networks op-sepolia` is an example: substitute the testnet you chose.
 
 ```bash
 python3 -m scripts.testnet.deploy_dag --manifest deploy/glaux-k1-testnet-candidate.json --chain-id "$CHAIN_ID" --validate-record "deploy/chains/$CHAIN_ID.json"

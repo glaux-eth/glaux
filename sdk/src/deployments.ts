@@ -614,11 +614,16 @@ export function isLegacyProtocol(version: string): boolean {
   return version === "0.3.0" || version === "0.4.0" || version === "0.5.0";
 }
 
+/** @internal The pre-v0.4.0 deployment predates the policy word regardless of its version label. */
+export function usesLegacyDeploymentProtocol(hash: Hex32, version = deploymentProtocolVersion(hash) ?? DEFAULT_PROTOCOL_VERSION): boolean {
+  return hash === PRE_V040_CANDIDATE_INIT_HASH || isLegacyProtocol(version);
+}
+
 /** Custom deployments retain their caller-supplied protocol version. Known implementations pin it. */
 export function requireBirthProtocol(hash: Hex32, nativePq: boolean, declared?: string): string {
   const pinned = deploymentProtocolVersion(hash);
   const version = pinned ?? declared ?? DEFAULT_PROTOCOL_VERSION;
-  if (nativePq && (hash === PRE_V040_CANDIDATE_INIT_HASH || isLegacyProtocol(version))) {
+  if (nativePq && usesLegacyDeploymentProtocol(hash, version)) {
     throw new CommitmentError("This deployment does not support native PQ birth (n = 0)");
   }
   if (declared !== undefined && declared !== version) {
