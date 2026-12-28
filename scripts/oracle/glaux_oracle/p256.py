@@ -1,9 +1,10 @@
 """NIST P-256 (secp256r1): the verification rule of kinds 1 and 2 and a deterministic test signer.
 
-`verify` is the precompile rule of spec §5.2: the key is a finite point of the curve
-with both coordinates in the field, `1 <= r, s < n`, and the ECDSA equation holds on
-the 32-byte message. Both `s` and `n - s` are accepted (no low-s rule). Malformed
-input answers False and never raises, so every backend gives the same verdict.
+`verify` is the Glaux rule of spec §5.2: the 32-byte message has a non-zero residue
+modulo n, the key is a finite point of the curve with both coordinates in the
+field, `1 <= r, s < n`, and the ECDSA equation holds. Both `s` and `n - s` are
+accepted (no low-s rule). Malformed input answers False and never raises, so every
+backend gives the same verdict.
 
 `sign` uses the deterministic nonces of RFC 6979 through `cryptography`
 (`deterministic_signing=True`), checked against the RFC 6979 §A.2.5 known answer
@@ -40,12 +41,14 @@ def is_on_curve(x: int, y: int) -> bool:
 
 
 def verify(key: bytes, message: bytes, r: bytes, s: bytes) -> bool:
-    """The P-256 rule on a 32-byte message: the verdict of the precompile `0x100` and of the software verifier."""
+    """Apply the Glaux P-256 rule, including the zero-residue guard, to a 32-byte message."""
     for name, value in (("key", key), ("message", message), ("r", r), ("s", s)):
         require_bytes(name, value)
     if len(key) != KEY_LENGTH or len(message) != MESSAGE_LENGTH:
         return False
     if len(r) != SCALAR_LENGTH or len(s) != SCALAR_LENGTH:
+        return False
+    if int.from_bytes(message, "big") in (0, N):
         return False
     r_value, s_value = int.from_bytes(r, "big"), int.from_bytes(s, "big")
     if not (1 <= r_value < N and 1 <= s_value < N):
@@ -92,10 +95,7 @@ def sign(sk: bytes, digest32: bytes) -> tuple[bytes, bytes]:
     der = private.sign(digest32, algorithm)
     private.public_key().verify(der, digest32, ec.ECDSA(utils.Prehashed(hashes.SHA256())))
     r_value, s_value = utils.decode_dss_signature(der)
-    r, s = r_value.to_bytes(SCALAR_LENGTH, "big"), s_value.to_bytes(SCALAR_LENGTH, "big")
-    if not verify(public_key(sk), digest32, r, s):
-        raise RuntimeError("a fresh P-256 signature failed the verification rule")
-    return r, s
+    return r_value.to_bytes(SCALAR_LENGTH, "big"), s_value.to_bytes(SCALAR_LENGTH, "big")
 
 
 def _check_rfc6979() -> None:
