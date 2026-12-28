@@ -9,6 +9,7 @@ import { pqRoot } from "../commitment.js";
 import { OP_INIT_RESERVE, ZERO_WORD } from "../constants.js";
 import { type DeploymentManifest, loadDeploymentManifest } from "../deployments.js";
 import { CodecError, CommitmentError, EquivocationError, SignerError } from "../errors.js";
+import { passphraseKdfInput, passphraseKdfInputsToOpen, validateBackupPassphrase } from "../pqSeed.js";
 import {
   type RecoveryDescriptor, JsonScanner, parseRecoveryDescriptor, serializeRecoveryDescriptor,
   validateDeployment, validateRecoveryDescriptor,
@@ -111,12 +112,19 @@ interface BackupHeader {
 type KeyParameters =
   | { readonly kdf: "raw-aes256-gcm" }
   | { readonly kdf: "pbkdf2-sha256"; readonly salt: Hex; readonly iterations: number };
+type PassphraseParameters = Extract<KeyParameters, { readonly kdf: "pbkdf2-sha256" }>;
 
 export type EncryptedRecoveryBackup = BackupHeader & KeyParameters;
 export type BackupSecret = Uint8Array | string;
 export interface EncryptBackupOptions {
   readonly kdfIterations?: number;
   readonly validate?: boolean;
+  /**
+   * Accept a passphrase that `validateBackupPassphrase` refuses, such as a short PIN. A backup can be searched
+   * offline, so such a passphrase does not protect it: this is meant for test fixtures. It defaults to `false` and
+   * has no effect on a raw AES key.
+   */
+  readonly allowWeakPassphrase?: boolean;
 }
 export interface DecryptBackupOptions {
   readonly validate?: boolean;
@@ -184,19 +192,49 @@ function webCrypto(): Crypto {
   return globalThis.crypto;
 }
 
-async function backupKey(crypto: Crypto, params: KeyParameters, secret: BackupSecret, usage: "encrypt" | "decrypt") {
-  if (params.kdf === "raw-aes256-gcm") {
-    const copy = Uint8Array.from(assertBytes(secret, "AES key", 32));
-    try {
-      return await crypto.subtle.importKey("raw", copy, "AES-GCM", false, [usage]);
-    } finally {
-      copy.fill(0);
-    }
+async function rawKey(crypto: Crypto, secret: BackupSecret, usage: "encrypt" | "decrypt"): Promise<CryptoKey> {
+  const copy = Uint8Array.from(assertBytes(secret, "AES key", 32));
+  try {
+    return await crypto.subtle.importKey("raw", copy, "AES-GCM", false, [usage]);
+  } finally {
+    copy.fill(0);
   }
+}
+
+function requirePassphrase(secret: BackupSecret): string {
   if (typeof secret !== "string" || secret.length === 0 || /[\uD800-\uDFFF]/u.test(secret)) {
     throw new CodecError("passphrase must be a non-empty Unicode string");
   }
-  const copy = new TextEncoder().encode(secret);
+  return secret;
+}
+
+/**
+ * The PBKDF2 input of the passphrase of a new backup: the UTF-8 of its NFKD form, so that the NFC and NFD spellings
+ * of one passphrase open the backup on every platform.
+ *
+ * The passphrase must pass `validateBackupPassphrase`: a backup can be searched offline, so a short PIN protects
+ * nothing. `allowWeakPassphrase` waives that policy only. The Unicode 15.0 repertoire, which keeps the NFKD form the
+ * same in every runtime, always applies. An existing backup is never held to either rule.
+ */
+function newPassphraseInput(secret: BackupSecret, allowWeakPassphrase: boolean): Uint8Array {
+  const passphrase = requirePassphrase(secret);
+  let reason: string;
+  try {
+    if (!allowWeakPassphrase) validateBackupPassphrase(passphrase);
+    return passphraseKdfInput(passphrase);
+  } catch (error) {
+    // The messages of the policy are fixed text: they repeat nothing of the passphrase.
+    reason = error instanceof RangeError ? error.message : "invalid passphrase";
+  }
+  throw new CodecError(`passphrase refused: ${reason}`);
+}
+
+/** Derive the AES key of a passphrase from one PBKDF2 input. The input is cleared. */
+async function passphraseKey(
+  crypto: Crypto, params: PassphraseParameters, input: Uint8Array, usage: "encrypt" | "decrypt",
+): Promise<CryptoKey> {
+  const copy = Uint8Array.from(input);
+  input.fill(0);
   try {
     const material = await crypto.subtle.importKey("raw", copy, "PBKDF2", false, ["deriveKey"]);
     return await crypto.subtle.deriveKey(
@@ -225,11 +263,18 @@ function redactedDescriptorError(cause: unknown): Error {
   return new CodecError(message);
 }
 
+/**
+ * Encrypt a recovery descriptor under a 32-byte AES key or a passphrase.
+ *
+ * A passphrase must pass `validateBackupPassphrase` unless `options.allowWeakPassphrase` is true, and its PBKDF2
+ * input is the UTF-8 of its NFKD form. A refused passphrase is a `CodecError`.
+ */
 export async function encryptRecoveryBackup(
   descriptor: RecoveryDescriptor, secret: BackupSecret, options: EncryptBackupOptions = {},
 ): Promise<EncryptedRecoveryBackup> {
-  const opts = readFields(options, [], ["validate", "kdfIterations"]);
+  const opts = readFields(options, [], ["validate", "kdfIterations", "allowWeakPassphrase"]);
   const validate = checkedBoolean(opts.validate, true);
+  const allowWeakPassphrase = checkedBoolean(opts.allowWeakPassphrase, false);
   let text: string;
   let parsed: RecoveryDescriptor;
   try {
@@ -243,11 +288,19 @@ export async function encryptRecoveryBackup(
   if (typeof secret !== "string" && Object.hasOwn(opts, "kdfIterations")) {
     throw new CodecError("kdfIterations applies only to a passphrase");
   }
-  const params: KeyParameters = typeof secret === "string"
-    ? { kdf: "pbkdf2-sha256", salt: bytesToHex(crypto.getRandomValues(new Uint8Array(16))),
-        iterations: iterations(opts.kdfIterations === undefined ? DEFAULT_ITERATIONS : opts.kdfIterations) }
-    : { kdf: "raw-aes256-gcm" };
-  const key = await backupKey(crypto, params, secret, "encrypt");
+  let params: KeyParameters;
+  let key: CryptoKey;
+  if (typeof secret === "string") {
+    const derivation: PassphraseParameters = {
+      kdf: "pbkdf2-sha256", salt: bytesToHex(crypto.getRandomValues(new Uint8Array(16))),
+      iterations: iterations(opts.kdfIterations === undefined ? DEFAULT_ITERATIONS : opts.kdfIterations),
+    };
+    key = await passphraseKey(crypto, derivation, newPassphraseInput(secret, allowWeakPassphrase), "encrypt");
+    params = derivation;
+  } else {
+    key = await rawKey(crypto, secret, "encrypt");
+    params = { kdf: "raw-aes256-gcm" };
+  }
   const iv = bytesToHex(crypto.getRandomValues(new Uint8Array(12)));
   const plaintext = new TextEncoder().encode(text);
   try {
@@ -259,6 +312,52 @@ export async function encryptRecoveryBackup(
   }
 }
 
+/**
+ * Decrypt and authenticate the ciphertext of a backup.
+ *
+ * A passphrase is tried in each form of `passphraseKdfInputsToOpen`: its NFKD form, which new backups use, then the
+ * forms a backup written before the normalization may hold. No passphrase policy applies: a backup opens with the
+ * passphrase that sealed it, however weak. When no key authenticates the ciphertext the error is a `SignerError`.
+ */
+async function decryptEnvelope(
+  crypto: Crypto, envelope: EncryptedRecoveryBackup, secret: BackupSecret,
+): Promise<Uint8Array> {
+  const ciphertext = Uint8Array.from(hexToBytes(envelope.ciphertext));
+  const decrypt = async (key: CryptoKey): Promise<Uint8Array> =>
+    new Uint8Array(await crypto.subtle.decrypt(gcmParameters(envelope.account, envelope.iv), key, ciphertext));
+  let failure: unknown;
+  if (envelope.kdf === "raw-aes256-gcm") {
+    const key = await rawKey(crypto, secret, "decrypt");
+    try {
+      return await decrypt(key);
+    } catch (cause) {
+      failure = cause;
+    }
+  } else {
+    const inputs = passphraseKdfInputsToOpen(requirePassphrase(secret));
+    try {
+      for (const input of inputs) {
+        const key = await passphraseKey(crypto, envelope, input, "decrypt");
+        try {
+          return await decrypt(key);
+        } catch (cause) {
+          failure = cause;
+        }
+      }
+    } finally {
+      for (const input of inputs) input.fill(0);
+    }
+  }
+  throw new SignerError("backup authentication failed", { cause: failure });
+}
+
+/**
+ * Decrypt a backup and return its recovery descriptor.
+ *
+ * The NFC and NFD spellings of a passphrase open the same backup, and a backup sealed before passphrases were
+ * normalized still opens with the passphrase as it was typed then. The passphrase policy of `encryptRecoveryBackup`
+ * never applies here.
+ */
 export async function decryptRecoveryBackup(
   backup: EncryptedRecoveryBackup | string, secret: BackupSecret, options: DecryptBackupOptions = {},
 ): Promise<RecoveryDescriptor> {
@@ -269,16 +368,7 @@ export async function decryptRecoveryBackup(
     ? undefined
     : loadDeploymentManifest(opts.trustedManifest, { allowNonCanonical });
   const envelope = readBackup(backup);
-  const crypto = webCrypto();
-  const key = await backupKey(crypto, envelope, secret, "decrypt");
-  let plaintext: Uint8Array;
-  try {
-    plaintext = new Uint8Array(await crypto.subtle.decrypt(
-      gcmParameters(envelope.account, envelope.iv), key, Uint8Array.from(hexToBytes(envelope.ciphertext)),
-    ));
-  } catch (cause) {
-    throw new SignerError("backup authentication failed", { cause });
-  }
+  const plaintext = await decryptEnvelope(webCrypto(), envelope, secret);
   try {
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(plaintext);
     const descriptor = parseRecoveryDescriptor(text);
