@@ -247,7 +247,7 @@ The status line of each entry names what remains open for that mechanism. The au
 **Prior art.** Known technique: glaux uses on-chain proofs of possession for incoming keys at creation and rotation. Public precedents include:
 
 - Aptos rotation proof challenge: <https://github.com/aptos-labs/aptos-core/blob/1d2c26bf0cd60b55aa3c36dc535c8ef52ef33c0d/aptos-move/framework/aptos-framework/sources/account.move> (accessed 2026-11-13)
-- Hedera key rotation (`CryptoUpdate`): <https://cdn.jsdelivr.net/npm/@hashgraph/proto@1.0.0/src/proto/CryptoUpdate.proto> (accessed 2026-11-13)
+- Hedera key rotation (`CryptoUpdate`): <https://docs.hedera.com/reference/protobuf/crypto/cryptoupdate> (reviewed 2026-11-13)
 - KERI specification: <https://trustoverip.github.io/kswg-keri-specification/> (accessed 2026-11-13)
 - EIP-8450: <https://eips.ethereum.org/EIPS/eip-8450> (accessed 2026-11-13)
 
@@ -697,7 +697,7 @@ The v0.6.0 candidate runtimes are `GlauxAccount` 22,956 B, `GlauxChecks` 21,687 
 
 **Prior-art method.** The prior-art review examined nine core account mechanisms (covering sections 1–5, 7–12 and 22 above, where several related entries share a reviewed mechanism) against public documentation, source code, standards and proposals (sources accessed 2026-11-13, and 2026-11-20 for Sei SIP-5), verified by an independent cross-check. Related public work was found for every mechanism reviewed: each uses a known technique or combines known elements. Sections 16–17 implement published Ethereum standards (ERC-4337, ERC-1271 and ERC-6492), sections 6, 13–15 and 18–20 were outside the scope of that review, and core replacement (section 21) was outside the scope of that review.
 
-**Positioning against the reviewed market.** The [comparison](comparison.md) gives the reviewed accounts, sources, and conditions for both positioning claims. Post-quantum multisignatures have precedents outside the EVM. QRL has supported them since 2020 ([QRL multisignature wallets](https://www.theqrl.org/blog/post-quantum-secure-multisignature-wallets/), [QRL Bromine hard fork](https://www.theqrl.org/blog/the-qrl-bromine-hardfork-a-look-inside), both accessed 2026-11-24).
+**Positioning against the reviewed market.** The [comparison](comparison.md) gives the reviewed accounts, sources, and conditions for both positioning claims. Post-quantum multisignatures have precedents outside the EVM. QRL has supported them since 2020 ([QRL multisignature wallets](https://www.theqrl.org/blog/post-quantum-secure-multisignature-wallets/), [QRL Bromine hard fork](https://www.theqrl.org/blog/the-qrl-bromine-hardfork-a-look-inside/), both accessed 2026-11-24).
 
 glaux has no canonical deployment yet. Release `v0.14.0` includes the TypeScript client SDK `@glaux-eth/sdk` `0.14.0` and uses the frozen `v0.6.0` core contract baseline. The [opt-in contracts](overview.md#opt-in-contracts) are off by default. A full end-user wallet client remains open. Runtime ERC-4337 bundler acceptance of P-256 verification through `0x100` remains unverified ([milestones](milestones.md)). See the [comparison](comparison.md) for adoption, tooling and policy differences.
 
