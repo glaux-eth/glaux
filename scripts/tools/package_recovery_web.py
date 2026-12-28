@@ -24,12 +24,14 @@ import argparse
 import hashlib
 import io
 import json
+import os
 import posixpath
 import re
 import stat
 import struct
 import sys
 import tarfile
+import tempfile
 import zlib
 from html.parser import HTMLParser
 from pathlib import Path
@@ -400,6 +402,23 @@ def _gzip_stored(data: bytes) -> bytes:
     return b"".join(parts)
 
 
+def _write_atomically(path: Path, data: bytes) -> None:
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "wb", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def build(root: Path, out_dir: Path, version: str) -> dict:
     """Write the archive and its manifest to `out_dir` and return a report."""
     if VERSION_TAG.fullmatch(version) is None:
@@ -423,8 +442,8 @@ def build(root: Path, out_dir: Path, version: str) -> dict:
     if len(manifest_data) > MAX_MANIFEST_BYTES:
         raise InputError("TOO_LARGE: the bundle manifest exceeds the size limit")
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / ARCHIVE_NAME).write_bytes(archive)
-    (out_dir / MANIFEST_NAME).write_bytes(manifest_data)
+    _write_atomically(out_dir / ARCHIVE_NAME, archive)
+    _write_atomically(out_dir / MANIFEST_NAME, manifest_data)
     return {
         "status": "BUILT",
         "archive": str(out_dir / ARCHIVE_NAME),

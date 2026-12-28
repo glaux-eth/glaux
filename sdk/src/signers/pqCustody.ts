@@ -8,6 +8,7 @@ import {
 import { keyId } from "../commitment.js";
 import { PQ_SLOTS, SLH_PK_LEN, ZERO_WORD } from "../constants.js";
 import { CodecError, SignerError } from "../errors.js";
+import { passphraseKdfInput, passphraseKdfInputsToOpen, validateBackupPassphrase } from "../pqSeed.js";
 import { requireKnownFields, requireRecord } from "../support.js";
 import {
   LocalSlhSigner, PQ_HEALTHCHECK_CONTEXT, SLH_SEED_LEN, deriveSlhSecretKey,
@@ -30,6 +31,17 @@ type Wrapping = { readonly mode: "raw" } | {
   readonly salt: Hex;
   readonly iterations: 600000;
 };
+type PassphraseWrapping = Extract<Wrapping, { readonly mode: "pbkdf2-sha256" }>;
+
+/** Options of `sealPqSeed` and `rekeyPqSeedEnvelope`. */
+export interface SealPqSeedOptions {
+  /**
+   * Accept a passphrase that `validateBackupPassphrase` refuses, such as a short PIN. An envelope can be searched
+   * offline, so such a passphrase does not protect the seed: this is meant for test fixtures and for a seed that
+   * another layer already encrypts. It defaults to `false` and has no effect on a 32-byte key.
+   */
+  readonly allowWeakPassphrase?: boolean;
+}
 
 export interface PqSeedEnvelope extends PqCustodyBinding {
   readonly version: 1;
@@ -109,28 +121,54 @@ function aesParams(h: Header) {
     additionalData: new Uint8Array(utf8ToBytes(aad)), tagLength: TAG_BYTES * 8 };
 }
 
-function validateNewWrappingKey(kind: PqFactorKind, key: PqWrappingKey): void {
+/** Read the options of a new wrapping: whether a passphrase below the backup policy is accepted. */
+function allowsWeakPassphrase(options: unknown): boolean {
+  const { allowWeakPassphrase = false } = fields(options, "options", ["allowWeakPassphrase"]);
+  if (typeof allowWeakPassphrase !== "boolean") throw new CodecError("allowWeakPassphrase must be a boolean");
+  return allowWeakPassphrase;
+}
+
+/**
+ * Refuse a credential that must not wrap a new envelope. A passphrase has to pass `validateBackupPassphrase`: the
+ * envelope can be searched offline, so a short PIN protects nothing. `allowWeakPassphrase` waives that policy only.
+ * The Unicode 15.0 repertoire, which keeps the NFKD form of the passphrase the same on every platform, always
+ * applies. An existing envelope is opened with whatever passphrase sealed it: this is never called on that path.
+ */
+function validateNewWrappingKey(kind: PqFactorKind, key: PqWrappingKey, allowWeakPassphrase: boolean): void {
   if (typeof key === "string") {
     if (!key.length) throw new SignerError("a nonempty passphrase is required");
     // Unicode mode treats a valid pair as a single supplementary code point.
     if (/\p{Surrogate}/u.test(key)) throw new SignerError("passphrase contains an unpaired surrogate");
+    let reason: string | undefined;
+    try {
+      if (allowWeakPassphrase) passphraseKdfInput(key).fill(0);
+      else validateBackupPassphrase(key);
+    } catch (error) {
+      // The messages of the policy are fixed text: they repeat nothing of the passphrase.
+      reason = error instanceof RangeError ? error.message : "invalid passphrase";
+    }
+    if (reason !== undefined) throw new SignerError(`passphrase refused: ${reason}`);
   } else if (kind === "passphrase") {
     throw new SignerError("passphrase required");
   }
 }
 
-async function wrappingKey(key: PqWrappingKey, w: Wrapping, usage: "encrypt" | "decrypt"): Promise<CryptoKey> {
-  const subtle = globalThis.crypto.subtle;
-  if (w.mode === "raw") {
-    const bytes = new Uint8Array(assertBytes(key, "wrapping key", 32));
-    try {
-      return await subtle.importKey("raw", bytes, "AES-GCM", false, [usage]);
-    } finally {
-      bytes.fill(0);
-    }
+async function rawWrappingKey(key: PqWrappingKey, usage: "encrypt" | "decrypt"): Promise<CryptoKey> {
+  const bytes = new Uint8Array(assertBytes(key, "wrapping key", 32));
+  try {
+    return await globalThis.crypto.subtle.importKey("raw", bytes, "AES-GCM", false, [usage]);
+  } finally {
+    bytes.fill(0);
   }
-  if (typeof key !== "string" || !key.length) throw new SignerError("a nonempty passphrase is required");
-  const password = new TextEncoder().encode(key);
+}
+
+/** Derive the AES key of a passphrase from one PBKDF2 input (`passphraseKdfInput`). The input is cleared. */
+async function passphraseWrappingKey(
+  input: Uint8Array, w: PassphraseWrapping, usage: "encrypt" | "decrypt",
+): Promise<CryptoKey> {
+  const subtle = globalThis.crypto.subtle;
+  const password = new Uint8Array(input);
+  input.fill(0);
   try {
     const base = await subtle.importKey("raw", password, "PBKDF2", false, ["deriveKey"]);
     return await subtle.deriveKey({
@@ -141,14 +179,20 @@ async function wrappingKey(key: PqWrappingKey, w: Wrapping, usage: "encrypt" | "
   }
 }
 
+/**
+ * Seal a seed under a 32-byte key or a passphrase.
+ *
+ * A passphrase must pass `validateBackupPassphrase` unless `options.allowWeakPassphrase` is true. Its PBKDF2 input is
+ * the UTF-8 of its NFKD form, so the NFC and NFD spellings of one passphrase open the envelope on every platform.
+ */
 export async function sealPqSeed(
-  seed: Uint8Array, binding: PqCustodyBinding, key: PqWrappingKey,
+  seed: Uint8Array, binding: PqCustodyBinding, key: PqWrappingKey, options: SealPqSeedOptions = {},
 ): Promise<PqSeedEnvelope> {
   const b = fields(binding, "binding", ["account", "slotIndex", "factorKind"]);
   const account = toHex(b.account, "account", ADDRESS_LENGTH);
   const slotIndex = slot(b.slotIndex);
   const factorKind = factor(b.factorKind);
-  validateNewWrappingKey(factorKind, key);
+  validateNewWrappingKey(factorKind, key, allowsWeakPassphrase(options));
   const material = new Uint8Array(assertBytes(seed, "seed", SLH_SEED_LEN));
   try {
     const sk = deriveSlhSecretKey(material);
@@ -158,12 +202,20 @@ export async function sealPqSeed(
     } finally {
       sk.fill(0);
     }
-    const w: Wrapping = typeof key === "string"
-      ? { mode: "pbkdf2-sha256", iterations: ITERATIONS, salt: bytesToHex(random(SALT_BYTES)) }
-      : { mode: "raw" };
+    let w: Wrapping;
+    let aes: CryptoKey;
+    if (typeof key === "string") {
+      const derivation: PassphraseWrapping = {
+        mode: "pbkdf2-sha256", iterations: ITERATIONS, salt: bytesToHex(random(SALT_BYTES)),
+      };
+      aes = await passphraseWrappingKey(passphraseKdfInput(key), derivation, "encrypt");
+      w = derivation;
+    } else {
+      aes = await rawWrappingKey(key, "encrypt");
+      w = { mode: "raw" };
+    }
     const h: Header = { version: 1, account, slotIndex, factorKind, pk, fingerprint: keyId(pk),
       wrapping: w, iv: bytesToHex(random(IV_BYTES)) };
-    const aes = await wrappingKey(key, w, "encrypt");
     const result = await globalThis.crypto.subtle.encrypt(aesParams(h), aes, material);
     return { ...h, ciphertext: bytesToHex(new Uint8Array(result)) };
   } catch {
@@ -171,6 +223,35 @@ export async function sealPqSeed(
   } finally {
     material.fill(0);
   }
+}
+
+/**
+ * Decrypt the seed of an envelope. A passphrase is tried in each form of `passphraseKdfInputsToOpen`: its NFKD form,
+ * which new envelopes use, then the forms an envelope sealed before the normalization may hold. No passphrase policy
+ * applies here: an envelope opens with the passphrase that sealed it, however weak.
+ */
+async function decryptSeed(envelope: PqSeedEnvelope, key: PqWrappingKey): Promise<Uint8Array> {
+  const subtle = globalThis.crypto.subtle;
+  const w = envelope.wrapping;
+  const ciphertext = new Uint8Array(hexToBytes(envelope.ciphertext));
+  if (w.mode === "raw") {
+    return new Uint8Array(await subtle.decrypt(aesParams(envelope), await rawWrappingKey(key, "decrypt"), ciphertext));
+  }
+  if (typeof key !== "string" || !key.length) throw new SignerError("a nonempty passphrase is required");
+  const inputs = passphraseKdfInputsToOpen(key);
+  try {
+    for (const input of inputs) {
+      const aes = await passphraseWrappingKey(input, w, "decrypt");
+      try {
+        return new Uint8Array(await subtle.decrypt(aesParams(envelope), aes, ciphertext));
+      } catch {
+        // Not this form of the passphrase: the next one is tried.
+      }
+    }
+  } finally {
+    for (const input of inputs) input.fill(0);
+  }
+  throw new SignerError("custody authentication failed");
 }
 
 /**
@@ -184,10 +265,7 @@ async function withOpenSeed<T>(
   let sk: Uint8Array | undefined;
   try {
     try {
-      const aes = await wrappingKey(key, envelope.wrapping, "decrypt");
-      seed = new Uint8Array(await globalThis.crypto.subtle.decrypt(
-        aesParams(envelope), aes, new Uint8Array(hexToBytes(envelope.ciphertext)),
-      ));
+      seed = await decryptSeed(envelope, key);
       sk = deriveSlhSecretKey(seed);
       const pk = slhPublicKeyFromSecret(sk);
       if (pk !== envelope.pk || keyId(pk) !== envelope.fingerprint) throw new SignerError("custody key mismatch");
@@ -206,17 +284,23 @@ export async function unsealPqSeed(envelope: unknown, key: PqWrappingKey): Promi
   return withOpenSeed(validatePqSeedEnvelope(envelope), key, seed => new Uint8Array(seed));
 }
 
+/**
+ * Seal the seed of an envelope under another factor. The old credential opens the envelope as `unsealPqSeed` does,
+ * whatever its strength. A replacement passphrase follows the rules of `sealPqSeed`, `options` included.
+ */
 export async function rekeyPqSeedEnvelope(
   envelope: unknown, oldKey: PqWrappingKey, newFactor: PqFactorKind, newKey: PqWrappingKey,
+  options: SealPqSeedOptions = {},
 ): Promise<PqSeedEnvelope> {
   const e = validatePqSeedEnvelope(envelope);
   const binding = { account: e.account, slotIndex: e.slotIndex, factorKind: factor(newFactor) };
+  const allowWeakPassphrase = allowsWeakPassphrase(options);
   // Refuse an unusable replacement before the old credential decrypts anything.
-  validateNewWrappingKey(binding.factorKind, newKey);
+  validateNewWrappingKey(binding.factorKind, newKey, allowWeakPassphrase);
   const replacement = typeof newKey === "string" ? newKey : new Uint8Array(assertBytes(newKey, "wrapping key", 32));
   try {
     return await withOpenSeed(e, oldKey, async seed => {
-      const next = await sealPqSeed(seed, binding, replacement);
+      const next = await sealPqSeed(seed, binding, replacement, { allowWeakPassphrase });
       if (next.pk !== e.pk || next.fingerprint !== e.fingerprint || next.iv === e.iv) {
         throw new SignerError("custody rekey mismatch");
       }

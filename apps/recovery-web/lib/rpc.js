@@ -444,16 +444,14 @@
     const chainId = await readAnchorChain(rpc, expectedChainId, options);
     const block = await pinBlock(rpc, { toBlock, blockTag, expectedBlockHash, signal });
     const selector = blockSelector(block);
-    try {
-      if (implementation === G.IMPLEMENTATION && !G.chainById(chainId)) {
-        await requireDeploymentAt(rpc, chainId, block, options, selector);
-      }
-      const record = await readRecord(rpc, address, implementation, selector, options, policyThrough);
-      return anchorFrom({ chainId, block, account: address, implementation }, record);
-    } finally {
-      await confirmBlock(rpc, block, options);
-      await readAnchorChain(rpc, chainId, options);
+    if (implementation === G.IMPLEMENTATION && !G.chainById(chainId)) {
+      await requireDeploymentAt(rpc, chainId, block, options, selector);
     }
+    const record = await readRecord(rpc, address, implementation, selector, options, policyThrough);
+    const anchor = anchorFrom({ chainId, block, account: address, implementation }, record);
+    await confirmBlock(rpc, block, options);
+    await readAnchorChain(rpc, chainId, options);
+    return anchor;
   }
 
   /** Origin and path of an RPC URL, so that one endpoint written in two ways still counts as one. */

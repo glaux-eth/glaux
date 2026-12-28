@@ -140,6 +140,7 @@ export {
   type PqReserveCustodySlot,
   type PqSeedEnvelope,
   type PqWrappingKey,
+  type SealPqSeedOptions,
   PQ_HEALTHCHECK_CONTEXT,
   createPqHealthcheckChallenge,
   openCustodiedSlhSigner,

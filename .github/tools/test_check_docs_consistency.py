@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 
 import check_docs_consistency as gate
@@ -1317,6 +1319,21 @@ class ReleaseCoherenceTests(unittest.TestCase):
                 "EIP-8151 targets: found 2, expected 1",
             ],
         )
+
+    def test_readme_strict_osaka_size_suite_count(self) -> None:
+        self.write(
+            "test/size/GlauxSize.t.sol",
+            "contract GlauxSize {\n" + "\n".join(f"function testSize{i}() public {{}}" for i in range(43)) + "\n}",
+        )
+        claim = "The strict Osaka size suite runs `43` checks (`GlauxSize`)."
+        self.append("README.md", claim)
+        self.assertEqual(gate.main(["--root", str(self.root)]), 0)
+
+        readme = (self.root / "README.md").read_text(encoding="utf-8")
+        self.write("README.md", readme.replace(claim, claim.replace("`43`", "`42`")))
+        with redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(gate.main(["--root", str(self.root)]), 1)
+        self.assertIn("size tests: found 42, expected 43", stderr.getvalue())
 
     def test_stale_claims_require_the_correct_scope(self) -> None:
         variants = (
