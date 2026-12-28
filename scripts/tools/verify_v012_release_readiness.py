@@ -117,18 +117,18 @@ ACTIVE_PIN = RELEASE_PIN | {
         "calldata_sha256": "313d47cdc7082884da99c9f774d4156721b2058a5147c617e3e1c880b2a5edfd",
     },
     "I": {
-        "address": "0x515cb09D86E877D03A4eFd7cABA6de408d3b5C62",
-        "runtime_codehash": "0x676707f5bd1776d4b4d671d11a84265636dd73c042f5de0b6612fa93a4961304",
-        "initcode_keccak": "0x613b17bc26f45723db5fa6f8f1bc7e51497f2704220c9b822c0ce1be1078e907",
+        "address": "0x1F69833dbcf9B90e6aeE54c9a4544b5ec10F5e1d",
+        "runtime_codehash": "0x13de6ed88fcab6a7e1d0c620eae419728a9bb8f97bc0abbc3c53bdb55df36297",
+        "initcode_keccak": "0x1b1a2c612736cd0aaa9f16fbbb59d260018880488e56fef9255f62c22625973d",
         "salt": RELEASE_PIN["I"]["salt"],
-        "calldata_sha256": "3c1db13f6b77a0bad291361facf8e853fcb6053dca384fab7fb0386e08c354f3",
+        "calldata_sha256": "bf6aa4588fc897e3cbbc660879035adc8c067d79abcb682a7342c8bd87693ea8",
     },
     "E": {
-        "address": "0x4F0608B99569C1691E25a3837E2e8acC91fd3230",
-        "runtime_codehash": "0xf11a3688c8ce5166c7a6cc53705824b96f67d1a6f9ee03a927c1e4f43a4be74c",
-        "initcode_keccak": "0xdc6b0420a0870c78755749532aee36c83dae9c92bba52f7a35d472ec7aeef3ff",
+        "address": "0x67c2fEEBa3FcB8754A837dD12aDd4F33497c886D",
+        "runtime_codehash": "0x8063d9a0b48be023d57730935b921014e1aac7984ab0fcd0548ac55201fcbd5b",
+        "initcode_keccak": "0xa6843b8bde61795888bc1341f456a0ab06c364ee547ab234010353ed3fd07e48",
         "salt": RELEASE_PIN["E"]["salt"],
-        "calldata_sha256": "3fd68e8e9af490817a8e503945c90f294063a0d71e701abb9dca1e3f33b15440",
+        "calldata_sha256": "3802fea6b42105303450413b46d7bf9f92295985ee0729a8429fc35e76b0661c",
     },
 }
 REQUIRED = (

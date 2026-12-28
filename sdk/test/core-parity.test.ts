@@ -558,8 +558,8 @@ describe("deployment manifest", () => {
       assert.equal(node.runtime_codehash, step.runtime_codehash, step.role);
       assert.equal(create2Address(node.salt, node.initcode_keccak, manifest.deployer), node.address, step.role);
     });
-    assert.equal(manifest.addresses.I, "0x515cb09d86e877d03a4efd7caba6de408d3b5c62");
-    assert.equal(manifest.addresses.Entry, "0x4f0608b99569c1691e25a3837e2e8acc91fd3230");
+    assert.equal(manifest.addresses.I, "0x1f69833dbcf9b90e6aee54c9a4544b5ec10f5e1d");
+    assert.equal(manifest.addresses.Entry, "0x67c2feeba3fcb8754a837dd12add4f33497c886d");
     assert.equal(sdk.CANDIDATE_INIT_HASH, keccak(cloneInitCode(manifest.addresses.I)));
     assert.equal(sdk.CANDIDATE_INIT_HASH, deploymentInitHash(manifest));
     assert.notEqual(sdk.CANDIDATE_INIT_HASH, sdk.V060_CANDIDATE_INIT_HASH);

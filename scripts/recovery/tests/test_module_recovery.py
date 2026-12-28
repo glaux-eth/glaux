@@ -120,7 +120,7 @@ LEGACY_DEPLOYMENTS = [
     ("0.6.0", PRE_V040),
 ]
 CURRENT = _candidate("91cc8b13a3860f6b35ddb2e6860825e833b0dc06")
-V015 = _candidate("515cb09d86e877d03a4efd7caba6de408d3b5c62")
+V015 = _candidate("1f69833dbcf9b90e6aee54c9a4544b5ec10f5e1d")
 
 
 def test_deployed_and_current_candidates_pin_their_own_protocol_version():

@@ -67,8 +67,8 @@
     },
     {
       "name": "GlauxAccount",
-      "runtime_keccak": "0x5860c8bc6a21a022a737dfb67f1f7bbcbf6963c1347c3093b28bab8868fe678e",
-      "initcode_keccak": "0xd575025f088bf4cf8c3e2ee0ec643825e53520c3680f25f5bded6f887cf3e938",
+      "runtime_keccak": "0xf66ca1851259fe2ecf70fec1f03d21800b1f4000bd79ddbcb2cdcc326d5854c3",
+      "initcode_keccak": "0xd914adc7952d80bafe31d6264654319d04f265806a8bc531e08551d480509382",
       "solc": "0.8.28+commit.7893614a",
       "via_ir": false,
       "canonical": false
@@ -163,8 +163,8 @@
     },
     {
       "name": "GlauxCoreReplacementV2",
-      "runtime_keccak": "0x8e832d9e628fd29b9c1d2251c11caf8aa0d4d1d1aa35f75d407934715405f679",
-      "initcode_keccak": "0x53f0782c5be4afc322384b37fcae12922c7579a8ec1f432bdd407e82b282fb2a",
+      "runtime_keccak": "0xf3c4149b4b98c76bdf4a977a15106f6a319012913e5a97fe6d1893c0e5bcad73",
+      "initcode_keccak": "0xfcbda97e3171f1279e59e28c375780ce9a1f65de41b43c4c78fa839aaaabbed5",
       "solc": "0.8.28+commit.7893614a",
       "via_ir": false,
       "canonical": false

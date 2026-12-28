@@ -31,12 +31,12 @@ contract NickDagTest is Test {
     address internal constant ADDR_V = 0x8E54Ce06A80620061bf0c54251F5F888b800CAf9;
     address internal constant ADDR_C = 0xD09dfd9DAEF8A1c6b89b54c759351913917D3a2d;
     address internal constant ADDR_R = 0x751d12235d348543E8e1E565653D6A9Af6487909;
-    address internal constant ADDR_I = 0x515cb09D86E877D03A4eFd7cABA6de408d3b5C62;
-    address internal constant ADDR_E = 0x4F0608B99569C1691E25a3837E2e8acC91fd3230;
+    address internal constant ADDR_I = 0x1F69833dbcf9B90e6aeE54c9a4544b5ec10F5e1d;
+    address internal constant ADDR_E = 0x67c2fEEBa3FcB8754A837dD12aDd4F33497c886D;
 
     /// @dev The v0.15.0 candidate runtime codehashes of I and E.
-    bytes32 internal constant IMPL_CODEHASH = 0x676707f5bd1776d4b4d671d11a84265636dd73c042f5de0b6612fa93a4961304;
-    bytes32 internal constant ENTRY_CODEHASH = 0xf11a3688c8ce5166c7a6cc53705824b96f67d1a6f9ee03a927c1e4f43a4be74c;
+    bytes32 internal constant IMPL_CODEHASH = 0x13de6ed88fcab6a7e1d0c620eae419728a9bb8f97bc0abbc3c53bdb55df36297;
+    bytes32 internal constant ENTRY_CODEHASH = 0x8063d9a0b48be023d57730935b921014e1aac7984ab0fcd0548ac55201fcbd5b;
 
     string internal constant P256_SOFT_ARTIFACT = "P256Verifier.sol:P256Verifier";
     string internal constant SLH_VERIFIER_ARTIFACT = "GlauxSlhVerifier.sol:GlauxSlhVerifier";

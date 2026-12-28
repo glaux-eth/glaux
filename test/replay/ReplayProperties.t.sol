@@ -403,7 +403,7 @@ contract ReplayPropertiesTest is ReplayCorpus {
             0x1e307d65e7fa0bc05ab34dbecd1697609d39d00ebd858631a27a438c4d1b7604,
             0xc6401ee6887542e541e87783c1e21b884dac49e24debb19100ea37f8b3665083,
             0x52292de1d9ab80cf8039b63e7a5277b53b041ef2320ffd843a0480caa2ed8052,
-            0x85f22b2a11512de765377a75c62852a365d1efb08aed98f3504c79598516a28d
+            0x8b261b012caa003d8c47269518b867113901a2484ad22b7e747ee0b980732457
         ];
         bytes32[7] memory corpora = [
             bytes32(0xab830eadde4b409518edc918f433a6c14e48d26fb4dc6b6a0e1922c9ef1e829c),

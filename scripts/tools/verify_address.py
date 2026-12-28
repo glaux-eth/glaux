@@ -258,7 +258,7 @@ DOMAIN = keccak256(b"EIP712Domain(string name,string version,address verifyingCo
 DOMAIN_PREFIX = DOMAIN + keccak256(b"Glaux") + keccak256(b"1")
 DEFAULT_PROTOCOL_VERSION = "0.15.0"
 # The current v0.15.0 candidate, derived from its implementation address.
-CANDIDATE_INIT_HASH = clone_hash(bytes.fromhex("515cb09d86e877d03a4efd7caba6de408d3b5c62"))
+CANDIDATE_INIT_HASH = clone_hash(bytes.fromhex("1f69833dbcf9b90e6aee54c9a4544b5ec10f5e1d"))
 V060_CANDIDATE_INIT_HASH = bytes.fromhex("bd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6")
 V060_DRAFT_CANDIDATE_INIT_HASH = bytes.fromhex("1d5c6df05a9a8e4d1cc106e752f92a7f1b0a1289804033a861ee312b9c440da3")
 V050_CANDIDATE_INIT_HASH = bytes.fromhex("e7aa4c93f7865c4eabfa5d1c7c58b2daea3024f58bb060142f3e83c6b274bd7a")
@@ -280,10 +280,10 @@ KNOWN_TEST_IDENTIFIERS = frozenset(
     bytes.fromhex(value)
     for value in (
         # current v0.15.0 candidate (the runtime hash of `C` is the v0.6.0 one)
-        "515cb09d86e877d03a4efd7caba6de408d3b5c62",
-        "4f0608b99569c1691e25a3837e2e8acc91fd3230",
+        "1f69833dbcf9b90e6aee54c9a4544b5ec10f5e1d",
+        "67c2feeba3fcb8754a837dd12add4f33497c886d",
         "7b694b0b144a6b8bbc080f81fae2a5e00ee4f4e611aa87e96a3c75e8c85e51b0",
-        "676707f5bd1776d4b4d671d11a84265636dd73c042f5de0b6612fa93a4961304",
+        "13de6ed88fcab6a7e1d0c620eae419728a9bb8f97bc0abbc3c53bdb55df36297",
         # superseded v0.6.0 candidate, deployed on four Sepolia testnets
         "91cc8b13a3860f6b35ddb2e6860825e833b0dc06",
         "1338667649bbfb818ee6d9f938cf34c3f722b79f",

@@ -592,7 +592,7 @@ export function deploymentInitHash(manifest: DeploymentManifest): Hex32 {
 // ---------------------------------------------------------------------------------------------------------------
 
 /** Clone creation hash of the current v0.15.0 candidate, derived from its implementation address. */
-export const CANDIDATE_INIT_HASH: Hex32 = initHash("0x515cb09d86e877d03a4efd7caba6de408d3b5c62");
+export const CANDIDATE_INIT_HASH: Hex32 = initHash("0x1f69833dbcf9b90e6aee54c9a4544b5ec10f5e1d");
 /** Clone creation hashes of the superseded testnet candidate families. */
 export const V060_CANDIDATE_INIT_HASH: Hex32 = "0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6";
 export const V050_CANDIDATE_INIT_HASH: Hex32 = "0xe7aa4c93f7865c4eabfa5d1c7c58b2daea3024f58bb060142f3e83c6b274bd7a";
@@ -663,14 +663,14 @@ const candidateNodes: CandidateNodes = {
     runtime_codehash: "0x7b694b0b144a6b8bbc080f81fae2a5e00ee4f4e611aa87e96a3c75e8c85e51b0",
   },
   I: {
-    address: "0x515cb09d86e877d03a4efd7caba6de408d3b5c62",
-    initcode_keccak: "0x613b17bc26f45723db5fa6f8f1bc7e51497f2704220c9b822c0ce1be1078e907",
-    runtime_codehash: "0x676707f5bd1776d4b4d671d11a84265636dd73c042f5de0b6612fa93a4961304",
+    address: "0x1f69833dbcf9b90e6aee54c9a4544b5ec10f5e1d",
+    initcode_keccak: "0x1b1a2c612736cd0aaa9f16fbbb59d260018880488e56fef9255f62c22625973d",
+    runtime_codehash: "0x13de6ed88fcab6a7e1d0c620eae419728a9bb8f97bc0abbc3c53bdb55df36297",
   },
   Entry: {
-    address: "0x4f0608b99569c1691e25a3837e2e8acc91fd3230",
-    initcode_keccak: "0xdc6b0420a0870c78755749532aee36c83dae9c92bba52f7a35d472ec7aeef3ff",
-    runtime_codehash: "0xf11a3688c8ce5166c7a6cc53705824b96f67d1a6f9ee03a927c1e4f43a4be74c",
+    address: "0x67c2feeba3fcb8754a837dd12add4f33497c886d",
+    initcode_keccak: "0xa6843b8bde61795888bc1341f456a0ab06c364ee547ab234010353ed3fd07e48",
+    runtime_codehash: "0x8063d9a0b48be023d57730935b921014e1aac7984ab0fcd0548ac55201fcbd5b",
   },
 };
 

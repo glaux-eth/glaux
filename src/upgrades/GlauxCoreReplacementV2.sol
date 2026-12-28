@@ -60,7 +60,6 @@ bytes32 constant V2_PQ_MSG_TYPEHASH = keccak256(
 
 // --- V2 Storage Slots (strictly disjoint from the 8 core-guarded slots) ---
 uint256 constant V2_PUBLISHED_SLOT = uint256(keccak256("glaux.v2.published")) - 1;
-uint256 constant V2_SCHEME_POLICY_SLOT = uint256(keccak256("glaux.v2.schemePolicy")) - 1;
 
 // --- V2 PQ extension registry ---
 // The extension record is not account storage: a module that ran in the account before the upgrade could have
@@ -732,7 +731,7 @@ contract GlauxCoreReplacementV2 is GlauxChecksBridge {
     function _scheme(GlauxCodec.ModulePolicy memory m, uint32 epoch) private {
         _store(G.PQ_SCHEME_SLOT, bytes32(GlauxState.packModule(m.module, epoch)));
         _store(G.PQ_SCHEME_HASH_SLOT, m.codeHash);
-        _store(V2_SCHEME_POLICY_SLOT, m.initPolicyHash);
+        _store(G.INIT_POLICY_SLOT, m.initPolicyHash);
     }
 
     /// @dev Signatures were verified by the checks contract. Derive their extent from the two local key vectors.

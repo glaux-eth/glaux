@@ -8,8 +8,8 @@ import {VoteOp} from "../lib/Vote.sol";
 
 /// @notice Chain B leg of scripts/e8/adapters/glaux.py. Run with --isolate for transaction gas.
 contract UntouchedRecoveryTest is BirthKit {
-    address private constant IMPLEMENTATION = 0x515cb09D86E877D03A4eFd7cABA6de408d3b5C62;
-    address private constant ENTRY = 0x4F0608B99569C1691E25a3837E2e8acC91fd3230;
+    address private constant IMPLEMENTATION = 0x1F69833dbcf9B90e6aeE54c9a4544b5ec10F5e1d;
+    address private constant ENTRY = 0x67c2fEEBa3FcB8754A837dD12aDd4F33497c886D;
     /// @dev The implementation of scripts/e8/manifest.json. The recorded calldata hashes sign for its clones.
     address private constant V060_IMPLEMENTATION = 0x91cc8B13A3860F6b35DDb2E6860825E833b0dC06;
     address private constant PAYEE = address(uint160(type(uint160).max / 255 * 0xb0));

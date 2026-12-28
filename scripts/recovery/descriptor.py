@@ -17,7 +17,7 @@ DESCRIPTOR_SCHEMA: Final = "glaux.recovery-descriptor.v1"
 # Fallback for deployments without a pinned or explicitly declared protocol.
 DEFAULT_PROTOCOL_VERSION: Final = "0.15.0"
 # The current v0.15.0 candidate, derived from its implementation address.
-CANDIDATE_INIT_HASH = crypto.init_hash(bytes.fromhex("515cb09d86e877d03a4efd7caba6de408d3b5c62"))
+CANDIDATE_INIT_HASH = crypto.init_hash(bytes.fromhex("1f69833dbcf9b90e6aee54c9a4544b5ec10f5e1d"))
 V060_CANDIDATE_INIT_HASH = bytes.fromhex("bd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6")
 V060_DRAFT_CANDIDATE_INIT_HASH = bytes.fromhex("1d5c6df05a9a8e4d1cc106e752f92a7f1b0a1289804033a861ee312b9c440da3")
 V050_CANDIDATE_INIT_HASH = bytes.fromhex("e7aa4c93f7865c4eabfa5d1c7c58b2daea3024f58bb060142f3e83c6b274bd7a")

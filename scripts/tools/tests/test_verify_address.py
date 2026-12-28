@@ -563,7 +563,7 @@ PRE_V040 = (
     "1a999ba7d65eb904f8ff6769dbab16c02bcb27b7",
 )
 DRAFT_RUNTIME = "b6eadb92bcecc61d66f7b5eaa05a9b1d6b9f89cfcabefc7088625caf1afe6738"
-CURRENT_IMPL = "515cb09d86e877d03a4efd7caba6de408d3b5c62"
+CURRENT_IMPL = "1f69833dbcf9b90e6aee54c9a4544b5ec10f5e1d"
 CURRENT_COLD_RUNTIME = "7b694b0b144a6b8bbc080f81fae2a5e00ee4f4e611aa87e96a3c75e8c85e51b0"
 # The superseded candidates. The current one is derived from its implementation.
 KNOWN_INIT_HASHES = (
@@ -596,8 +596,8 @@ KNOWN_IDENTIFIERS = (
     "8075ec877039ba54ae3931c98c6f2014e0e18ede",
     # The current v0.15.0 candidate. Its runtime hash of `C` is the v0.6.0 one.
     CURRENT_IMPL,
-    "4f0608b99569c1691e25a3837e2e8acc91fd3230",
-    "676707f5bd1776d4b4d671d11a84265636dd73c042f5de0b6612fa93a4961304",
+    "67c2feeba3fcb8754a837dd12add4f33497c886d",
+    "13de6ed88fcab6a7e1d0c620eae419728a9bb8f97bc0abbc3c53bdb55df36297",
     CURRENT_COLD_RUNTIME,
 )
 

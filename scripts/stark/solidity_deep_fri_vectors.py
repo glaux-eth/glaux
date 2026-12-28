@@ -13,7 +13,7 @@ from scripts.stark import deep_fri_prover as prover
 from scripts.stark.deep_fri_verify import check_proof
 
 # Poseidon2DeepFriIntegrationTest builds this from two operations on chain 31337.
-INPUTS = bytes.fromhex("6adaf380885c174ab229f1f227b48f44301e9489262b3c643b446e1150ef22ba")
+INPUTS = bytes.fromhex("a4dd1d673e1e2be4c1c5002e489973cbd61e70df3d26b178db576ce8d4e13eac")
 VECTORS = prover.VECTORS.with_name("stark-deep-fri-integration.json")
 
 

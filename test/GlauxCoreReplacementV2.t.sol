@@ -81,14 +81,18 @@ abstract contract ReplacementFixture is CoreTestBase {
     }
 
     function upgrade(address target, uint32 n) internal {
+        bytes32 policy = state() & (G.UPGRADED | G.MODE_PQ) != 0 ? read(G.INIT_POLICY_SLOT) : bytes32(0);
         bytes32 d = D.upgradeDigestFor(a, target, target.codehash, n, UNTIL, root);
         invoke(a, abi.encodePacked(G.SEL_UPGRADE, hex"00", n, UNTIL, target, target.codehash, pq(), pair(d)));
-        moduleRecord(a, target, n, target.codehash, 0);
+        moduleRecord(a, target, n, target.codehash, policy);
     }
 
     function migration(address m) internal returns (bytes memory) {
+        return migration(m, m == address(0) ? bytes32(0) : POLICY);
+    }
+
+    function migration(address m, bytes32 policy) internal returns (bytes memory) {
         bytes32 h = m == address(0) ? bytes32(0) : m.codehash;
-        bytes32 policy = m == address(0) ? bytes32(0) : POLICY;
         bytes32 d = wrap(keccak256(abi.encode(G.MIGRA_TYPEHASH, root, m, h, policy)));
         return abi.encodePacked(G.SEL_MIGRA, hex"00", pq(), m, h, policy, pair(d));
     }
@@ -96,16 +100,15 @@ abstract contract ReplacementFixture is CoreTestBase {
     /// @dev The real return guard checks all eight slots. Also catch writes restored before return.
     function guarded(bytes memory wire) internal {
         uint256 beforeState = state();
+        bytes4 selector = bytes4(wire);
         vm.record();
-        if (bytes4(wire) == G.SEL_EXEC4337) vm.prank(G.ENTRYPOINT);
+        if (selector == G.SEL_EXEC4337) vm.prank(G.ENTRYPOINT);
         invoke(a, wire);
         (, bytes32[] memory writes) = vm.accesses(a);
         for (uint256 i; i < writes.length; ++i) {
             uint256 slot = uint256(writes[i]);
-            assertTrue(
-                slot != G.MODULE_SLOT && slot != G.MODULE_HASH_SLOT && slot != G.PUBLISHED_SLOT
-                    && slot != G.INIT_POLICY_SLOT
-            );
+            assertTrue(slot != G.MODULE_SLOT && slot != G.MODULE_HASH_SLOT && slot != G.PUBLISHED_SLOT);
+            if (slot == G.INIT_POLICY_SLOT) assertTrue(selector == G.SEL_MIGRA || selector == G.SEL_PQ_MODULE);
         }
         assertEq(state() & G.LOCK, 0);
         assertNotEq(read(G.PQ_ROOT_SLOT), bytes32(0));
