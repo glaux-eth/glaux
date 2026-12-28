@@ -4,8 +4,16 @@ pragma solidity =0.8.28;
 import {Vm} from "forge-std/Vm.sol";
 import {CoreTestBase} from "../../GlauxV060Core.t.sol";
 import {GlauxEntry} from "../../../src/GlauxEntry.sol";
+import {GlauxActivation} from "../../../src/lib/GlauxActivation.sol";
+import {GlauxState} from "../../../src/lib/GlauxState.sol";
 import {Glaux7851ShellCode, Glaux7851Migration} from "../../../src/modules/Glaux7851Migration.sol";
 import {Glaux8151VouchModule} from "../../../src/modules/Glaux8151VouchModule.sol";
+
+contract ActivationCodeProbe {
+    function migrated() external view returns (bool) {
+        return GlauxActivation.migrated(GlauxState.loadState());
+    }
+}
 
 /// @dev local EVM simulation, not a fork activation. A real 7702 pointer supplies dispatch.
 /// Only the raw code observed by the simulated protocol changes to ef0101.
