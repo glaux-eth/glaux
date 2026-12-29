@@ -3327,6 +3327,48 @@ def test_repriced_deployment_requires_a_higher_block_gas_limit(gas_limit: int) -
     assert node.sent("eth_estimateGas") == [{"data": "0x6159ac5ff3"}]
 
 
+@pytest.mark.parametrize(
+    "candidate, probe, reference",
+    [("k1", "0x6159ac5ff3", 4_647_447), ("k2", "0x6159a45ff3", 4_645_847)],
+)
+def test_repriced_probe_uses_selected_manifest_before_deployment(
+    candidate: str, probe: str, reference: int, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = CANDIDATE_MANIFEST.with_name(f"glaux-{candidate}-testnet-candidate.json")
+    # Check the PUSH2 size against the account constructor's final RETURN and embedded runtime.
+    steps = json.loads(path.read_text(encoding="utf-8"))["steps"]
+    account = next(step for step in steps if step["role"] == "I")
+    initcode = bytes.fromhex(account["calldata"][66:])
+    runtime = initcode.split(bytes.fromhex(probe[2:] + "fe"), 1)[1]
+    assert len(runtime) - 32 * len(account["constructor_args"]) == int(probe[4:8], 16)
+
+    node = FakeNode()
+    node.call_probe = _probe_reply(REFERENCE_WINDOWS[0], REFERENCE_WINDOWS[1] + 400)
+    node.creation_estimate = hex(reference + 123)
+    argv = ["--networks", ARBITRUM.name, "--manifest", str(path)]
+    assert qn.main(argv, _transport({ARBITRUM.rpc: node})) == 1  # DAG not deployed yet
+    entry = json.loads(capsys.readouterr().out)["networks"][ARBITRUM.name]
+    assert node.sent("eth_estimateGas") == [{"data": probe}]
+    assert _detail(entry, "block_gas_limit")["minimum"] == 6_000_123
+
+
+def test_repriced_probe_uses_largest_verified_runtime_and_ignores_mismatches() -> None:
+    node = _deployed()
+    manifest = _dag_manifest("steps")
+    code = bytes(23_040)
+    node.code[DAG_ADDRESS["F"]] = "0x" + code.hex()
+    manifest["steps"][0]["runtime_codehash"] = _codehash(code)
+    node.call_probe = _probe_reply(REFERENCE_WINDOWS[0], REFERENCE_WINDOWS[1] + 400)
+    node.creation_estimate = hex(4_664_247 + 1)
+    entry = _qualify_dag(node, manifest)
+    assert node.sent("eth_estimateGas") == [{"data": "0x615a005ff3"}]
+    assert _detail(entry, "block_gas_limit")["minimum"] == 6_000_001
+
+    node.code[DAG_ADDRESS["F"]] += "00"
+    _qualify_dag(node, manifest)
+    assert node.sent("eth_estimateGas")[-1] == {"data": "0x6159ac5ff3"}
+
+
 def test_repriced_call_with_reference_creation_cost_keeps_reference_floor() -> None:
     node = FakeNode()
     node.block = {"gasLimit": hex(6_000_000)}
