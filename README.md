@@ -1,14 +1,20 @@
 # glaux
 
-**Delegate convenience. Depend on no one.**
+Glaux is a sovereign Ethereum smart account built for personal self-custody.
+You control it with your own keys, without a seed phrase or a vendor's server.
+Two keys authorize spending. Glaux is designed for everyday use on a phone and
+supports passkeys, security keys, and hardware wallets.
 
-Glaux is a personal Ethereum smart account for individuals, with no seed phrase and no vendor or server. Designed first for everyday use on a smartphone, it stays open to any mix of phone keys, passkeys, security keys, and hardware wallets. Any two of your keys can act, and none is a master key. Change your phone or wallet app and keep the same address.
-
-A seed phrase creates a single point of failure: restoring it never revokes a stolen copy, and splitting funds across multiple seeds only multiplies backups. Glaux lets you replace lost or compromised keys on-chain while keeping one address across networks.
+You can replace a lost or compromised key on-chain. The account keeps the same
+address across compatible networks, even when you change phones or wallet apps.
 
 ## Status
 
-**`v0.14.0` · Testnets only · Unaudited (external audit pending) · Physical devices untested · Do not hold real funds.** Reference candidate (`canonical: false`). [Security policy](SECURITY.md) · [Evidence](docs/evidence.md) · [Testnet deployments](#testnet-deployments)
+Glaux `v0.14.0` is a testnet-only reference candidate (`canonical: false`).
+Opt-in contracts are for local testing, physical devices are untested, and an
+external audit is pending. Do not hold real funds.
+
+[Security policy](SECURITY.md) · [Evidence](docs/evidence.md) · [Testnet deployments](#testnet-deployments)
 
 [![ci](https://github.com/glaux-eth/glaux/actions/workflows/ci.yml/badge.svg)](https://github.com/glaux-eth/glaux/actions/workflows/ci.yml)
 [![Licence: MIT](https://img.shields.io/badge/Licence-MIT-blue.svg)](docs/licences.md)
@@ -27,7 +33,7 @@ For example, suppose an account holds funds on Ethereum, Base, and Arbitrum, and
 - **Everyday ergonomics on today's EVM.** Each account is a deterministic 52-byte `CREATE2` EIP-1167 clone that receives ETH even from 2,300-gas transfers. Batch approve-and-swap calls atomically in one transaction ([primitives](docs/primitives.md)), sign gasless two-key logins via `ERC-1271` and, before deployment, `ERC-6492` (only for accounts without post-quantum fingerprints), verify `P-256` on the native precompile (`0x100`) with a pinned MIT software fallback (`P256Verifier`), and use `ERC-4337` optionally while keeping native transactions outside mempool limits. Mix raw `P-256`, WebAuthn `P-256`, raw `secp256k1`, and readable EIP-712 `secp256k1` keys in one quorum ([keys and signatures](docs/keys-and-signatures.md)).
 - **Daily budget for an AI agent (`Agent Pocket`).** Add opt-in spending caps, delays, and an emergency freeze for automation keys without exposing the main signing quorum ([Agent Pocket recipe](docs/recipes/agent-pocket.md)).
 - **Contained, revocable modules (`ERC-7579`).** Modules ship off by default. When an opt-in module or `Glaux7579Adapter` is active, the immutable core verifies the module code hash, checks eight protected storage slots on every return, blocks EIP-7702 delegation targets (`0xef01`), and lets two holder keys unplug a module in `O(1)` without calling `onUninstall` ([module controls](docs/overview.md#opt-in-erc-7579-modularity-glaux7579adapter)).
-- **Opt-in custody tooling and modules.** Beyond the frozen `v0.6.0` core, the repository includes the offline `coa-lint` physical custody and policy-rotation linter (with `auditCustodyGeometry` in the [survival simulator](docs/survival-simulator/)), the opt-in [`GlauxStagioniEscrow`](src/modules/GlauxStagioniEscrow.sol) time-locked inheritance escrow for ETH and ERC-20 tranches, the opt-in [`GlauxDefiSessionValidator`](src/modules/GlauxDefiSessionValidator.sol) ERC-7579 session keys limited to allowlisted contract functions with ETH and call-count caps, and the experimental opt-in [`GlauxCapabilityFragmentAccount`](src/modules/GlauxCapabilityFragmentAccount.sol) transfer-only spending-class account pairing a `Calendar-SHRINCS` fast path with a stateless `leanSPHINCS-160` fallback. All opt-in contracts remain unaudited and for local test benches only; on capability fragments, fast signers must durably reserve each leaf before signing and unsupported assets cannot be recovered ([evidence](docs/evidence.md#experimental-capability-fragments)).
+- **Opt-in custody tooling and modules.** Beyond the frozen `v0.6.0` core, the repository includes the offline `coa-lint` physical custody and policy-rotation linter (with `auditCustodyGeometry` in the [survival simulator](docs/survival-simulator/)), the opt-in [`GlauxStagioniEscrow`](src/modules/GlauxStagioniEscrow.sol) time-locked inheritance escrow for ETH and ERC-20 tranches, the opt-in [`GlauxDefiSessionValidator`](src/modules/GlauxDefiSessionValidator.sol) ERC-7579 session keys limited to allowlisted contract functions with ETH and call-count caps, and the experimental opt-in [`GlauxCapabilityFragmentAccount`](src/modules/GlauxCapabilityFragmentAccount.sol) transfer-only spending-class account pairing a `Calendar-SHRINCS` fast path with a stateless `leanSPHINCS-160` fallback. Capability fragment fast signers must durably reserve each leaf before signing. Unsupported assets cannot be recovered ([evidence](docs/evidence.md#experimental-capability-fragments)).
 - **Future-ready without waiting for a hard fork.** Everything in the core runs on today's EVM using `ecrecover`, the SHA-256 precompile, and `0x100` (with software fallback). Experimental opt-in research also explores same-address EOA-to-PQ migration under draft EIP-7851 and EIP-8151 ([local simulation](docs/eip7851-migration.md)) and transparent STARK signature batching in [`pq-stark-prover`](https://github.com/glaux-eth/pq-stark-prover) ([Poseidon2 verifier](docs/poseidon2-deep-fri.md)).
 
 ## Security at a glance
@@ -112,7 +118,7 @@ See [BUILDING.md](BUILDING.md), [docs/assurance-status.md](docs/assurance-status
 ### Related repositories
 
 - [slh-dsa-verifier](https://github.com/glaux-eth/slh-dsa-verifier) — standalone Solidity verifier package (`v0.2.0`; core `GlauxSlhVerifier.sol` unchanged from `v0.1.0`).
-- [leansphincs-verifier](https://github.com/glaux-eth/leansphincs-verifier) — standalone Keccak-256 `leanSPHINCS-160` Solidity and Yul verifier (`v0.1.0`; about 93.1k execution gas, unaudited, testnets and local tests only, not a FIPS 205 parameter set).
+- [leansphincs-verifier](https://github.com/glaux-eth/leansphincs-verifier) provides a standalone Solidity and Yul verifier for Keccak-256 `leanSPHINCS-160`, a parameter set outside FIPS 205. The `v0.1.0` release uses about 93.1k execution gas.
 - [fips205-evm-bench](https://github.com/glaux-eth/fips205-evm-bench) — FIPS 205 verification benchmarks on the EVM.
 - [pq-stark-prover](https://github.com/glaux-eth/pq-stark-prover) (`v1.2.0`, preserving the frozen `v0.3.1` Mainnet batch verifier and the cubic quorum program ID from `v0.5.1`) — batched signature verification, quartic Goldilocks (`Fp4`) recursive verifiers (`Fp4Compact128 V2` verified on Ethereum Sepolia, and two-contract single-statement L2 with `ERC-8569` / `ERC-1271` adapters), streaming Merkle commitments in `quorum-zk`, blinded Zero-DKG STARK threshold quorums (`ERC-8569` `0xcf61b5e4`), hardened Merge Tree L2 Solidity verifier (`C16`–`C16384`), and six-scheme post-quantum direct and STARK L2 Solidity verifiers (`SLH-DSA-SHA2-128s`, `leanSPHINCS-160`, `Falcon-512`, `ML-DSA-65`, experimental `Calendar-SHRINCS`, and stateful `leanXMSS`). The six direct verifier suites have live receipts on Ethereum, Base, OP, and Arbitrum Sepolia. [Testnet receipts](https://github.com/glaux-eth/pq-stark-prover/blob/v1.0.0/quorum/reports/v1-testnet/README.md)
 - [glaux-eth/.github](https://github.com/glaux-eth/.github) — organization profile and repository index.
