@@ -47,7 +47,7 @@ python3 -I -S -B scripts/tools/verify_recovery_proof.py \
 | Proposed audit | Scope | Size | Status |
 |---|---|---|---|
 | A | [`slh-dsa-verifier`](https://github.com/glaux-eth/slh-dsa-verifier), the standalone SLH-DSA-SHA2-128s verifier | [`src/GlauxSlhVerifier.sol`](../src/GlauxSlhVerifier.sol) has 120 SLOC in this checkout (158 lines minus 5 blank and 33 comment-only lines). | Open, pending funding |
-| B | Six Glaux core contracts (`v0.6.0` deployed / `v0.15.0` candidate) | Runtime bytes ([`v0.6.0`](evidence.md#candidate-contract-sizes) / `v0.15.0` `out/`): `GlauxAccount` 22,956 / 22,851, `GlauxChecks` 21,687, `GlauxCold` 20,794 / 20,775, `GlauxEntry` 6,250, `P256Verifier` 3,470, `GlauxSlhVerifier` 2,058 | Open, pending funding |
+| B | Six Glaux core contracts (`v0.6.0` deployed / `v0.15.0` candidate) | Runtime bytes ([`v0.6.0`](evidence.md#candidate-contract-sizes) / `v0.15.0` `out/`): `GlauxAccount` 22,956 / 22,948, `GlauxChecks` 21,687, `GlauxCold` 20,794 / 20,775, `GlauxEntry` 6,250, `P256Verifier` 3,470, `GlauxSlhVerifier` 2,058 | Open, pending funding |
 
 The opt-in contracts in `src/modules/` and `src/upgrades/` are outside both proposed audits and need their own review. [Core audit scope](adr-pre-canonical-v1.md#5-supported-scope-and-erc-777-reception)
 
