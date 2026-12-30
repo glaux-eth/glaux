@@ -31,12 +31,23 @@ import { FileCapsuleStore } from "../src/node/index.js";
 import { classicalBirth } from "./fixtures/classical-birth.js";
 
 const manifest = TESTNET_CANDIDATE_MANIFESTS[DEFAULT_PROTOCOL_VERSION];
+const IMPLEMENTATION_CODE: Hex = "0x6001";
 const deployment = {
   deployer: manifest.deployer, implementation: manifest.addresses.I, entry: manifest.addresses.Entry,
   p256_soft: manifest.addresses.F, slh_verifier: manifest.addresses.V, checks: manifest.addresses.C,
   cold: manifest.addresses.R, init_hash: deploymentInitHash(manifest),
 };
-const trust = { trustedManifest: manifest, allowNonCanonical: true } as const;
+const trust = {
+  trustedManifest: {
+    ...manifest,
+    nick_dag: {
+      ...manifest.nick_dag,
+      nodes: manifest.nick_dag.nodes.map((node) =>
+        node.role === "I" ? { ...node, runtime_codehash: checkModuleCode(IMPLEMENTATION_CODE) } : node),
+    },
+  },
+  allowNonCanonical: true,
+} as const;
 const word = (tag: number): Hex => bytesToHex(new Uint8Array(32).fill(tag));
 const MODULE_CODE: Hex = "0x6000";
 const moduleCodeHash = checkModuleCode(MODULE_CODE);
@@ -274,6 +285,7 @@ interface Observed {
   readonly modePq?: boolean;
   readonly anchored?: boolean;
   readonly code?: Hex;
+  readonly implementationCode?: Hex;
   readonly blockNumber?: bigint;
   readonly core?: { readonly epoch: number; readonly target: Hex; readonly codeHash: Hex };
   readonly coreCode?: Hex;
@@ -313,6 +325,7 @@ function chainOf(account: Hex, observed: Observed): Eip1193Provider & { readonly
         case "eth_getCode":
           assert.deepEqual(list[1], selector);
           if (list[0] === account) return observed.code ?? bytesToHex(cloneRuntime(deployment.implementation));
+          if (list[0] === deployment.implementation) return observed.implementationCode ?? IMPLEMENTATION_CODE;
           assert.equal(list[0], core?.target);
           return observed.coreCode ?? MODULE_CODE;
         case "eth_getStorageAt":
@@ -689,6 +702,7 @@ test("a new guard accepts the current capsule using pinned storage reads and no 
   const count = (method: string): number => provider.calls.filter((call) => call === method).length;
   assert.equal(count("eth_getLogs"), 0);
   assert.equal(count("eth_call"), 0);
+  assert.equal(count("eth_getCode"), 2);
   assert.equal(count("eth_getStorageAt"), 3);
   assert.equal(count("eth_getBlockByNumber"), 2);
   assert.ok(Object.isFrozen(freshness) && Object.isFrozen(freshness.anchor.stateWord));
@@ -701,6 +715,40 @@ test("live verification requires an authenticated capsule before reading the pro
   await assert.rejects(verifyRecoveryCapsuleLive(otherVote, { ...offline, provider, verifySignatures: false }), CodecError);
   await assert.rejects(verifyRecoveryCapsuleLive(otherVote, { ...offline, provider }), CommitmentError);
   assert.deepEqual(provider.calls, []);
+});
+
+test("live verification rejects an implementation that does not match the trusted manifest", async () => {
+  const { two, account } = await fixture;
+  const head = appliedTo(two.capsule);
+  const eip7702 = bytesToHex(concatBytes(Uint8Array.of(0xef, 0x01, 0x00), new Uint8Array(20).fill(0x22)));
+  for (const [implementationCode, message] of [
+    [MODULE_CODE, /the implementation code hash does not match the trusted manifest/],
+    ["0x", /the implementation has no contract code at this block/],
+    ["0xef01", /the implementation code has a delegation prefix \(0xef01\)/],
+    [eip7702, /the implementation code has a delegation prefix \(0xef01\)/],
+  ] as const) {
+    await assert.rejects(verifyLive(two, { ...head, implementationCode }), { name: "CommitmentError", message });
+  }
+  // Even without trustedManifest, empty or 0xef01-delegated implementation code must fail closed.
+  const withoutManifest = { expectedGenesisCommitment: two.capsule.genesis_commitment };
+  for (const [implementationCode, message] of [
+    ["0x", /the implementation has no contract code at this block/],
+    ["0xef01", /the implementation code has a delegation prefix \(0xef01\)/],
+    [eip7702, /the implementation code has a delegation prefix \(0xef01\)/],
+  ] as const) {
+    await assert.rejects(
+      verifyRecoveryCapsuleLive(two.frame, {
+        ...withoutManifest,
+        provider: chainOf(account, { ...head, implementationCode }),
+      }),
+      { name: "CommitmentError", message },
+    );
+  }
+  const unpinned = await verifyRecoveryCapsuleLive(two.frame, {
+    ...withoutManifest,
+    provider: chainOf(account, { ...head, implementationCode: MODULE_CODE }),
+  });
+  assert.equal(unpinned.freshness.status, "live_fresh");
 });
 
 test("a capsule behind the chain is stale, and a guard does not store it", async () => {

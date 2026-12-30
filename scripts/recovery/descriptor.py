@@ -47,6 +47,50 @@ _RELEASE_ROLE_FIELDS: Final[dict[str, str]] = {
     "Entry": "entry",
 }
 _RELEASE_COMPONENT_FIELDS: Final = ("implementation", "entry", "p256_soft", "slh_verifier", "checks", "cold")
+_RELEASE_PIN_FIELDS: Final[dict[str, str]] = {
+    "CHECKS_HASH": "checks",
+    "COLD_HASH": "cold",
+    "P256_SOFT_HASH": "p256_soft",
+    "SLH_VERIFIER_HASH": "slh_verifier",
+}
+_CHECKS_HASH_REQUIRED_ROLES: Final = ("F", "V", "C", "R")
+# Addresses and runtime code hashes of every known test deployment (SDK `TEST_CANDIDATE_IDENTIFIERS`):
+# `I`, `Entry`, and the runtime hashes of `C`, `R` and `I`. A canonical manifest carrying any of them is refused.
+_KNOWN_TEST_IDENTIFIERS: Final[frozenset[bytes]] = frozenset(
+    bytes.fromhex(value)
+    for value in (
+        # current v0.15.0 candidate (the runtime hash of `C` is shared with v0.6.0)
+        "1f69833dbcf9b90e6aee54c9a4544b5ec10f5e1d",
+        "67c2feeba3fcb8754a837dd12add4f33497c886d",
+        "7b694b0b144a6b8bbc080f81fae2a5e00ee4f4e611aa87e96a3c75e8c85e51b0",
+        "13de6ed88fcab6a7e1d0c620eae419728a9bb8f97bc0abbc3c53bdb55df36297",
+        # superseded v0.6.0 candidate, deployed on four Sepolia testnets
+        "91cc8b13a3860f6b35ddb2e6860825e833b0dc06",
+        "1338667649bbfb818ee6d9f938cf34c3f722b79f",
+        "b08ebf8c79fb1ce79dd4013face5b96bc148674ab6a6b3a09df7d916bb5ec351",
+        "52d43c7c23cb019b86bef9188ba50fcb8cdc098f630e9a5214e6647b273a4cba",
+        "7364195c6178a99525a138d906bbf7b0b4d26da643dd40de376b0a082d5193ad",
+        # v0.5.0 candidate
+        "00f477c6169b84121a27a1e79c17ba127f370576",
+        "f383e8d0c2ecef63454f75f27b69086c3fc8de0b",
+        "67fcb4dcdadac063835a74bc844ccae382dcc45c937a212eb34b4e02d6f2cce2",
+        "091784fbcb8b821c9caef395cc47eee0a963516eee4cba6379a9ed6b4aaa1f00",
+        "918778de6ab82edf837a4e235732dafafc28bccc9f47358ac8458014ceee1bef",
+        # v0.4.0 Sepolia candidate
+        "196fea1ab1653a28e51f38ce4cc0d2eabc3b9689",
+        "54ff4e4c6ab4556a9dc7525948299c2e2bad40f6",
+        "429d0a301bce2e1fb56a79a0f4e7f4f43694ba066136867cae52eaba40bf806b",
+        "e0ebef9d923004d78916b34db712c86f331fd6ba08d011dd73beb104024ba36d",
+        "534d293fc04b256a692faf920e6fb879c579bb7722c71e0a130f573a9178e0f0",
+        # superseded v0.6.0 draft (a31ce15): `I`, `Entry`, runtime hash of `I`
+        "30c249e6bff8bde41599f3510227ce45d6182345",
+        "57cb5161a4b22cb8cecb3766b185e12aa990370f",
+        "b6eadb92bcecc61d66f7b5eaa05a9b1d6b9f89cfcabefc7088625caf1afe6738",
+        # pre-v0.4.0 Sepolia candidate: `I`, `Entry`
+        "1a999ba7d65eb904f8ff6769dbab16c02bcb27b7",
+        "8075ec877039ba54ae3931c98c6f2014e0e18ede",
+    )
+)
 
 _TOP_KEYS: Final = frozenset(
     {"schema", "protocol_version", "account", "deployment", "birth", "updates", "pq_changes", "snapshots", "migra"}
@@ -742,6 +786,15 @@ def load_release_manifest(manifest: object) -> ReleaseManifest:
     canonical = manifest.get("canonical", False)
     if type(canonical) is not bool:
         raise DescriptorError("release manifest canonical must be a boolean")
+    if "checks_hash" in manifest:
+        checks_hash = manifest["checks_hash"]
+        if type(checks_hash) is not dict:
+            raise DescriptorError("release manifest checks_hash must be an object")
+        mode = checks_hash.get("mode")
+        if mode not in ("canonical", "pre-canonical"):
+            raise DescriptorError('release manifest checks_hash.mode must be "canonical" or "pre-canonical"')
+        if (mode == "canonical") != canonical:
+            raise DescriptorError("release manifest canonical disagrees with checks_hash.mode")
     dag = manifest.get("nick_dag")
     if type(dag) is not dict:
         raise DescriptorError("release manifest nick_dag must be an object")
@@ -787,6 +840,55 @@ def load_release_manifest(manifest: object) -> ReleaseManifest:
         unlisted = [field for field in _RELEASE_COMPONENT_FIELDS if field not in listed]
         if unlisted:
             raise DescriptorError(f"release manifest addresses lacks components: {unlisted}")
+
+    if canonical and any(
+        value in _KNOWN_TEST_IDENTIFIERS
+        for value in (
+            by_field["implementation"],
+            by_field["entry"],
+            codehashes["checks"],
+            codehashes["cold"],
+            codehashes["implementation"],
+        )
+    ):
+        raise DescriptorError("known non-canonical test deployment cannot be loaded as canonical")
+
+    if "checks_hash" in manifest:
+        checks_hash = manifest["checks_hash"]
+        if "addresses" in checks_hash:
+            ch_addresses = checks_hash["addresses"]
+            if type(ch_addresses) is not dict:
+                raise DescriptorError("release manifest checks_hash.addresses must be an object")
+            seen_fields: set[str] = set()
+            for role, value in ch_addresses.items():
+                if role not in _RELEASE_ROLE_FIELDS or role == "E":
+                    raise DescriptorError(
+                        f"release manifest checks_hash.addresses names an unknown component role: {role!r}"
+                    )
+                field = _RELEASE_ROLE_FIELDS[role]
+                seen_fields.add(field)
+                if _manifest_address(value, f"checks_hash.addresses.{role}") != by_field[field]:
+                    raise DescriptorError(
+                        f"release manifest checks_hash.addresses.{role} disagrees with its nick_dag node"
+                    )
+            for req_role in _CHECKS_HASH_REQUIRED_ROLES:
+                if _RELEASE_ROLE_FIELDS[req_role] not in seen_fields:
+                    raise DescriptorError(f"release manifest checks_hash.addresses lacks role {req_role!r}")
+        if "pins" in checks_hash:
+            ch_pins = checks_hash["pins"]
+            if type(ch_pins) is not dict:
+                raise DescriptorError("release manifest checks_hash.pins must be an object")
+            unknown_pins = set(ch_pins) - set(_RELEASE_PIN_FIELDS)
+            if unknown_pins:
+                raise DescriptorError(f"release manifest checks_hash.pins names unknown pins: {sorted(unknown_pins)}")
+            for pin_name, field in _RELEASE_PIN_FIELDS.items():
+                if pin_name not in ch_pins:
+                    raise DescriptorError(f"release manifest checks_hash.pins lacks {pin_name!r}")
+                actual_pin = _manifest_hex(ch_pins[pin_name], f"checks_hash.pins.{pin_name}", crypto.WORD_LEN)
+                if actual_pin != codehashes[field]:
+                    raise DescriptorError(
+                        f"release manifest checks_hash.pins.{pin_name} disagrees with its nick_dag node"
+                    )
 
     init_hash = crypto.init_hash(by_field["implementation"])
     chains = manifest.get("chains", {})
