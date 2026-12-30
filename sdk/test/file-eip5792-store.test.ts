@@ -9,7 +9,6 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { setImmediate } from "node:timers/promises";
 
 import {
   type Eip1193Provider,
@@ -292,15 +291,19 @@ test("an adapter answers for a batch that an earlier adapter submitted", async t
   assert.equal(submissions, 1);
 });
 
-test("overlapping polls cannot replace a confirmed status with an older pending observation", async t => {
+for (const minedFor of ["newer", "older"] as const) test(`a stalled poll holds up no other, and overlapping polls keep the receipt the ${minedFor} one read`, async t => {
   const store = new FileEip5792Store(storePath(t));
   const baseProvider = pendingChain(() => 1_700_000_000n);
   let startFirstRead!: () => void;
   const firstRead = new Promise<void>(resolve => { startFirstRead = resolve; });
-  let finishFirstRead!: (value: null) => void;
-  const firstReceipt = new Promise<null>(resolve => { finishFirstRead = resolve; });
+  let finishFirstRead!: (value: unknown) => void;
+  const firstReceipt = new Promise<unknown>(resolve => { finishFirstRead = resolve; });
   let receiptReads = 0;
   let digest = ZERO_WORD;
+  const minedReceipt = () => ({
+    transactionHash: native.txHash, blockHash: ZERO_WORD, blockNumber: "0x65", gasUsed: "0x5208",
+    status: "0x1", logs: [{ address: account, topics: [digest], data: "0x" }],
+  });
   const adapter = new GlauxEip5792Adapter({
     chains: [{
       chainId: CHAIN_ID, manifest, allowNonCanonical: true,
@@ -310,10 +313,7 @@ test("overlapping polls cannot replace a confirmed status with an older pending 
           startFirstRead();
           return firstReceipt;
         }
-        return {
-          transactionHash: native.txHash, blockHash: ZERO_WORD, blockNumber: "0x65", gasUsed: "0x5208",
-          status: "0x1", logs: [{ address: account, topics: [digest], data: "0x" }],
-        };
+        return receiptReads === 2 && minedFor === "newer" ? minedReceipt() : null;
       } },
     }],
     bundleStore: store,
@@ -330,12 +330,16 @@ test("overlapping polls cannot replace a confirmed status with an older pending 
   digest = bundle.digest;
   const older = adapter.wallet_getCallsStatus(id);
   await firstRead;
-  const newer = adapter.wallet_getCallsStatus(id);
-  await setImmediate();
-  finishFirstRead(null);
-  assert.equal((await older).status, EIP5792_STATUS_PENDING);
-  assert.equal((await newer).status, EIP5792_STATUS_CONFIRMED);
+  // The newer poll settles while the provider still holds back its answer to the older one.
+  const newerStatus = minedFor === "newer" ? EIP5792_STATUS_CONFIRMED : EIP5792_STATUS_PENDING;
+  assert.equal((await adapter.wallet_getCallsStatus(id)).status, newerStatus);
+  assert.equal(store.get(id)?.status, newerStatus);
+  finishFirstRead(minedFor === "older" ? minedReceipt() : null);
+  assert.equal((await older).status, EIP5792_STATUS_CONFIRMED);
   assert.equal(store.get(id)?.status, EIP5792_STATUS_CONFIRMED);
+  // A later poll starts afresh: a confirmation that left the chain is not kept.
+  assert.equal((await adapter.wallet_getCallsStatus(id)).status, EIP5792_STATUS_PENDING);
+  assert.equal(store.get(id)?.status, EIP5792_STATUS_PENDING);
 });
 
 test("an unreadable store stops a batch before it is submitted, and a failed save is retried", async t => {

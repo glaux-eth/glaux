@@ -269,7 +269,10 @@ export interface WalletSendCallsParams {
   readonly from: string | Uint8Array;
   /** The network, as a hex quantity or an integer. */
   readonly chainId: string | UintLike;
-  /** Either value is served the same way: the batch is always atomic. */
+  /**
+   * A batch that is served is always atomic. Where atomic execution is unavailable the batch is refused either way:
+   * with 5760 when this is `true`, with 5700 otherwise.
+   */
   readonly atomicRequired?: boolean;
   readonly calls: readonly Eip5792Call[];
   readonly capabilities?: Eip5792Capabilities;
@@ -1000,6 +1003,17 @@ interface Outcome {
   readonly paymasterSponsored?: boolean;
 }
 
+/** The overlapping status polls of one batch. */
+interface StatusPolls {
+  active: number;
+  /** Number of polls started: the ticket of the newest one. */
+  started: number;
+  /** The highest ticket among the polls that recorded their answer. */
+  recordedTicket: number;
+  /** The answer recorded last. */
+  recorded: WalletGetCallsStatusResult | undefined;
+}
+
 /** A user operation found in a mined transaction. */
 interface UserOpInclusion {
   readonly receipt: ChainReceipt;
@@ -1274,8 +1288,8 @@ export class GlauxEip5792Adapter {
   readonly #unsaved = new Set<Hex>();
   /** The ids of the batches that are being submitted. */
   readonly #reserved = new Set<Hex>();
-  /** The last queued status poll per batch. Polls of each batch read and persist in order. */
-  readonly #statusPolls = new Map<Hex, Promise<WalletGetCallsStatusResult>>();
+  /** The status polls in flight, by batch id. An entry lives as long as one poll of its batch does. */
+  readonly #statusPolls = new Map<Hex, StatusPolls>();
   /** The transaction in which a user operation was last found, by batch id. */
   readonly #userOpTransactions = new Map<Hex, Hex32>();
   /** Sponsorship observed in the last receipt, by batch id. */
@@ -1576,22 +1590,31 @@ export class GlauxEip5792Adapter {
    * transaction that ran it, if any. Its `status` is the outcome of the batch. It carries the transaction logs
    * for a confirmed native batch and the user operation logs on the ERC-4337 lane. The chain is read again at
    * every call, so an answer follows a reorganization.
+   *
+   * Overlapping calls for one batch do not wait for each other, so a request the provider never answers holds up its
+   * own call only. A call that a newer one overtook answers what the newer one read and records nothing, unless it
+   * alone found the batch on the chain.
    */
   async wallet_getCallsStatus(id: string): Promise<WalletGetCallsStatusResult> {
     const key = param(() => bundleIdOf(id, "id"));
-    const previous = this.#statusPolls.get(key);
-    const poll = previous === undefined
-      ? this.#readCallsStatus(key)
-      : previous.catch(() => undefined).then(() => this.#readCallsStatus(key));
-    this.#statusPolls.set(key, poll);
+    let polls = this.#statusPolls.get(key);
+    if (polls === undefined) {
+      polls = { active: 0, started: 0, recordedTicket: 0, recorded: undefined };
+      this.#statusPolls.set(key, polls);
+    }
+    polls.active += 1;
+    polls.started += 1;
     try {
-      return await poll;
+      return await this.#readCallsStatus(key, polls, polls.started);
     } finally {
-      if (this.#statusPolls.get(key) === poll) this.#statusPolls.delete(key);
+      polls.active -= 1;
+      if (polls.active === 0) {
+        this.#statusPolls.delete(key);
+      }
     }
   }
 
-  async #readCallsStatus(key: Hex): Promise<WalletGetCallsStatusResult> {
+  async #readCallsStatus(key: Hex, polls: StatusPolls, ticket: number): Promise<WalletGetCallsStatusResult> {
     const bundle = this.#findBundle(key);
     if (bundle === undefined) {
       throw new Eip5792RpcError(EIP5792_ERR_UNKNOWN_BUNDLE, `no batch has the id ${key}`);
@@ -1605,6 +1628,11 @@ export class GlauxEip5792Adapter {
     }
     const outcome =
       bundle.lane === "native" ? await this.#nativeOutcome(chain, bundle) : await this.#userOpOutcome(chain, bundle);
+    // Nothing is awaited from here on: the comparison and the records are one step.
+    const newer = ticket < polls.recordedTicket ? polls.recorded : undefined;
+    if (newer !== undefined && (outcome.receipt === undefined || newer.receipts !== undefined)) {
+      return newer;
+    }
     if (bundle.lane === "erc4337") {
       if (outcome.paymasterSponsored === undefined) {
         this.#receiptSponsorship.delete(bundle.id);
@@ -1623,6 +1651,8 @@ export class GlauxEip5792Adapter {
     if (outcome.receipt !== undefined) {
       result.receipts = [outcome.receipt];
     }
+    polls.recordedTicket = Math.max(polls.recordedTicket, ticket);
+    polls.recorded = result;
     return result;
   }
 

@@ -344,6 +344,7 @@ describe("EIP-5792 adapter", () => {
       },
       sendUserOperation: req => {
         assert.equal(req.account, account);
+        assert.deepEqual(req.calls, [{ to: TARGET_ADDR, value: 0n, minCallGas: 25_000, data: "0x" }]);
         submissions++;
         return { userOpHash: bytesToHex(seed(0xcd)), validUntil: 1_700_000_600n };
       },
@@ -394,7 +395,7 @@ describe("EIP-5792 adapter", () => {
     const { id } = await adapter.wallet_sendCalls({
       ...request,
       capabilities: { extra: { optional: true } },
-      calls: [{ ...call, capabilities: { extra: { optional: true } } }],
+      calls: [{ ...call, value: "0x0", data: "0x", capabilities: { extra: { optional: true } } }],
     });
     assert.equal(submissions, 1);
     assert.equal((await adapter.wallet_getCallsStatus(id)).atomic, true);
@@ -1510,7 +1511,9 @@ describe("EIP-5792 adapter edge cases, race handling, and estimateGasOptions gua
       gasUsed: "0x5208",
       logs: [{ address: EOA_ADDR, topics: [storedFail.digest], data: "0x" }],
     });
-    assert.equal((await adapter.wallet_getCallsStatus(customId)).status, EIP5792_STATUS_REVERTED);
+    const failedTx = await adapter.wallet_getCallsStatus(customId);
+    assert.equal(failedTx.status, EIP5792_STATUS_REVERTED);
+    assert.deepEqual(failedTx.receipts?.[0]?.logs, []);
 
     const noLogRes = await adapter.wallet_sendCalls({
       version: EIP5792_VERSION,
@@ -2081,6 +2084,10 @@ for (const [family, candidate] of [
       assert.equal(error.rpcCode, 5760);
       return true;
     });
+    await assert.rejects(
+      adapter.wallet_sendCalls({ ...request, atomicRequired: false }),
+      (error: unknown) => error instanceof Eip5792RpcError && error.rpcCode === EIP5792_ERR_UNSUPPORTED_CAPABILITY,
+    );
     assert.equal(submissions, 2);
     migrated = false;
     assert.deepEqual(await capabilities(), expected(true, true));
