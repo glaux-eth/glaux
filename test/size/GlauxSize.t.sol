@@ -543,6 +543,14 @@ contract GlauxFragmentSizeTest is Test {
         _deployModule("GlauxDefiSessionValidator.sol:GlauxDefiSessionValidator", "");
     }
 
+    function test_EIP170_EIP3860_coaValidator() public {
+        address standIn = address(this);
+        bytes32 runtimeHash = standIn.codehash;
+        _deployModule(
+            "GlauxCoA7579Validator.sol:GlauxCoa7579Validator", abi.encode(standIn, runtimeHash, standIn, runtimeHash)
+        );
+    }
+
     /// @dev The production runtime binds the EntryPoint immutable. Its hash is independent of spending policy.
     function testRuntimeIdentity() public {
         FragmentAccount.Key[3] memory guardians;

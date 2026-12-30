@@ -70,8 +70,8 @@ class FakeRunner:
 
 class CatalogTest(unittest.TestCase):
     def test_catalog_is_valid_against_the_tree(self) -> None:
-        self.assertEqual(len(campaign.CATALOG), 104)
-        self.assertEqual(len(campaign.ALL_MUTANTS), 142)
+        self.assertEqual(len(campaign.CATALOG), 115)
+        self.assertEqual(len(campaign.ALL_MUTANTS), 153)
         self.assertEqual(campaign.ALL_MUTANTS, (*campaign.CATALOG, *campaign.CORE_CATALOG, *campaign.UPGRADE_CATALOG))
         for scope in ("modules", "core", "upgrades", "all"):
             with self.subTest(scope=scope):
@@ -93,7 +93,7 @@ class CatalogTest(unittest.TestCase):
             for path in (campaign.cli.REPO_ROOT / "src" / "modules").glob("*.sol")
         }
         self.assertTrue(modules)
-        self.assertEqual(len(modules), 25)
+        self.assertEqual(len(modules), 26)
         self.assertLessEqual(modules, {m.path for m in campaign.CATALOG})
 
     def test_core_and_upgrade_coverage(self) -> None:

@@ -687,10 +687,10 @@ def check_no_equivocation(existing: Sequence[UpdateRecord], candidate: UpdateRec
 
 
 def check_snapshot_monotonic(older: NetworkSnapshot, newer: NetworkSnapshot) -> None:
-    """Reject two states of one network copy when the later one, `newer`, is behind `older`.
+    """Reject a regression or a change to `update_nonce` after MIGRA on one network copy.
 
-    Neither counter ever decreases on a copy and MODE_PQ never clears (Specification §5.4). The caller orders the
-    two by block number.
+    Neither counter ever decreases on a copy and MODE_PQ never clears (Specification §5.4). Once MODE_PQ is set,
+    `update_nonce` stays fixed. The caller orders the two snapshots by block number.
     """
     if (
         newer.update_nonce < older.update_nonce
@@ -700,6 +700,12 @@ def check_snapshot_monotonic(older: NetworkSnapshot, newer: NetworkSnapshot) -> 
         raise DescriptorError(
             f"snapshot regression at chain_id={newer.chain_id}: block {newer.block_number} is behind "
             f"block {older.block_number}"
+        )
+    if older.mode_pq and newer.update_nonce != older.update_nonce:
+        raise DescriptorError(
+            f"snapshot contradiction at chain_id={newer.chain_id}: update_nonce changed after MIGRA "
+            f"from {older.update_nonce} at block {older.block_number} "
+            f"to {newer.update_nonce} at block {newer.block_number}"
         )
 
 

@@ -138,6 +138,14 @@
       "canonical": false
     },
     {
+      "name": "GlauxCoa7579Validator",
+      "runtime_keccak": "0x1f821f472b10e5d3f73200ba01e5e3d72ffb3da04706b196b743ffb388e14c58",
+      "initcode_keccak": "0x4b06478a757146de6f268c16d89bf844e35f234faa05cf26c44fb884b4eb2c99",
+      "solc": "0.8.28+commit.7893614a",
+      "via_ir": false,
+      "canonical": false
+    },
+    {
       "name": "GlauxCodec",
       "runtime_keccak": "0xf46cba79260200f872f3b80f5b2327e928b2782a3e69626bfb87dbaf9d5e2e6b",
       "initcode_keccak": "0x3eafe870b21d76453f17c762f203e16f4cabc437301a6e8d33a47431c805a272",

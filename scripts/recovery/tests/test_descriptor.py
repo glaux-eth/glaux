@@ -811,3 +811,32 @@ def test_same_chain_snapshot_contradictions() -> None:
         later = {**upgraded, "block_number": upgraded["block_number"] + 1, **conflict}
         with pytest.raises(descriptor.DescriptorError):
             _validate({**payload, "snapshots": [later, base, upgraded]})
+
+
+@pytest.fixture
+def migrated_snapshot() -> descriptor.NetworkSnapshot:
+    return descriptor.NetworkSnapshot(
+        chain_id=11155111,
+        block_number=103,
+        block_hash=b"\xaa" * 32,
+        update_nonce=1,
+        pq_epoch=1,
+        commitment=b"\xbb" * 32,
+        pq_root=b"\xcc" * 32,
+        mode_pq=True,
+    )
+
+
+def test_same_chain_snapshot_rejects_update_nonce_change_after_migra(
+    migrated_snapshot: descriptor.NetworkSnapshot,
+) -> None:
+    later = dataclasses.replace(migrated_snapshot, block_number=104, block_hash=b"\xdd" * 32, update_nonce=2)
+    with pytest.raises(descriptor.DescriptorError, match="update_nonce changed after MIGRA"):
+        descriptor.merge_snapshots([migrated_snapshot, later])
+
+
+def test_same_chain_snapshot_accepts_frozen_update_nonce_after_migra(
+    migrated_snapshot: descriptor.NetworkSnapshot,
+) -> None:
+    later = dataclasses.replace(migrated_snapshot, block_number=104, block_hash=b"\xdd" * 32)
+    assert descriptor.merge_snapshots([migrated_snapshot, later]) == (migrated_snapshot, later)

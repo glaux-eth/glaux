@@ -16,13 +16,13 @@ Apply the status only to the tested device, OS, browser, authenticator or wallet
 
 ## Hardware qualification matrix
 
-Choose a configuration below and report its product names and versions. All rows start `untested`.
+Choose a configuration below and report its product names and versions. Each verified row links to the evidence for that configuration.
 
 | Device or check | What to exercise and record | Status |
 | --- | --- | --- |
-| Apple macOS, Safari, Touch ID | Select the built-in Touch ID authenticator for WebAuthn P-256. Record the Mac model, prompts and any independently established Secure Enclave backing. | `untested` |
+| Apple macOS, Safari, Touch ID | Select the built-in Touch ID authenticator for WebAuthn P-256. Record the Mac model, prompts and any independently established Secure Enclave backing. | `founder-verified` for WebAuthn only ([MacBook Pro, macOS 27.3, Safari](#macbook-pro)) |
 | Apple macOS, Chrome, Touch ID | Repeat in Chrome. Record the actual passkey provider selected and any independently established Secure Enclave backing. | `untested` |
-| Apple iOS, Safari, passkeys | Use the platform passkey flow. Record any independently established Secure Enclave backing and whether iCloud Keychain sync was enabled. To check sync on a second device, use the same-credential procedure below and keep the RP ID pinned. | `untested` |
+| Apple iOS, Safari, passkeys | Use the platform passkey flow. Record any independently established Secure Enclave backing and whether iCloud Keychain sync was enabled. To check sync on a second device, use the same-credential procedure below and keep the RP ID pinned. | `founder-verified` for WebAuthn only ([iPhone 15 Pro, iOS 27.3, Safari](#iphone-15-pro)) |
 | Android, Chrome, Credential Manager | Record the credential provider and the biometric or PIN prompts. Record StrongBox or trusted execution environment (TEE) P-256 backing only if independently established for the credential. | `untested` |
 | YubiKey 5, FIDO2 security key | Choose the roaming authenticator and record firmware, transport and PIN or touch prompts. Compare resident (discoverable) and non-resident credentials where independently established. The probe requests `residentKey: "preferred"` and uses `allowCredentials` with the credential ID, so it cannot force both modes or establish discoverability. | `untested` |
 | Ledger hardware wallet | Use a browser wallet provider connected to the Ledger test account. Sign both EIP-712 secp256k1 votes and record the model, firmware, wallet software, fields shown on the device and whether blind signing was required. | `untested` |
@@ -90,6 +90,110 @@ python3 -m scripts.tools.verify_device_probe glaux-device-qualification.json --r
 ```
 
 The row states `untested` unless the reviewer adds `--status community-verified` or `--status founder-verified`. The submitted `status` field never sets the row status. A verified status requires no failed probe, plus a verified WebAuthn proof for a passkey or security key, or both verified votes from one test account with display and blind-signing observations for a hardware wallet. For `other`, either kind of evidence applies. With `--render-matrix-row`, exit `0` means the record is valid and the row was printed, including an `untested` row for a failed run. Exit `1` means a proof or the requested status failed verification, and exit `2` means invalid input. Add the report link when pasting a verified row.
+
+## Safari reports from 2026-12-29
+
+The founder ran the [hosted probe](https://glaux-eth.github.io/glaux/device-probe/) on both devices. The device models, OS versions, browser and Secure Enclave declarations come from the tester. Both `glaux-device-probe/1` exports leave the device fields blank and the prompt count unset.
+
+Both assertions carry flags `0x1d`, with backup eligibility (BE) and backup state (BS) set. The authenticator reports each passkey as backed up. Device binding, the sync provider, use on another device and RP ID survival remain unverified.
+
+The [offline verifier](#local-verification-protocol) confirmed user presence and user verification for each WebAuthn assertion. Both reports produced the same output with exit code `0` and empty stderr.
+
+```text
+WebAuthn: VERIFIED
+GlauxConfigVote: NOT_RUN
+GlauxSpendVote: NOT_RUN
+```
+
+### MacBook Pro
+
+<details>
+<summary>Show the macOS 27.3 Safari probe report</summary>
+
+```json
+{
+  "schema": "glaux-device-probe/1",
+  "device": {
+    "os": "",
+    "browser": "",
+    "device_model": ""
+  },
+  "webauthn": {
+    "kind": 2,
+    "confirmation_count": null,
+    "status": "PASS",
+    "proof": {
+      "public_key": "0xf612a1effc23345703e3e2cde8a9fb4a5fe6f73ec3d34701c0cc6f14c151f4f7ae555a52052ace65436403adb5c11f629717535198ce8cdea453240dd1fe5281",
+      "authenticatorData": "0x4853f981b3e3e8db54370da86cdf1bb8333e52bf9d072a8f866b1f2c6a0559a51d00000000",
+      "clientDataFields": "\"origin\":\"https://glaux-eth.github.io\",\"crossOrigin\":false",
+      "signature": "0xeded3ee1c8816baf4060cc9e58e10ad514911c431e12c5fa58d88b51a3f9bbc188e0f169ec335476e62eee36ec491d7801780d35ebf1ac9976c322becb4c72c5"
+    }
+  },
+  "eip712": {
+    "kind": 4,
+    "human_readable_display": null,
+    "blind_signing_required": null,
+    "confirmation_count": null,
+    "votes": {
+      "GlauxConfigVote": {
+        "digest": "0x73c057ec9f65db1f2b44dd789985e3a2382975d2e5244121e17077ead847d843",
+        "status": "NOT_RUN"
+      },
+      "GlauxSpendVote": {
+        "digest": "0x92d6fba3922fe821d65f056d6578197db17cf86cc1f2e16b2ddf96da1cdeab26",
+        "status": "NOT_RUN"
+      }
+    }
+  }
+}
+```
+
+</details>
+
+### iPhone 15 Pro
+
+<details>
+<summary>Show the iOS 27.3 Safari probe report</summary>
+
+```json
+{
+  "schema": "glaux-device-probe/1",
+  "device": {
+    "os": "",
+    "browser": "",
+    "device_model": ""
+  },
+  "webauthn": {
+    "kind": 2,
+    "confirmation_count": null,
+    "status": "PASS",
+    "proof": {
+      "public_key": "0x1f5ae7c72b561f303c2054efaa79caa42899d5aa3aa3e953e6fb66c94f07e89f9f0367e88d170a6efee380d7938abe78946e583142fb2edebb8f7916e0f48772",
+      "authenticatorData": "0x4853f981b3e3e8db54370da86cdf1bb8333e52bf9d072a8f866b1f2c6a0559a51d00000000",
+      "clientDataFields": "\"origin\":\"https://glaux-eth.github.io\",\"crossOrigin\":false",
+      "signature": "0xcce96097b81b379d057f0d400ec398b719ed20567cc0777bc3a54a70b8ef9335b67b68852b1426ce4a340f99d5d7f967247838a7e8629782bdcf8671b1ec1df7"
+    }
+  },
+  "eip712": {
+    "kind": 4,
+    "human_readable_display": null,
+    "blind_signing_required": null,
+    "confirmation_count": null,
+    "votes": {
+      "GlauxConfigVote": {
+        "digest": "0x73c057ec9f65db1f2b44dd789985e3a2382975d2e5244121e17077ead847d843",
+        "status": "NOT_RUN"
+      },
+      "GlauxSpendVote": {
+        "digest": "0x92d6fba3922fe821d65f056d6578197db17cf86cc1f2e16b2ddf96da1cdeab26",
+        "status": "NOT_RUN"
+      }
+    }
+  }
+}
+```
+
+</details>
 
 ## Submit a community test report
 

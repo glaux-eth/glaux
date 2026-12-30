@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - **Two-key signing and recovery capsules in the recovery app (#186).** [`apps/recovery-web/`](apps/recovery-web/README.md) can sign a key replacement or a spend with wallet EIP-712 accounts and passkeys, hand a signature over to a second device as JSON or QR frames, and check recovery capsules offline or against live chain state. The offline packager includes the new modules.
+- **CoA rotation-gate validator.** Added [`GlauxCoa7579Validator`](src/modules/GlauxCoA7579Validator.sol), an opt-in ERC-7579 validator that requires incumbent quorum approval for enrolled-seat rotations and evaluates policy changes through a pinned external verifier.
 
 ### Changed
 

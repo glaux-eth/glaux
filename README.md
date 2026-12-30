@@ -11,8 +11,8 @@ address across compatible networks, even when you change phones or wallet apps.
 ## Status
 
 Glaux `v0.14.0` is a testnet-only reference candidate (`canonical: false`).
-Opt-in contracts are for local testing, physical devices are untested, and an
-external audit is pending. Do not hold real funds.
+Opt-in contracts are for local testing, physical device qualification remains
+open, and an external audit is pending. Do not hold real funds.
 
 [Security policy](SECURITY.md) · [Evidence](docs/evidence.md) · [Testnet deployments](#testnet-deployments)
 
@@ -65,7 +65,7 @@ The [k1 deployment manifest](deploy/glaux-k1-testnet-candidate.json) records the
 
 - **Multi-testnet recovery ([Issue #46](docs/proofs/issue-46/README.md)).** Software signers simulated losing `A+B` on Ethereum Sepolia and delivered both signed replacements plus a spend atomically at creation on Arbitrum Sepolia with real testnet gas (`86,112` gas initial spend, `124,651` gas first key replacement, `448,249` gas atomic delivery on Arbitrum Sepolia; [runbook](docs/recovery-proof-runbook.md)).
 - **Bundler and deployless ERC-6492 probes ([Issue #47](docs/proofs/issue-47/live-v060-matrix.md)).** Read-only probes across all four Sepolia testnets recorded valid deployless ERC-6492 checks on all four networks and verification gas below `500,000` on six of eight network-bundler pairs (neither Ethereum Sepolia probe met the `500,000` cap). Live UserOperation admission, inclusion, and third-party verifier checks remain open ([PQ-AA matrix](docs/pq-aa-matrix.md)).
-- **Test your own phone.** Every entry in the [hardware qualification matrix](docs/device-testing.md#hardware-qualification-matrix) is still `untested`. Run the zero-backend [device compatibility probe](docs/device-probe/README.md) with an unfunded throwaway wallet and share the JSON report on [Issue #26](https://github.com/glaux-eth/glaux/issues/26).
+- **Test your own phone.** The two Safari passkey rows in the [hardware qualification matrix](docs/device-testing.md#hardware-qualification-matrix) are `founder-verified` for WebAuthn only. The other six rows remain `untested`. Run the zero-backend [device compatibility probe](docs/device-probe/README.md) with an unfunded throwaway wallet and share the JSON report on [Issue #26](https://github.com/glaux-eth/glaux/issues/26).
 
 ### TypeScript SDK and verifier packages
 
@@ -95,7 +95,7 @@ python3 -I -S -B scripts/tools/verify_address.py --proofs all \
 
 Replace `birth-artifact.json` with your birth artifact and set `GLAUX_INIT_HASH` to the independently verified clone initcode hash for the target deployment. **Check the certificate status even on exit `0`.** The command above checks every proof but leaves expected keys unchecked (`PARTIAL_VERIFIED`). Supply independent expectations for every key and any initial module and policy to obtain `VERIFIED` ([verification flags](docs/client-guidance.md#14-verify-counterfactual-addresses-and-all-birth-proofs-offline-before-funding)).
 
-Core constructors pin dependency runtime code hashes (`CHECKS_HASH`, `COLD_HASH`, `P256_SOFT_HASH`, `SLH_VERIFIER_HASH`). The documented toolchain pins Foundry `1.7.1`, `solc 0.8.28` on the legacy pipeline (`solc 0.8.21` with `via_ir` for vendored `P256Verifier`), `evm_version = "prague"`, `10,000` optimizer runs, `bytecode_hash = "none"`, and Python `3.12`. For the local `v0.15.0` (`k2`) build, [`codehash.lock`](codehash.lock) pins 49 entries with identical Prague and Osaka bytecode. The strict Osaka size suite runs `43` checks (`GlauxSize`). The targeted mutation catalog lists 142 targets (104 module, 31 core, 7 `GlauxCoreReplacementV2` upgrade targets). Prague LCOV branch coverage (`v0.11.0`) reached `100.00%` across all 31 executable `src/` files (`1,217/1,217` branches). CI runs Solidity suites on Prague and Osaka (excluding, at `v0.11.0`, `541` methods on Prague and `616` on Osaka, with `GlauxCoreReplacementV2` and both return-guard traces run separately at `-vvv`), all `15,057` `ParityRead` oracle vectors, `CHECKS_HASH` and `codehash.lock` verification, documentation consistency, and tracked-tree hygiene.
+Core constructors pin dependency runtime code hashes (`CHECKS_HASH`, `COLD_HASH`, `P256_SOFT_HASH`, `SLH_VERIFIER_HASH`). The documented toolchain pins Foundry `1.7.1`, `solc 0.8.28` on the legacy pipeline (`solc 0.8.21` with `via_ir` for vendored `P256Verifier`), `evm_version = "prague"`, `10,000` optimizer runs, `bytecode_hash = "none"`, and Python `3.12`. For the local `v0.15.0` (`k2`) build, [`codehash.lock`](codehash.lock) pins 50 entries with identical Prague and Osaka bytecode. The strict Osaka size suite runs `44` checks (`GlauxSize`). The targeted mutation catalog lists 153 targets (115 module, 31 core, 7 `GlauxCoreReplacementV2` upgrade targets). Prague LCOV branch coverage (`v0.11.0`) reached `100.00%` across all 31 executable `src/` files (`1,217/1,217` branches). CI runs Solidity suites on Prague and Osaka (excluding, at `v0.11.0`, `541` methods on Prague and `616` on Osaka, with `GlauxCoreReplacementV2` and both return-guard traces run separately at `-vvv`), all `15,057` `ParityRead` oracle vectors, `CHECKS_HASH` and `codehash.lock` verification, documentation consistency, and tracked-tree hygiene.
 
 See [BUILDING.md](BUILDING.md), [docs/assurance-status.md](docs/assurance-status.md), and [docs/evidence.md](docs/evidence.md).
 
