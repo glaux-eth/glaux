@@ -10,15 +10,19 @@ import {
   type Hex,
   ABI_STATE,
   ANCHORED,
+  CF_LEN_MAX,
   CodecError,
   CommitmentError,
   ENTRYPOINT,
   GlauxError,
   LOW64,
   MODE_PQ,
+  NonCanonicalManifestError,
   ROTATED,
   SignerError,
   TESTNET_CANDIDATE_K1_MANIFEST,
+  TESTNET_CANDIDATE_K2_MANIFEST,
+  WebAuthnP256Signer,
   ZERO_ADDRESS,
   ZERO_WORD,
   buildCurveOpening,
@@ -26,9 +30,11 @@ import {
   bytesToHex,
   cloneRuntime,
   computeUserOpHash,
+  curveOpeningCommitment,
   decodeBirthSegment,
   decodeExecute4337Calldata,
   decodeUserOpSignature,
+  deploymentInitHash,
   encodeUserOpForBundlerRpc,
   initHash,
   isGlauxErrorLike,
@@ -77,6 +83,7 @@ const stateWord = (flags = ANCHORED | ROTATED, updateNonce = 0n): Hex =>
   word((BigInt(fixture.commitment) & ~LOW64) | flags | (updateNonce << 40n));
 
 interface ChainState {
+  readonly chainId?: string;
   readonly code?: Hex;
   readonly state?: Hex;
   readonly nonce?: bigint;
@@ -92,7 +99,7 @@ function chainClient(chain: ChainState) {
     async request({ method, params }: { readonly method: string; readonly params?: readonly unknown[] }) {
       switch (method) {
         case "eth_chainId":
-          return `0x${CHAIN_ID.toString(16)}`;
+          return chain.chainId ?? `0x${CHAIN_ID.toString(16)}`;
         case "eth_getBlockByNumber":
           return { number: "0x10" };
         case "eth_getCode":
@@ -181,6 +188,47 @@ describe("toGlauxViemSmartAccount", () => {
     await assert.rejects(account.encodeCalls([contractCall]), CodecError);
   });
 
+  it("snapshots the full batch and gas options before an asynchronous chain read", async () => {
+    const estimateGasOptions = { safetyMarginGas: 0 };
+    const account = await open(INITIALIZED, { estimateGasOptions });
+    const first = { to: TARGET, value: 0n, data: "0x" as Hex };
+    const last = { to: TARGET, value: (1n << 256n) - 1n, minCallGas: 0xffff_ffffn };
+    const calls = [first, last];
+    const pending = account.encodeCalls(calls);
+    first.value = 25n;
+    last.to = ZERO_ADDRESS;
+    calls.pop();
+    estimateGasOptions.safetyMarginGas = 100;
+    assert.deepEqual(await account.decodeCalls(await pending), [
+      { to: TARGET, value: 0n, data: "0x", minCallGas: 30_000 },
+      { to: TARGET, value: (1n << 256n) - 1n, data: "0x", minCallGas: 0xffff_ffff },
+    ]);
+    assert.deepEqual(await account.decodeCalls(await account.encodeCalls([])), []);
+  });
+
+  it("rejects sparse batches and records with inherited call fields", async () => {
+    const account = await open(INITIALIZED);
+    await assert.rejects(account.encodeCalls(new Array(1)), CodecError);
+    await assert.rejects(account.encodeCalls([Object.create(CALLS[0])]), CodecError);
+    await assert.rejects(account.encodeCalls([{ ...CALLS[0], minCallGas: 0 }]), /calls\[0\]\.minCallGas/);
+    await assert.rejects(account.encodeCalls([{ ...CALLS[0], value: 1n << 256n }]), CodecError);
+  });
+
+  it("protects the EntryPoint descriptor and retains the configured signer method", async () => {
+    const votingSigner: ToGlauxViemSmartAccountOptions["signer0"] = {
+      kind: signer0.kind, key: signer0.key, slotHash: signer0.slotHash,
+      signVote: signer0.signVote.bind(signer0), signDigest: signer0.signDigest.bind(signer0),
+      signProof: signer0.signProof.bind(signer0),
+    };
+    const account = await open(INITIALIZED, { signer0: votingSigner });
+    const operation = await prepare(account);
+    votingSigner.signVote = async () => assert.fail("the replacement signer method was called");
+    assert.equal(Reflect.set(account.entryPoint, "address", TARGET), false);
+    assert.equal(Reflect.set(account.entryPoint.abi[0].inputs[1], "type", "uint256"), false);
+    assert.equal((await open(INITIALIZED)).entryPoint.abi[0].inputs[1].type, "uint192");
+    assert.match(await account.signUserOperation(operation), /^0x[0-9a-f]+$/);
+  });
+
   it("signs the operation that creates the account exactly as the core SDK does", async () => {
     const account = await open(UNDEPLOYED, { birth, entry: ENTRY });
     const operation = await prepare(account);
@@ -218,6 +266,50 @@ describe("toGlauxViemSmartAccount", () => {
     assert.equal(decodeUserOpSignature(stub).birth, undefined);
   });
 
+  it("covers the maximum encoded WebAuthn signature size without using the signer", async () => {
+    const webauthn = new WebAuthnP256Signer(new Uint8Array(32).fill(4), {
+      authenticatorData: new Uint8Array(255).fill(0xff),
+      clientDataFields: new Uint8Array(CF_LEN_MAX).fill(0x61),
+    });
+    const webauthnOpening = buildCurveOpening(
+      { n: 3, slotHashes: [webauthn.slotHash, signer1.slotHash, signer2.slotHash], pqRoot: ZERO_WORD, salt: ZERO_WORD },
+      0, webauthn, 1, signer1,
+    );
+    const state = word((BigInt(curveOpeningCommitment(webauthnOpening)) & ~LOW64) | ANCHORED | ROTATED);
+    const account = await open({ ...INITIALIZED, state }, { opening: webauthnOpening, signer0: webauthn });
+    const stub = await account.getStubSignature();
+    const signature = await account.signUserOperation(await prepare(account));
+    const { sig0, birth: suffix } = decodeUserOpSignature(stub);
+    assert.equal(sig0.kind, webauthn.kind);
+    assert.equal(stub.length, signature.length);
+    assert.notEqual(stub, signature);
+    assert.equal(suffix, undefined);
+  });
+
+  it("checks K1 and K2 factory and clone pairs while retaining the manifest opt-in", async () => {
+    for (const raw of [TESTNET_CANDIDATE_K1_MANIFEST, TESTNET_CANDIDATE_K2_MANIFEST]) {
+      assert.throws(() => loadDeploymentManifest(raw), NonCanonicalManifestError);
+      const manifest = loadDeploymentManifest(raw, { allowNonCanonical: true });
+      const pin = deploymentInitHash(manifest);
+      const { account: address, birthSegment } = await classicalBirth(pin);
+      const make = (extra: object) => toGlauxViemSmartAccount({
+        client: chainClient(UNDEPLOYED), address, opening, signer0, signer1, birth: decodeBirthSegment(birthSegment),
+        entry: manifest.addresses.Entry, ...extra,
+      });
+      const account = await make({});
+      assert.equal((await account.getFactoryArgs()).factory, manifest.addresses.Entry);
+      const signature = unwrapErc6492Signature(await account.signMessage({ message: "" }));
+      assert.equal(signature.wrapped && signature.factory, manifest.addresses.Entry);
+      assert.equal(decodeUserOpSignature(await account.getStubSignature()).birth, undefined);
+      await assert.rejects(make({ initHash: ZERO_WORD }), /another clone implementation/);
+      await assert.rejects(make({ address: TARGET }), /does not give options.address/);
+      await assert.rejects(make({ entry: TARGET }), /initHash or options.impl/);
+      await assert.rejects(make({ entry: ZERO_ADDRESS, impl: manifest.addresses.I }), CodecError);
+    }
+    await assert.rejects(open(UNDEPLOYED, { birth, entry: TESTNET_CANDIDATE_K2_MANIFEST.addresses.Entry }), CommitmentError);
+    await assert.rejects((await open(UNDEPLOYED)).getStubSignature(), /options\.birth/);
+  });
+
   it("signs messages and typed data through ERC-1271, wrapped in ERC-6492 until initialized", async () => {
     const mail = {
       domain: {
@@ -247,6 +339,11 @@ describe("toGlauxViemSmartAccount", () => {
     assert.equal(await initialized.signTypedData(mail), mailSignature);
     assert.equal(await initialized.signMessage({ message: "hello world" }), helloSignature);
     assert.equal(await initialized.signMessage({ message: { raw: "0x68656C6C6F20776F726C64" } }), helloSignature);
+    const emptySignature = await reference("0x5f35dce98ba4fba25530a026ed80b2cecdaa31091ba4958b99b52ea1d068adad");
+    assert.equal(await initialized.signMessage({ message: "" }), emptySignature);
+    assert.equal(await initialized.signMessage({ message: { raw: new Uint8Array() } }), emptySignature);
+    const domainSignature = await reference("0x494ba849a0e9012394cbd40c1e0db0fff4f9b4929c941c07d0495102365110c7");
+    assert.equal(await initialized.signTypedData({ primaryType: "EIP712Domain", domain: { name: "Glaux" } }), domainSignature);
     await assert.rejects(initialized.signMessage({ message: { raw: "0X68656c6c6f" as Hex } }), CodecError);
 
     for (const chain of [UNDEPLOYED, UNINITIALIZED]) {
@@ -293,6 +390,34 @@ describe("toGlauxViemSmartAccount", () => {
       await assert.rejects(sign(type, value), CodecError);
     }
     assert.match(await sign("Entry[][]", [[]]), /^0x[0-9a-f]+$/);
+  });
+
+  it("rejects sparse and cyclic typed data and inherited signing fields", async () => {
+    const account = await open(INITIALIZED);
+    const primaryType = "Node";
+    const types = { Node: [{ name: "children", type: "Node[]" }] };
+    const sign = (message: unknown) => account.signTypedData({ types, primaryType, message });
+    const cyclic: { children: unknown[] } = { children: [] };
+    cyclic.children.push(cyclic);
+    await assert.rejects(sign(cyclic), { name: "CodecError", message: /circular/ });
+    await assert.rejects(sign({ children: new Array(1) }), CodecError);
+    await assert.rejects(sign(Object.create({ children: [] })), CodecError);
+    await assert.rejects(account.signTypedData({ types: { Node: new Array(1) }, primaryType, message: {} }), CodecError);
+    await assert.rejects(account.signMessage({ message: Object.create({ raw: "0x" }) }), CodecError);
+    await assert.rejects(account.signMessage(null as never), CodecError);
+    const leaf = { children: [] };
+    assert.equal(await sign({ children: [leaf, leaf] }), await sign({ children: [leaf, { children: [] }] }));
+  });
+
+  it("hashes large typed arrays without spreading their elements as function arguments", async () => {
+    const account = await open(INITIALIZED);
+    const values = new Array<boolean>(150_000).fill(false);
+    const sign = () => account.signTypedData({
+      primaryType: "Flags", types: { Flags: [{ name: "values", type: "bool[]" }] }, message: { values },
+    });
+    const original = await sign();
+    values[values.length - 1] = true;
+    assert.notEqual(await sign(), original);
   });
 
   it("refuses to sign an operation that the account would not run", async () => {
@@ -376,6 +501,24 @@ describe("toGlauxViemSmartAccount", () => {
     const misspelt = { nonceKeys: 1 };
     await assert.rejects(open(INITIALIZED, misspelt as object), CodecError);
   });
+
+  it("checks strict chain quantities, network switches and nonce lane boundaries", async () => {
+    for (const chainId of ["0x0", "0x00", "0x014a34", "-0x1", "0x", `0x1${"0".repeat(64)}`]) {
+      await assert.rejects(open({ ...INITIALIZED, chainId }), CodecError);
+    }
+    const maxKey = (1n << 192n) - 1n;
+    const chain = { ...INITIALIZED, chainId: `0x${CHAIN_ID.toString(16)}`, nonce: (1n << 64n) - 1n };
+    const account = await open(chain, { nonceKey: maxKey, validUntil: () => assert.fail("the key must not be used") });
+    assert.equal(await account.getNonce(), (1n << 256n) - 1n);
+    await assert.rejects(account.getNonce({ key: maxKey + 1n }), CodecError);
+    await assert.rejects(account.getNonce({ key: -1n }), CodecError);
+    await assert.rejects(account.getNonce(Object.create({ key: 1n })), CodecError);
+    const operation = await prepare(account);
+    chain.chainId = "0x1";
+    await assert.rejects(account.getNonce(), /switched networks/);
+    await assert.rejects(account.signUserOperation(operation), /switched networks/);
+    await assert.rejects(account.signMessage({ message: "hello" }), /switched networks/);
+  });
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -399,7 +542,11 @@ interface Reply {
 }
 type Handler = (request: RpcRequest) => Reply | Promise<Reply>;
 
-function bundler(handler: Handler, options: Partial<GlauxBundlerClientOptions> = {}) {
+function bundler(
+  handler: Handler,
+  options: Partial<GlauxBundlerClientOptions> = {},
+  probes: Partial<Record<"eth_chainId" | "eth_supportedEntryPoints", Reply>> = {},
+) {
   const requests: RpcRequest[] = [];
   const headers: Record<string, string>[] = [];
   const fetch: GlauxFetch = async (url, init) => {
@@ -408,7 +555,10 @@ function bundler(handler: Handler, options: Partial<GlauxBundlerClientOptions> =
     const request = JSON.parse(init.body) as RpcRequest;
     requests.push(request);
     headers.push(init.headers);
-    const { status = 200, json, text } = await handler(request);
+    const reply = request.method === "eth_chainId" ? probes.eth_chainId ?? result(`0x${CHAIN_ID.toString(16)}`)
+      : request.method === "eth_supportedEntryPoints" ? probes.eth_supportedEntryPoints ?? result([ENTRYPOINT])
+        : await handler(request);
+    const { status = 200, json, text } = reply;
     const body = text ?? JSON.stringify({ jsonrpc: "2.0", id: request.id, ...json });
     return { ok: status >= 200 && status < 300, status, text: async () => body };
   };
@@ -474,23 +624,30 @@ const RECEIPT = {
 
 describe("createGlauxBundlerClient", () => {
   it("lists the entry points and sends the configured headers", async () => {
-    const { client, requests, headers } = bundler(() => result([ENTRYPOINT.toUpperCase().replace("0X", "0x")]), {
-      headers: { "X-Project": "demo" },
-    });
-    assert.deepEqual(await client.getSupportedEntryPoints(), [ENTRYPOINT]);
+    const configHeaders = { "X-Project": "demo" };
+    const { client, requests, headers } = bundler(() => assert.fail(), {
+      headers: configHeaders,
+    }, { eth_supportedEntryPoints: result([ENTRYPOINT.toUpperCase().replace("0X", "0x")]) });
+    configHeaders["X-Project"] = "changed";
+    const first = await client.getSupportedEntryPoints();
+    assert.deepEqual(first, [ENTRYPOINT]);
     assert.deepEqual(requests, [{ jsonrpc: "2.0", id: 1, method: "eth_supportedEntryPoints", params: [] }]);
     assert.deepEqual(headers, [{ "x-project": "demo", "content-type": "application/json" }]);
+    Reflect.set(first, "0", TARGET);
+    Reflect.set(headers[0] as object, "x-project", "changed");
+    assert.deepEqual(await client.getSupportedEntryPoints(), [ENTRYPOINT]);
+    assert.deepEqual(headers[1], { "x-project": "demo", "content-type": "application/json" });
   });
 
   it("estimates an operation whose gas is not known yet", async () => {
     const { client, requests } = bundler(() =>
-      result({ preVerificationGas: "0x1", verificationGasLimit: "0x2", callGasLimit: "0x3", paymasterPostOpGasLimit: "0x4" }));
+      result({ preVerificationGas: "0x1", verificationGasLimit: "0x2", callGasLimit: "0x3", paymasterPostOpGasLimit: "0x0" }));
     const draft = { sender: fixture.account, nonce: 7n, callData: "0x1234", signature: "0xbeef" } as const;
     assert.deepEqual(await client.estimateUserOperationGas(draft), {
-      preVerificationGas: 1n, verificationGasLimit: 2n, callGasLimit: 3n, paymasterPostOpGasLimit: 4n,
+      preVerificationGas: 1n, verificationGasLimit: 2n, callGasLimit: 3n,
     });
-    assert.equal(requests[0]?.method, "eth_estimateUserOperationGas");
-    assert.deepEqual(requests[0]?.params, [
+    assert.deepEqual(requests.map(({ method }) => method), ["eth_supportedEntryPoints", "eth_estimateUserOperationGas"]);
+    assert.deepEqual(requests[1]?.params, [
       {
         ...draft, nonce: "0x7", callGasLimit: "0x0", verificationGasLimit: "0x0", preVerificationGas: "0x0",
         maxFeePerGas: "0x0", maxPriorityFeePerGas: "0x0",
@@ -517,12 +674,41 @@ describe("createGlauxBundlerClient", () => {
     }
   });
 
+  it("rejects noncanonical quantities and gas estimates that introduce sponsorship", async () => {
+    const gas = { preVerificationGas: "0x0", verificationGasLimit: "0x2", callGasLimit: "0xA" };
+    for (const callGasLimit of ["0x00", "0x01", "0x", "-0x1", "0x1\n", `0x1${"0".repeat(64)}`]) {
+      const { client } = bundler(() => result({ ...gas, callGasLimit }));
+      await assert.rejects(client.estimateUserOperationGas(OPERATION), fails("response"));
+    }
+    const { client } = bundler(() => result({ ...gas, paymasterPostOpGasLimit: "0x5" }));
+    const draft = { sender: OPERATION.sender, nonce: 0n, callData: "0x", signature: "0xab" } as const;
+    await assert.rejects(client.estimateUserOperationGas(draft), fails("response"));
+    assert.deepEqual(await client.estimateUserOperationGas(OPERATION), {
+      preVerificationGas: 0n, verificationGasLimit: 2n, callGasLimit: 10n, paymasterPostOpGasLimit: 5n,
+    });
+  });
+
+  it("checks the chain and EntryPoint support before gas estimation or submission", async () => {
+    for (const chain of ["0x1", "0x014a34", "0x0", "0x", CHAIN_ID]) {
+      const { client, requests } = bundler(() => assert.fail(), { chainId: CHAIN_ID }, { eth_chainId: result(chain) });
+      await assert.rejects(client.sendUserOperation(OPERATION), fails("response", { method: "eth_chainId" }));
+      assert.deepEqual(requests.map(({ method }) => method), ["eth_chainId"]);
+    }
+    const { client, requests } = bundler(() => assert.fail(), {}, { eth_supportedEntryPoints: result([TARGET]) });
+    await assert.rejects(client.estimateUserOperationGas(OPERATION), fails("response", { method: "eth_supportedEntryPoints" }));
+    assert.deepEqual(requests.map(({ method }) => method), ["eth_supportedEntryPoints"]);
+    assert.deepEqual(await client.getSupportedEntryPoints(), [TARGET]);
+  });
+
   it("submits the unpacked and the packed form alike and checks the hash", async () => {
     const { client, requests } = bundler(() => result(HASH), { chainId: CHAIN_ID });
     assert.equal(await client.sendUserOperation(OPERATION), HASH);
     assert.equal(await client.sendUserOperation(PACKED), HASH);
-    for (const request of requests) {
-      assert.equal(request.method, "eth_sendUserOperation");
+    assert.deepEqual(requests.map(({ method }) => method), [
+      "eth_chainId", "eth_supportedEntryPoints", "eth_sendUserOperation",
+      "eth_chainId", "eth_supportedEntryPoints", "eth_sendUserOperation",
+    ]);
+    for (const request of requests.filter(({ method }) => method === "eth_sendUserOperation")) {
       assert.deepEqual(request.params, [encodeUserOpForBundlerRpc(PACKED), ENTRYPOINT]);
     }
     const lying = bundler(() => result(TX_HASH), { chainId: CHAIN_ID }).client;
@@ -552,7 +738,34 @@ describe("createGlauxBundlerClient", () => {
       CodecError,
     );
     await assert.rejects(client.request({ method: "eth_blockNumber", params: [1n] }), CodecError);
+    await assert.rejects(client.request({ method: "eth_blockNumber", params: new Array(1) }), CodecError);
+    await assert.rejects(client.request({ method: "eth_blockNumber", params: [new Array(1)] }), CodecError);
+    await assert.rejects(client.request({ method: "eth_blockNumber", params: [{ value: Infinity }] }), CodecError);
+    await assert.rejects(client.sendUserOperation(Object.create(OPERATION)), CodecError);
     assert.equal(requests.length, 0);
+  });
+
+  it("refuses uint120 overflows and incompatible factory, paymaster or authorization data before sending", async () => {
+    const { client, requests } = bundler(() => result(HASH));
+    const overflow = 1n << 120n;
+    for (const field of [
+      "callGasLimit", "verificationGasLimit", "preVerificationGas", "maxFeePerGas", "maxPriorityFeePerGas",
+      "paymasterVerificationGasLimit", "paymasterPostOpGasLimit",
+    ]) {
+      await assert.rejects(client.sendUserOperation({ ...OPERATION, [field]: overflow }), CodecError, field);
+    }
+    await assert.rejects(client.sendUserOperation({ ...PACKED, gasFees: `0x${HEX_128(1n)}${HEX_128(overflow)}` }), CodecError);
+    await assert.rejects(client.sendUserOperation({ ...OPERATION, factoryData: undefined }), CodecError);
+    await assert.rejects(client.estimateUserOperationGas({ ...OPERATION, factory: ZERO_ADDRESS }), CodecError);
+    await assert.rejects(client.sendUserOperation({ ...PACKED, initCode: "0x1234" }), CodecError);
+    await assert.rejects(client.sendUserOperation({ ...OPERATION, paymaster: ZERO_ADDRESS }), CommitmentError);
+    await assert.rejects(client.estimateUserOperationGas({ ...PACKED, paymasterAndData: TARGET }), CommitmentError);
+    const authorization = { authorization: {} };
+    const wireAuthorization = { eip7702Auth: {} };
+    await assert.rejects(client.sendUserOperation({ ...OPERATION, ...authorization }), /EIP-7702/);
+    await assert.rejects(client.estimateUserOperationGas({ ...OPERATION, ...wireAuthorization }), /EIP-7702/);
+    assert.equal(requests.length, 0);
+    assert.equal(await client.sendUserOperation({ ...OPERATION, factoryData: "0x", maxFeePerGas: overflow - 1n }), HASH);
   });
 
   it("refuses orphan paymaster gas limits on both input and bundler answers", async () => {
@@ -596,6 +809,12 @@ describe("createGlauxBundlerClient", () => {
       userOperation: { ...pending.userOperation, gasFees: PACKED.gasFees },
     };
     await assert.rejects(bundler(() => result(orphanGasFees)).client.getUserOperation({ hash: HASH }), fails("response"));
+    const mixed = { ...mined, userOperation: { ...mined.userOperation, accountGasLimits: PACKED.accountGasLimits } };
+    await assert.rejects(bundler(() => result(mixed)).client.getUserOperation({ hash: HASH }), fails("response"));
+    await assert.rejects(
+      bundler(() => result({ ...mined, blockHash: null })).client.getUserOperation({ hash: HASH }),
+      fails("response"),
+    );
     assert.equal(await bundler(() => result(null)).client.getUserOperation({ hash: HASH }), undefined);
   });
 
@@ -609,18 +828,40 @@ describe("createGlauxBundlerClient", () => {
     assert.equal(await bundler(() => result(null)).client.getUserOperationReceipt({ hash: HASH }), undefined);
   });
 
+  it("rejects receipts with failed transactions, removed logs or mismatched inclusion data", async () => {
+    const log = RECEIPT.logs[0];
+    for (const change of [
+      { logs: [{ ...log, removed: true }] },
+      { logs: [{ ...log, transactionHash: BLOCK_HASH }] },
+      { logs: [{ ...log, blockNumber: "0x11" }] },
+      { logs: [{ ...log, topics: Array(5).fill(TX_HASH) }] },
+      { receipt: { ...RECEIPT.receipt, status: "0x0" } },
+      { receipt: { ...RECEIPT.receipt, blockNumber: "0x010" } },
+    ]) {
+      const { client } = bundler(() => result({ ...RECEIPT, ...change }));
+      await assert.rejects(client.getUserOperationReceipt({ hash: HASH }), fails("response"));
+    }
+  });
+
   it("types JSON-RPC, HTTP and network failures", async () => {
     const error = { code: -32500, message: "AA23 reverted", data: { reason: "0x" } };
     const rpc = { rpcCode: -32500, rpcData: { reason: "0x" }, method: "eth_sendUserOperation" };
     const send = (handler: Handler) => bundler(handler).client.sendUserOperation(OPERATION);
     await assert.rejects(send(() => ({ json: { error } })), fails("rpc", rpc));
-    await assert.rejects(send(() => ({ json: { error, id: null } })), fails("rpc", rpc));
+    await assert.rejects(send(() => ({ json: { error, id: null } })), fails("response"));
+    await assert.rejects(
+      send(() => ({ json: { error: { code: -32700, message: "parse error" }, id: null } })),
+      fails("rpc", { rpcCode: -32700 }),
+    );
     await assert.rejects(send(() => ({ status: 400, json: { error } })), fails("rpc", { ...rpc, status: 400 }));
     await assert.rejects(send(() => ({ status: 429, json: { error } })), fails("http", { status: 429 }));
     await assert.rejects(send(() => ({ status: 408, json: { error } })), fails("http", { status: 408 }));
     await assert.rejects(send(() => ({ status: 503, json: { error } })), fails("http", { status: 503 }));
     await assert.rejects(send(() => ({ status: 502, text: "<html>" })), fails("http", { status: 502 }));
     await assert.rejects(send(() => ({ status: 401, text: "" })), fails("http", { status: 401 }));
+    await assert.rejects(send(() => ({ status: 400, json: { error, id: 120 } })), fails("http", { status: 400 }));
+    await assert.rejects(send(() => ({ status: 400, json: { result: HASH } })), fails("http", { status: 400 }));
+    await assert.rejects(send(() => ({ json: { error: { code: 2 ** 53, message: "unsafe code" } } })), fails("response"));
     const cause = new TypeError("fetch failed");
     await assert.rejects(send(() => { throw cause; }), fails("network", { cause: undefined }));
   });
@@ -655,7 +896,8 @@ describe("createGlauxBundlerClient", () => {
       const fetch: GlauxFetch = async (url, init) => {
         assert.equal(url, pimlicoUrl);
         const request = JSON.parse(init.body) as RpcRequest;
-        const { status = 200, json, text } = await handler(request);
+        const reply = request.method === "eth_supportedEntryPoints" ? result([ENTRYPOINT]) : await handler(request);
+        const { status = 200, json, text } = reply;
         const body = text ?? JSON.stringify({ jsonrpc: "2.0", id: request.id, ...json });
         return { ok: status >= 200 && status < 300, status, text: async () => body };
       };
@@ -719,8 +961,32 @@ describe("createGlauxBundlerClient", () => {
     });
   });
 
+  it("redacts numeric credentials and the raw text of query credentials, but not a chain id", async () => {
+    const numeric = "9081726354";
+    const rawQuery = "fixture+raw%2fvalue";
+    const bareQuery = "fixture-bare-value";
+    const url = `https://bundler.example.invalid/v2/11155111/rpc?${"api" + "key"}=${rawQuery}&${bareQuery}`;
+    const error = {
+      code: -32000,
+      message: `denied ${numeric}, ${rawQuery}, ${bareQuery} on chain 11155111`,
+      data: { chain: "11155111", echoed: [numeric, rawQuery, bareQuery] },
+    };
+    const fetch: GlauxFetch = async (_url, init) => {
+      const { id } = JSON.parse(init.body) as RpcRequest;
+      return { ok: true, status: 200, text: async () => JSON.stringify({ jsonrpc: "2.0", id, error }) };
+    };
+    for (const [name, value] of [["X-Api-Key", numeric], ["Authorization", `Bearer ${numeric}`]] as const) {
+      const client = createGlauxBundlerClient({ url, fetch, headers: { [name]: value } });
+      await assert.rejects(client.getSupportedEntryPoints(), fails("rpc", {
+        message: "eth_supportedEntryPoints was refused (-32000): denied ****, ****, **** on chain 11155111",
+        rpcData: { chain: "11155111", echoed: ["****", "****", "****"] },
+      }));
+    }
+  });
+
   it("refuses malformed answers", async () => {
-    const entryPoints = (reply: Reply) => bundler(() => reply).client.getSupportedEntryPoints();
+    const entryPoints = (reply: Reply) =>
+      bundler(() => assert.fail(), {}, { eth_supportedEntryPoints: reply }).client.getSupportedEntryPoints();
     for (const reply of [
       { text: "" }, { text: "not json" }, { text: "[]" }, { text: "null" },
       { json: {} }, { json: { result: [ENTRYPOINT], jsonrpc: "1.0" } }, { json: { result: [ENTRYPOINT], id: 99 } },
@@ -761,6 +1027,79 @@ describe("createGlauxBundlerClient", () => {
       await assert.rejects(client.getSupportedEntryPoints(), fails("timeout", { method: "eth_supportedEntryPoints" }));
       assert.equal(signal?.aborted, true);
     }
+  });
+
+  it("limits both streamed and text responses and checks the declared media type", async () => {
+    const fetchWith = (reply: (json: string) => ReturnType<GlauxFetch>) =>
+      createGlauxBundlerClient({
+        url: URL_WITH_KEY, fetch: async (_url, init) => {
+          const { id } = JSON.parse(init.body) as RpcRequest;
+          return reply(JSON.stringify({ jsonrpc: "2.0", id, result: [ENTRYPOINT] }));
+        },
+      });
+    const json = fetchWith(async (body) => new Response(body, { headers: { "content-type": "application/json; charset=utf-8" } }));
+    assert.deepEqual(await json.getSupportedEntryPoints(), [ENTRYPOINT]);
+    const html = fetchWith(async (body) => new Response(body, { headers: { "content-type": "text/html" } }));
+    await assert.rejects(html.getSupportedEntryPoints(), fails("response"));
+    const invalidUtf8 = fetchWith(async (body) => {
+      const parsed = JSON.parse(body) as { result: string[] };
+      parsed.result.unshift("?");
+      const bytes = Buffer.from(JSON.stringify(parsed));
+      bytes[bytes.indexOf("?")] = 0xff;
+      return new Response(bytes);
+    });
+    await assert.rejects(invalidUtf8.request({ method: "custom_method" }), {
+      name: "GlauxBundlerError", message: /invalid UTF-8/,
+    });
+    const declared = fetchWith(async (body) => new Response(body, {
+      headers: { "content-type": "application/json", "content-length": String(5 * 1024 * 1024) },
+    }));
+    await assert.rejects(declared.getSupportedEntryPoints(), fails("response"));
+
+    let cancelled = false;
+    const streamed = fetchWith(async () => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new Uint8Array(4 * 1024 * 1024 + 1)); },
+      cancel() { cancelled = true; },
+    })));
+    await assert.rejects(streamed.getSupportedEntryPoints(), fails("response"));
+    assert.equal(cancelled, true);
+    const text = fetchWith(async (body) => ({
+      ok: true, status: 200, text: async () => body.replace(ENTRYPOINT, "é".repeat(2 * 1024 * 1024)),
+    }));
+    await assert.rejects(text.getSupportedEntryPoints(), { name: "GlauxBundlerError", message: /body larger/ });
+  });
+
+  it("uses HTTP error status even when the response body stalls or fails", async () => {
+    for (const status of [401, 503]) {
+      let reads = 0;
+      const fetch: GlauxFetch = async () => ({
+        ok: false, status, text: async () => {
+          reads++;
+          return new Promise<never>(() => undefined);
+        },
+      });
+      const client = createGlauxBundlerClient({ url: URL_WITH_KEY, fetch, timeoutMs: 30 });
+      await assert.rejects(client.getSupportedEntryPoints(), fails("http", { status }));
+      assert.equal(reads, status === 401 ? 1 : 0);
+    }
+  });
+
+  it("cancels the reader on a body timeout and handles fetch rejection after abort", async () => {
+    let cancelled = false;
+    let rejectFetch: (error: Error) => void = () => assert.fail();
+    const pendingFetch = new Promise<never>((_, reject) => { rejectFetch = reject; });
+    const late = createGlauxBundlerClient({ url: URL_WITH_KEY, fetch: () => pendingFetch, timeoutMs: 20 });
+    const stream = new ReadableStream<Uint8Array>({ cancel() { cancelled = true; } });
+    const streaming = createGlauxBundlerClient({
+      url: URL_WITH_KEY, fetch: async () => new Response(stream), timeoutMs: 20,
+    });
+    await Promise.all([
+      assert.rejects(late.getSupportedEntryPoints(), fails("timeout")),
+      assert.rejects(streaming.getSupportedEntryPoints(), fails("timeout")),
+    ]);
+    rejectFetch(new Error("late rejection"));
+    assert.equal(cancelled, true);
+    assert.equal(stream.locked, false);
   });
 
   it("polls for a receipt through missing answers and transient failures", async () => {
@@ -805,11 +1144,45 @@ describe("createGlauxBundlerClient", () => {
     }
   });
 
+  it("does not return a receipt completed at the monotonic deadline", async (t) => {
+    let now = 0;
+    t.mock.method(performance, "now", () => now);
+    const { client, requests } = bundler(() => {
+      now = 100;
+      return result(RECEIPT);
+    });
+    await assert.rejects(client.waitForUserOperationReceipt({ hash: HASH, timeoutMs: 100 }), fails("timeout"));
+    assert.equal(requests.length, 1);
+  });
+
+  it("isolates concurrent polls and uses the receipt from a later block after a missing result", async () => {
+    let firstPoll = true;
+    const { client, requests } = bundler(({ params: [hash] }) => {
+      if (hash === HASH && firstPoll) {
+        firstPoll = false;
+        return result(null);
+      }
+      return result({ ...RECEIPT, userOpHash: hash, receipt: { ...RECEIPT.receipt, blockNumber: "0x11" } });
+    });
+    const [first, second] = await Promise.all([
+      client.waitForUserOperationReceipt({ hash: HASH, pollingIntervalMs: 1 }),
+      client.waitForUserOperationReceipt({ hash: TX_HASH, pollingIntervalMs: 1 }),
+    ]);
+    assert.equal(first.userOpHash, HASH);
+    assert.equal(second.userOpHash, TX_HASH);
+    assert.equal(first.receipt.blockNumber, 17n);
+    assert.equal(new Set(requests.map(({ id }) => id)).size, 3);
+    await assert.rejects(
+      bundler(() => result(RECEIPT)).client.waitForUserOperationReceipt({ hash: TX_HASH }),
+      fails("response"),
+    );
+  });
+
   it("checks its options", async () => {
     const valid = { url: URL_WITH_KEY, fetch: (async () => assert.fail()) as GlauxFetch };
     for (const change of [
       { url: "ftp://example.invalid" }, { url: "" }, { fetch: 1 }, { chainId: 0 }, { timeoutMs: 0 }, { timeoutMs: 1.5 },
-      { timeoutMs: 2 ** 31 }, { headers: { a: 1 } }, { retries: 3 },
+      { timeoutMs: 2 ** 31 }, { timeoutMs: Infinity }, { timeoutMs: NaN }, { headers: { a: 1 } }, { retries: 3 },
     ]) {
       const options = { ...valid, ...change } as unknown as GlauxBundlerClientOptions;
       assert.throws(() => createGlauxBundlerClient(options), CodecError);
@@ -817,6 +1190,8 @@ describe("createGlauxBundlerClient", () => {
     const { client } = bundler(() => result(null));
     await assert.rejects(client.waitForUserOperationReceipt({ hash: HASH, timeoutMs: 0 }), CodecError);
     await assert.rejects(client.waitForUserOperationReceipt({ hash: HASH, pollingIntervalMs: -1 }), CodecError);
+    await assert.rejects(client.waitForUserOperationReceipt({ hash: HASH, pollingIntervalMs: NaN }), CodecError);
+    await assert.rejects(client.waitForUserOperationReceipt({ hash: HASH, timeoutMs: Infinity }), CodecError);
   });
 });
 

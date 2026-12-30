@@ -12,9 +12,11 @@ import { test, type TestContext } from "node:test";
 
 import {
   type Eip1193Provider,
+  type Eip5792Receipt,
   type GlauxEip5792NativeBundle,
   type GlauxEip5792UserOpBundle,
   type Hex,
+  type WalletGetCallsStatusResult,
   ABI_STATE,
   ANCHORED,
   CodecError,
@@ -30,9 +32,11 @@ import {
   SEL_EXEC4337,
   SEL_SPEND,
   TESTNET_CANDIDATE_K1_MANIFEST,
+  TOPIC_USER_OPERATION_EVENT,
   ZERO_WORD,
   bytesToHex,
   cloneRuntime,
+  concatBytes,
   encodeEip5792BundleId,
   loadDeploymentManifest,
   spendDigest,
@@ -176,6 +180,8 @@ test("a corrupt or altered file is refused and left as it is", t => {
     "", "{", "null", "{}", "[]", raw.slice(0, -2), `${raw} `, raw.replace("/v1", "/v2"),
     raw.replace(callsHash, txHash), raw.replace('"status":100', '"status":200'),
     `{"schema":null,${raw.slice(1)}`, `${JSON.stringify({ ...parsed, extra: true })}\n`,
+    raw.replace('"bundle":{', '"bundle":{"__proto__":{"glauxPolluted":true},'),
+    raw.replace('"bundle":{', '"bundle":{"constructor":{"prototype":{"glauxPolluted":true}},'),
     `${JSON.stringify({ ...parsed, bundles: [parsed.bundles[0], parsed.bundles[0]] })}\n`,
   ]) {
     assert.notEqual(broken, raw);
@@ -192,6 +198,7 @@ test("a corrupt or altered file is refused and left as it is", t => {
     }
     assert.equal(readFileSync(path, "utf8"), broken);
     assert.equal(existsSync(`${path}.lock`), false);
+    assert.equal(Object.hasOwn(Object.prototype, "glauxPolluted"), false);
   }
 });
 
@@ -286,6 +293,193 @@ test("an adapter answers for a batch that an earlier adapter submitted", async t
   assert.equal((await restarted.wallet_getCallsStatus(id)).status, EIP5792_STATUS_OFFCHAIN_FAILURE);
   assert.equal(new FileEip5792Store(path).get(id)?.status, EIP5792_STATUS_OFFCHAIN_FAILURE);
   assert.equal(submissions, 1);
+});
+
+const nativeReceipt: Eip5792Receipt = {
+  transactionHash: native.txHash, blockHash: ZERO_WORD, blockNumber: "0x65", gasUsed: "0x5208",
+  status: "0x1", logs: [{ address: account, topics: [native.digest], data: "0x" }],
+};
+
+function statusPollFixture(t: TestContext, bundle: GlauxEip5792NativeBundle | GlauxEip5792UserOpBundle = native) {
+  const store = new FileEip5792Store(storePath(t));
+  store.save(bundle);
+  const chain = { timestamp: bundle.validUntil - 1n, receipt: null as Eip5792Receipt | null };
+  const baseProvider = pendingChain(() => chain.timestamp);
+  let holdNextReceipt: (() => Promise<Eip5792Receipt | null>) | undefined;
+  const adapter = new GlauxEip5792Adapter({
+    chains: [{
+      chainId: CHAIN_ID, manifest, allowNonCanonical: true,
+      provider: { async request(req) {
+        if (req.method === "eth_getTransactionReceipt") {
+          const hold = holdNextReceipt;
+          holdNextReceipt = undefined;
+          return hold === undefined ? chain.receipt : hold();
+        }
+        if (req.method === "eth_getLogs" && bundle.lane === "erc4337" && chain.receipt !== null) {
+          return [{ transactionHash: chain.receipt.transactionHash }];
+        }
+        return baseProvider.request(req);
+      } },
+    }],
+    bundleStore: store,
+    getAccountStatus: () => ({ anchored: true, birthPqFingerprints: 0 }),
+    sendNativeSpend: () => { throw new Error("unexpected submission during a status poll"); },
+  });
+
+  const poll = () => adapter.wallet_getCallsStatus(bundle.id);
+  async function startHeldPoll() {
+    let markRequested!: () => void;
+    const requested = new Promise<void>(resolve => { markRequested = resolve; });
+    let reply!: (receipt: Eip5792Receipt | null) => void;
+    const response = new Promise<Eip5792Receipt | null>(resolve => { reply = resolve; });
+    holdNextReceipt = () => {
+      markRequested();
+      return response;
+    };
+    const result = poll();
+    await requested;
+    return { result, reply };
+  }
+  return { adapter, chain, poll, startHeldPoll, storedStatus: () => store.get(bundle.id)?.status };
+}
+
+for (const status of [EIP5792_STATUS_CONFIRMED, EIP5792_STATUS_PENDING, EIP5792_STATUS_OFFCHAIN_FAILURE]) {
+  test(`overlapping native polls keep the newer status ${status}`, async t => {
+    const { chain, poll, startHeldPoll, storedStatus } = statusPollFixture(t);
+    if (status !== EIP5792_STATUS_CONFIRMED) {
+      chain.receipt = nativeReceipt;
+      assert.equal((await poll()).status, EIP5792_STATUS_CONFIRMED);
+    }
+
+    const older = await startHeldPoll();
+    chain.receipt = status === EIP5792_STATUS_CONFIRMED ? nativeReceipt : null;
+    if (status === EIP5792_STATUS_OFFCHAIN_FAILURE) chain.timestamp = native.validUntil + 1n;
+    const newer = await poll();
+    assert.equal(newer.status, status);
+    assert.deepEqual(newer.receipts, status === EIP5792_STATUS_CONFIRMED ? [nativeReceipt] : undefined);
+    assert.equal(storedStatus(), status);
+
+    older.reply(status === EIP5792_STATUS_CONFIRMED ? null : nativeReceipt);
+    assert.deepEqual(await older.result, newer);
+    assert.equal(storedStatus(), status);
+
+    chain.receipt = null;
+    chain.timestamp = native.validUntil - 1n;
+    assert.equal((await poll()).status, EIP5792_STATUS_PENDING);
+    assert.equal(storedStatus(), EIP5792_STATUS_PENDING);
+  });
+}
+
+for (const status of [EIP5792_STATUS_PENDING, EIP5792_STATUS_OFFCHAIN_FAILURE]) {
+  test(`overlapping ERC-4337 polls keep status ${status} and clear pre-reorg sponsorship`, async t => {
+    const bundle = { ...userOp, chainId: CHAIN_ID };
+    const { adapter, chain, poll, startHeldPoll, storedStatus } = statusPollFixture(t, bundle);
+    const receipt: Eip5792Receipt = {
+      ...nativeReceipt,
+      logs: [{
+        address: bundle.entryPoint,
+        topics: [TOPIC_USER_OPERATION_EVENT, bundle.userOpHash, `0x${"00".repeat(12)}${account.slice(2)}`, ZERO_WORD],
+        data: bytesToHex(concatBytes(uintToBytes(1n, 32), uintToBytes(1n, 32), uintToBytes(1n, 32), uintToBytes(1n, 32))),
+      }],
+    };
+    function sponsorship() {
+      const current = adapter.getBundle(bundle.id);
+      assert.ok(current?.lane === "erc4337");
+      return current.paymasterSponsored;
+    }
+    chain.receipt = receipt;
+    assert.equal((await poll()).status, EIP5792_STATUS_CONFIRMED);
+    assert.equal(sponsorship(), false);
+
+    const older = await startHeldPoll();
+    chain.receipt = null;
+    if (status === EIP5792_STATUS_OFFCHAIN_FAILURE) chain.timestamp = bundle.validUntil + 1n;
+    const newer = await poll();
+    assert.equal(newer.status, status);
+    assert.equal(newer.receipts, undefined);
+    assert.equal(storedStatus(), status);
+    assert.equal(sponsorship(), true);
+
+    older.reply(receipt);
+    const overtaken = await older.result;
+    assert.equal(sponsorship(), true);
+    assert.deepEqual(overtaken, newer);
+    assert.equal(storedStatus(), status);
+  });
+}
+
+test("the middle ticket records pending, overtakes the oldest receipt and leaves the newest ticket free to record", async t => {
+  const { startHeldPoll, storedStatus } = statusPollFixture(t);
+  const first = await startHeldPoll();
+  const second = await startHeldPoll();
+  const third = await startHeldPoll();
+
+  second.reply(null);
+  const middle = await second.result;
+  assert.equal(middle.status, EIP5792_STATUS_PENDING);
+  first.reply(nativeReceipt);
+  assert.deepEqual(await first.result, middle);
+  assert.equal(storedStatus(), EIP5792_STATUS_PENDING);
+
+  third.reply(nativeReceipt);
+  const newest = await third.result;
+  assert.equal(newest.status, EIP5792_STATUS_CONFIRMED);
+  assert.deepEqual(newest.receipts, [nativeReceipt]);
+  assert.equal(storedStatus(), EIP5792_STATUS_CONFIRMED);
+});
+
+test("the newest pending ticket stays authoritative when both earlier tickets find receipts", async t => {
+  const { startHeldPoll, storedStatus } = statusPollFixture(t);
+  const first = await startHeldPoll();
+  const second = await startHeldPoll();
+  const third = await startHeldPoll();
+
+  third.reply(null);
+  const newest = await third.result;
+  assert.equal(newest.status, EIP5792_STATUS_PENDING);
+  first.reply(nativeReceipt);
+  const oldest = await first.result;
+  const statusAfterFirst = storedStatus();
+  second.reply(nativeReceipt);
+  assert.deepEqual(await second.result, newest);
+  assert.deepEqual(oldest, newest);
+  assert.equal(statusAfterFirst, EIP5792_STATUS_PENDING);
+  assert.equal(storedStatus(), EIP5792_STATUS_PENDING);
+});
+
+function mutateStatusResult(result: WalletGetCallsStatusResult) {
+  const receipts = result.receipts;
+  const receipt = receipts?.[0];
+  const log = receipt?.logs[0];
+  assert.ok(receipts && receipt && log);
+  // Deliberately mutate through the readonly types as a JavaScript caller can.
+  Object.assign(log.topics, { 0: ZERO_WORD });
+  Object.assign(log, { data: "0x01" });
+  Object.assign(receipt.logs, { length: 0 });
+  Object.assign(receipt, { status: "0x0" });
+  Object.assign(receipts, { length: 0 });
+  Object.assign(result, { status: EIP5792_STATUS_PENDING, receipts: [] });
+}
+
+test("a recording caller and two overtaken callers each receive an independent status result", async t => {
+  const { chain, poll, startHeldPoll, storedStatus } = statusPollFixture(t);
+  const first = await startHeldPoll();
+  const second = await startHeldPoll();
+  chain.receipt = nativeReceipt;
+  const newest = await poll();
+  assert.equal(newest.status, EIP5792_STATUS_CONFIRMED);
+  assert.deepEqual(newest.receipts, [nativeReceipt]);
+  const expected = structuredClone(newest);
+  mutateStatusResult(newest);
+
+  second.reply(null);
+  const middle = await second.result;
+  assert.deepEqual(middle, expected);
+  mutateStatusResult(middle);
+
+  first.reply(null);
+  assert.deepEqual(await first.result, expected);
+  assert.equal(storedStatus(), EIP5792_STATUS_CONFIRMED);
 });
 
 test("an unreadable store stops a batch before it is submitted, and a failed save is retried", async t => {

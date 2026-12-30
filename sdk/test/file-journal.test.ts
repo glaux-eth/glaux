@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs, {
-  closeSync, existsSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync,
+  closeSync, existsSync, linkSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -60,6 +60,20 @@ test("the Node reader checks the recovery CLI digest and full identity without c
   ]) {
     writeFileSync(path, invalid);
     assert.throws(check);
+  }
+});
+
+test("the recovery CLI journal cross-check refuses symbolic links and multiply linked files", t => {
+  const path = journalPath(t);
+  const alias = `${path}.alias`;
+  const intent = { account, updateNonce: 1, configDigest: payloadHash };
+  writeFileSync(path, JSON.stringify({ schema: "glaux-recovery-sign-journal/v1", entries: [] }));
+  symlinkSync(path, alias);
+  assert.throws(() => assertNoRecoveryJournalConflict(alias, intent), /symbolic link/);
+  unlinkSync(alias);
+  linkSync(path, alias);
+  for (const candidate of [path, alias]) {
+    assert.throws(() => assertNoRecoveryJournalConflict(candidate, intent), /regular file with a single link/);
   }
 });
 
@@ -158,12 +172,30 @@ test("a vanished journal blocks conflicting updates on both the writer and a pri
 
 test("requireExisting refuses first use until the journal is initialized", t => {
   const path = journalPath(t);
+  const missingParent = new FileJournalStore(join(path, "journal.json"), { requireExisting: true });
+  assert.throws(() => missingParent.get("unused"), /journal not found, refusing to sign/);
+  assert.throws(() => missingParent.reserveOrVerify(update), /journal lock/);
   const store = new FileJournalStore(path, { requireExisting: true });
   assert.throws(() => store.reserveOrVerify(update), /journal not found, refusing to sign/);
   assert.equal(existsSync(path), false);
   new FileJournalStore(path).reserveOrVerify(update);
   assert.equal(store.reserveOrVerify(update).status, "existing");
   assert.equal(store.reserveOrVerify({ ...update, updateNonce: 2 }).status, "reserved");
+});
+
+test("journal creation and replacement remain owner-readable and private under a restrictive umask", t => {
+  const path = journalPath(t);
+  const oldMask = process.umask(0o777);
+  try {
+    const first = new FileJournalStore(path).reserveOrVerify(update);
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+    const reopened = new FileJournalStore(path, { requireExisting: true });
+    assert.equal(reopened.get(first.key), payloadHash);
+    reopened.reserveOrVerify({ ...update, updateNonce: 2 });
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+  } finally {
+    process.umask(oldMask);
+  }
 });
 
 test("the journal refuses a symbolic link and cannot be reinitialized after it disappears", t => {

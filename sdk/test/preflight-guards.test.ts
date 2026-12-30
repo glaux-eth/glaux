@@ -391,6 +391,20 @@ test("destination: every reason is listed", () => {
   assert.throws(() => assertSafeDestination({ destination: addressOf(0x100n), destinationCode: "0xef01" }), /precompile.*; destination code/);
 });
 
+test("destination: allowed delegation still requires a spendable target", () => {
+  for (const [delegate, knownL1Contracts] of [
+    [L1_TO_L2_ALIAS_OFFSET, []],
+    [applyL1ToL2Alias(OTHER), [OTHER]],
+    [ZERO_PADDED_EMITTER, []],
+  ] as const) {
+    const verdict = checkSafeDestination({
+      destination: VAULT, destinationCode: designator(delegate), allowDelegated: true, knownL1Contracts,
+    });
+    assert.equal(verdict.safe, false);
+    assert.match(verdict.reasons[0] ?? "", /alias|EIP-7708/);
+  }
+});
+
 // ---------------------------------------------------------------------------------------------------------------
 // Guard 3: the EIP-7702 designator and the pinned delegate.
 // ---------------------------------------------------------------------------------------------------------------
@@ -1002,4 +1016,89 @@ test("strict: sparse, decorated, foreign and oversized arrays are refused", () =
   });
   assert.throws(() => sweep({ ...baseSweep(), receipt: { status: 1, logs } }), /must be a data property/);
   assert.equal(read, false);
+});
+
+test("delegate pin: reserved delegate targets and truncated delegation prefixes are refused", () => {
+  for (const delegate of [addressOf(1n), ALL_ONES, ZERO_PADDED_EMITTER, L1_TO_L2_ALIAS_OFFSET]) {
+    assert.throws(() => verifyEip7702DelegatePin({
+      accountCode: designator(delegate), delegateCode: DELEGATE_CODE, expectedDelegateCodeHash: DELEGATE_CODE_HASH,
+    }), CommitmentError);
+  }
+  for (const delegateCode of ["0xef", "0xef01", "0xef0100"] as const) {
+    assert.throws(() => verifyEip7702DelegatePin({
+      accountCode: designator(DELEGATE), delegateCode,
+      expectedDelegateCodeHash: bytesToHex(keccak_256(hexToBytes(delegateCode))),
+    }), CommitmentError);
+  }
+});
+
+test("post-sweep: zero and reserved addresses cannot fill account, recipient, token or sink roles", () => {
+  for (const address of [ZERO, addressOf(1n), ZERO_PADDED_EMITTER, L1_TO_L2_ALIAS_OFFSET]) {
+    for (const change of [
+      { account: address }, { recipient: address }, { erc20: [{ token: address, minAmount: 1n }] },
+      { allowedNativeSinks: [address] }, { expectedFinalDelegate: address },
+    ]) {
+      assert.throws(() => sweep({ ...baseSweep(), ...change }), CodecError);
+    }
+  }
+  for (const token of [ACCOUNT, VAULT]) {
+    assert.throws(() => sweep({ ...baseSweep(), erc20: [{ token, minAmount: 1n }] }), /must differ/);
+  }
+});
+
+test("post-sweep: self-delegation and reserved final delegates cannot satisfy the guard", () => {
+  assertRefused({ ...baseSweep(), finalAccountCode: designator(ACCOUNT) }, /delegates to itself/);
+  assertRefused({ ...baseSweep(), finalAccountCode: designator(L1_TO_L2_ALIAS_OFFSET) }, /alias of the zero address/);
+  assert.throws(() => sweep({
+    ...baseSweep(), finalAccountCode: designator(ACCOUNT), expectedFinalDelegate: checksumAddress(ACCOUNT),
+  }), CodecError);
+});
+
+test("post-sweep: uint256 balances preserve one wei at the upper bound and enforce zero residual", () => {
+  const max = (1n << 256n) - 1n;
+  const native = {
+    recipientBalanceBefore: max - 1n, recipientBalanceAfter: max, minAmount: 1n,
+    accountBalanceAfter: 0n, maxAccountResidual: 0n,
+  };
+  const params = { ...baseSweep(), native };
+  assert.equal(sweep(params).nativeDelta, 1n);
+  assert.equal(sweep(params).safe, true);
+  assertRefused({ ...params, native: { ...native, accountBalanceAfter: 1n } }, /sweep is partial/);
+  assertRefused({ ...params, native: { ...native, recipientBalanceAfter: max - 1n } }, /below the minimum/);
+  assert.throws(() => sweep({ ...params, native: { ...native, maxAccountResidual: max + 1n } }), CodecError);
+});
+
+test("strict: malformed hex and detached byte views cannot stand in for empty code or data", () => {
+  const empty = new Uint8Array(0);
+  const detached = Uint8Array.of(0xef);
+  structuredClone(detached.buffer, { transfer: [detached.buffer] });
+  assert.equal(classifyDelegationPrefix(empty), "none");
+  assert.equal(classifyDelegationPrefix("0x"), "none");
+  assert.equal(classifyDelegationPrefix("0xef01"), "malformed");
+  assert.equal(classifyDelegationPrefix("0x6000"), "none");
+  for (const code of ["0xef0", "0xEF01", "0xEf01", "0Xef01", " 0x", "0x\n", "0x00 ", detached] as const) {
+    assert.throws(() => classifyDelegationPrefix(code as Hex | Uint8Array), CodecError);
+    assert.throws(() => sweep({ ...baseSweep(), finalAccountCode: code }), CodecError);
+    assert.throws(() => destination({ destination: VAULT, destinationCode: code }), CodecError);
+  }
+  assert.throws(() => sweep(withLogs({ ...transferLog(TOKEN, ACCOUNT, VAULT, 1n), data: detached })), CodecError);
+});
+
+test("strict: diagnostics omit unknown keys, reflection errors and raw code pins", () => {
+  const marker = "diagnostic-marker";
+  const record = new Proxy({ destination: VAULT }, { ownKeys() { throw new Error(marker); } });
+  const list = new Proxy([OTHER], { ownKeys() { throw new Error(marker); } });
+  for (const run of [
+    () => destination({ destination: VAULT, [marker]: 1 }),
+    () => checkSafeDestination(record),
+    () => checkSafeDestination({ destination: VAULT, knownL1Contracts: list }),
+    () => parseEip7702Designator("0x", marker),
+  ]) {
+    assert.throws(run, (error: unknown) =>
+      error instanceof CodecError && !error.message.includes(marker) && !Object.hasOwn(error, "cause"));
+  }
+  const wrongPin = uintWord(1n);
+  assert.throws(() => verifyEip7702DelegatePin({
+    accountCode: designator(DELEGATE), delegateCode: DELEGATE_CODE, expectedDelegateCodeHash: wrongPin,
+  }), (error: unknown) => error instanceof CommitmentError && !error.message.includes(wrongPin));
 });

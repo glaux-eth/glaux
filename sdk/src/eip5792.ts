@@ -98,6 +98,8 @@ export const EIP5792_ERR_DUPLICATE_ID = 5720;
 export const EIP5792_ERR_UNKNOWN_BUNDLE = 5730;
 /** The batch has more calls, or a call has more calldata, than the account encodes. */
 export const EIP5792_ERR_BUNDLE_TOO_LARGE = 5740;
+/** The application requires atomic execution and the account cannot provide it. */
+const EIP5792_ERR_ATOMICITY_NOT_SUPPORTED = 5760;
 /** The account is not one the adapter acts for. */
 export const EIP5792_ERR_UNAUTHORIZED = 4100;
 /** A parameter is missing or malformed. */
@@ -119,6 +121,7 @@ export type Eip5792RpcCode =
   | typeof EIP5792_ERR_DUPLICATE_ID
   | typeof EIP5792_ERR_UNKNOWN_BUNDLE
   | typeof EIP5792_ERR_BUNDLE_TOO_LARGE
+  | typeof EIP5792_ERR_ATOMICITY_NOT_SUPPORTED
   | typeof EIP5792_ERR_UNAUTHORIZED
   | typeof EIP5792_ERR_INVALID_PARAMS
   | typeof EIP5792_ERR_INTERNAL;
@@ -266,7 +269,10 @@ export interface WalletSendCallsParams {
   readonly from: string | Uint8Array;
   /** The network, as a hex quantity or an integer. */
   readonly chainId: string | UintLike;
-  /** Either value is served the same way: the batch is always atomic. */
+  /**
+   * A batch that is served is always atomic. Where atomic execution is unavailable the batch is refused either way:
+   * with 5760 when this is `true`, with 5700 otherwise.
+   */
   readonly atomicRequired?: boolean;
   readonly calls: readonly Eip5792Call[];
   readonly capabilities?: Eip5792Capabilities;
@@ -307,6 +313,19 @@ export interface WalletGetCallsStatusResult {
   readonly status: Eip5792Status;
   /** The one receipt of the batch, once it is on the chain. */
   readonly receipts?: readonly Eip5792Receipt[];
+}
+
+function cloneCallsStatusResult(result: WalletGetCallsStatusResult): WalletGetCallsStatusResult {
+  if (result.receipts === undefined) {
+    return { ...result };
+  }
+  return {
+    ...result,
+    receipts: result.receipts.map(receipt => ({
+      ...receipt,
+      logs: receipt.logs.map(log => ({ ...log, topics: [...log.topics] })),
+    })),
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -544,7 +563,7 @@ export interface Eip5792BundleStore {
 
 const ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
 const DATA_PATTERN = /^0x(?:[0-9a-fA-F]{2})*$/;
-const QUANTITY_PATTERN = /^0x[0-9a-fA-F]{1,64}$/;
+const QUANTITY_PATTERN = /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,63})$/;
 const WORD_PATTERN = /^0x[0-9a-fA-F]{64}$/;
 const BUNDLE_ID_PATTERN = /^0x(?:[0-9a-fA-F]{2})+$/;
 /** Maximum length in bytes of the id of a batch. */
@@ -997,6 +1016,17 @@ interface Outcome {
   readonly paymasterSponsored?: boolean;
 }
 
+/** The overlapping status polls of one batch. */
+interface StatusPolls {
+  active: number;
+  /** Number of polls started: the ticket of the newest one. */
+  started: number;
+  /** The ticket that produced the recorded snapshot, or zero before a poll records. */
+  recordedTicket: number;
+  /** A private snapshot of the answer from recordedTicket. */
+  recorded: WalletGetCallsStatusResult | undefined;
+}
+
 /** A user operation found in a mined transaction. */
 interface UserOpInclusion {
   readonly receipt: ChainReceipt;
@@ -1167,7 +1197,7 @@ async function nativeOutcomeOnChain(
     return { status: EIP5792_STATUS_CONFIRMED, receipt: bundleReceipt(other, true, other.logs) };
   }
   if (own !== undefined) {
-    return { status: EIP5792_STATUS_REVERTED, receipt: bundleReceipt(own, false, own.logs) };
+    return { status: EIP5792_STATUS_REVERTED, receipt: bundleReceipt(own, false, []) };
   }
   return undefined;
 }
@@ -1271,6 +1301,8 @@ export class GlauxEip5792Adapter {
   readonly #unsaved = new Set<Hex>();
   /** The ids of the batches that are being submitted. */
   readonly #reserved = new Set<Hex>();
+  /** The status polls in flight, by batch id. An entry lives as long as one poll of its batch does. */
+  readonly #statusPolls = new Map<Hex, StatusPolls>();
   /** The transaction in which a user operation was last found, by batch id. */
   readonly #userOpTransactions = new Map<Hex, Hex32>();
   /** Sponsorship observed in the last receipt, by batch id. */
@@ -1351,7 +1383,7 @@ export class GlauxEip5792Adapter {
       if (!Array.isArray(list)) {
         throw invalidParams("chainIds must be an array of chain ids");
       }
-      wanted = new Set(list.map((id: unknown, index) => param(() => rpcChainId(id, `chainIds[${index}]`))));
+      wanted = new Set(Array.from(list, (id: unknown, index) => param(() => rpcChainId(id, `chainIds[${index}]`))));
     }
 
     const capabilities: Record<string, Eip5792ChainCapabilities> = {};
@@ -1387,6 +1419,7 @@ export class GlauxEip5792Adapter {
    *     is not a boolean, an unknown field and a batch with no call (invalid parameters);
    *   - a network that is not configured, or whose provider does not answer its chain id (unsupported chain);
    *   - an account the adapter does not act for on that network (unauthorized);
+   *   - `atomicRequired: true` on an account where atomic execution is unavailable (atomicity not supported);
    *   - a call without `to`, which would create a contract, a call whose `type` is not `"call"` or whose `operation`
    *     is not 0, and a capability that is not `optional: true` and is neither `atomic` nor a `paymasterService`
    *     the network and the account support (unsupported capability);
@@ -1436,7 +1469,7 @@ export class GlauxEip5792Adapter {
         `params.calls must have at most ${CALLS_MAX} entries, got ${rawCalls.length}`,
       );
     }
-    const parsed = rawCalls.map((call: unknown, index) => parseCall(call, `params.calls[${index}]`));
+    const parsed = Array.from(rawCalls, (call: unknown, index) => parseCall(call, `params.calls[${index}]`));
 
     const chain = this.#chains.get(chainId);
     if (chain === undefined) {
@@ -1464,7 +1497,10 @@ export class GlauxEip5792Adapter {
       }
 
       const userOp = this.#canUserOp(status);
-      if (!status.atomic) throw unsupportedCapability("atomic execution is unavailable for this account");
+      if (!status.atomic) {
+        const code = atomicRequired === true ? EIP5792_ERR_ATOMICITY_NOT_SUPPORTED : EIP5792_ERR_UNSUPPORTED_CAPABILITY;
+        throw new Eip5792RpcError(code, "atomic execution is unavailable for this account");
+      }
       const sponsorable = chain.paymaster && userOp;
       if (paymaster !== undefined && !paymaster.optional && !sponsorable) {
         throw unsupportedCapability(
@@ -1564,12 +1600,33 @@ export class GlauxEip5792Adapter {
    *     log, and no other transaction holds it. On the ERC-4337 lane the `UserOperationEvent` has `success` false.
    *
    * With a status of 200 or 500 the answer carries the receipt of the batch: on the native lane that of the
-   * transaction that ran it, if any. Its `status` is the outcome of the batch. Its logs are those of the whole
-   * transaction on the native lane, and those of the user operation alone on the ERC-4337 lane. The chain is read
-   * again at every call, so an answer follows a reorganization.
+   * transaction that ran it, if any. Its `status` is the outcome of the batch. It carries the transaction logs
+   * for a confirmed native batch and the user operation logs on the ERC-4337 lane. The chain is read again at
+   * every call, so an answer follows a reorganization.
+   *
+   * Overlapping calls for one batch do not wait for each other, so a request the provider never answers holds up its
+   * own call only. A call that a newer one overtook returns a copy of the newer recorded answer and records nothing.
    */
   async wallet_getCallsStatus(id: string): Promise<WalletGetCallsStatusResult> {
     const key = param(() => bundleIdOf(id, "id"));
+    let polls = this.#statusPolls.get(key);
+    if (polls === undefined) {
+      polls = { active: 0, started: 0, recordedTicket: 0, recorded: undefined };
+      this.#statusPolls.set(key, polls);
+    }
+    polls.active += 1;
+    polls.started += 1;
+    try {
+      return await this.#readCallsStatus(key, polls, polls.started);
+    } finally {
+      polls.active -= 1;
+      if (polls.active === 0) {
+        this.#statusPolls.delete(key);
+      }
+    }
+  }
+
+  async #readCallsStatus(key: Hex, polls: StatusPolls, ticket: number): Promise<WalletGetCallsStatusResult> {
     const bundle = this.#findBundle(key);
     if (bundle === undefined) {
       throw new Eip5792RpcError(EIP5792_ERR_UNKNOWN_BUNDLE, `no batch has the id ${key}`);
@@ -1583,6 +1640,10 @@ export class GlauxEip5792Adapter {
     }
     const outcome =
       bundle.lane === "native" ? await this.#nativeOutcome(chain, bundle) : await this.#userOpOutcome(chain, bundle);
+    // Nothing is awaited from here on: the comparison and the records are one step.
+    if (ticket < polls.recordedTicket && polls.recorded !== undefined) {
+      return cloneCallsStatusResult(polls.recorded);
+    }
     if (bundle.lane === "erc4337") {
       if (outcome.paymasterSponsored === undefined) {
         this.#receiptSponsorship.delete(bundle.id);
@@ -1601,6 +1662,8 @@ export class GlauxEip5792Adapter {
     if (outcome.receipt !== undefined) {
       result.receipts = [outcome.receipt];
     }
+    polls.recorded = cloneCallsStatusResult(result);
+    polls.recordedTicket = ticket;
     return result;
   }
 

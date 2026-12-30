@@ -54,7 +54,7 @@ CREDENTIAL_RE = re.compile(
     r"|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
     r"|[txyz]prv[1-9A-HJ-NP-Za-km-z]{20,})"
 )
-PUBLIC_ORIGIN_RE = re.compile(r"https://glaux-eth\.github\.io|https?://localhost(?::[0-9]{1,5})?")
+PUBLIC_ORIGIN_RE = re.compile(r"https://glaux-eth\.github\.io|https?://localhost(?::(0|[1-9][0-9]{0,4}))?")
 
 
 class VerificationError(ValueError):
@@ -96,21 +96,22 @@ def _count(value: object, label: str) -> None:
 def _check_shareable_assertion(fields: str, ad: bytes) -> None:
     """Require the same public WebAuthn fields that the browser can export."""
     message = "Qualification requires shareable WebAuthn proof fields and authenticator data"
-    if len(ad) != 37 or ad[32] & 0xC0:
+    if len(ad) != 37 or ad[32] & 0xC0 or (ad[32] & 0x18) == 0x10:
         raise ValueError(message)
     try:
         data = strict_json.loads("{" + fields + "}")
     except ValueError:
         raise ValueError(message) from None
-    data = _object(data, "Shareable WebAuthn client data", {"origin"}, ("crossOrigin", "topOrigin"))
-    for field in ("origin", "topOrigin"):
-        if field in data and (not isinstance(data[field], str) or not PUBLIC_ORIGIN_RE.fullmatch(data[field])):
-            raise ValueError(message)
-    if "crossOrigin" in data and type(data["crossOrigin"]) is not bool:
+    data = _object(data, "Shareable WebAuthn client data", {"origin"}, ("crossOrigin",))
+    origin = data["origin"]
+    match = PUBLIC_ORIGIN_RE.fullmatch(origin) if isinstance(origin, str) else None
+    if match is None or data.get("crossOrigin", False) is not False:
+        raise ValueError(message)
+    if match[1] and (int(match[1]) > 65535 or origin in ("http://localhost:80", "https://localhost:443")):
         raise ValueError(message)
     if json.dumps(data, separators=(",", ":"))[1:-1] != fields:
         raise ValueError(message)
-    hostname = data["origin"].partition("://")[2].partition(":")[0]
+    hostname = origin.partition("://")[2].partition(":")[0]
     if ad[:32] != hashlib.sha256(hostname.encode("ascii")).digest():
         raise ValueError(message)
 

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-6Ilj6cP+C0svrCZT6SeKZX/7U6R90wWiOkY9sXPdQUM='; style-src 'sha256-ovGUxnOgED4WSrzBbv0jUnFR9GL2dovs7S9xJoNytS0='; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-ESo3JlsxTDi6C+6HO2jNMfgQlDRQ2NII687DczEvWpM='; style-src 'sha256-ovGUxnOgED4WSrzBbv0jUnFR9GL2dovs7S9xJoNytS0='; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
   <meta name="color-scheme" content="light dark">
   <link rel="icon" href="data:,">
   <title>Glaux Device Compatibility Kit</title>
@@ -119,7 +119,7 @@
 
       <section class="card" aria-labelledby="webauthn-title">
         <h2 id="webauthn-title">WebAuthn P-256</h2>
-        <p>Create a fresh diagnostic passkey, then sign the fixed test challenge. You may remove the passkey from your authenticator after the test.</p>
+        <p>Choose the device class before creating a passkey to target the platform authenticator or a roaming security key. Sign the test challenge, then remove the diagnostic passkey if you no longer need it.</p>
         <div class="actions">
           <button type="button" id="create">Create test passkey</button>
           <button type="button" id="assert" class="secondary" disabled>Sign test challenge</button>
@@ -232,6 +232,13 @@
     let active = false;
     let passkey = null;
     let webauthn = {status: "NOT_RUN"};
+    let walletRunAddress = null;
+    const passkeyAttachments = new Map([
+      ["yubikey-fido2", "cross-platform"],
+      ["android-strongbox", "platform"],
+      ["iphone-secure-enclave", "platform"],
+      ["macos-secure-enclave", "platform"]
+    ]);
 
     function requireCheck(condition, message) {
       if (!condition) throw new Error(message);
@@ -338,25 +345,12 @@
         /^(https:\/\/glaux-eth\.github\.io|https?:\/\/localhost(?::[0-9]{1,5})?)$/.test(origin);
     }
 
-    async function exportableAssertion(json, ad) {
+    function exportableAssertion(json, data, ad) {
       // Unknown fields, extensions and private origins can carry identifiers.
-      if (ad.length !== 37 || (ad[32] & 0xc0) || !safeOrigin(location.origin)) return false;
-      const rpIdHash = await sha256(encode.encode(location.hostname));
-      if (hex(ad.subarray(0, 32)) !== hex(rpIdHash)) return false;
-      let data;
-      try {
-        data = JSON.parse(json);
-      } catch {
-        return false;
-      }
+      if (ad.length !== 37 || !safeOrigin(location.origin)) return false;
       // Compare the entire serialization before exporting. This excludes duplicate keys and hidden values.
-      if (JSON.stringify(data) !== json || data.origin !== location.origin) return false;
-      return Object.entries(data).every(([name, value]) => {
-        if (name === "type" || name === "challenge" || name === "origin") return true;
-        if (name === "crossOrigin") return typeof value === "boolean";
-        if (name === "topOrigin") return safeOrigin(value);
-        return false;
-      });
+      return JSON.stringify(data) === json &&
+        Object.keys(data).every((name) => ["type", "challenge", "origin", "crossOrigin"].includes(name));
     }
 
     function updateResult(id, status, message, error) {
@@ -375,6 +369,7 @@
       $("create").disabled = active;
       $("assert").disabled = active || !passkey;
       $("connect").disabled = active || !$("throwaway").checked;
+      $("test-address").disabled = active;
       for (const vote of Object.values(votes)) $(vote.button).disabled = active || !$("throwaway").checked;
       $("copy").disabled = active;
       $("download").disabled = active;
@@ -402,17 +397,23 @@
       try {
         requireCheck(window.isSecureContext && window.PublicKeyCredential && navigator.credentials && crypto.subtle,
           "WebAuthn requires a supported browser on localhost or HTTPS.");
+        const authenticatorSelection = {residentKey: "preferred", userVerification: "required"};
+        const attachment = passkeyAttachments.get($("device-class").value);
+        if (attachment) authenticatorSelection.authenticatorAttachment = attachment;
         const credential = await navigator.credentials.create({publicKey: {
           rp: {name: "Glaux Device Compatibility Kit"},
           user: {id: crypto.getRandomValues(new Uint8Array(32)), name: "Glaux diagnostic", displayName: "Glaux test passkey"},
           challenge: crypto.getRandomValues(new Uint8Array(32)),
           pubKeyCredParams: [{type: "public-key", alg: -7}],
-          authenticatorSelection: {residentKey: "preferred", userVerification: "required"},
+          authenticatorSelection,
           attestation: "none",
           timeout: 60000
         }});
         requireCheck(credential?.rawId && credential.response, "The browser did not return a passkey.");
-        passkey = {...await importCredentialKey(credential.response), id: credential.rawId};
+        const descriptor = {type: "public-key", id: credential.rawId};
+        const transports = credential.response.getTransports?.();
+        if (transports?.length) descriptor.transports = transports;
+        passkey = {...await importCredentialKey(credential.response), descriptor};
         updateResult("webauthn-result", "NOT_RUN", "Test passkey created. Sign the test challenge to finish.");
       } catch (error) {
         webauthn = {status: "FAIL"};
@@ -425,18 +426,27 @@
       try {
         const assertion = await navigator.credentials.get({publicKey: {
           challenge, userVerification: "required", timeout: 60000,
-          allowCredentials: [{type: "public-key", id: passkey.id}]
+          allowCredentials: [passkey.descriptor]
         }});
         requireCheck(assertion?.response, "The browser did not return an assertion.");
         const response = assertion.response;
         const ad = new Uint8Array(response.authenticatorData);
         requireCheck(ad.length >= 37 && ad.length <= 255, "authenticatorData must be 37 to 255 bytes.");
-        requireCheck((ad[32] & 0x05) === 0x05, "Both user presence (UP) and user verification (UV) are required.");
+        const flags = ad[32];
+        requireCheck((flags & 0x05) === 0x05, "Both user presence (UP) and user verification (UV) are required.");
+        requireCheck(!(flags & 0x40) && (flags & 0x18) !== 0x10 && Boolean(flags & 0x80) === (ad.length > 37),
+          "Invalid authenticator data flags for a WebAuthn assertion.");
+        const rpIdHash = await sha256(encode.encode(location.hostname));
+        requireCheck(hex(ad.subarray(0, 32)) === hex(rpIdHash), "The assertion RP ID does not match this page.");
         const clientData = new Uint8Array(response.clientDataJSON);
         requireCheck(clientData.length <= 2048, "clientDataJSON exceeds 2048 bytes.");
         const json = decode.decode(clientData);
         requireCheck(json.startsWith(clientPrefix) && json.endsWith("}"),
           "clientDataJSON has an incompatible prefix, challenge, or final brace.");
+        const data = JSON.parse(json);
+        requireCheck(data.type === "webauthn.get" && data.challenge === challengeString &&
+          data.origin === location.origin && (!("crossOrigin" in data) || data.crossOrigin === false) &&
+          !("topOrigin" in data), "Expected a same-origin WebAuthn assertion for this test challenge.");
         const fields = json.slice(clientPrefix.length, -1);
         requireCheck(encode.encode(fields).length <= 1966, "clientDataFields exceeds 1966 bytes.");
         const signature = parseP256Signature(new Uint8Array(response.signature));
@@ -449,7 +459,7 @@
         requireCheck(await crypto.subtle.verify({name: "ECDSA", hash: "SHA-256"}, passkey.key, signature, message),
           "The P-256 signature did not verify.");
         webauthn = {status: "PASS"};
-        if (await exportableAssertion(json, ad)) {
+        if (exportableAssertion(json, data, ad)) {
           webauthn.proof = {public_key: hex(passkey.coordinates), authenticatorData: hex(ad),
             clientDataFields: fields, signature: hex(signature)};
         }
@@ -476,6 +486,16 @@
       return hex(compact);
     }
 
+    function resetWalletRun(address) {
+      if (walletRunAddress === null || walletRunAddress === address.trim().toLowerCase()) return;
+      walletRunAddress = null;
+      for (const vote of Object.values(votes)) {
+        vote.outcome = {status: "NOT_RUN"};
+        updateResult(vote.result, "NOT_RUN", "Ready");
+      }
+      for (const id of ["wallet-count", "display", "blind"]) $(id).value = "";
+    }
+
     async function connectWallet() {
       updateResult("wallet-connect-result", "PENDING", "Requesting test account authorization…");
       try {
@@ -485,6 +505,7 @@
         const account = Array.isArray(accounts) ? accounts[0] : null;
         requireCheck(typeof account === "string" && /^0x[0-9a-fA-F]{40}$/.test(account) &&
           account.toLowerCase() !== "0x" + "00".repeat(20), "The wallet did not return a valid test account address.");
+        resetWalletRun(account);
         $("test-address").value = account;
         updateResult("wallet-connect-result", "PASS", "Test account authorized locally. Review the address before signing.");
       } catch (error) {
@@ -501,6 +522,8 @@
         requireCheck(/^0x[0-9a-fA-F]{40}$/.test(address) && address.toLowerCase() !== "0x" + "00".repeat(20),
           "Enter a non-zero test account address.");
         requireCheck(typeof window.ethereum?.request === "function", "No EIP-1193 wallet provider was detected.");
+        resetWalletRun(address);
+        walletRunAddress = address.toLowerCase();
         updateResult(vote.result, "PENDING", "Waiting for the wallet…");
         attempted = true;
         vote.outcome = {status: "FAIL"};
@@ -646,6 +669,10 @@
     $("create").addEventListener("click", () => run(createPasskey));
     $("assert").addEventListener("click", () => run(signChallenge));
     $("connect").addEventListener("click", () => run(connectWallet));
+    $("test-address").addEventListener("input", () => {
+      resetWalletRun($("test-address").value);
+      renderReport();
+    });
     for (const [name, vote] of Object.entries(votes)) {
       $(vote.button).addEventListener("click", () => run(() => signVote(name, vote)));
     }

@@ -32,7 +32,6 @@ import {
   type Hex32,
   ADDRESS_LENGTH,
   WORD_LENGTH,
-  assertBytes,
   assertHex,
   bytesEqual,
   bytesToHex,
@@ -72,14 +71,13 @@ import {
 import { type DeploymentManifest, loadDeploymentManifest } from "../deployments.js";
 import { CodecError, CommitmentError, EquivocationError, GlauxError, StaleCapsuleError } from "../errors.js";
 import type { Eip1193Provider } from "../signers/types.js";
-import { readPlainArray, readPlainObject } from "../strict.js";
+import { readPlainArray, readPlainObject, requireBytes } from "../strict.js";
 import {
   type Fields,
   requireChainId,
   requireProvider,
   requireRecord,
   rpcData,
-  rpcQuantity,
   rpcRead,
   toQuantity,
 } from "../support.js";
@@ -275,6 +273,7 @@ export interface CapsuleLineageStore {
 const FRAME_HEADER_LENGTH = 8;
 const TEXT_CHUNK_LENGTH = 8192;
 const OUTSIDE_PRINTABLE_ASCII = /[\u007f-\uffff]/g;
+const typedArrayLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "length")!.get!;
 
 /** ASCII JSON without whitespace: keys in code unit order, integers in decimal digits at any size. */
 function canonicalJson(value: unknown): string {
@@ -310,15 +309,25 @@ function digestOf(domain: "checkpoint" | "capsule", value: unknown): Hex32 {
   );
 }
 
+/** Copy only a bounded frame, using the intrinsic length of the supplied view. */
+function snapshotFrame(frame: Uint8Array): Uint8Array {
+  let length: number;
+  try {
+    length = typedArrayLength.call(frame) as number;
+  } catch {
+    throw new CodecError("frame must be a Uint8Array");
+  }
+  if (length < FRAME_HEADER_LENGTH) {
+    throw new CodecError(`a capsule frame has at least ${FRAME_HEADER_LENGTH} bytes, got ${length}`);
+  }
+  if (length > MAX_CAPSULE_FRAME_BYTES) {
+    throw new CodecError(`a capsule frame has at most ${MAX_CAPSULE_FRAME_BYTES} bytes, got ${length}`);
+  }
+  return requireBytes(frame, "frame", length);
+}
+
 /** The JSON text of a frame, once its magic, its length and its character set hold. */
-function readFrame(frame: Uint8Array): string {
-  const bytes = assertBytes(frame, "frame");
-  if (bytes.length < FRAME_HEADER_LENGTH) {
-    throw new CodecError(`a capsule frame has at least ${FRAME_HEADER_LENGTH} bytes, got ${bytes.length}`);
-  }
-  if (bytes.length > MAX_CAPSULE_FRAME_BYTES) {
-    throw new CodecError(`a capsule frame has at most ${MAX_CAPSULE_FRAME_BYTES} bytes, got ${bytes.length}`);
-  }
+function readFrame(bytes: Uint8Array): string {
   if (!bytesEqual(bytes.subarray(0, FRAME_MAGIC.length), FRAME_MAGIC)) {
     throw new CodecError("the frame does not start with the capsule magic");
   }
@@ -365,6 +374,29 @@ const LINEAGE_KEYS = [
 ] as const;
 const TRANSITION_KINDS: readonly unknown[] = ["birth", "update", "pq_change"] satisfies readonly CapsuleTransitionKind[];
 
+/** Snapshot descriptor input before its schema reader examines the fields. */
+function snapshotDescriptor(value: unknown, name: string, depth = 1): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (depth > 8) throw new CodecError(`${name} is nested too deeply`);
+  if (Array.isArray(value)) {
+    return readPlainArray(value, name).map((item, index) => snapshotDescriptor(item, `${name}[${index}]`, depth + 1));
+  }
+  const prototype: unknown = Object.getPrototypeOf(value);
+  if ((prototype !== null && prototype !== Object.prototype) || ArrayBuffer.isView(value)) {
+    throw new CodecError(`${name} must be a plain object`);
+  }
+  const record = Object.create(null) as Record<string, unknown>;
+  for (const key of Reflect.ownKeys(value)) {
+    if (typeof key !== "string") throw new CodecError(`${name} must not have a symbol key`);
+    const field = Object.getOwnPropertyDescriptor(value, key);
+    if (field === undefined || !Object.hasOwn(field, "value")) {
+      throw new CodecError(`${name}.${key} must be a data property`);
+    }
+    record[key] = snapshotDescriptor(field.value, `${name}.${key}`, depth + 1);
+  }
+  return record;
+}
+
 function readLineageEntry(value: unknown, name: string): CapsuleLineageEntry {
   const source = readPlainObject(value, LINEAGE_KEYS, name, "a lineage entry");
   const uint = (field: string, bits: number): number => Number(toUint(source[field], bits, `${name}.${field}`));
@@ -401,7 +433,7 @@ function readCapsule(value: unknown): RecoveryCapsule {
     genesis_commitment: assertHex(source.genesis_commitment, "capsule.genesis_commitment", WORD_LENGTH),
     head_digest: assertHex(source.head_digest, "capsule.head_digest", WORD_LENGTH),
     lineage: lineage.map((entry: unknown, index) => readLineageEntry(entry, `capsule.lineage[${index}]`)),
-    descriptor: readRecoveryDescriptor(source.descriptor, "capsule.descriptor"),
+    descriptor: readRecoveryDescriptor(snapshotDescriptor(source.descriptor, "capsule.descriptor"), "capsule.descriptor"),
     capsule_digest: assertHex(source.capsule_digest, "capsule.capsule_digest", WORD_LENGTH),
   });
 }
@@ -595,7 +627,7 @@ export function buildRecoveryCapsule(
     readPlainObject(options === undefined ? {} : options, ["trustedManifest", "allowNonCanonical"], "options",
       "capsule build options"),
   );
-  const source = readRecoveryDescriptor(descriptor, "descriptor");
+  const source = readRecoveryDescriptor(snapshotDescriptor(descriptor, "descriptor"), "descriptor");
   requireStepBound(source);
   const { timeline } = validatedRecoveryTimeline(source, manifest);
   return assembleCapsule(source, signedStates(timeline));
@@ -606,7 +638,11 @@ export function buildRecoveryCapsule(
  * frame of a capsule whose derived fields are wrong.
  */
 export function encodeRecoveryCapsule(capsule: RecoveryCapsule): Uint8Array {
-  const body = utf8ToBytes(canonicalJson(readCapsule(capsule)));
+  return encodeFrame(readCapsule(capsule));
+}
+
+function encodeFrame(capsule: RecoveryCapsule): Uint8Array {
+  const body = utf8ToBytes(canonicalJson(capsule));
   if (body.length > MAX_CAPSULE_FRAME_BYTES - FRAME_HEADER_LENGTH) {
     throw new CodecError(`the capsule does not fit a frame of ${MAX_CAPSULE_FRAME_BYTES} bytes`);
   }
@@ -617,8 +653,9 @@ const DERIVED_FIELDS = ["account", "genesis_commitment", "lineage", "head_digest
 
 /** Decode a frame and recompute everything it derives. The cheap checks come before the replay of the history. */
 function openCapsule(frame: Uint8Array): { capsule: RecoveryCapsule; states: readonly LineageState[] } {
-  const claimed = readCapsule(new JsonScanner(readFrame(frame)).document());
-  if (!bytesEqual(encodeRecoveryCapsule(claimed), frame)) {
+  const bytes = snapshotFrame(frame);
+  const claimed = readCapsule(new JsonScanner(readFrame(bytes)).document());
+  if (!bytesEqual(encodeFrame(claimed), bytes)) {
     throw new CodecError("the capsule body is not canonical JSON");
   }
   const { capsule_digest: claimedDigest, ...content } = claimed;
@@ -724,6 +761,7 @@ export function verifyRecoveryCapsuleOffline(
 // ---------------------------------------------------------------------------------------------------------------
 
 const BLOCK_TAGS: readonly unknown[] = ["finalized", "safe", "latest"];
+const QUANTITY_PATTERN = /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,63})$/;
 
 interface LiveRequest {
   readonly provider: Eip1193Provider;
@@ -767,6 +805,13 @@ interface LiveRead {
   readonly policy?: ModuleRecord & { readonly initPolicyHash: Hex32 };
 }
 
+function readQuantity(value: unknown, name: string): bigint {
+  if (typeof value !== "string" || !QUANTITY_PATTERN.test(value)) {
+    throw new CodecError(`${name} is not a canonical RPC quantity`);
+  }
+  return BigInt(value);
+}
+
 async function readBlock(provider: Eip1193Provider, tag: string): Promise<PinnedBlock | undefined> {
   const [chain, value] = await Promise.all([
     rpcRead(provider, "eth_chainId", []),
@@ -774,11 +819,15 @@ async function readBlock(provider: Eip1193Provider, tag: string): Promise<Pinned
   ]);
   if (value === null || value === undefined) return undefined;
   const block = requireRecord(value, "block");
+  const own = (key: string): unknown => {
+    const field = Object.getOwnPropertyDescriptor(block, key);
+    return field !== undefined && Object.hasOwn(field, "value") ? field.value : undefined;
+  };
   return {
-    chainId: requireChainId(rpcQuantity(chain, "chainId"), "chainId"),
-    blockNumber: toUint(rpcQuantity(block.number, "block.number"), 64, "block.number"),
-    blockHash: assertHex(rpcData(block.hash, "block.hash"), "block.hash", WORD_LENGTH),
-    timestamp: rpcQuantity(block.timestamp, "block.timestamp"),
+    chainId: requireChainId(readQuantity(chain, "chainId"), "chainId"),
+    blockNumber: toUint(readQuantity(own("number"), "block.number"), 64, "block.number"),
+    blockHash: assertHex(rpcData(own("hash"), "block.hash"), "block.hash", WORD_LENGTH),
+    timestamp: readQuantity(own("timestamp"), "block.timestamp"),
   };
 }
 
@@ -844,17 +893,15 @@ async function readAnchor(
     }
 
     const stateWord = decodeStateWord(state);
-    const configuration = states.find((entry) => entry.updateNonce === stateWord.updateNonce);
     const readPolicy = stateWord.anchored && !stateWord.upgraded && !stateWord.modePq &&
-      configuration !== undefined && stateWord.updateNonce > 0;
+      stateWord.updateNonce <= states[states.length - 1]!.updateNonce;
     let core: ModuleRecord | undefined;
     let policy: LiveRead["policy"];
     if (stateWord.upgraded || readPolicy) {
-      const word = await readSlot(MODULE_SLOT, "the module slot");
-      const checkPolicy = readPolicy && (word !== ZERO_WORD || (configuration?.moduleEpoch ?? 0) > 0);
-      const [moduleCodeHash, initPolicyHash] = await Promise.all([
-        stateWord.upgraded || checkPolicy ? readSlot(MODULE_HASH_SLOT, "the module code hash slot") : ZERO_WORD,
-        checkPolicy ? readSlot(INIT_POLICY_SLOT, "the module policy slot") : ZERO_WORD,
+      const [word, moduleCodeHash, initPolicyHash] = await Promise.all([
+        readSlot(MODULE_SLOT, "the module slot"),
+        readSlot(MODULE_HASH_SLOT, "the module code hash slot"),
+        readPolicy ? readSlot(INIT_POLICY_SLOT, "the module policy slot") : ZERO_WORD,
       ]);
       const routing = {
         moduleAddress: assertHex(`0x${word.slice(-40)}`, "module address", ADDRESS_LENGTH),
@@ -920,7 +967,10 @@ function holdsCommitment(word: StateWord, state: LineageState, root: Hex32): boo
  * Updates and certificates commute: a copy may have applied them in another order than the lineage, so the
  * configuration is looked up by its nonce independently of the reserve. Only INIT_RESERVE moves both at once.
  */
-function reachesLiveState(states: readonly LineageState[], word: StateWord, reserve: LineageState): boolean {
+function reachesLiveState(
+  states: readonly LineageState[], word: StateWord, reserve: LineageState,
+  earliestMigrationEpoch: number, latestMigrationEpoch: number,
+): boolean {
   const configuration = states.find((state) => state.updateNonce === word.updateNonce);
   if (configuration === undefined) {
     return false;
@@ -936,11 +986,14 @@ function reachesLiveState(states: readonly LineageState[], word: StateWord, rese
   if (!word.modePq || configuration.n === 0) {
     return holdsCommitment(word, configuration, reserve.pqRoot);
   }
-  // MIGRA freezes the commitment at the root before any certificates bundled in the migration. Later certificates
-  // can advance the root while leaving the classical commitment untouched.
+  // MIGRA freezes the commitment at the root before any bundled certificates. An earlier PQ-mode snapshot bounds
+  // that epoch from above, since later certificates advance only the root. An earlier classical snapshot bounds it
+  // from below, since every certificate before MIGRA commits again.
+  const maxFrozenEpoch = Math.min(reserve.pqEpoch, latestMigrationEpoch);
   return states.some(
     (state) =>
-      state.pqEpoch > 0 && state.pqEpoch <= reserve.pqEpoch && state.keyIds.filter((id) => id !== ZERO_WORD).length >= 2 &&
+      state.pqEpoch > 0 && state.pqEpoch >= earliestMigrationEpoch && state.pqEpoch <= maxFrozenEpoch &&
+      state.keyIds.filter((id) => id !== ZERO_WORD).length >= 2 &&
       holdsCommitment(word, configuration, state.pqRoot),
   );
 }
@@ -981,8 +1034,17 @@ function judge(descriptor: RecoveryDescriptor, states: readonly LineageState[], 
   }
   const reserve = states.find((state) => state.pqRoot === anchor.pqRoot);
   const coreEpoch = anchor.moduleEpoch ?? 0;
+  let earliestMigrationEpoch = 0;
+  let latestMigrationEpoch = head.pqEpoch;
   for (const snapshot of chainSnapshots) {
     const snapshotBlock = snapshot.block_number;
+    if (snapshotBlock <= blockNumber) {
+      if (snapshot.mode_pq) {
+        latestMigrationEpoch = Math.min(latestMigrationEpoch, snapshot.pq_epoch);
+      } else {
+        earliestMigrationEpoch = Math.max(earliestMigrationEpoch, snapshot.pq_epoch);
+      }
+    }
     if (snapshotBlock === blockNumber) {
       if (snapshot.block_hash !== anchor.blockHash) {
         return diverged("the capsule and provider disagree on the pinned block hash");
@@ -998,6 +1060,10 @@ function judge(descriptor: RecoveryDescriptor, states: readonly LineageState[], 
           (snapshot.mode_pq && !live.modePq) || (snapshot.upgrade && !live.upgraded) ||
           coreEpoch < (snapshot.upgrade?.epoch ?? 0)) {
         return diverged("the live state regresses from an older snapshot on this chain");
+      }
+      // PQ mode closes the classical updates, so the update nonce of a migrated copy never moves again.
+      if (snapshot.mode_pq && live.updateNonce !== snapshot.update_nonce) {
+        return diverged("the live state holds a classical update after an older snapshot records the migration");
       }
     } else if (live.updateNonce > snapshot.update_nonce || (reserve && reserve.pqEpoch > snapshot.pq_epoch) ||
         (live.modePq && !snapshot.mode_pq) ||
@@ -1050,7 +1116,7 @@ function judge(descriptor: RecoveryDescriptor, states: readonly LineageState[], 
   }
 
   const atHeadNonce = live.updateNonce === head.updateNonce;
-  if (reserve === undefined || !reachesLiveState(states, live, reserve)) {
+  if (reserve === undefined || !reachesLiveState(states, live, reserve, earliestMigrationEpoch, latestMigrationEpoch)) {
     // When the classical configuration still matches, an unknown root could be from a later or conflicting certificate.
     const unknownRoot = anchor.pqRoot !== ZERO_WORD && reserve === undefined;
     return atHeadNonce && unknownRoot && (live.modePq || holdsCommitment(live, head, anchor.pqRoot))

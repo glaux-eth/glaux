@@ -260,6 +260,7 @@
     ["0xe7aa4c93f7865c4eabfa5d1c7c58b2daea3024f58bb060142f3e83c6b274bd7a", "0.5.0"],
     [G.INIT_HASH, G.PROTOCOL_VERSION],
     ["0x1d5c6df05a9a8e4d1cc106e752f92a7f1b0a1289804033a861ee312b9c440da3", G.PROTOCOL_VERSION],
+    [G.cloneInitHash("0x1f69833dbcf9b90e6aee54c9a4544b5ec10f5e1d"), "0.15.0"],
   ]);
   const legacyVersion = (version) => ["0.3.0", "0.4.0", "0.5.0"].includes(version);
 

@@ -743,6 +743,24 @@ describe("PQ reserve changes and MIGRA", () => {
   const pack = (edit) => glaux.parsePackage(descriptor(edit));
   const withMigra = (migra) => pack((d) => (d.migra = migra));
 
+  test("offline capsule verification freezes the classical update nonce after MIGRA", () => {
+    const { capsule_digest: _digest, ...body } = glaux.buildCapsule(JSON.parse(descriptor((d) => {
+      d.pq_changes = [];
+      d.updates.forEach((record) => { record.block_bytes = update(record.update_nonce, 1); });
+    })));
+    const snapshot = (entry, block) => ({
+      chain_id: 1, block_number: block, block_hash: word(block), mode_pq: true,
+      update_nonce: entry.update_nonce, pq_epoch: entry.pq_epoch, pq_root: entry.pq_root, commitment: entry.commitment,
+    });
+    const [, first, second] = body.lineage;
+    const verify = (later) => {
+      const content = { ...body, descriptor: { ...body.descriptor, snapshots: [snapshot(first, 100), snapshot(later, 200)] } };
+      return glaux.verifyCapsuleOffline(frameOf(canon({ ...content, capsule_digest: capsuleHash("capsule", content) })));
+    };
+    assert.equal(verify(first).descriptor.snapshots[1].update_nonce, 1);
+    assert.throws(() => verify(second), code("state-mismatch"));
+  });
+
   const config = (nonce, epoch) => SELECTORS["glaux.config"] + update(nonce, epoch).slice(2);
   /** glaux.pqCert with MODE_PQ clear: count 1, then n and slot hashes, the stored opening, the salt, the rest. */
   const pqCert = (epoch, nonce) =>
@@ -4171,6 +4189,38 @@ describe("recovery capsule", () => {
     assert.equal(lineage[2].commitment, glaux.commitC(3, slots, glaux.commitX(root, word(2))));
   });
 
+  test("offline capsule verification pins the k2 deployment to protocol 0.15.0", async (t) => {
+    const k2 = repoJson("deploy/glaux-k2-testnet-candidate.json");
+    const { I, Entry, F, V, C, R } = k2.addresses;
+    const descriptor = recorded((d) => {
+      d.protocol_version = "0.15.0";
+      d.deployment = {
+        deployer: k2.deployer.toLowerCase(), implementation: I.toLowerCase(), entry: Entry.toLowerCase(),
+        p256_soft: F.toLowerCase(), slh_verifier: V.toLowerCase(), checks: C.toLowerCase(), cold: R.toLowerCase(),
+        init_hash: glaux.cloneInitHash(I),
+      };
+      d.account = glaux.create2Address(d.birth.commitment, d.deployment.init_hash);
+    });
+    const capsule = glaux.buildCapsule(descriptor);
+    const verified = glaux.verifyCapsuleOffline(glaux.encodeCapsule(capsule));
+    assert.equal(verified.descriptor.protocol_version, "0.15.0");
+    assert.equal(verified.status, "offline_unverified_freshness");
+    assert.equal(glaux.isPinnedDeployment(verified.descriptor.deployment), false);
+    assert.throws(() => glaux.parsePackage(JSON.stringify(descriptor)), code("wrong-version"));
+
+    const { capsule_digest: _digest, ...body } = capsule;
+    for (const protocol_version of ["0.5.0", "0.6.0"]) {
+      const content = { ...body, descriptor: { ...body.descriptor, protocol_version } };
+      const frame = frameOf(canon({ ...content, capsule_digest: capsuleHash("capsule", content) }));
+      assert.throws(() => glaux.verifyCapsuleOffline(frame), code("wrong-version"), protocol_version);
+    }
+
+    const first = anchorNode({ account: descriptor.account, runtime: glaux.cloneRuntime(I) });
+    const get = livePage(t, { first, account: descriptor.account });
+    await loadCapsule(get, descriptor);
+    assert.deepEqual(badgeOf(await liveCheck(get)), ["badge warn", "live_unconfirmed"]);
+  });
+
   test("tampered digests and commitments are refused", () => {
     const capsule = glaux.buildCapsule(recorded());
     const refused = (edit, expected = "capsule-mismatch") => {
@@ -4221,6 +4271,25 @@ describe("recovery capsule", () => {
     assert.throws(() => glaux.encodeCapsule(oversize), code("too-long"));
   });
 
+  test("encoding requires a plain capsule and dense lineage with data properties", () => {
+    const capsule = glaux.buildCapsule(recorded());
+    const [birth, ...rest] = capsule.lineage;
+    const getter = { get() { assert.fail("an accessor was invoked"); }, enumerable: true };
+    const withPrototype = (value) => Object.assign(Object.create({}), value);
+    const nullPrototype = (value) => Object.assign(Object.create(null), value);
+    const sparse = [...capsule.lineage];
+    delete sparse[0];
+    const lineageCases = [sparse, Object.assign([...capsule.lineage], { extra: true }),
+      Object.defineProperty([...capsule.lineage], "0", getter), [withPrototype(birth), ...rest],
+      [Object.defineProperty({ ...birth }, "kind", getter), ...rest]];
+    for (const invalid of [withPrototype(capsule), Object.defineProperty({ ...capsule }, "account", getter),
+      ...lineageCases.map((lineage) => ({ ...capsule, lineage }))]) {
+      assert.throws(() => glaux.encodeCapsule(invalid), code("bad-capsule"));
+    }
+    const plain = nullPrototype({ ...capsule, lineage: [nullPrototype(birth), ...rest] });
+    assert.deepEqual(glaux.encodeCapsule(plain), glaux.encodeCapsule(capsule));
+  });
+
   test("canonical text sorts keys and escapes everything above ASCII", () => {
     const value = { b: "\u00e9\u007f\ud83d\ude00", a: [true, null, 1n << 200n] };
     const text = `{"a":[true,null,${1n << 200n}],"b":"\\u00e9\\u007f\\ud83d\\ude00"}`;
@@ -4254,6 +4323,26 @@ describe("recovery capsule", () => {
   });
 });
 
+// Reconstruct the recorded GlauxAccount runtime by applying the constructor's immutable writes.
+const implementationRuntime = (() => {
+  const { calldata, constructor_args: args } = manifest.steps.find(({ role }) => role === "I");
+  const { runtime_bytes: size } = manifest.chains["ethereum-sepolia"].steps.find(({ role }) => role === "I");
+  const end = calldata.length - args.length * 64;
+  const runtime = Buffer.from(calldata.slice(end - size * 2, end), "hex");
+  const [fallback, cold, checks] = args;
+  const immutables = [
+    [glaux.INIT_HASH, [0x05d9, 0x10c5, 0x1617, 0x2fd3, 0x311e, 0x3376]],
+    [fallback, [0x2b75]],
+    [cold, [0x07fa]],
+    [checks, [0x09e3, 0x1756, 0x20c7, 0x266f]],
+  ];
+  for (const [value, offsets] of immutables) {
+    const immutable = Buffer.from(word(value).slice(2), "hex");
+    for (const offset of offsets) immutable.copy(runtime, offset);
+  }
+  return "0x" + runtime.toString("hex");
+})();
+
 /** A node that also answers eth_getStorageAt and the named block tags. */
 function anchorNode({
   chainId = 11155111, account = ACCOUNT, runtime = glaux.cloneRuntime(IMPLEMENTATION), state, root = ZERO32,
@@ -4261,7 +4350,7 @@ function anchorNode({
 } = {}) {
   const node = mockNode({
     chainId,
-    codes: { [account]: runtime, ...codes },
+    codes: { [IMPLEMENTATION]: implementationRuntime, [account]: runtime, ...codes },
     ...(blockHash ? { blockHash } : {}),
     ...(head === undefined ? {} : { head }),
   });
@@ -4335,6 +4424,53 @@ const customDeployment = () => recorded((d) => {
   d.account = glaux.create2Address(d.birth.commitment, d.deployment.init_hash);
 });
 
+describe("capsule implementation runtime pin", () => {
+  for (const [mode, count] of [["single RPC", 1], ["dual RPC", 2]]) {
+    for (const [label, runtime] of [
+      ["wrong", "0x6000"],
+      ["empty", "0x"],
+      ["EIP-7702 delegated", "0xef0100" + "11".repeat(20)],
+    ]) {
+      test(`${mode} refuses ${label} implementation runtime`, async (t) => {
+        const node = anchorNode({ codes: { [IMPLEMENTATION]: runtime } });
+        const get = livePage(t, { first: node, second: count === 2 ? node : undefined, account: ACCOUNT });
+        await loadCapsule(get);
+        const output = await liveCheck(get);
+        assert.notEqual(badgeOf(output)[1], "live_fresh");
+        assert.deepEqual(greens(output), []);
+        assert.match(textOf(output), /GlauxAccount runtime code does not match the v0\.6\.0 pin/);
+      });
+    }
+
+    test(`${mode} accepts pinned implementation runtime at the checked block`, async (t) => {
+      const { runtime_codehash: pin } = manifest.steps.find(({ role }) => role === "I");
+      assert.equal(glaux.keccakHex(implementationRuntime), pin);
+      const requests = [];
+      const first = anchorNode({ blockHash: word });
+      const second = count === 2 ? anchorNode({ head: LAST + 1, blockHash: word }) : undefined;
+      const get = livePage(t, { first, second, account: ACCOUNT, requests });
+      await loadCapsule(get);
+      assert.deepEqual(badgeOf(await liveCheck(get)), ["badge good", "live_fresh"]);
+      const reads = requests.filter(({ method, params }) => method === "eth_getCode" && params[0] === IMPLEMENTATION);
+      const selector = { blockHash: word(LAST), requireCanonical: true };
+      assert.deepEqual(reads.map(({ params }) => params), Array(count).fill([IMPLEMENTATION, selector]));
+      assert.equal(new Set(reads.map(({ url }) => url)).size, count);
+    });
+  }
+
+  test("dual RPC refuses disagreement on implementation runtime", async (t) => {
+    const get = livePage(t, {
+      second: anchorNode({ codes: { [IMPLEMENTATION]: "0x6001" } }),
+      account: ACCOUNT,
+    });
+    await loadCapsule(get);
+    const output = await liveCheck(get);
+    assert.deepEqual(badgeOf(output), ["badge bad", "mismatch"]);
+    assert.deepEqual(greens(output), []);
+    assert.match(textOf(output), /implementation runtime/);
+  });
+});
+
 describe("anchors and freshness", () => {
   const verify = (descriptor) => glaux.verifyCapsuleOffline(glaux.encodeCapsule(glaux.buildCapsule(descriptor)));
   const read = (node, more = {}) => glaux.readAnchor(rpcFor(anchorNode(node)), { account: more.account ?? ACCOUNT, ...more });
@@ -4372,8 +4508,11 @@ describe("anchors and freshness", () => {
     const selector = { blockHash: anchor.block.hash, requireCanonical: true };
     assert.deepEqual(slotsRead.map(({ params }) => params), [
       [ACCOUNT, glaux.STATE_SLOT, selector], [ACCOUNT, glaux.PQ_ROOT_SLOT, selector], [ACCOUNT, glaux.MODULE_SLOT, selector],
+      [ACCOUNT, glaux.MODULE_HASH_SLOT, selector], [ACCOUNT, glaux.INIT_POLICY_SLOT, selector],
     ]);
-    assert.deepEqual(requests.find(({ method }) => method === "eth_getCode").params, [ACCOUNT, selector]);
+    assert.deepEqual(requests.filter(({ method }) => method === "eth_getCode").map(({ params }) => params), [
+      [ACCOUNT, selector], [IMPLEMENTATION, selector],
+    ]);
     assert.deepEqual(requests.slice(-2).map(({ method }) => method), ["eth_getBlockByNumber", "eth_chainId"]);
     assert.deepEqual([anchor.anchored, anchor.state.updateNonce], [true, 2]);
   });
@@ -4498,6 +4637,78 @@ describe("anchors and freshness", () => {
       commitment: FINAL_C, pq_root: ZERO32, mode_pq: false,
     }])));
     assert.deepEqual(await judged(withSnapshot, {}), ["diverged_from_chain", "the capsule and provider disagree on the pinned block hash"]);
+  });
+
+  for (const [slot, field, policyField, value] of [
+    ["MODULE_SLOT", "moduleWord", "address", TEST_MODULE.module],
+    ["MODULE_HASH_SLOT", "moduleHash", "codeHash", word(1)],
+    ["INIT_POLICY_SLOT", "policyHash", "initPolicyHash", word(1)],
+  ]) {
+    test(`the RPC reads ${slot} at update nonce zero and rejects a stray value`, async () => {
+      const verified = verify(recorded((d) => (d.updates = [])));
+      const node = { state: stateWord({ commitment: BIRTH_C }), moduleWord: ZERO32 };
+      const clean = await read(node, { policyThrough: 0 });
+      assert.deepEqual(clean.policy, { address: glaux.ZERO_ADDRESS, epoch: 0, codeHash: ZERO32, initPolicyHash: ZERO32 });
+      assert.equal(glaux.judgeCapsuleAgainstAnchor(verified, clean).status, "live_fresh");
+      const stray = await read({ ...node, [field]: word(value) }, { policyThrough: 0 });
+      assert.equal(stray.policy[policyField], value);
+      assert.equal(glaux.judgeCapsuleAgainstAnchor(verified, stray).status, "diverged_from_chain");
+    });
+  }
+
+  test("the capsule judges an independently supplied policy record at update nonce zero", async () => {
+    const verified = verify(recorded((d) => (d.updates = [])));
+    const anchor = await read({ state: stateWord({ commitment: BIRTH_C }) });
+    const policy = { address: glaux.ZERO_ADDRESS, epoch: 0, codeHash: ZERO32, initPolicyHash: ZERO32 };
+    assert.equal(glaux.judgeCapsuleAgainstAnchor(verified, { ...anchor, policy }).status, "live_fresh");
+    for (const field of ["codeHash", "initPolicyHash"]) {
+      const inconsistent = { ...anchor, policy: { ...policy, [field]: word(1) } };
+      const { status, reason } = glaux.judgeCapsuleAgainstAnchor(verified, inconsistent);
+      assert.deepEqual([status, reason], ["diverged_from_chain", "the on-chain policy module differs from the signed configuration"]);
+    }
+  });
+
+  const snapshotAt = (entry, modePq, block = LAST - 1) => ({
+    chain_id: 11155111, block_number: block, block_hash: word(block), mode_pq: modePq,
+    update_nonce: entry.update_nonce, pq_epoch: entry.pq_epoch, commitment: entry.commitment, pq_root: entry.pq_root,
+  });
+
+  test("an older migrated snapshot bounds the frozen commitment from above", async () => {
+    const { descriptor } = moduleCertificateFixture();
+    const [, before, after] = verify(descriptor).lineage;
+    const snapshot = snapshotAt(before, true);
+    const verified = verify({ ...descriptor, snapshots: [snapshot] });
+    const node = (entry) => ({ account: descriptor.account, root: after.pq_root,
+      state: stateWord({ commitment: entry.commitment, updateNonce: after.update_nonce, modePq: true }) });
+    assert.equal((await judged(verified, node(before)))[0], "live_fresh");
+    assert.deepEqual(await judged(verified, node(after)),
+      ["diverged_from_chain", "the chain holds a state that the signed history of the capsule does not reach"]);
+    const otherChain = verify({ ...descriptor, snapshots: [{ ...snapshot, chain_id: 84532 }] });
+    assert.equal((await judged(otherChain, node(after)))[0], "live_fresh");
+  });
+
+  test("an older classical snapshot bounds the frozen commitment from below", async () => {
+    const { descriptor } = moduleCertificateFixture();
+    const [, before, after] = verify(descriptor).lineage;
+    const pinned = snapshotAt(after, true, LAST);
+    const withEarlier = (entry) => verify({ ...descriptor, snapshots: [snapshotAt(entry, false), pinned] });
+    const node = (entry) => ({ account: descriptor.account, root: after.pq_root, blockHash: word,
+      state: stateWord({ commitment: entry.commitment, updateNonce: after.update_nonce, modePq: true }) });
+    assert.equal((await judged(withEarlier(after), node(after)))[0], "live_fresh");
+    assert.equal((await judged(withEarlier(before), node(before)))[0], "live_fresh");
+    assert.deepEqual(await judged(withEarlier(after), node(before)),
+      ["diverged_from_chain", "the chain holds a state that the signed history of the capsule does not reach"]);
+  });
+
+  test("the classical update nonce cannot advance after an older migrated snapshot", async () => {
+    const { descriptor } = moduleCertificateFixture();
+    const [birth, updated, after] = verify(descriptor).lineage;
+    const withEarlier = (entry) => verify({ ...descriptor, snapshots: [snapshotAt(entry, true)] });
+    const node = { account: descriptor.account, root: after.pq_root,
+      state: stateWord({ commitment: updated.commitment, updateNonce: after.update_nonce, modePq: true }) };
+    assert.equal((await judged(withEarlier(updated), node))[0], "live_fresh");
+    assert.deepEqual(await judged(withEarlier(birth), node),
+      ["diverged_from_chain", "the live state holds a classical update after an older snapshot records the migration"]);
   });
 
   test("commuted PQ certificates and MIGRA use the SDK freshness rules", async () => {
@@ -4967,6 +5178,24 @@ describe("dual-RPC verification", () => {
     assert.deepEqual(fields(await other({ moduleHash: word(1) })), ["MODULE_HASH_SLOT"]);
     assert.deepEqual(fields(await other({ codes: { [CORE.target]: "0x6001" } })), ["core runtime"]);
     assert.equal((await compare(upgradedNode(), upgradedNode())).ok, true);
+  });
+
+  test("dual RPC compares all classical policy slots at update nonce zero", async () => {
+    const clean = { state: stateWord({ commitment: BIRTH_C }) };
+    const options = { policyThrough: 0 };
+    const agreed = await compare(clean, clean, options);
+    assert.equal(agreed.status, "agree");
+    const descriptor = recorded((d) => (d.updates = []));
+    const verified = glaux.verifyCapsuleOffline(glaux.encodeCapsule(glaux.buildCapsule(descriptor)));
+    assert.equal(glaux.judgeCapsuleAgainstAnchor(verified, agreed.anchor).status, "live_fresh");
+    for (const [slot, changed] of [
+      ["MODULE_SLOT", { moduleWord: moduleWordFor(TEST_MODULE.module, 1) }],
+      ["MODULE_HASH_SLOT", { moduleHash: word(1) }],
+      ["INIT_POLICY_SLOT", { policyHash: word(1) }],
+    ]) {
+      const result = await compare(clean, { ...clean, ...changed }, options);
+      assert.deepEqual(fields(result), [slot]);
+    }
   });
 
   test("a reorganisation between the reads is a mismatch", async () => {

@@ -1822,7 +1822,7 @@ function snapshotLabel(snapshot: NetworkSnapshot): string {
 
 /**
  * Compare two snapshots of one network. One block has one hash and one state, and along the blocks of a copy
- * neither counter decreases and PQ mode never clears.
+ * neither counter decreases, PQ mode never clears, and the classical update nonce freezes after MIGRA.
  */
 function checkSnapshotPair(left: NetworkSnapshot, right: NetworkSnapshot): void {
   if (left.block_number === right.block_number) {
@@ -1865,6 +1865,11 @@ function checkSnapshotPair(left: NetworkSnapshot, right: NetworkSnapshot): void 
   ) {
     throw new CommitmentError(
       `${snapshotLabel(newer)} is behind the snapshot of the same network at block_number=${older.block_number}`,
+    );
+  }
+  if (older.mode_pq && newer.update_nonce !== older.update_nonce) {
+    throw new CommitmentError(
+      `${snapshotLabel(newer)}: update_nonce changed after MIGRA was recorded at block_number=${older.block_number}`,
     );
   }
 }

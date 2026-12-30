@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT
 /// <reference types="node" />
 
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { performance } from "node:perf_hooks";
 import { slotMaterialLength } from "../commitment.js";
@@ -13,6 +14,7 @@ import { pqRecovery } from "./pqRecovery.js";
 const help = `Usage: glaux-sdk verify-address --claim FILE|- [options]
        glaux-sdk daily-auth [--allow-exceeded-fee] [--json] <daily-auth.json|->
        glaux-sdk pq-recovery plan|pq-cert|migra|pq-spend [options] <input.json|->
+       glaux-sdk --version|-V
 
 verify-address
 Read an address claim, recovery descriptor, hex segment, or binary segment.
@@ -88,6 +90,14 @@ function alias(first?: string, second?: string) {
 }
 function main() {
   if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) { console.log(help); return; }
+  if (args.length === 1 && (args[0] === "--version" || args[0] === "-V")) {
+    // Follow npm's bin symlink. The builds add one directory level compared with src/cli.
+    const executable = realpathSync(process.argv[1]!);
+    const manifest = resolve(dirname(executable), executable.endsWith(".ts") ? "../../package.json" : "../../../package.json");
+    const { version } = JSON.parse(readFileSync(manifest, "utf8")) as { version: string };
+    console.log(version);
+    return;
+  }
   let opts: ReturnType<typeof parse>;
   try { opts = parse(); } catch (error) { usage(error instanceof Error ? error.message : "invalid options"); }
   if (opts.help) { console.log(help); return; }

@@ -9,9 +9,12 @@
  * is made only after its position is reserved in a journal, unless the caller opts out by name.
  */
 
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, unlinkSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
-import { buffer } from "node:stream/consumers";
+import { randomUUID } from "node:crypto";
+import {
+  type BigIntStats, closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, openSync,
+  readSync, realpathSync, renameSync, unlinkSync, writeFileSync,
+} from "node:fs";
+import { basename, dirname, join, sep } from "node:path";
 import { parseArgs } from "node:util";
 
 import { type Address, type Hex32, WORD_LENGTH, assertHex, bytesToHex, toUint } from "../bytes.js";
@@ -26,7 +29,7 @@ import { EPOCH_MAX, NONCE_MAX, PQ_SLOTS, ZERO_WORD } from "../constants.js";
 import { callsHash, migraDigest, pqcertDigest, pqcertkeyDigest, pqspendDigest } from "../digests.js";
 import { CodecError, CommitmentError, EquivocationError, GlauxError, SignerError } from "../errors.js";
 import type { MigraJournalRecord, PqCertJournalRecord } from "../journal.js";
-import { FileJournalStore, replace, syncDirectory } from "../node/fileJournal.js";
+import { FileJournalStore, syncDirectory } from "../node/fileJournal.js";
 import { type RecoveryDescriptor, JsonScanner } from "../recovery/descriptor.js";
 import { type MultichainCopyStatus, type MultichainFanoutOptions, planMultichainFanout } from "../recovery/fanout.js";
 import {
@@ -44,6 +47,7 @@ Plan, sign and assemble post-quantum recovery operations offline.
 
 plan      Plan the calls that bring each network copy to the head of a recovery descriptor.
           Fields: descriptor, targets, and optional options.
+          options.trustedManifest pins the deployment. Set options.allowNonCanonical to true for a test manifest.
 pq-cert   Certify a new PQ reserve. Fields: account, modePq, opening, newKeyIds, and optional signerIndex
           and signatures. opening holds pqEpoch and keyIds, and also n, slotHashes and salt when modePq is
           false. The certificate needs two keys of the current reserve and every key it adds, one run per
@@ -65,11 +69,13 @@ KEY-B     --sk-env-b, --sk-file-b, or --sig-b HEX for an existing signature
           One side alone gives a PARTIAL result. Two sides give the calldata.
 
   --digest-only   print what would be signed and stop: no key, signature or journal is read
-  --json          print one JSON line
+  --json          print one JSON line, including for errors and help
+  --              end options before an input path that starts with a dash
 
 Secret keys are never accepted as arguments or in the JSON input. Write unsigned integers as decimal or 0x
-strings. JSON numbers are accepted up to 2^53 - 1. Exit codes: 0 done (plan: also when a copy has diverged, read
-its status), 1 refused because of a conflicting signed record, 2 invalid input or usage.`;
+strings. JSON numbers are accepted up to 2^53 - 1. Input JSON is limited to 64 MiB.
+Exit codes: 0 done (plan: also when a copy has diverged, read its status), 1 refused because of a conflicting
+signed record, 2 invalid input or usage.`;
 
 /** What a subcommand prints: the JSON object, or the lines for a reader. */
 interface Report {
@@ -94,13 +100,20 @@ const SECRET_OPTION = /^--?(?:sk|secret|secret-?key|private-?key|seed|mnemonic)(
 const SECRET_FIELD = /^(?:sk|secret|secretkey|privatekey|seed|skseed|mnemonic)[ab]?$/;
 const SECRET_ARGUMENT = /^(?:--[^=]+=)?(?:0x)?[0-9a-f]{128}$/i;
 const PROTOTYPE_FIELDS = new Set(["__proto__", "constructor", "prototype"]);
-/** Hex text long enough to hold a secret key or its seed. No message of this command needs it. */
-const LONG_HEX = /[0-9a-fA-F]{96,}/g;
+const LONG_HEX = /[0-9a-fA-F]{64,}/g;
+const URL_TEXT = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi;
+const JSON_MAX = 64 * 1024 * 1024;
+const READ_REGULAR = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 
-/** The error code of a failed system call. The message of such an error quotes the path and is not repeated. */
-function errno(cause: unknown): string {
+function errorCode(cause: unknown): string | undefined {
   const code: unknown = cause instanceof Error ? (cause as { readonly code?: unknown }).code : undefined;
-  return typeof code === "string" && /^[A-Z0-9_]+$/.test(code) ? ` (${code})` : "";
+  return typeof code === "string" && /^[A-Z0-9_]+$/.test(code) ? code : undefined;
+}
+
+/** Report the system error code without quoting the path in the underlying message. */
+function errno(cause: unknown): string {
+  const code = errorCode(cause);
+  return code === undefined ? "" : ` (${code})`;
 }
 
 function text(values: OptionValues, name: string): string | undefined {
@@ -108,23 +121,38 @@ function text(values: OptionValues, name: string): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+function optionArguments(argv: readonly string[]): readonly string[] {
+  const end = argv.indexOf("--");
+  return end < 0 ? argv : argv.slice(0, end);
+}
+
 function parseCommandLine(argv: readonly string[], allowed: readonly string[]) {
-  if (argv.some((arg) => SECRET_OPTION.test(arg) || SECRET_ARGUMENT.test(arg))) {
+  if (optionArguments(argv).some((arg) => SECRET_OPTION.test(arg)) || argv.some((arg) => SECRET_ARGUMENT.test(arg))) {
     throw new SignerError("a secret key is never accepted as an argument: use --sk-env or --sk-file");
   }
-  const parsed = parseArgs({ args: [...argv], allowPositionals: true, tokens: true, options: {
-    json: { type: "boolean" }, help: { type: "boolean", short: "h" }, "digest-only": { type: "boolean" },
-    journal: { type: "string" }, "unsafe-no-journal": { type: "boolean" },
-    "sk-env": { type: "string" }, "sk-file": { type: "string" },
-    "sk-env-a": { type: "string" }, "sk-file-a": { type: "string" }, "sig-a": { type: "string" },
-    "sk-env-b": { type: "string" }, "sk-file-b": { type: "string" }, "sig-b": { type: "string" },
-  } });
+  let parsed;
+  try {
+    parsed = parseArgs({ args: [...argv], allowPositionals: true, tokens: true, options: {
+      json: { type: "boolean" }, help: { type: "boolean", short: "h" }, "digest-only": { type: "boolean" },
+      journal: { type: "string" }, "unsafe-no-journal": { type: "boolean" },
+      "sk-env": { type: "string" }, "sk-file": { type: "string" },
+      "sk-env-a": { type: "string" }, "sk-file-a": { type: "string" }, "sig-a": { type: "string" },
+      "sk-env-b": { type: "string" }, "sk-file-b": { type: "string" }, "sig-b": { type: "string" },
+    } });
+  } catch (cause) {
+    // Node's diagnostics can quote an entire unknown argument, including any credentials pasted into it.
+    if (errorCode(cause) === "ERR_PARSE_ARGS_UNKNOWN_OPTION") throw new CodecError("unknown option");
+    throw new CodecError("an option has a missing or invalid value");
+  }
   const seen = new Set<string>();
   for (const token of parsed.tokens) {
     if (token.kind !== "option") continue;
     const name: string = token.name;
     if (!allowed.includes(name)) throw new CodecError(`--${name} is not an option of this subcommand`);
     if (seen.has(name)) throw new CodecError(`duplicate option --${name}`);
+    if (token.value !== undefined && (token.value.length === 0 || token.value.startsWith("-") || token.value.includes("\0"))) {
+      throw new CodecError(`--${name} requires a nonempty value. Prefix a path starting with a dash with ./`);
+    }
     seen.add(name);
   }
   const values: OptionValues = { ...parsed.values };
@@ -148,19 +176,69 @@ function parseInputJson(content: string, name: string): unknown {
   try {
     raw = new JsonScanner(content).document();
   } catch (cause) {
-    const message = cause instanceof Error ? cause.message : "invalid JSON";
+    const message = cause instanceof CodecError ? cause.message.replace(/duplicate key [\s\S]* at offset/, "duplicate key at offset")
+      : "invalid JSON";
     throw new CodecError(message.replace(/^descriptor JSON/, `${name} JSON`));
   }
   checkInputFields(raw);
   return raw;
 }
 
+function regularStat(path: string, label: string): BigIntStats {
+  const stat = lstatSync(path, { bigint: true });
+  if (!stat.isFile() || stat.nlink !== 1n) throw new CodecError(`${label} must be a regular file with a single link`);
+  return stat;
+}
+
+function openedStat(fd: number, before: BigIntStats, label: string): BigIntStats {
+  const stat = fstatSync(fd, { bigint: true });
+  if (!stat.isFile() || stat.nlink !== 1n || stat.dev !== before.dev || stat.ino !== before.ino) {
+    throw new CodecError(`${label} changed while it was opened`);
+  }
+  return stat;
+}
+
+function checkJsonSize(size: bigint, label: string): void {
+  if (size > BigInt(JSON_MAX)) throw new CodecError(`${label} exceeds 64 MiB`);
+}
+
+function readJsonFile(path: string, before: BigIntStats, label: string): Buffer {
+  const fd = openSync(path, READ_REGULAR);
+  try {
+    checkJsonSize(openedStat(fd, before, label).size, label);
+    const chunks: Buffer[] = [];
+    let length = 0;
+    for (;;) {
+      const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, JSON_MAX + 1 - length));
+      const count = readSync(fd, chunk, 0, chunk.length, null);
+      if (count === 0) return Buffer.concat(chunks, length);
+      length += count;
+      checkJsonSize(BigInt(length), label);
+      chunks.push(chunk.subarray(0, count));
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
+async function readStdin(): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let length = 0;
+  for await (const chunk of process.stdin as AsyncIterable<Buffer>) {
+    length += chunk.length;
+    checkJsonSize(BigInt(length), "the JSON input");
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, length);
+}
+
 async function readInput(path: string): Promise<Fields> {
   let content: string;
   try {
-    const bytes = path === "-" ? await buffer(process.stdin) : readFileSync(path);
+    const bytes = path === "-" ? await readStdin() : readJsonFile(path, regularStat(path, "the JSON input"), "the JSON input");
     content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch (cause) {
+    if (cause instanceof GlauxError) throw cause;
     throw new CodecError(`cannot read the JSON input${errno(cause)}`);
   }
   return requireRecord(parseInputJson(content, "input"), "input");
@@ -170,7 +248,12 @@ async function readInput(path: string): Promise<Fields> {
 function uint(value: unknown, bits: number, name: string): bigint {
   if (typeof value === "string") {
     if (!UINT_TEXT.test(value)) throw new CodecError(`${name} must be an unsigned integer in decimal or 0x form`);
-    return toUint(BigInt(value), bits, name);
+    const hex = value.startsWith("0x");
+    const digits = hex ? value.slice(2).replace(/^0+/, "") || "0" : value;
+    if (digits.length > (hex ? Math.ceil(bits / 4) : Math.ceil(bits * Math.log10(2)))) {
+      throw new CodecError(`${name} is out of range for uint${bits}`);
+    }
+    return toUint(BigInt(hex ? `0x${digits}` : digits), bits, name);
   }
   if (typeof value !== "bigint") throw new CodecError(`${name} must be an unsigned integer`);
   if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
@@ -231,7 +314,6 @@ function slotIndex(value: unknown, name: string): number {
 
 /** No accepted key file is longer: 128 hex digits, a prefix and a few bytes of trailing whitespace. */
 const KEY_FILE_MAX = 256;
-const READ_REGULAR = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 
 function hexNibble(code: number | undefined): number {
   if (code === undefined) return -1;
@@ -275,17 +357,13 @@ function secretFromEnv(name: string, option: string): Uint8Array {
 function secretFromFile(path: string, option: string): Uint8Array {
   let raw: Uint8Array | undefined;
   try {
-    const link = lstatSync(path);
-    if (!link.isFile()) throw new SignerError(`${option} must name a regular file, not a symbolic link or a device`);
-    // The checks are repeated on the open descriptor: the path may have been replaced in between.
+    const label = `the file named by ${option}`;
+    const link = regularStat(path, label);
     const fd = openSync(path, READ_REGULAR);
     let length = 0;
     try {
-      const stat = fstatSync(fd);
-      if (!stat.isFile() || stat.dev !== link.dev || stat.ino !== link.ino) {
-        throw new SignerError(`the file named by ${option} changed while it was opened`);
-      }
-      if (process.platform !== "win32" && (stat.mode & 0o077) !== 0) {
+      const stat = openedStat(fd, link, label);
+      if (process.platform !== "win32" && (stat.mode & 0o077n) !== 0n) {
         throw new SignerError(`the file named by ${option} is open to group or others: set its mode to 0600`);
       }
       if (stat.size > KEY_FILE_MAX) throw new SignerError(`the file named by ${option} is too long for a secret key`);
@@ -311,12 +389,21 @@ function secretFromFile(path: string, option: string): Uint8Array {
 
 /** The key options of one side. `suffix` is empty, `-a` or `-b`. */
 function hasSecret(values: OptionValues, suffix: string): boolean {
-  const env = text(values, `sk-env${suffix}`);
-  const file = text(values, `sk-file${suffix}`);
-  if (env !== undefined && file !== undefined) {
-    throw new SignerError(`--sk-env${suffix} and --sk-file${suffix} are exclusive`);
+  return text(values, `sk-env${suffix}`) !== undefined || text(values, `sk-file${suffix}`) !== undefined;
+}
+
+function checkConflicts(values: OptionValues): void {
+  if (values.journal !== undefined && values["unsafe-no-journal"] === true) {
+    throw new SignerError("--journal and --unsafe-no-journal are exclusive");
   }
-  return env !== undefined || file !== undefined;
+  for (const suffix of ["", "-a", "-b"]) {
+    if (values[`sk-env${suffix}`] !== undefined && values[`sk-file${suffix}`] !== undefined) {
+      throw new SignerError(`--sk-env${suffix} and --sk-file${suffix} are exclusive`);
+    }
+    if (values[`sig${suffix}`] !== undefined && hasSecret(values, suffix)) {
+      throw new SignerError(`--sig${suffix} and a key source are exclusive`);
+    }
+  }
 }
 
 interface LoadedKey {
@@ -357,24 +444,47 @@ type JournalStatus = "reserved" | "existing" | "unsafe-none" | "not-needed";
 /** Check the journal options before any key is read. Assembling existing signatures needs no journal. */
 function journalPath(values: OptionValues, signing: boolean): string | undefined {
   const path = text(values, "journal");
-  const unsafe = values["unsafe-no-journal"] === true;
-  if (path !== undefined && unsafe) throw new SignerError("--journal and --unsafe-no-journal are exclusive");
-  if (path === "") throw new SignerError("--journal must name a file");
-  if (path === undefined && signing && !unsafe) {
-    throw new SignerError("--journal FILE is required to sign: --unsafe-no-journal gives up the protection against conflicting signatures");
+  if (path === undefined) {
+    if (signing && values["unsafe-no-journal"] !== true) {
+      throw new SignerError("--journal FILE is required to sign: --unsafe-no-journal gives up the protection against conflicting signatures");
+    }
+    return undefined;
   }
-  if (path === undefined) return undefined;
-  const file = resolve(path);
+  const name = basename(path);
+  if (name === "." || name === ".." || path.endsWith("/") || path.endsWith(sep)) {
+    throw new SignerError("--journal must name a file");
+  }
   try {
-    return join(realpathSync(dirname(file)), basename(file));
+    return join(realpathSync.native(dirname(path)), name);
   } catch (cause) {
     throw new GlauxError(`cannot resolve the directory named by --journal${errno(cause)}`);
   }
 }
 
+function journalStat(path: string): BigIntStats | undefined {
+  try {
+    const stat = regularStat(path, "the journal");
+    checkJsonSize(stat.size, "the journal");
+    return stat;
+  } catch (cause) {
+    if (errorCode(cause) === "ENOENT") return undefined;
+    throw cause;
+  }
+}
+
 function reserveRecord(path: string, record: PqCertJournalRecord | MigraJournalRecord): JournalStatus {
   try {
-    const answer = new FileJournalStore(path).reserveOrVerify(record);
+    const store = new FileJournalStore(path, { requireExisting: journalStat(path) !== undefined });
+    // The shared store creates its files with mode 0600. Keep those owner bits available during the synchronous write.
+    const mask = process.umask();
+    const privateMask = mask & ~0o600;
+    if (privateMask !== mask) process.umask(privateMask);
+    let answer;
+    try {
+      answer = store.reserveOrVerify(record);
+    } finally {
+      if (privateMask !== mask) process.umask(mask);
+    }
     if (answer.payloadHash !== record.payloadHash) {
       throw new EquivocationError("the journal holds another payload for this operation: nothing was signed");
     }
@@ -396,30 +506,12 @@ function encodeSpendJournal(entries: ReadonlyMap<string, string>): string {
   return JSON.stringify({ ...body, checksum: hashText(JSON.stringify(body)) }) + "\n";
 }
 
-function readSpendJournal(path: string): Map<string, Hex32> {
-  let link;
-  try {
-    link = lstatSync(path);
-  } catch (cause) {
-    if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") return new Map();
-    throw cause;
-  }
-  if (!link.isFile() || link.nlink !== 1) throw new GlauxError("the journal must be a regular file with a single link");
-
-  const fd = openSync(path, READ_REGULAR);
-  let raw: string;
-  try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.dev !== link.dev || stat.ino !== link.ino) {
-      throw new GlauxError("the journal changed while it was opened");
-    }
-    raw = readFileSync(fd, "utf8");
-  } finally {
-    closeSync(fd);
-  }
-
+function readSpendJournal(path: string, previous: BigIntStats | undefined): Map<string, Hex32> {
   const entries = new Map<string, Hex32>();
+  if (previous === undefined) return entries;
+  const bytes = readJsonFile(path, previous, "the journal");
   try {
+    const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
     const document = requireRecord(JSON.parse(raw), "journal");
     for (const entry of list(document.entries, "entries")) {
       const [position, digest] = list(entry, "entry");
@@ -440,6 +532,49 @@ function readSpendJournal(path: string): Map<string, Hex32> {
   return entries;
 }
 
+function verifySpendPath(path: string, previous: BigIntStats): void {
+  const current = journalStat(path);
+  if (current?.dev !== previous.dev || current.ino !== previous.ino || current.ctimeNs !== previous.ctimeNs) {
+    throw new GlauxError("the journal changed before the reservation could be confirmed");
+  }
+}
+
+function writeSpendJournal(path: string, previous: BigIntStats | undefined, data: string): void {
+  checkJsonSize(BigInt(Buffer.byteLength(data)), "the journal");
+  const temp = `${path}.${randomUUID()}.tmp`;
+  const fd = openSync(temp, "wx", 0o600);
+  try {
+    let synced = false;
+    try {
+      fchmodSync(fd, 0o600);
+      writeFileSync(fd, data);
+      fsyncSync(fd);
+      synced = true;
+    } finally {
+      try {
+        closeSync(fd);
+      } catch (cause) {
+        if (synced) throw cause;
+      }
+    }
+    if (previous === undefined) {
+      // Publish a complete new journal without replacing a file that appeared after the initial read.
+      linkSync(temp, path);
+      unlinkSync(temp);
+    } else {
+      verifySpendPath(path, previous);
+      renameSync(temp, path);
+    }
+  } catch (cause) {
+    try {
+      unlinkSync(temp);
+    } catch {
+      // Preserve the write, sync or rename failure.
+    }
+    throw cause;
+  }
+}
+
 /**
  * Hold one digest per account, network and nonce. `FileJournalStore` records the operations that travel between
  * networks and has no record for a spend, so spends are kept in a separate file with the same write discipline.
@@ -455,12 +590,14 @@ function reserveSpend(file: string, position: string, digest: Hex32): JournalSta
   let completed = false;
   try {
     closeSync(fd);
-    const entries = readSpendJournal(file);
+    const previous = journalStat(file);
+    const entries = readSpendJournal(file, previous);
     const held = entries.get(position);
     if (held !== undefined && held !== digest) {
       throw new EquivocationError(`the journal already holds a different spend for ${position}: nothing was signed`);
     }
-    if (held === undefined) replace(file, encodeSpendJournal(entries.set(position, digest)));
+    if (held === undefined) writeSpendJournal(file, previous, encodeSpendJournal(entries.set(position, digest)));
+    else if (previous !== undefined) verifySpendPath(file, previous);
     // A rename can be visible before its directory is synced: an identical retry syncs it again.
     syncDirectory(file);
     completed = true;
@@ -545,7 +682,7 @@ function collectPair(
   if (indexA !== undefined && indexA === indexB) {
     throw new SignerError("indexA and indexB must be two different reserve slots");
   }
-  const signing = SIDES.map(([, side]) => hasSecret(values, `-${side}`)).includes(true);
+  const signing = SIDES.some(([, side]) => hasSecret(values, `-${side}`));
   const path = journalPath(values, signing);
   const sigs: PqSig[] = [];
   const keys: { readonly key: LoadedKey; readonly index: number }[] = [];
@@ -557,7 +694,6 @@ function collectPair(
       const publicKey = input[`pk${label}`];
       const pk = publicKey === undefined ? undefined : word(publicKey, pkName);
       if (supplied === undefined && !secret) continue;
-      if (supplied !== undefined && secret) throw new SignerError(`give a key or --sig-${side} for side ${label}, not both`);
       const index = label === "A" ? indexA : indexB;
       if (index === undefined) throw new CodecError(`input.index${label} is required for side ${label}`);
       const expected = reserve.keyIds[index] as Hex32;
@@ -886,32 +1022,50 @@ const COMMANDS: ReadonlyMap<string, Command> = new Map<string, Command>([
   ["pq-spend", { options: PAIR_OPTIONS, run: pqSpend }],
 ]);
 
+function diagnostic(error: unknown): string {
+  const message = error instanceof GlauxError ? error.message : "cannot complete pq-recovery";
+  if (/ has an unknown field:| is not a field of | is not a (?:role|pin) of the deployment$/.test(message)) {
+    return "the JSON input contains an unknown field";
+  }
+  return message.replace(URL_TEXT, "[redacted URL]").replace(LONG_HEX, "[redacted]")
+    .replace(/\bmanifest\.chains\.[a-z0-9_-]+/g, "manifest.chains.<network>")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ");
+}
+
 /** Run `pq-recovery` with the arguments after its name and return the exit code. */
 export async function pqRecovery(argv: readonly string[], jsonLine: (value: unknown) => string): Promise<number> {
+  const wantsJson = optionArguments(argv).includes("--json");
+  const printHelp = (): number => {
+    console.log(wantsJson ? jsonLine({ help }) : help);
+    return 0;
+  };
   try {
     const [name = "", ...rest] = argv;
-    if (rest.length === 0 && (name === "--help" || name === "-h")) {
-      console.log(help);
-      return 0;
+    if (name === "--help" || name === "-h" || name === "--json") {
+      const { values, positionals } = parseCommandLine(argv, COMMON_OPTIONS);
+      if (values.help === true && positionals.length === 0) return printHelp();
     }
     const command = COMMANDS.get(name);
     if (command === undefined) throw new CodecError("expected a pq-recovery subcommand: plan, pq-cert, migra or pq-spend");
     const { values, positionals } = parseCommandLine(rest, command.options);
+    checkConflicts(values);
     if (values.help === true) {
-      console.log(help);
-      return 0;
+      if (positionals.length !== 0) throw new CodecError("--help takes no input path");
+      return printHelp();
     }
     const [path] = positionals;
-    if (path === undefined || positionals.length !== 1) throw new CodecError("supply exactly one input: <input.json|->");
+    if (path === undefined || path === "" || path.includes("\0") || positionals.length !== 1) {
+      throw new CodecError("supply exactly one input: <input.json|->");
+    }
     const report = command.run(await readInput(path), values);
     console.log(values.json === true ? jsonLine(report.json) : report.text.join("\n"));
     return 0;
   } catch (error) {
     const conflict = error instanceof EquivocationError;
     const status = conflict ? "EQUIVOCATION" : "ERROR";
-    const message = (error instanceof Error ? error.message : "invalid input").replace(LONG_HEX, "[redacted]");
-    if (argv.includes("--json")) console.log(jsonLine({ status, error: message }));
-    else console.error(`pq_recovery: ${status} (${message.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")})`);
+    const message = diagnostic(error);
+    if (wantsJson) console.log(jsonLine({ status, error: message }));
+    else console.error(`pq_recovery: ${status} (${message})`);
     return conflict ? 1 : 2;
   }
 }

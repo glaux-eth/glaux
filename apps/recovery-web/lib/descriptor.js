@@ -79,6 +79,8 @@
       } else if (previous && (snapshot.update_nonce < previous.update_nonce ||
           snapshot.pq_epoch < previous.pq_epoch || (previous.mode_pq && !snapshot.mode_pq))) {
         mismatch();
+      } else if (previous?.mode_pq && snapshot.update_nonce !== previous.update_nonce) {
+        fail("state-mismatch", `snapshot of ${G.chainName(chainId)} at block ${blockNumber}: update_nonce changed after MIGRA`);
       }
       if (upgrade !== undefined && latestUpgrade &&
           (!upgrade || upgrade.epoch < latestUpgrade.epoch ||

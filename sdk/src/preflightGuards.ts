@@ -47,6 +47,7 @@ import {
   hashText,
   readPlainArray,
   readPlainObject,
+  type Snapshot,
   requireAddress,
   requireBytes,
   requireSmallUint,
@@ -84,9 +85,10 @@ export const EIP7851_DELEGATION_PREFIX = "0xef0101";
 export const DELEGATION_DESIGNATOR_LENGTH = 3 + ADDRESS_LENGTH;
 /** EIP-7708 emits native ETH transfer logs from this address. */
 export const EIP7708_SYSTEM_ADDRESS: Address = "0xfffffffffffffffffffffffffffffffffffffffe";
+const ZERO_PADDED_NATIVE_TRANSFER_EMITTER: Address = "0x000000000000000000000000000000000000fffe";
 // Apply the same native outflow checks to the zero-padded 0xfffe emitter.
 const NATIVE_TRANSFER_EMITTERS = new Set<Address>([
-  EIP7708_SYSTEM_ADDRESS, "0x000000000000000000000000000000000000fffe",
+  EIP7708_SYSTEM_ADDRESS, ZERO_PADDED_NATIVE_TRANSFER_EMITTER,
 ]);
 
 const TRANSFER_TOPIC = hashText("Transfer(address,address,uint256)");
@@ -100,6 +102,7 @@ const SENTINEL_ADDRESSES: ReadonlyMap<string, string> = new Map([
   [`0xdead${"0".repeat(16)}42069420694206942069`, "a well-known burn address"],
   [`0x${"f".repeat(40)}`, "the all-ones sentinel address"],
   [EIP7708_SYSTEM_ADDRESS, "the EIP-7708 system address"],
+  [ZERO_PADDED_NATIVE_TRANSFER_EMITTER, "the zero-padded EIP-7708 system address"],
   [`0x${"e".repeat(40)}`, "the native-asset placeholder used by token routers, not an account"],
   [`0x7702${"0".repeat(36)}`, "the ERC-4337 EIP-7702 initCode marker, not an account"],
 ]);
@@ -114,6 +117,45 @@ function reservedAddressReason(address: Address): string | undefined {
     return "a precompile address (0x01 through 0x100 inclusive)";
   }
   return SENTINEL_ADDRESSES.get(address);
+}
+
+/** @internal Read a sweep record without exposing unknown keys or errors from reflection traps. */
+export function readSweepObject(value: unknown, allowed: readonly string[], name: string, owner: string): Snapshot {
+  try {
+    return readPlainObject(value, allowed, name, owner);
+  } catch (error) {
+    if (error instanceof CodecError) {
+      const suffix = ` is not a field of ${owner}`;
+      if (error.message.endsWith(suffix) && error.message !== `${name}.__proto__${suffix}`) {
+        throw new CodecError(`${name} contains a key that${suffix}`);
+      }
+      if (Object.hasOwn(error, "cause")) throw new CodecError(error.message);
+    }
+    throw error;
+  }
+}
+
+/** @internal Read a sweep array without attaching errors from reflection traps. */
+export function readSweepArray(value: unknown, name: string, maxLength: number): readonly unknown[] {
+  try {
+    return readPlainArray(value, name, maxLength);
+  } catch (error) {
+    if (error instanceof CodecError && Object.hasOwn(error, "cause")) throw new CodecError(error.message);
+    throw error;
+  }
+}
+
+/** @internal Require canonical bytes and distinguish empty views from detached or out-of-bounds views. */
+export function readSweepBytes(value: unknown, name: string): Uint8Array {
+  const bytes = requireBytes(value, name);
+  if (bytes.length === 0 && ArrayBuffer.isView(value)) {
+    try {
+      Uint8Array.prototype.values.call(value);
+    } catch {
+      throw new CodecError(`${name} must be a readable Uint8Array`);
+    }
+  }
+  return bytes;
 }
 
 function addressFromValue(value: bigint): Address {
@@ -138,7 +180,7 @@ function readAddressList(value: unknown, name: string): Address[] {
   if (value === undefined) {
     return [];
   }
-  return readPlainArray(value, name, MAX_ADDRESS_LIST).map((item, index) => requireAddress(item, `${name}[${index}]`));
+  return readSweepArray(value, name, MAX_ADDRESS_LIST).map((item, index) => requireAddress(item, `${name}[${index}]`));
 }
 
 /** What is wrong with `code` as an EIP-7702 delegation designator, as a verb phrase, or `undefined`. */
@@ -229,7 +271,7 @@ export function assertNotPoisonedAddress(params: AddressPoisoningParams): Addres
 }
 
 function evaluatePoisoning(params: unknown): { readonly candidate: Address; readonly verdict: AddressPoisoningVerdict } {
-  const record = readPlainObject(params, POISONING_FIELDS, "params", "address poisoning parameters");
+  const record = readSweepObject(params, POISONING_FIELDS, "params", "address poisoning parameters");
   const candidate = requireAddress(record["candidate"], "params.candidate");
   const references = readAddressList(record["references"], "params.references");
   const expected = optionalAddress(record["expected"], "params.expected");
@@ -338,12 +380,12 @@ export function assertSafeDestination(params: SafeDestinationParams): Address {
 }
 
 function evaluateDestination(params: unknown): { readonly destination: Address; readonly verdict: SafeDestinationVerdict } {
-  const record = readPlainObject(params, DESTINATION_FIELDS, "params", "safe destination parameters");
+  const record = readSweepObject(params, DESTINATION_FIELDS, "params", "safe destination parameters");
   const destination = requireAddress(record["destination"], "params.destination");
   const knownL1Contracts = readAddressList(record["knownL1Contracts"], "params.knownL1Contracts");
   const code = record["destinationCode"] === undefined
     ? undefined
-    : requireBytes(record["destinationCode"], "params.destinationCode");
+    : readSweepBytes(record["destinationCode"], "params.destinationCode");
   const allowDelegated = optionalBoolean(record["allowDelegated"], "params.allowDelegated");
 
   const reasons: string[] = [];
@@ -377,10 +419,8 @@ function evaluateDestination(params: unknown): { readonly destination: Address; 
       if (delegate === destination) {
         reasons.push(`destination ${destination} delegates to itself`);
       }
-      const delegateReserved = reservedAddressReason(delegate);
-      if (delegateReserved !== undefined) {
-        reasons.push(`destination ${destination} delegates to ${delegate}, which is ${delegateReserved}`);
-      }
+      const delegateFault = sweepAddressFault(delegate, knownL1Contracts);
+      if (delegateFault !== undefined) reasons.push(`destination ${destination} delegates to ${delegate}, which is ${delegateFault}`);
     }
   }
 
@@ -403,7 +443,7 @@ export type DelegationDesignator =
 
 /** Classify raw account code and extract the nonzero delegate of an exact 23-byte designator. */
 export function parseDelegationDesignator(code: BytesLike): DelegationDesignator {
-  const bytes = requireBytes(code, "code");
+  const bytes = readSweepBytes(code, "code");
   if (bytes[0] !== 0xef) return Object.freeze({ kind: "none", delegate: null });
   if (!hasDelegationPrefix(bytes) || bytes.length !== DELEGATION_DESIGNATOR_LENGTH ||
       (bytes[2] !== 0x00 && bytes[2] !== 0x01)) {
@@ -426,12 +466,22 @@ export function classifyDelegationPrefix(code: BytesLike): DelegationPrefix {
  * oversized code included, throws `CodecError`.
  */
 export function parseEip7702Designator(code: BytesLike, name = "code"): Address {
-  const bytes = requireBytes(code, name);
+  const field = name === "params.accountCode" || name === "params.sourceCode" ? name : "code";
+  const bytes = readSweepBytes(code, field);
   const fault = designatorFault(bytes);
   if (fault !== undefined) {
-    throw new CodecError(`${name} is not an EIP-7702 delegation designator: it ${fault}`);
+    throw new CodecError(`${field} is not an EIP-7702 delegation designator: it ${fault}`);
   }
-  return bytesToHex(bytes.slice(3));
+  return bytesToHex(bytes.subarray(3));
+}
+
+function sweepAddressFault(address: Address, knownL1Contracts: readonly Address[] = []): string | undefined {
+  const reserved = reservedAddressReason(address);
+  if (reserved !== undefined) return reserved;
+  const l1Source = undoL1ToL2Alias(address);
+  if (l1Source === ZERO_ADDRESS) return "the L1-to-L2 alias of the zero address";
+  if (knownL1Contracts.includes(l1Source)) return "the L1-to-L2 alias of a known L1 contract";
+  return undefined;
 }
 
 export interface Eip7702DelegatePinParams {
@@ -463,7 +513,7 @@ const PIN_FIELDS: readonly string[] = ["accountCode", "delegateCode", "expectedD
  * Read both codes at one pinned block: reads at `latest` may straddle a re-delegation.
  */
 export function verifyEip7702DelegatePin(params: Eip7702DelegatePinParams): Eip7702DelegatePin {
-  const record = readPlainObject(params, PIN_FIELDS, "params", "an EIP-7702 delegate pin");
+  const record = readSweepObject(params, PIN_FIELDS, "params", "an EIP-7702 delegate pin");
   if (record["expectedDelegateCodeHash"] === undefined) {
     throw new CodecError("params.expectedDelegateCodeHash is required: an unpinned delegate is refused");
   }
@@ -471,14 +521,16 @@ export function verifyEip7702DelegatePin(params: Eip7702DelegatePinParams): Eip7
   if (pin === ZERO_WORD || pin === EMPTY_CODE_HASH) {
     throw new CodecError("params.expectedDelegateCodeHash must pin non-empty code, not the zero word or the empty code hash");
   }
-  const accountCode = requireBytes(record["accountCode"], "params.accountCode");
-  const delegateCode = requireBytes(record["delegateCode"], "params.delegateCode");
+  const accountCode = readSweepBytes(record["accountCode"], "params.accountCode");
+  const delegateCode = readSweepBytes(record["delegateCode"], "params.delegateCode");
   const expectedDelegate = optionalAddress(record["expectedDelegate"], "params.expectedDelegate");
 
   if (accountCode.length === 0) {
     throw new CommitmentError("account is not delegated: its code is empty");
   }
   const delegate = parseEip7702Designator(accountCode, "params.accountCode");
+  const fault = sweepAddressFault(delegate);
+  if (fault !== undefined) throw new CommitmentError(`delegate ${delegate} is ${fault}`);
   if (expectedDelegate !== undefined && delegate !== expectedDelegate) {
     throw new CommitmentError(`account delegates to ${delegate}, not the expected delegate ${expectedDelegate}`);
   }
@@ -488,9 +540,12 @@ export function verifyEip7702DelegatePin(params: Eip7702DelegatePinParams): Eip7
   if (hasDelegationPrefix(delegateCode)) {
     throw new CommitmentError(`delegate ${delegate} has a delegation prefix (0xef01): chained delegation is refused`);
   }
+  if (delegateCode.length === 1 && delegateCode[0] === 0xef) {
+    throw new CommitmentError(`delegate ${delegate} has truncated code beginning with 0xef`);
+  }
   const delegateCodeHash = bytesToHex(keccak_256(delegateCode));
   if (delegateCodeHash !== pin) {
-    throw new CommitmentError(`delegate ${delegate} code hash ${delegateCodeHash} does not match the pinned ${pin}`);
+    throw new CommitmentError(`delegate ${delegate} code hash does not match the pinned code hash`);
   }
   return Object.freeze({ delegate, delegateCodeHash });
 }
@@ -606,19 +661,19 @@ function readMinAmount(value: unknown, name: string): bigint {
 }
 
 function readLog(value: unknown, name: string): ReadLog {
-  const record = readPlainObject(value, LOG_FIELDS, name, "a receipt log");
+  const record = readSweepObject(value, LOG_FIELDS, name, "a receipt log");
   return {
     address: requireAddress(record["address"], `${name}.address`),
-    topics: readPlainArray(record["topics"], `${name}.topics`, MAX_LOG_TOPICS).map((topic, index) =>
+    topics: readSweepArray(record["topics"], `${name}.topics`, MAX_LOG_TOPICS).map((topic, index) =>
       requireWord(topic, `${name}.topics[${index}]`),
     ),
-    data: requireBytes(record["data"], `${name}.data`),
+    data: readSweepBytes(record["data"], `${name}.data`),
     removed: optionalBoolean(record["removed"], `${name}.removed`),
   };
 }
 
 function readNative(value: unknown, name: string): NativeExpectation {
-  const record = readPlainObject(value, NATIVE_FIELDS, name, "a native sweep expectation");
+  const record = readSweepObject(value, NATIVE_FIELDS, name, "a native sweep expectation");
   const before = toUint(record["recipientBalanceBefore"], 256, `${name}.recipientBalanceBefore`);
   const after = toUint(record["recipientBalanceAfter"], 256, `${name}.recipientBalanceAfter`);
   const minAmount = readMinAmount(record["minAmount"], `${name}.minAmount`);
@@ -643,21 +698,23 @@ function readNative(value: unknown, name: string): NativeExpectation {
 
 function requireSweepAddress(value: unknown, name: string): Address {
   const address = requireAddress(value, name);
-  if (NATIVE_TRANSFER_EMITTERS.has(address)) {
-    throw new CodecError(`${name} must not be the EIP-7708 system address`);
-  }
+  const fault = sweepAddressFault(address);
+  if (fault !== undefined) throw new CodecError(`${name} is ${fault}`);
   return address;
 }
 
-function readTokenExpectations(value: unknown, name: string): Map<Address, bigint> {
+function readTokenExpectations(value: unknown, account: Address, recipient: Address): Map<Address, bigint> {
   const out = new Map<Address, bigint>();
   if (value === undefined) {
     return out;
   }
-  readPlainArray(value, name, MAX_TOKEN_EXPECTATIONS).forEach((item, index) => {
-    const label = `${name}[${index}]`;
-    const record = readPlainObject(item, TOKEN_FIELDS, label, "an ERC-20 sweep expectation");
+  readSweepArray(value, "params.erc20", MAX_TOKEN_EXPECTATIONS).forEach((item, index) => {
+    const label = `params.erc20[${index}]`;
+    const record = readSweepObject(item, TOKEN_FIELDS, label, "an ERC-20 sweep expectation");
     const token = requireSweepAddress(record["token"], `${label}.token`);
+    if (token === account || token === recipient) {
+      throw new CodecError(`${label}.token must differ from the account and recipient`);
+    }
     if (out.has(token)) {
       throw new CodecError(`${label}.token ${token} is listed twice`);
     }
@@ -762,26 +819,38 @@ function parseTransfer({ address, topics, data }: ReadLog): Transfer | string | 
  * Logs are only as honest as the token contract that emits them. Pin the token addresses.
  */
 export function checkPostSweepState(params: PostSweepStateParams): PostSweepVerdict {
-  const record = readPlainObject(params, SWEEP_FIELDS, "params", "post-sweep state parameters");
+  return evaluatePostSweepState(params);
+}
+
+function evaluatePostSweepState(
+  params: PostSweepStateParams, evidenceRange?: { readonly start: number; readonly end: number },
+  nativeSinkCeiling?: bigint,
+): PostSweepVerdict {
+  const record = readSweepObject(params, SWEEP_FIELDS, "params", "post-sweep state parameters");
   const account = requireSweepAddress(record["account"], "params.account");
   const recipient = requireSweepAddress(record["recipient"], "params.recipient");
   if (account === recipient) {
     throw new CodecError("params.recipient must differ from params.account");
   }
-  const receipt = readPlainObject(record["receipt"], RECEIPT_FIELDS, "params.receipt", "a transaction receipt");
+  const receipt = readSweepObject(record["receipt"], RECEIPT_FIELDS, "params.receipt", "a transaction receipt");
   const status = toUint(receipt["status"], 8, "params.receipt.status");
   if (status > 1n) {
     throw new CodecError(`params.receipt.status must be 0 or 1, got ${status}`);
   }
-  const logs = readPlainArray(receipt["logs"], "params.receipt.logs", MAX_RECEIPT_LOGS).map((log, index) =>
+  const logs = readSweepArray(receipt["logs"], "params.receipt.logs", MAX_RECEIPT_LOGS).map((log, index) =>
     readLog(log, `params.receipt.logs[${index}]`),
   );
-  const finalCode = requireBytes(record["finalAccountCode"], "params.finalAccountCode");
-  const expectedFinalDelegate = optionalAddress(record["expectedFinalDelegate"], "params.expectedFinalDelegate");
-  const allowedNativeSinks = new Set(readAddressList(record["allowedNativeSinks"], "params.allowedNativeSinks"));
+  const finalCode = readSweepBytes(record["finalAccountCode"], "params.finalAccountCode");
+  const expectedFinalDelegate = record["expectedFinalDelegate"] === undefined ? undefined
+    : requireSweepAddress(record["expectedFinalDelegate"], "params.expectedFinalDelegate");
+  if (expectedFinalDelegate === account) throw new CodecError("params.expectedFinalDelegate must differ from params.account");
+  const sinks = record["allowedNativeSinks"];
+  const allowedNativeSinks = new Set(sinks === undefined ? [] :
+    readSweepArray(sinks, "params.allowedNativeSinks", MAX_ADDRESS_LIST)
+      .map((sink, index) => requireSweepAddress(sink, `params.allowedNativeSinks[${index}]`)));
   allowedNativeSinks.add(recipient);
   const native = record["native"] === undefined ? undefined : readNative(record["native"], "params.native");
-  const tokens = readTokenExpectations(record["erc20"], "params.erc20");
+  const tokens = readTokenExpectations(record["erc20"], account, recipient);
   if (native === undefined && tokens.size === 0) {
     throw new CodecError("params.native or a non-empty params.erc20 is required: receipt status alone does not prove a sweep");
   }
@@ -801,8 +870,13 @@ export function checkPostSweepState(params: PostSweepStateParams): PostSweepVerd
     if (fault !== undefined) {
       reasons.push(`account code is neither empty nor a valid EIP-7702 delegation designator: it ${fault}`);
     } else {
-      finalDelegate = bytesToHex(finalCode.slice(3));
-      if (expectedFinalDelegate === undefined) {
+      finalDelegate = bytesToHex(finalCode.subarray(3));
+      const delegateFault = sweepAddressFault(finalDelegate);
+      if (finalDelegate === account) {
+        reasons.push("account delegates to itself");
+      } else if (delegateFault !== undefined) {
+        reasons.push(`account delegates to ${finalDelegate}, which is ${delegateFault}`);
+      } else if (expectedFinalDelegate === undefined) {
         reasons.push(`account still delegates to ${finalDelegate}: the delegation was not cleared`);
       } else if (finalDelegate !== expectedFinalDelegate) {
         reasons.push(`account delegates to ${finalDelegate}, not the expected final delegate ${expectedFinalDelegate}`);
@@ -826,6 +900,7 @@ export function checkPostSweepState(params: PostSweepStateParams): PostSweepVerd
   }
 
   const received = new Map<Address, bigint>();
+  let sentToSinks = 0n;
   logs.forEach((log, index) => {
     const label = `receipt log ${index}`;
     if (log.removed) {
@@ -847,6 +922,8 @@ export function checkPostSweepState(params: PostSweepStateParams): PostSweepVerd
       // Only the supplied balance delta proves receipt of ETH.
       if (!allowedNativeSinks.has(transfer.to)) {
         reasons.push(`${label} shows an unauthorized native outflow of ${bytesToUint(log.data)} wei to ${transfer.to}`);
+      } else if (transfer.to !== recipient) {
+        sentToSinks += bytesToUint(log.data);
       }
       return;
     }
@@ -857,8 +934,13 @@ export function checkPostSweepState(params: PostSweepStateParams): PostSweepVerd
     if (transfer.kind !== "erc20" || !tokens.has(log.address)) {
       return;
     }
+    if (evidenceRange !== undefined && (index < evidenceRange.start || index >= evidenceRange.end)) return;
     received.set(log.address, (received.get(log.address) ?? 0n) + bytesToUint(log.data));
   });
+
+  if (nativeSinkCeiling !== undefined && sentToSinks > nativeSinkCeiling) {
+    reasons.push(`the account sent ${sentToSinks} wei to allowed native sinks, above the planned fee ceiling ${nativeSinkCeiling}`);
+  }
 
   const tokensReceived: PostSweepTokenReceipt[] = [];
   for (const [token, minAmount] of tokens) {
@@ -882,7 +964,19 @@ export function checkPostSweepState(params: PostSweepStateParams): PostSweepVerd
 
 /** `checkPostSweepState`, throwing `CommitmentError` when the sweep did not land as expected. */
 export function verifyPostSweepState(params: PostSweepStateParams): PostSweepVerdict {
-  const verdict = checkPostSweepState(params);
+  return verifySweepEvidence(params);
+}
+
+/**
+ * @internal Limit token delivery evidence to the execution range while checking all supplied logs for outflows.
+ * `nativeSinkCeiling` bounds the total ETH sent to allowed sinks other than the recipient. An EntryPoint deposit
+ * can credit any account, so a prefund above the planned fee ceiling is an outflow.
+ */
+export function verifySweepEvidence(
+  params: PostSweepStateParams, evidenceRange?: { readonly start: number; readonly end: number },
+  nativeSinkCeiling?: bigint,
+): PostSweepVerdict {
+  const verdict = evaluatePostSweepState(params, evidenceRange, nativeSinkCeiling);
   if (!verdict.safe) {
     throw new CommitmentError(`post-sweep state check failed: ${verdict.reasons.join("; ")}`);
   }

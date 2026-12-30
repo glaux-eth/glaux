@@ -13,7 +13,8 @@ import { type DeploymentManifest, loadDeploymentManifest } from "../deployments.
 import { upgradeDigestFor } from "../digests.js";
 import { CodecError, CommitmentError } from "../errors.js";
 import { verifyPqPair } from "../signers/index.js";
-import { optionalRecord, requireChainId, requireKnownFields, requireRecord } from "../support.js";
+import { readPlainArray, readPlainObject } from "../strict.js";
+import { requireChainId } from "../support.js";
 import {
   type DerivedHistoryState, type RecoveryDescriptor, decodeDescriptorMigration, deepFreeze,
   parseChangeCertificate, usesLegacyProtocol, validatedRecoveryTimeline,
@@ -103,8 +104,7 @@ type History = ReturnType<typeof validatedRecoveryTimeline>;
 
 function readTarget(input: unknown, index: number): MultichainCopyStatus {
   const name = `targets[${index}]`;
-  const target = requireRecord(input, name);
-  requireKnownFields(target, ["chainId", "anchored", "updateNonce", "pqEpoch", "modePq", "currentRoot", "commitmentHigh",
+  const target = readPlainObject(input, ["chainId", "anchored", "updateNonce", "pqEpoch", "modePq", "currentRoot", "commitmentHigh",
     "upgraded", "module", "moduleCodeHash", "moduleEpoch", "initPolicyHash",
     "coreEpoch", "coreTarget", "coreCodeHash", "schemeAddress", "schemeEpoch", "schemeCodeHash"],
     name, "a copy status");
@@ -164,7 +164,7 @@ function encodeCertificates(batch: readonly PendingCertificate[], modePq: boolea
 
 function matchesCommitment(
   observed: Hex32, classical: DerivedHistoryState, reserve: DerivedHistoryState, modePq: boolean,
-  timeline: History["timeline"],
+  timeline: History["timeline"], latestCommitmentEpoch: number,
 ): boolean {
   if (classical.n === 0) return observed === ZERO_WORD;
   // Ordinary updates and certificates commute. Reopen this nonce against the copy's own reserve.
@@ -173,11 +173,11 @@ function matchesCommitment(
       commitC(classical.n, classical.slotHashes, commitX(root, classical.salt));
     return observed === expected || BigInt(observed) === (BigInt(expected) >> COMMITMENT_SHIFT);
   };
-  if (matches(reserve.pqRoot)) return true;
+  if (reserve.pqEpoch <= latestCommitmentEpoch && matches(reserve.pqRoot)) return true;
   // MIGRA freezes the prefix before any bundled certificates. Later PQ certificates leave it unchanged.
-  // The migration epoch is unknown, so any earlier installed reserve is a possible match.
+  // An earlier installed reserve can match only if the copy could still have been in classical mode then.
   return modePq && timeline.some(({ state }) =>
-    state.pqEpoch > 0 && state.pqEpoch < reserve.pqEpoch && matches(state.pqRoot));
+    state.pqEpoch > 0 && state.pqEpoch < reserve.pqEpoch && state.pqEpoch <= latestCommitmentEpoch && matches(state.pqRoot));
 }
 
 function matchesModule(target: MultichainCopyStatus, state?: DerivedHistoryState, migrated?: Migra): boolean {
@@ -298,6 +298,10 @@ function planCopy(
   let classical = birthState;
   let reserve = birthState;
   if (target.anchored) {
+    const pqSnapshots = target.modePq ? descriptor.snapshots.filter(s => s.chain_id === chainId && s.mode_pq) : [];
+    if (pqSnapshots.some(s => s.update_nonce !== target.updateNonce)) {
+      return diverged("The reported update nonce disagrees with a PQ snapshot of the same chain");
+    }
     const configAtNonce = timeline.find(({ state }) => state.updateNonce === target.updateNonce);
     const reserveAtEpoch = timeline.find(({ state }) => state.pqEpoch === target.pqEpoch);
     if (!configAtNonce || !reserveAtEpoch) return diverged("Target counters are outside the signed history");
@@ -322,9 +326,11 @@ function planCopy(
     if (target.currentRoot !== undefined && target.currentRoot !== reserve.pqRoot) {
       return diverged("The reported PQ root disagrees with the signed history at the target epoch");
     }
-    if (target.commitmentHigh !== undefined &&
-        !matchesCommitment(target.commitmentHigh, classical, reserve, effectiveModePq, timeline)) {
-      return diverged("The reported classical configuration commitment disagrees with the signed history at the target update nonce");
+    if (target.commitmentHigh !== undefined) {
+      const latestCommitmentEpoch = pqSnapshots.reduce((epoch, snapshot) => Math.min(epoch, snapshot.pq_epoch), reserve.pqEpoch);
+      if (!matchesCommitment(target.commitmentHigh, classical, reserve, effectiveModePq, timeline, latestCommitmentEpoch)) {
+        return diverged("The reported classical configuration commitment disagrees with the signed history at the target update nonce");
+      }
     }
     if (target.modePq && reserve.keyIds.filter(id => id !== ZERO_WORD).length < 2) {
       return diverged("Migration requires two keys in the reserve");
@@ -438,9 +444,9 @@ export function planMultichainFanout(
   targets: readonly MultichainCopyStatus[],
   options?: MultichainFanoutOptions,
 ): MultichainFanoutPlan {
-  const fields = optionalRecord(options, "options", [
+  const fields = readPlainObject(options === undefined ? {} : options, [
     "trustedManifest", "allowNonCanonical", "eagerMigra", "migraCalldata", "upgradeCalldata", "now",
-  ]);
+  ], "options", "multichain fanout options");
   const allow = fields.allowNonCanonical;
   if (allow !== undefined && typeof allow !== "boolean") throw new CodecError("options.allowNonCanonical must be a boolean");
   const manifest = fields.trustedManifest === undefined ? undefined :
@@ -451,13 +457,13 @@ export function planMultichainFanout(
   }
   const explicit = migraCalldata === undefined ? undefined : assertHex(migraCalldata, "options.migraCalldata");
   const timestamp = now === undefined ? undefined : toUint(now, 40, "options.now");
+  const copies = readPlainArray(targets, "targets").map(readTarget);
+  if (new Set(copies.map(copy => copy.chainId)).size !== copies.length) throw new CodecError("Duplicate chainId in targets");
   const history = validatedRecoveryTimeline(descriptor, manifest, explicit);
   const migration = eagerMigra || explicit !== undefined ?
     prepareMigration(history, explicit) : undefined;
   const upgrade = upgradeCalldata === undefined ? undefined :
     verifyUpgrade(history, assertHex(upgradeCalldata, "options.upgradeCalldata"), timestamp);
-  if (!Array.isArray(targets)) throw new CodecError("targets must be an array of copy statuses");
-  const plannedTargets = Array.from(targets, (target, index) =>
-    planCopy(history, readTarget(target, index), migration, upgrade));
+  const plannedTargets = copies.map(copy => planCopy(history, copy, migration, upgrade));
   return deepFreeze({ account: history.descriptor.account, targets: plannedTargets });
 }
