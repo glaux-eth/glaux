@@ -21,7 +21,8 @@ Every check is a read-only JSON-RPC request. For each requested network:
 - `sha256_precompile`: `0x02` returns the SHA-256 digest of the empty input;
 - `block_gas_limit`: the `gasLimit` of the latest block is at least 6,000,000.
   When the `CALL` probe detects repricing, a read-only creation estimate
-  measures the extra gas to deposit a runtime the size of `GlauxAccount`.
+  measures the extra gas to deposit the largest core runtime of the selected
+  manifest (22,956 bytes when the size is unknown).
   Its increase over reference pricing raises the floor. An unavailable
   estimate in this case fails the check. Below 16,777,216, the
   capacity of a full 16-signature post-quantum recovery, the network passes with
@@ -147,10 +148,13 @@ SHA256_PRECOMPILE = "0x0000000000000000000000000000000000000002"
 SHA256_EMPTY_DIGEST = "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 #: Smallest block gas limit for the core deployment and an account creation at reference pricing.
 MIN_BLOCK_GAS_LIMIT = 6_000_000
-#: PUSH2 22956 PUSH0 RETURN deposits 22,956 zero bytes, the largest core runtime in the candidate manifest.
-DEPLOYMENT_GAS_PROBE = "0x6159ac5ff3"
-#: Reference gas of the probe, including transaction creation, calldata, initcode, memory expansion and code deposit.
-REFERENCE_DEPLOYMENT_PROBE_GAS = 4_647_447
+DEFAULT_RUNTIME_BYTES = 22_956
+# Before deployment, identify the largest runtime by the manifest's GlauxAccount code hash.
+# Sizes are the final RETURN lengths in the k1 and k2 account constructors in deploy/.
+CANDIDATE_RUNTIME_BYTES = {
+    "0x7364195c6178a99525a138d906bbf7b0b4d26da643dd40de376b0a082d5193ad": 22_956,
+    "0x13de6ed88fcab6a7e1d0c620eae419728a9bb8f97bc0abbc3c53bdb55df36297": 22_948,
+}
 #: Block gas limit that fits a full 16-signature post-quantum recovery; a lower one is a warning.
 FULL_RECOVERY_BLOCK_GAS_LIMIT = 16_777_216
 
@@ -463,21 +467,35 @@ def _check_block_gas_limit(call: Callable[[str, list[Any]], Any]) -> Check:
     }
 
 
+def _deployment_probe(runtime_bytes: int) -> tuple[str, int]:
+    """Return PUSH2 <size> PUSH0 RETURN and its reference creation gas."""
+    if not 0 < runtime_bytes <= 0xFFFF:
+        raise ValueError("runtime size outside PUSH2 range")
+    initcode = b"\x61" + runtime_bytes.to_bytes(2, "big") + b"\x5f\xf3"
+    calldata = sum(16 if byte else 4 for byte in initcode)
+    words = (runtime_bytes + WORD - 1) // WORD
+    memory = 3 * words + words**2 // 512
+    # Creation transaction, calldata, one initcode word, PUSH2 + PUSH0, memory and code deposit.
+    reference = 53_000 + calldata + 2 + 5 + memory + 200 * runtime_bytes
+    return "0x" + initcode.hex(), reference
+
+
 def _scale_block_gas_floor(
-    call: Callable[[str, list[Any]], Any], detail: dict[str, Any], call_overhead: dict[str, Any]
+    call: Callable[[str, list[Any]], Any], detail: dict[str, Any], call_overhead: dict[str, Any], runtime_bytes: int
 ) -> bool:
     """Add the measured change in creation gas to the reference deployment budget."""
     prices = (call_overhead.get(name) for name in ("state_creation_call_gas", "cold_access_gas"))
     if any(price and price["measured"] > price["reference"] for price in prices):
         try:
-            estimate = _quantity(call("eth_estimateGas", [{"data": DEPLOYMENT_GAS_PROBE}]))
+            probe, reference = _deployment_probe(runtime_bytes)
+            estimate = _quantity(call("eth_estimateGas", [{"data": probe}]))
             if estimate == 0:
                 raise ValueError("gas estimate must be positive")
         except (RpcError, ValueError) as exc:
             detail["error"] = f"deployment gas estimate unavailable ({exc})"
             return False
         detail["creation_estimate"] = estimate
-        detail["minimum"] += max(0, estimate - REFERENCE_DEPLOYMENT_PROBE_GAS)
+        detail["minimum"] += max(0, estimate - reference)
     return detail["gas_limit"] >= detail["minimum"]
 
 
@@ -803,8 +821,11 @@ def qualify_network(
         return head[0] > 0, {"head": head[0]}
 
     dag_checks: tuple[tuple[str, Callable[[], Check]], ...] = ()
+    runtime_bytes = DEFAULT_RUNTIME_BYTES
     if manifest is not None:
         nodes, i_address = extract_manifest_nodes(manifest)
+        account_hash = next(node["runtime_codehash"] for node in nodes if node["role"] == "I")
+        runtime_bytes = CANDIDATE_RUNTIME_BYTES.get(account_hash, DEFAULT_RUNTIME_BYTES)
         dag_checks = (
             ("dag_nodes", lambda: _check_dag_nodes(call, nodes)),
             ("account_init_hash", lambda: _check_init_hash(call, i_address)),
@@ -836,6 +857,9 @@ def qualify_network(
         for key in ("valid_reply", "invalid_reply", "reply"):
             if key in detail:
                 detail[key] = redact(detail[key], url)
+        if name == "dag_nodes" and ok:
+            # Only trust lengths after every runtime has matched its manifest hash.
+            runtime_bytes = max(node["bytes"] for node in detail["nodes"])
         if name == "p256_precompile" and detail.get("p256_mode") == "software_fallback":
             if (allow_software_p256 or core_only) and not strict_p256:
                 ok = True
@@ -854,7 +878,7 @@ def qualify_network(
         call_overhead, overhead_warnings = unavailable_call_overhead(redact(str(exc), url))
 
     if "gas_limit" in gas_detail:
-        gas_ok = _scale_block_gas_floor(call, gas_detail, call_overhead)
+        gas_ok = _scale_block_gas_floor(call, gas_detail, call_overhead, runtime_bytes)
     if gas_ok and gas_detail["gas_limit"] < FULL_RECOVERY_BLOCK_GAS_LIMIT:
         warnings.append(
             f"block_gas_limit: the block gas limit of {gas_detail['gas_limit']} is below "
