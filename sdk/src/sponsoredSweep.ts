@@ -371,6 +371,7 @@ function operationLogRange(
 ): { readonly start: number; readonly end: number } | undefined {
   let start = 0;
   let end: number | undefined;
+  let started = false;
   let marked = false;
   for (const [index, log] of logs.entries()) {
     const name = `receiptParams.receipt.logs[${index}]`;
@@ -378,8 +379,13 @@ function operationLogRange(
       if (log.topics.length !== 1 || log.data.length !== 0) {
         throw new CodecError(`${name} is a malformed BeforeExecution event`);
       }
-      if (end !== undefined) throw new CommitmentError(`${name} follows the planned UserOperationEvent`);
+      if (end !== undefined) {
+        // A later handleOps call in the same transaction emits its own marker. It cannot be the first marker.
+        if (!started) throw new CommitmentError(`${name} follows the planned UserOperationEvent`);
+        continue;
+      }
       start = index + 1;
+      started = true;
       marked = true;
       continue;
     }
@@ -453,5 +459,5 @@ export function verifySponsoredSweepReceipt(
       recipientBalanceBefore: toUint(before, 256, "receiptParams.recipientBalanceBefore"),
       recipientBalanceAfter: toUint(after, 256, "receiptParams.recipientBalanceAfter"),
     } }),
-  }, evidenceRange);
+  }, evidenceRange, plan.worstCaseFeeWei);
 }

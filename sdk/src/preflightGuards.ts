@@ -824,6 +824,7 @@ export function checkPostSweepState(params: PostSweepStateParams): PostSweepVerd
 
 function evaluatePostSweepState(
   params: PostSweepStateParams, evidenceRange?: { readonly start: number; readonly end: number },
+  nativeSinkCeiling?: bigint,
 ): PostSweepVerdict {
   const record = readSweepObject(params, SWEEP_FIELDS, "params", "post-sweep state parameters");
   const account = requireSweepAddress(record["account"], "params.account");
@@ -899,6 +900,7 @@ function evaluatePostSweepState(
   }
 
   const received = new Map<Address, bigint>();
+  let sentToSinks = 0n;
   logs.forEach((log, index) => {
     const label = `receipt log ${index}`;
     if (log.removed) {
@@ -920,6 +922,8 @@ function evaluatePostSweepState(
       // Only the supplied balance delta proves receipt of ETH.
       if (!allowedNativeSinks.has(transfer.to)) {
         reasons.push(`${label} shows an unauthorized native outflow of ${bytesToUint(log.data)} wei to ${transfer.to}`);
+      } else if (transfer.to !== recipient) {
+        sentToSinks += bytesToUint(log.data);
       }
       return;
     }
@@ -933,6 +937,10 @@ function evaluatePostSweepState(
     if (evidenceRange !== undefined && (index < evidenceRange.start || index >= evidenceRange.end)) return;
     received.set(log.address, (received.get(log.address) ?? 0n) + bytesToUint(log.data));
   });
+
+  if (nativeSinkCeiling !== undefined && sentToSinks > nativeSinkCeiling) {
+    reasons.push(`the account sent ${sentToSinks} wei to allowed native sinks, above the planned fee ceiling ${nativeSinkCeiling}`);
+  }
 
   const tokensReceived: PostSweepTokenReceipt[] = [];
   for (const [token, minAmount] of tokens) {
@@ -959,11 +967,16 @@ export function verifyPostSweepState(params: PostSweepStateParams): PostSweepVer
   return verifySweepEvidence(params);
 }
 
-/** @internal Limit token delivery evidence to the execution range while checking all supplied logs for outflows. */
+/**
+ * @internal Limit token delivery evidence to the execution range while checking all supplied logs for outflows.
+ * `nativeSinkCeiling` bounds the total ETH sent to allowed sinks other than the recipient. An EntryPoint deposit
+ * can credit any account, so a prefund above the planned fee ceiling is an outflow.
+ */
 export function verifySweepEvidence(
   params: PostSweepStateParams, evidenceRange?: { readonly start: number; readonly end: number },
+  nativeSinkCeiling?: bigint,
 ): PostSweepVerdict {
-  const verdict = evaluatePostSweepState(params, evidenceRange);
+  const verdict = evaluatePostSweepState(params, evidenceRange, nativeSinkCeiling);
   if (!verdict.safe) {
     throw new CommitmentError(`post-sweep state check failed: ${verdict.reasons.join("; ")}`);
   }

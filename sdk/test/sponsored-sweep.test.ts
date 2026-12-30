@@ -638,6 +638,43 @@ test("bundle receipt counts only transfer logs between the planned execution bou
   assert.ok(verify([transfer(), { ...before, address: other }, planned]).safe);
 });
 
+test("a later handleOps call in the same transaction neither invalidates nor supplies delivery evidence", () => {
+  const plan = planSponsoredVaultSweep(sponsored);
+  const later = planSponsoredVaultSweep({ ...sponsored, nonce: 43 });
+  const planned = opEvent(plan);
+  const next = opEvent(later, { nonce: 43n });
+  const before = { address: plan.entryPoint, topics: [hashText("BeforeExecution()")], data: "0x" as const };
+  const verify = (logs: PostSweepLog[]) =>
+    verifySponsoredSweepReceipt(plan, { ...evidence(plan), receipt: { status: 1, logs } });
+  assert.deepEqual(verify([before, transfer(), planned, before, next]).tokensReceived, [{ token, amount: 950n }]);
+  assert.throws(() => verify([before, planned, before, transfer(), next]), /no Transfer/);
+  assert.throws(() => verify([before, transfer(), planned, before, transfer(1n, other), next]), /not to the recipient/);
+  // Without an earlier marker, the logs are out of chain order.
+  assert.throws(() => verify([transfer(), planned, before]), /follows the planned UserOperationEvent/);
+});
+
+test("the self-funded EntryPoint prefund cannot exceed the planned fee ceiling in total", () => {
+  const plan = planSponsoredVaultSweep(tokens);
+  const verify = (...amounts: bigint[]) => verifySponsoredSweepReceipt(plan, {
+    userOpHash: plan.userOpHash, success: true, finalAccountCode: "0x",
+    receipt: { status: 1, logs: [
+      ...amounts.map(amount => transfer(amount, plan.entryPoint, EIP7708_SYSTEM_ADDRESS)), transfer(1000n),
+    ] },
+  });
+  assert.ok(verify(plan.worstCaseFeeWei).safe);
+  assert.throws(() => verify(plan.worstCaseFeeWei + 1n), /above the planned fee ceiling/);
+  assert.throws(() => verify(plan.worstCaseFeeWei, 1n), /above the planned fee ceiling/);
+  // ETH delivered to the vault does not count toward the prefund.
+  const selfFunded = planSponsoredVaultSweep(native);
+  assert.ok(verifySponsoredSweepReceipt(selfFunded, {
+    ...evidence(selfFunded), recipientBalanceAfter: 16_500_012n,
+    receipt: { status: 1, logs: [
+      transfer(selfFunded.worstCaseFeeWei, selfFunded.entryPoint, EIP7708_SYSTEM_ADDRESS),
+      transfer(16_500_000n, vault, EIP7708_SYSTEM_ADDRESS),
+    ] },
+  }).safe);
+});
+
 test("operation evidence rejects dirty bool words and costs above the planned ceiling", () => {
   const plan = planSponsoredVaultSweep(sponsored);
   const boundary = opEvent(plan, { actualGasCost: plan.worstCaseFeeWei });
