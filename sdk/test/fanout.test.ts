@@ -28,6 +28,8 @@ const deploymentFor = (manifest: DeploymentManifest) => ({
 });
 const deployment = deploymentFor(TESTNET_CANDIDATE_MANIFESTS[DEFAULT_PROTOCOL_VERSION]);
 const fresh: MultichainCopyStatus = { chainId: 1n, anchored: false, updateNonce: 0, pqEpoch: 0, modePq: false };
+const onSeparateChains = (...copies: MultichainCopyStatus[]) =>
+  copies.map((copy, index) => ({ ...copy, chainId: BigInt(index + 1) }));
 const target = "0x1111111111111111111111111111111111111111";
 const codeHash = checkModuleCode("0x6000");
 const upgradedCore = {
@@ -146,7 +148,7 @@ const fixture = signedHistory();
 
 test("default plans retain classical transport and freeze all targets, actions and arrays", async () => {
   const { descriptor, migra, copy } = await fixture;
-  const plan = planMultichainFanout({ ...descriptor, migra }, [fresh, copy(5), copy(6)]);
+  const plan = planMultichainFanout({ ...descriptor, migra }, onSeparateChains(fresh, copy(5), copy(6)));
   assert.deepEqual(plan.targets.map(t => t.status), ["catch_up", "synced", "diverged"]);
   assert.deepEqual(plan.targets[0]!.actions.map(a => a.kind), ["initialize", "config", "pq_cert"]);
   assert.ok(Object.isFrozen(plan) && Object.isFrozen(plan.targets));
@@ -158,9 +160,9 @@ test("default plans retain classical transport and freeze all targets, actions a
 
 test("eager migration slices signed certificates and switches subsequent openings to PQ mode", async () => {
   const { withLaterConfig: descriptor, migra, migration, copy } = await fixture;
-  const { targets } = planMultichainFanout({ ...descriptor, migra }, [
+  const { targets } = planMultichainFanout({ ...descriptor, migra }, onSeparateChains(
     fresh, copy(3), copy(4), { ...copy(4), modePq: true }, copy(5),
-  ], { eagerMigra: true });
+  ), { eagerMigra: true });
   const actions = targets[0]!.actions;
   const expected: MultichainFanoutActionKind[] = ["initialize", "config", "pq_cert", "migra", "pq_cert"];
   assert.deepEqual(actions.map(a => a.kind), expected);
@@ -188,7 +190,8 @@ const configOps = (actions: readonly MultichainFanoutAction[]) =>
 test("eager migration drops a REPLACE recorded before the certificate that MIGRA needs", async () => {
   const { withReplace, migra, migration, copy, slotHashes, salt, keyIds } = await fixture;
   // This MIGRA starts at epoch 2, and the certificate that installs epoch 2 is recorded after the REPLACE.
-  const { targets } = planMultichainFanout(withReplace, [fresh, copy(1), copy(2), copy(3)], { eagerMigra: true });
+  const { targets } = planMultichainFanout(withReplace,
+    onSeparateChains(fresh, copy(1), copy(2), copy(3)), { eagerMigra: true });
   assert.deepEqual(targets.map(t => t.actions.map(a => a.kind)), [
     ["initialize", "config", "pq_cert", "migra", "pq_cert"],
     ["pq_cert", "migra", "pq_cert"],
@@ -211,7 +214,7 @@ test("eager migration drops a REPLACE recorded before the certificate that MIGRA
 
   // Without a requested migration the REPLACE is still delivered, even though the descriptor holds a signed MIGRA.
   for (const options of [undefined, { eagerMigra: false }]) {
-    const classical = planMultichainFanout(withReplace, [fresh, copy(1)], options).targets;
+    const classical = planMultichainFanout(withReplace, onSeparateChains(fresh, copy(1)), options).targets;
     assert.deepEqual(classical.map(t => t.actions.map(a => a.kind)), [
       ["initialize", "config", "config", "pq_cert"], ["config", "pq_cert"],
     ]);
@@ -225,7 +228,7 @@ test("eager migration follows INIT_RESERVE immediately and drops the REPLACE aft
     ...migration, opening: { pqEpoch: 1, keyIds }, certificates: [],
     pair: await pair(migraDigest(descriptor.account, root(1), ZERO_ADDRESS, ZERO_WORD, ZERO_WORD)),
   }));
-  const { targets } = planMultichainFanout(withReplace, [fresh, { ...fresh, anchored: true }], { migraCalldata });
+  const { targets } = planMultichainFanout(withReplace, onSeparateChains(fresh, { ...fresh, anchored: true }), { migraCalldata });
   assert.deepEqual(targets.map(t => t.actions.map(a => a.kind)), [
     ["initialize", "config", "migra", "pq_cert"], ["config", "migra", "pq_cert"],
   ]);
@@ -264,7 +267,7 @@ test("a PQ mode copy with a lower update nonce skips closed updates and takes th
   const current = { ...copy(5), modePq: true, commitmentHigh: copy(4).commitmentHigh! };
   assert.ok(migrated.updateNonce < withReplace.updates.length);
   for (const options of [undefined, { eagerMigra: true }]) {
-    const { targets } = planMultichainFanout(withReplace, [migrated, current], options);
+    const { targets } = planMultichainFanout(withReplace, onSeparateChains(migrated, current), options);
     assert.deepEqual(targets.map(t => t.status), ["catch_up", "synced"]);
     const { actions } = targets[0]!;
     assert.deepEqual(actions.map(a => a.kind), ["pq_cert"]);
@@ -310,10 +313,10 @@ test("migrated copies use the signed migration module and increment the previous
     pair: await pair(migraDigest(descriptor.account, root(4), target, codeHash, triple.initPolicyHash)),
   }));
   const observed = { ...copy(4), modePq: true, ...triple, moduleEpoch: 1 };
-  const { targets } = planMultichainFanout({ ...descriptor, migra: installed }, [
+  const { targets } = planMultichainFanout({ ...descriptor, migra: installed }, onSeparateChains(
     observed, { ...observed, moduleEpoch: 0 }, { ...observed, module: deployment.entry },
     { ...observed, moduleCodeHash: ZERO_WORD }, { ...observed, initPolicyHash: ZERO_WORD },
-  ]);
+  ));
   assert.deepEqual(targets.map(t => t.status), ["catch_up", "diverged", "diverged", "diverged", "diverged"]);
   const actions = targets[0]!.actions;
   assert.deepEqual(actions.map(a => a.kind), ["pq_cert"]);
@@ -325,21 +328,42 @@ test("migrated copies use the signed migration module and increment the previous
   const archived = { ...withLaterConfig, snapshots: [snapshot], migra };
   assert.equal(planMultichainFanout(archived, [afterConfig], { eagerMigra: true }).targets[0]!.status, "catch_up");
   const revoked = { ...afterConfig, module: ZERO_ADDRESS, moduleCodeHash: ZERO_WORD, initPolicyHash: ZERO_WORD };
-  const explicit = planMultichainFanout(archived, [revoked, afterConfig], { migraCalldata: migra });
+  const explicit = planMultichainFanout(archived, onSeparateChains(revoked, afterConfig), { migraCalldata: migra });
   assert.deepEqual(explicit.targets.map(t => t.status), ["catch_up", "diverged"]);
 });
 
 test("migrated copies cannot be behind the signed migration reserve", async () => {
   const { descriptor, migra, copy, second } = await fixture;
   const behind = { ...copy(3), modePq: true };
-  const { targets } = planMultichainFanout({ ...descriptor, migra }, [
+  const { targets } = planMultichainFanout({ ...descriptor, migra }, onSeparateChains(
     behind, { ...behind, ...upgradedCore }, { ...copy(4), modePq: true },
-  ], { upgradeCalldata: wire(second) });
-  for (const plan of targets.slice(0, 2)) {
-    assert.deepEqual(plan, { chainId: 1n, status: "diverged", actions: [],
+  ), { upgradeCalldata: wire(second) });
+  for (const [index, plan] of targets.slice(0, 2).entries()) {
+    assert.deepEqual(plan, { chainId: BigInt(index + 1), status: "diverged", actions: [],
       reason: "Migrated copy PQ epoch is behind the signed migration reserve" });
   }
   assert.equal(targets[2]!.status, "catch_up");
+});
+
+test("an archived PQ snapshot bounds the frozen commitment only on its own chain", async () => {
+  const { descriptor, withLaterConfig, migra, copy, root } = await fixture;
+  const snapshot = (chain_id: bigint) => ({
+    chain_id, block_number: 1n, block_hash: codeHash, update_nonce: 1, pq_epoch: 4,
+    commitment: ZERO_WORD, pq_root: root(4), mode_pq: true, migra,
+  });
+  const migrated = { ...copy(5), modePq: true };
+  const { targets } = planMultichainFanout({ ...descriptor, snapshots: [snapshot(1n), snapshot(3n)] },
+    onSeparateChains(migrated, migrated,
+      { ...migrated, commitmentHigh: copy(2).commitmentHigh! }));
+  assert.deepEqual(targets.map(plan => plan.status), ["diverged", "synced", "synced"]);
+  assert.ok(targets.every(plan => plan.actions.length === 0));
+
+  const { commitmentHigh, ...atHead } = migrated;
+  const laterNonce = { ...atHead, updateNonce: 2, module: ZERO_ADDRESS, moduleCodeHash: ZERO_WORD,
+    moduleEpoch: 2, initPolicyHash: ZERO_WORD };
+  const noncePlans = planMultichainFanout({ ...withLaterConfig, migra, snapshots: [snapshot(1n)] },
+    onSeparateChains(laterNonce, laterNonce));
+  assert.deepEqual(noncePlans.targets.map(plan => plan.status), ["diverged", "synced"]);
 });
 
 async function signedLegacyMigration(deployment: RecoveryDescriptor["deployment"], protocol_version: string) {
@@ -379,7 +403,7 @@ test("the pre-v0.4.0 candidate uses legacy MIGRA even with a modern protocol lab
 test("upgrade flushes certificates at the signed reserve", async () => {
   const { descriptor, first, copy } = await fixture;
   const upgradeCalldata = wire(first);
-  const { targets } = planMultichainFanout(descriptor, [fresh, copy(4)], { upgradeCalldata, now: expiry });
+  const { targets } = planMultichainFanout(descriptor, onSeparateChains(fresh, copy(4)), { upgradeCalldata, now: expiry });
   const actions = targets[0]!.actions;
   assert.deepEqual(actions.map(a => a.kind), ["initialize", "config", "pq_cert", "upgrade", "pq_cert"]);
   assert.deepEqual(decodePqCertCalldata(actions[2]!.calldata, false).certificates.map(c => c.opening.pqEpoch), [1, 2]);
@@ -389,9 +413,10 @@ test("upgrade flushes certificates at the signed reserve", async () => {
 
 test("fan-out refuses MIGRA after upgrade and permits migration at or before the upgrade reserve", async () => {
   const { descriptor, first, second, upgrade, migra, copy } = await fixture;
-  const refused = planMultichainFanout(descriptor, [fresh, copy(2)], { upgradeCalldata: wire(first), migraCalldata: migra });
-  for (const plan of refused.targets) {
-    assert.deepEqual(plan, { chainId: 1n, status: "diverged", actions: [],
+  const refused = planMultichainFanout(descriptor, onSeparateChains(fresh, copy(2)),
+    { upgradeCalldata: wire(first), migraCalldata: migra });
+  for (const [index, plan] of refused.targets.entries()) {
+    assert.deepEqual(plan, { chainId: BigInt(index + 1), status: "diverged", actions: [],
       reason: "Cannot emit MIGRA after a core upgrade targeting an earlier PQ epoch" });
   }
   for (const auth of [await upgrade(1, 4), second]) {
@@ -415,11 +440,11 @@ test("an already upgraded classical copy refuses a requested MIGRA", async () =>
 
 test("classical config cannot follow a planned or already activated core upgrade", async () => {
   const { withLaterConfig, copy, first } = await fixture;
-  const { targets } = planMultichainFanout(withLaterConfig, [fresh, { ...copy(3), ...upgradedCore }], {
+  const { targets } = planMultichainFanout(withLaterConfig, onSeparateChains(fresh, { ...copy(3), ...upgradedCore }), {
     upgradeCalldata: wire(first),
   });
-  for (const plan of targets) {
-    assert.deepEqual(plan, { chainId: 1n, status: "diverged", actions: [],
+  for (const [index, plan] of targets.entries()) {
+    assert.deepEqual(plan, { chainId: BigInt(index + 1), status: "diverged", actions: [],
       reason: "Cannot emit classical config updates on an upgraded core" });
   }
 });
@@ -454,13 +479,13 @@ test("pinned routing maps the core and scheme separately and guards upgraded cla
   });
   const { commitmentHigh, ...missing } = lagging;
   const synced = { ...lagging, ...copy(5), coreEpoch: 2 };
-  const { targets } = planMultichainFanout(descriptor, [
+  const { targets } = planMultichainFanout(descriptor, onSeparateChains(
     lagging, synced, { ...synced, coreTarget: deployment.entry }, { ...synced, coreCodeHash: checkModuleCode("0x01") },
     { ...synced, coreEpoch: 3 }, missing, { ...lagging, commitmentHigh: ZERO_WORD }, { ...lagging, coreEpoch: 0 },
     { ...lagging, coreTarget: ZERO_ADDRESS }, { ...lagging, coreCodeHash: EMPTY_CODE_HASH },
     { ...lagging, schemeAddress: ZERO_ADDRESS }, { ...lagging, schemeCodeHash: EMPTY_CODE_HASH },
     { ...missing, modePq: true },
-  ], { upgradeCalldata: wire(second) });
+  ), { upgradeCalldata: wire(second) });
   assert.deepEqual(targets[0]!.actions.map(a => a.kind), ["pq_cert", "upgrade"]);
   assert.equal(decodePqCertCalldata(targets[0]!.actions[0]!.calldata, false).certificates.length, 2);
   assert.equal(targets[1]!.status, "synced");

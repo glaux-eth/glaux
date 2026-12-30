@@ -30,6 +30,8 @@ const deployment = {
 const anchored: MultichainCopyStatus = {
   chainId: 1n, anchored: true, updateNonce: 0, pqEpoch: 0, modePq: false, currentRoot: ZERO_WORD,
 };
+const onSeparateChains = (...copies: MultichainCopyStatus[]) =>
+  copies.map((copy, index) => ({ ...copy, chainId: BigInt(index + 1) }));
 
 async function signedBirth() {
   const signers = [1, 2, 3, 4].map(tag => new Secp256k1RawSigner(new Uint8Array(32).fill(tag)));
@@ -126,22 +128,44 @@ test("signed module forks share the classical commitment but require distinct ob
   assert.equal(validateRecoveryDescriptor(await change(descriptor, fork)).commitment, commitmentHigh);
   const copy = { ...anchored, updateNonce: 1, commitmentHigh };
   const observed = { ...copy, ...triple, moduleEpoch: 1 };
-  const { targets } = planMultichainFanout(history, [
+  const { targets } = planMultichainFanout(history, onSeparateChains(
     anchored, observed, copy, { ...observed, ...fork }, { ...observed, moduleEpoch: 2 },
     { ...observed, module: deployment.entry }, { ...observed, moduleCodeHash: ZERO_WORD },
     { ...copy, ...triple }, { ...observed, upgraded: true }, { ...anchored, ...triple },
-  ]);
+  ));
   assert.deepEqual(targets.map(t => t.status), ["catch_up", "synced", ...Array(8).fill("diverged")]);
   assert.ok(targets.slice(2).every(t => t.actions.length === 0));
   const cleared = await change(history, revoked);
   const after = { ...anchored, updateNonce: 2 };
-  assert.deepEqual(planMultichainFanout(cleared, [observed, after, { ...after, ...revoked, moduleEpoch: 2 }])
+  assert.deepEqual(planMultichainFanout(cleared, onSeparateChains(observed, after, { ...after, ...revoked, moduleEpoch: 2 }))
     .targets.map(t => t.status), ["catch_up", "diverged", "synced"]);
 
   for (const bad of [{ module: ZERO_WORD }, { moduleCodeHash: "0x" }, { initPolicyHash: "0x01" },
     { moduleEpoch: -1 }, { moduleEpoch: 2 ** 32 }, { moduleEpoch: 1n }, { moduleEpoch: 0.1 }, { upgraded: 1 }]) {
     assert.throws(() => planMultichainFanout(descriptor, [{ ...anchored, ...bad } as MultichainCopyStatus]), CodecError);
   }
+});
+
+test("fanout refuses duplicate chains, inherited fields and non-data target entries", async () => {
+  const { descriptor } = await signedBirth();
+  const fresh = { ...anchored, anchored: false };
+  assert.throws(() => planMultichainFanout(descriptor, [anchored, fresh]), /duplicate chainId/);
+  assert.throws(() => planMultichainFanout(descriptor, [Object.create(anchored)]), CodecError);
+  assert.throws(() => planMultichainFanout(descriptor, [anchored], Object.create({ eagerMigra: true })), CodecError);
+  const sparse = new Array<MultichainCopyStatus>(1);
+  assert.throws(() => planMultichainFanout(descriptor, sparse), CodecError);
+  const accessor = Object.defineProperty(sparse, 0, {
+    get: () => assert.fail("target accessor ran"),
+  });
+  assert.throws(() => planMultichainFanout(descriptor, accessor), CodecError);
+  const extra = Object.assign([anchored], { [Symbol.iterator]: function* () { yield fresh; } });
+  assert.throws(() => planMultichainFanout(descriptor, extra), CodecError);
+
+  const supplied = [fresh, { ...anchored, chainId: 2n }];
+  const { targets } = planMultichainFanout(descriptor, supplied);
+  supplied[0]!.chainId = 2n;
+  supplied.pop();
+  assert.deepEqual(targets.map(target => [target.chainId, target.status]), [[1n, "catch_up"], [2n, "synced"]]);
 });
 
 test("fanout requires a canonical word and an empty commitment before anchoring", async () => {
@@ -244,7 +268,8 @@ test("fanout replays INIT_RESERVE, an intervening certificate, REMOVE, then batc
     pair: { a: await reserve[0]!.signPqLeg(0, withModule), b: await reserve[1]!.signPqLeg(1, withModule) },
   }));
   assert.equal(planMultichainFanout(archived, [migrated]).targets[0]!.status, "synced");
-  const branches = planMultichainFanout({ ...history, migra: independent }, [migrated, { ...migrated, modePq: false }]);
+  const branches = planMultichainFanout({ ...history, migra: independent },
+    onSeparateChains(migrated, { ...migrated, modePq: false }));
   assert.deepEqual(branches.targets.map(t => t.status), ["diverged", "synced"]);
   const afterRemove = (epoch: number) => commitC(3, voters.slotHashes.slice(0, 3), commitX(root(epoch), salt2));
   const { targets } = planMultichainFanout(history, [
@@ -354,11 +379,11 @@ test("native PQ module pins survive certificates and protect funding before anch
   assert.equal(head.moduleEpoch, 1);
   const observed = { module, moduleCodeHash, moduleEpoch: 1, initPolicyHash };
   const copy = { ...anchored, modePq: true, pqEpoch: 1, currentRoot: birthRoot };
-  const { targets } = planMultichainFanout(descriptor, [
+  const { targets } = planMultichainFanout(descriptor, onSeparateChains(
     { ...anchored, anchored: false }, copy, { ...copy, ...observed },
     { ...copy, ...observed, pqEpoch: 2, currentRoot: head.pqRoot },
     { ...copy, ...observed, moduleEpoch: 2 },
-  ]);
+  ));
   assert.deepEqual(targets.map(t => t.status), ["catch_up", "diverged", "catch_up", "synced", "diverged"]);
   const birth = decodeBirthSegment(descriptor.birth.segment_bytes);
   for (const clone of ["0x", bytesToHex(cloneRuntime(deployment.implementation))]) {

@@ -2,7 +2,8 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import {
-  closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync,
+  closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { pid } from "node:process";
@@ -23,6 +24,7 @@ import { readPlainObject } from "../strict.js";
 import { requireKnownFields, requireRecord } from "../support.js";
 
 const SCHEMA = "glaux-file-journal/v1";
+const JOURNAL_READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const RECOVERY_OPS = new Map([
   ["ADD", OP_ADD], ["REPLACE", OP_REPLACE], ["REMOVE", OP_REMOVE],
   ["SET_MODULE", OP_SET_MODULE], ["INIT_RESERVE", OP_INIT_RESERVE],
@@ -62,6 +64,16 @@ function recoveryEntry(value: unknown) {
   return { key: `${bytesToHex(account)}:${nonce}`, digest, identity };
 }
 
+function readJournalFile(fd: number, path: string): string {
+  const stat = fstatSync(fd, { bigint: true });
+  if (!stat.isFile() || stat.nlink !== 1n) throw new GlauxError("Journal must be a regular file with a single link");
+  const current = lstatSync(path, { bigint: true });
+  if (current.dev !== stat.dev || current.ino !== stat.ino) {
+    throw new GlauxError("Journal path changed while opening the file");
+  }
+  return readFileSync(fd, "utf8");
+}
+
 /** Read-only snapshot check. Serialize writers across tools and reserve in the SDK journal before signing. */
 export function assertNoRecoveryJournalConflict(recoveryJournalPath: string, intent: RecoveryUpdateIntent): void {
   const account = toHex(intent.account, "account", 20);
@@ -69,7 +81,14 @@ export function assertNoRecoveryJournalConflict(recoveryJournalPath: string, int
   if (!nonce) throw new CodecError("updateNonce must be positive");
   const digest = toHex(intent.configDigest, "configDigest", 32);
   const identity = intent.updateIdentity === undefined ? undefined : toHex(intent.updateIdentity, "updateIdentity", 32);
-  const doc = requireRecord(new JsonScanner(readFileSync(recoveryJournalPath, "utf8")).document(), "journal");
+  const fd = openSync(recoveryJournalPath, JOURNAL_READ_FLAGS);
+  let raw: string;
+  try {
+    raw = readJournalFile(fd, recoveryJournalPath);
+  } finally {
+    closeSync(fd);
+  }
+  const doc = requireRecord(new JsonScanner(raw).document(), "journal");
   requireKnownFields(doc, ["schema", "entries"], "journal", "a recovery journal");
   if (doc.schema !== "glaux-recovery-sign-journal/v1" || !Array.isArray(doc.entries)) {
     throw new CodecError("Invalid recovery sign journal");
@@ -139,6 +158,7 @@ export function replace(path: string, data: string): void {
   const fd = openSync(temp, "wx", 0o600);
   try {
     try {
+      fchmodSync(fd, 0o600);
       writeFileSync(fd, data);
       fsyncSync(fd);
     } finally {
@@ -188,15 +208,9 @@ export class FileJournalStore implements JournalStore {
     let fd: number | undefined;
     let raw: string;
     try {
-      fd = openSync(this.#path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      fd = openSync(this.#path, JOURNAL_READ_FLAGS);
       this.#requireExisting = true;
-      const stat = fstatSync(fd, { bigint: true });
-      if (!stat.isFile() || stat.nlink !== 1n) throw new GlauxError("Journal must be a regular file with a single link");
-      const current = lstatSync(this.#path, { bigint: true });
-      if (current.dev !== stat.dev || current.ino !== stat.ino) {
-        throw new GlauxError("Journal path changed while opening the file");
-      }
-      raw = readFileSync(fd, "utf8");
+      raw = readJournalFile(fd, this.#path);
     } catch (cause) {
       if (!(cause instanceof Error && "code" in cause)) throw cause;
       if (cause.code === "ELOOP") {

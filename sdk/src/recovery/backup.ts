@@ -2,7 +2,7 @@
 /// <reference lib="dom" />
 
 import {
-  type Address, type Hex, type Hex32, assertBytes, assertHex, bytesToHex, hexToBytes, toUint,
+  type Address, type Hex, type Hex32, assertHex, bytesToHex, hexToBytes, toUint,
 } from "../bytes.js";
 import { decodeBirthSegment, decodeUpdateBlock } from "../codec/operations.js";
 import { pqRoot } from "../commitment.js";
@@ -10,6 +10,7 @@ import { OP_INIT_RESERVE, ZERO_WORD } from "../constants.js";
 import { type DeploymentManifest, loadDeploymentManifest } from "../deployments.js";
 import { CodecError, CommitmentError, EquivocationError, SignerError } from "../errors.js";
 import { passphraseKdfInput, passphraseKdfInputsToOpen, validateBackupPassphrase } from "../pqSeed.js";
+import { readPlainArray, requireBytes } from "../strict.js";
 import {
   type RecoveryDescriptor, JsonScanner, parseRecoveryDescriptor, serializeRecoveryDescriptor,
   validateDeployment, validateRecoveryDescriptor,
@@ -45,10 +46,12 @@ function missingPositions(positions: ReadonlySet<number>, head: number): number[
  * because a record is missing, the head in the report is an unverified claim.
  */
 export function verifyEip4444Completeness(descriptor: RecoveryDescriptor): Eip4444Completeness {
-  if (!descriptor || !Array.isArray(descriptor.updates) || !Array.isArray(descriptor.snapshots) ||
-      (descriptor.pq_changes !== undefined && !Array.isArray(descriptor.pq_changes))) {
-    throw new CodecError("invalid recovery descriptor history");
-  }
+  if (!descriptor) throw new CodecError("invalid recovery descriptor history");
+  const snapshots = readPlainArray(descriptor.snapshots, "snapshots") as RecoveryDescriptor["snapshots"];
+  const records = readPlainArray(descriptor.updates, "updates") as RecoveryDescriptor["updates"];
+  const changes = readPlainArray(
+    descriptor.pq_changes === undefined ? [] : descriptor.pq_changes, "pq_changes",
+  ) as RecoveryDescriptor["pq_changes"];
   const updates = new Set<number>();
   const epochs = new Set<number>();
   let headUpdateNonce = 0;
@@ -67,11 +70,11 @@ export function verifyEip4444Completeness(descriptor: RecoveryDescriptor): Eip44
     if (opening.pqEpoch > 0) epochs.add(opening.pqEpoch);
     observeEpoch(opening.pqEpoch, pqRoot(opening.pqEpoch, opening.keyIds));
   }
-  for (const snapshot of descriptor.snapshots) {
+  for (const snapshot of snapshots) {
     headUpdateNonce = Math.max(headUpdateNonce, Number(toUint(snapshot?.update_nonce, 16, "snapshot.update_nonce")));
     observeEpoch(Number(toUint(snapshot?.pq_epoch, 32, "snapshot.pq_epoch")), assertHex(snapshot.pq_root, "pq_root", 32));
   }
-  for (const record of descriptor.updates) {
+  for (const record of records) {
     const nonce = Number(toUint(record?.update_nonce, 16, "update_nonce"));
     if (!nonce) throw new CodecError("update_nonce must be positive");
     headUpdateNonce = Math.max(headUpdateNonce, nonce);
@@ -84,7 +87,7 @@ export function verifyEip4444Completeness(descriptor: RecoveryDescriptor): Eip44
       epochs.add(epoch);
     }
   }
-  for (const change of descriptor.pq_changes ?? []) {
+  for (const change of changes) {
     const epoch = Number(toUint(change?.pq_epoch, 32, "pq_epoch"));
     if (!epoch) throw new CodecError("pq_epoch of a change must be positive");
     headUpdateNonce = Math.max(headUpdateNonce, Number(toUint(change.after_update_nonce, 16, "after_update_nonce")));
@@ -193,7 +196,8 @@ function webCrypto(): Crypto {
 }
 
 async function rawKey(crypto: Crypto, secret: BackupSecret, usage: "encrypt" | "decrypt"): Promise<CryptoKey> {
-  const copy = Uint8Array.from(assertBytes(secret, "AES key", 32));
+  if (typeof secret === "string") throw new CodecError("AES key must be a Uint8Array");
+  const copy = requireBytes(secret, "AES key", 32) as Uint8Array<ArrayBuffer>;
   try {
     return await crypto.subtle.importKey("raw", copy, "AES-GCM", false, [usage]);
   } finally {
@@ -220,7 +224,11 @@ function newPassphraseInput(secret: BackupSecret, allowWeakPassphrase: boolean):
   const passphrase = requirePassphrase(secret);
   let reason: string;
   try {
-    if (!allowWeakPassphrase) validateBackupPassphrase(passphrase);
+    if (!allowWeakPassphrase) {
+      validateBackupPassphrase(passphrase);
+      const normalized = passphrase.normalize("NFKD");
+      if (normalized !== passphrase) validateBackupPassphrase(normalized);
+    }
     return passphraseKdfInput(passphrase);
   } catch (error) {
     // The messages of the policy are fixed text: they repeat nothing of the passphrase.

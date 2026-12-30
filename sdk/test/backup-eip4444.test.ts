@@ -8,7 +8,7 @@ import { create2Address } from "../src/commitment.js";
 import { encodeBirthSegment } from "../src/codec/operations.js";
 import { hashOpeningCommitment } from "../src/codec/primitives.js";
 import { ZERO_ADDRESS, ZERO_WORD } from "../src/constants.js";
-import { TESTNET_CANDIDATE_K2_MANIFEST, deploymentInitHash } from "../src/deployments.js";
+import { TESTNET_CANDIDATE_K1_MANIFEST, TESTNET_CANDIDATE_K2_MANIFEST, deploymentInitHash } from "../src/deployments.js";
 import { birthDigest } from "../src/digests.js";
 import { CodecError, CommitmentError, NonCanonicalManifestError, SignerError } from "../src/errors.js";
 import {
@@ -22,11 +22,11 @@ import { Secp256k1RawSigner } from "../src/signers/secp256k1Raw.js";
 
 const manifest = TESTNET_CANDIDATE_K2_MANIFEST;
 
-async function signedBirth(): Promise<RecoveryDescriptor> {
+async function signedBirth(deployed = manifest, protocol_version = DEFAULT_PROTOCOL_VERSION): Promise<RecoveryDescriptor> {
   const deployment = {
-    deployer: manifest.deployer, implementation: manifest.addresses.I, entry: manifest.addresses.Entry,
-    p256_soft: manifest.addresses.F, slh_verifier: manifest.addresses.V, checks: manifest.addresses.C,
-    cold: manifest.addresses.R, init_hash: deploymentInitHash(manifest),
+    deployer: deployed.deployer, implementation: deployed.addresses.I, entry: deployed.addresses.Entry,
+    p256_soft: deployed.addresses.F, slh_verifier: deployed.addresses.V, checks: deployed.addresses.C,
+    cold: deployed.addresses.R, init_hash: deploymentInitHash(deployed),
   };
   const signers = [1, 2, 3].map(tag => new Secp256k1RawSigner(new Uint8Array(32).fill(tag)));
   const opening = {
@@ -39,7 +39,7 @@ async function signedBirth(): Promise<RecoveryDescriptor> {
     sig: await signer.signDigest(birthDigest(account, commitment, index, signer.slotHash)),
   })));
   return {
-    schema: DESCRIPTOR_SCHEMA, protocol_version: DEFAULT_PROTOCOL_VERSION, deployment, account,
+    schema: DESCRIPTOR_SCHEMA, protocol_version, deployment, account,
     birth: {
       commitment, segment_bytes: bytesToHex(encodeBirthSegment({ opening, curveProofs, pqProofs: [] })),
       anchor: { chain_id: (1n << 200n) + 1n, block_number: 1n, tx_hash: ZERO_WORD },
@@ -80,6 +80,11 @@ test("snapshot heads and certificate positions reveal missing signed records", a
   assert.throws(() => verifyEip4444Completeness({
     ...descriptor, snapshots: [{ ...snapshot, pq_epoch: 0xffff_ffff }],
   }), CodecError);
+
+  const missingBirth = { ...descriptor, birth: { ...descriptor.birth, segment_bytes: "0x" as const } };
+  const hidden = Object.assign([snapshot], { [Symbol.iterator]: function* () {} });
+  assert.throws(() => verifyEip4444Completeness({ ...missingBirth, snapshots: hidden }), CodecError);
+  assert.throws(() => verifyEip4444Completeness({ ...missingBirth, snapshots: new Array(1) }), CodecError);
 });
 
 test("completeness checks optional migration calldata on the descriptor and on snapshots", async () => {
@@ -128,6 +133,34 @@ test("decryption diagnostics do not disclose the authenticated plaintext", async
     assert.equal(err.cause, undefined);
     return true;
   });
+});
+
+test("raw backup keys use their actual 32 bytes and are copied before encryption yields", async () => {
+  const descriptor = await history;
+  const original = new Uint8Array(32).fill(0x55);
+  const supplied = original.slice();
+  Object.defineProperty(supplied, Symbol.iterator, {
+    value: () => new Uint8Array(16).values(),
+  });
+  const pending = encryptRecoveryBackup(descriptor, supplied);
+  supplied.fill(0);
+  const envelope = await pending;
+  assert.deepEqual(await decryptRecoveryBackup(envelope, original), descriptor);
+  await assert.rejects(encryptRecoveryBackup(descriptor, Object.defineProperty(new Uint8Array(16), "length", {
+    value: 32,
+  })), CodecError);
+});
+
+test("backup deployment pinning distinguishes both supported candidate families", async () => {
+  const older = await signedBirth(TESTNET_CANDIDATE_K1_MANIFEST, "0.6.0");
+  const key = new Uint8Array(32);
+  const envelope = await encryptRecoveryBackup(older, key);
+  const policy = { trustedManifest: TESTNET_CANDIDATE_K1_MANIFEST, allowNonCanonical: true };
+  assert.deepEqual(await decryptRecoveryBackup(envelope, key, policy), older);
+  for (const validate of [true, false]) {
+    await assert.rejects(decryptRecoveryBackup(envelope, key, { ...policy, validate, trustedManifest: manifest }),
+      CommitmentError);
+  }
 });
 
 test("passphrase backups interoperate with PBKDF2-SHA256 and AES-256-GCM", async () => {
@@ -193,6 +226,13 @@ test("backup encryption requires a strong passphrase unless explicitly waived", 
   });
   const backup = await encryptRecoveryBackup(descriptor, pin, { ...options, allowWeakPassphrase: true });
   assert.deepEqual(await decryptRecoveryBackup(backup, pin), descriptor);
+
+  const compatibilityForms = "aａ𝐚𝑎𝒂𝓪𝔞𝕒𝖆𝖺𝗮𝘢";
+  assert.equal(compatibilityForms.normalize("NFKD"), "a".repeat(12));
+  await assert.rejects(encryptRecoveryBackup(descriptor, compatibilityForms, options), {
+    name: "CodecError", message: /insufficient character diversity/,
+  });
+  await assert.rejects(encryptRecoveryBackup(descriptor, "　 ", options), CodecError);
 });
 
 test("malformed fields fail decoding and validly shaped tampering fails authentication", async () => {
@@ -205,14 +245,15 @@ test("malformed fields fail decoding and validly shaped tampering fails authenti
     { ...backup, iv: "0x" }, { ...backup, ciphertext: "0x01" }, { ...backup, kdf: "unknown" },
     { ...backup, iv: "0x" + "AA".repeat(12) }, { ...backup, extra: true },
     { ...backup, kdf: "pbkdf2-sha256", salt: bytesToHex(new Uint8Array(16)), iterations: 99_999 },
-    text.replace('"version":1', '"version":0,"version":1'), text + "!", "{",
+    text.replace('"version":1', '"version":0,"version":1'), text.replace('"version":1', '"version":1e0'),
+    text.replace('"version":1', '"version":01'), text + "!", "{",
   ]) {
     await assert.rejects(decryptRecoveryBackup(invalid as EncryptedRecoveryBackup | string, key), CodecError);
   }
   const flip = (hex: Hex): Hex => `0x${hex[2] === "f" ? "0" : "f"}${hex.slice(3)}`;
   for (const modified of [
     { ...backup, account: ZERO_ADDRESS }, { ...backup, iv: flip(backup.iv) },
-    { ...backup, ciphertext: flip(backup.ciphertext) },
+    { ...backup, ciphertext: flip(backup.ciphertext) }, { ...backup, ciphertext: `${backup.ciphertext}00` as Hex },
   ]) {
     await assert.rejects(decryptRecoveryBackup(modified, key), SignerError);
   }
@@ -220,6 +261,8 @@ test("malformed fields fail decoding and validly shaped tampering fails authenti
     await assert.rejects(encryptRecoveryBackup(descriptor, invalidSecret), CodecError);
   }
   await assert.rejects(encryptRecoveryBackup(descriptor, "example backup passphrase", { kdfIterations: 1 }), CodecError);
+  await assert.rejects(encryptRecoveryBackup(descriptor, "example backup passphrase", { kdfIterations: 10_000_001 }),
+    CodecError);
 });
 
 test("descriptor validation defaults on and the authenticated outer account must match the plaintext", async () => {
