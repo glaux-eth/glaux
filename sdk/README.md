@@ -16,7 +16,7 @@ On npm, the `latest` tag for `@glaux-eth/sdk` points to `0.12.0`.
 npm install @glaux-eth/sdk@0.12.0
 ```
 
-Once the `v0.15.0` tag is available, build the SDK from that tag while npm publication of `0.15.0` is pending.
+Build the SDK from the `v0.15.0` tag while npm publication of `0.15.0` is pending.
 
 ```bash
 git clone --branch v0.15.0 --depth 1 https://github.com/glaux-eth/glaux.git
