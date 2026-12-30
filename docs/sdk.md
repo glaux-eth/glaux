@@ -203,7 +203,9 @@ Every call in a signed batch carries a `minCallGas` budget that the keys sign. `
 
 ## ERC-4337
 
-The frozen Glaux core contracts pin `ENTRYPOINT_V07` (also exported as `ENTRYPOINT`). The Glaux user operation builder and signer target that version. [Specification §7.2](spec/spec-part-03.md#72-erc-4337-spending)
+The immutable Glaux core contracts pin `ENTRYPOINT_V07` (also exported as `ENTRYPOINT`). The Glaux user operation builder and signer target that version. [Specification §7.2](spec/spec-part-03.md#72-erc-4337-spending)
+
+`@glaux-eth/sdk/viem` provides a viem-compatible smart account and a bundler client for EntryPoint v0.7. See the [package README](../sdk/README.md#viem-smart-account-and-bundler-client) for usage.
 
 | Function | Purpose |
 | --- | --- |
@@ -328,6 +330,8 @@ Use `resume({ plan, completed })` with the current vault's plan and step IDs fro
 ## Recovery
 
 The recovery modules rebuild an account from non-secret records and public chain data. Every value a provider returns is untrusted and parsed strictly, and every read of one run is pinned to one block. See the [recovery walkthrough](recovery-walkthrough.md) for the procedure.
+
+The offline `glaux-sdk pq-recovery` command plans, signs and assembles recovery operations. See the [package README](../sdk/README.md#post-quantum-recovery-cli) for its subcommands and journal rules.
 
 **Recovery Descriptor.** A descriptor of schema `glaux.recovery-descriptor.v1` (`DESCRIPTOR_SCHEMA`) is a `RecoveryDescriptor`: the deployment (`DeploymentRef`), the birth (`BirthRecord`), the ordered signed updates (`UpdateRecord`), the reserve changes of certificates (`PqChangeRecord`), and one pinned state per network (`NetworkSnapshot`). It holds no key or secret. In a descriptor, `chain_id` and `block_number` are `bigint`.
 
@@ -529,7 +533,9 @@ Weights are exact up to `2^64 - 1`. Pass a `bigint` above `Number.MAX_SAFE_INTEG
 
 ### Policy gate (coaGate)
 
-[`coaGate`](../sdk/src/coaGate.ts) models a rotation gate for small monotone policies over failure domains. It runs offline and builds calldata for the `checkSmallPolicy` and `checkSmallPolicyExact` verifier calls. This repository includes no on-chain contract that implements them. Malformed input raises `CodecError`.
+[`coaGate`](../sdk/src/coaGate.ts) models a rotation gate for small monotone policies over failure domains. It runs offline and builds calldata for the `checkSmallPolicy` and `checkSmallPolicyExact` verifier calls. Malformed input raises `CodecError`.
+
+The opt-in [`GlauxCoa7579Validator`](../src/modules/GlauxCoA7579Validator.sol) makes these calls through `IGlauxCoaPolicyVerifier` when it is installed and when it checks a rotation. Its constructor requires an external verifier and pins that verifier's address and runtime code hash. This repository includes the validator but no verifier contract that implements the checks. The SDK exports no installation or rotation helpers for the validator. [ERC-7579 integration](erc7579-interop.md)
 
 | Constant | Value | Bound |
 | --- | --- | --- |
