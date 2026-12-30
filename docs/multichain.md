@@ -239,7 +239,7 @@ Chain-based recovery requires readable chain history: RPC endpoints that prune l
 
 For the self-service workflow, see [Add an EVM chain](add-a-chain.md).
 
-The six frozen core components are network independent and their constructors do not read the chain ID ([Specification §5.1](spec/spec-part-02.md#51-components-and-addresses)). The opt-in `GlauxArbitrumL1StateRootOracle` intentionally checks `block.chainid` against ArbSys during construction. Account creation is planned on **Ethereum, Base, and Arbitrum**; the final set of supported networks depends on deployment and support.
+The six immutable core contracts are network independent and their constructors do not read the chain ID ([Specification §5.1](spec/spec-part-02.md#51-components-and-addresses)). The opt-in `GlauxArbitrumL1StateRootOracle` intentionally checks `block.chainid` against ArbSys during construction. Account creation is planned on **Ethereum, Base, and Arbitrum**; the final set of supported networks depends on deployment and support.
 
 The [live Tier 1 testnets](#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false) passed deployment checks for the frozen core. Full release qualification, including per-network recovery and delivery tests, live bundler acceptance, and real-device tests, remains open. See the [milestones](milestones.md). The [2026-12-10 deployment records](evidence.md#public-testnet-candidate-deployment-canonical-false) cover the earlier `v0.4.0` core.
 

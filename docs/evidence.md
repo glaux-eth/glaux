@@ -179,6 +179,31 @@ The compiler size report below excludes constructor arguments from both initcode
 | `GlauxPqDailyModule` | 14,091 B | 10,485 B | 17,061 B | 32,091 B |
 | `GlauxPqPolicyModule` | 13,382 B | 11,194 B | 16,085 B | 33,067 B |
 
+## v0.15.0 pre-canonical candidate (k2, local / unbroadcast)
+
+The [k2 manifest](../deploy/glaux-k2-testnet-candidate.json) records the six deterministic NICK CREATE2 addresses with `canonical: false`. The candidate is unbroadcast, with zero deployed chains. Relative to k1, `GlauxCold`, `GlauxAccount`, and `GlauxEntry` have rotated addresses.
+
+| Role | Contract | Candidate address |
+|---|---|---|
+| `F` | `P256SoftVerifier` (`P256Verifier` artifact) | `0xA8Aa7d6525aB427D1A4a51cE2a4b2ad7D97d6EF3` |
+| `V` | `GlauxSlhVerifier` | `0x8E54Ce06A80620061bf0c54251F5F888b800CAf9` |
+| `C` | `GlauxChecks` | `0xD09dfd9DAEF8A1c6b89b54c759351913917D3a2d` |
+| `R` | `GlauxCold` | `0x751d12235d348543E8e1E565653D6A9Af6487909` |
+| `I` | `GlauxAccount` | `0x1F69833dbcf9B90e6aeE54c9a4544b5ec10F5e1d` |
+| `Entry` | `GlauxEntry` | `0x67c2fEEBa3FcB8754A837dD12aDd4F33497c886D` |
+
+`initHash(I) = 0x1b1a2c612736cd0aaa9f16fbbb59d260018880488e56fef9255f62c22625973d`.
+
+The local build artifacts match the runtime and initcode hashes in [`codehash.lock`](../codehash.lock). The candidate manifest includes constructor arguments in its deployment initcode.
+
+| Contract | Runtime | Initcode before arguments |
+|---|---:|---:|
+| `GlauxAccount` | 22,948 B | 23,523 B |
+| `GlauxCold` | 20,775 B | 21,109 B |
+| `GlauxSlhVerifier` | 2,058 B | 2,086 B |
+
+The opt-in `GlauxCoa7579Validator` is outside the core deployment DAG. Its locked artifact measures 13,001 B of runtime and 13,423 B of initcode before arguments.
+
 ## v0.6.0 pre-canonical candidate
 
 The deployment manifest records the frozen six-node NICK CREATE2 DAG and its four testnet deployments with `canonical: false`. The salts are `keccak256("glaux/deploy/v1/" || role)`. The supporting `F` and `V` addresses carry forward from the historical DAG. The other four nodes have new addresses. `Glaux7579Adapter` and `FalconSessionValidator` are optional modules outside the six-node core DAG (see the [v0.8.0 module sizes](#v080-module-sizes) and the current 44-test strict Osaka size suite in [`test/size/GlauxSize.t.sol`](../test/size/GlauxSize.t.sol), which covers 32 non-core `codehash.lock` entries, including `Glaux7851ShellCode`, `GlauxL1Header`, `GlauxStagioniEscrow`, `GlauxDefiSessionValidator` and `GlauxCoa7579Validator`). `CompactModule v2` is kept in a retired private benchmark archive (`pq-compact-module`, not publicly hosted).

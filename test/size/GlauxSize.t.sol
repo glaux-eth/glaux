@@ -40,8 +40,7 @@ contract GlauxSizeTest is Test {
 
     uint256 internal constant MAX_RUNTIME = 24_576; // EIP-170
     uint256 internal constant MAX_INITCODE = 49_152; // EIP-3860: twice MAX_RUNTIME
-    // Normative runtime target and action threshold of the account (spec §4.1). Exceeding either one prints a
-    // marker for the reader, not a failure: only EIP-170 fails the test.
+    // Account runtime target and action threshold from Specification §4.1. The test enforces EIP-170.
     uint256 internal constant ACCOUNT_RUNTIME_BUDGET = 23_500;
     uint256 internal constant ACCOUNT_RUNTIME_ACTION_THRESHOLD = 24_064;
 
@@ -94,38 +93,17 @@ contract GlauxSizeTest is Test {
         assertLe(initcode.length, MAX_INITCODE, "account initcode above EIP-3860");
     }
 
-    /// @notice Reports the account runtime against the 23,500 B normative target (spec §4.1). Above the target it
-    /// prints a notice, above the 24,064 B action threshold the STOP marker; it fails only above EIP-170.
+    /// @notice Reports the runtime, 23,500 B target and 24,064 B action threshold in that order.
+    /// @dev The report marks target overruns and prints STOP above the action threshold.
     function test_N8_6_accountRuntime_reported() public view {
         uint256 runtime = vm.getDeployedCode(ACCOUNT_ARTIFACT).length;
-        console.log(
-            string.concat(
-                "N8-6 GlauxAccount runtime=", vm.toString(runtime), " limit=", vm.toString(ACCOUNT_RUNTIME_BUDGET)
-            )
-        );
+        string memory report = "N8-6 runtime / target / action threshold";
         if (runtime > ACCOUNT_RUNTIME_ACTION_THRESHOLD) {
-            console.log(
-                string.concat(
-                    "N8-6 STOP: GlauxAccount runtime ",
-                    vm.toString(runtime),
-                    " exceeds action threshold ",
-                    vm.toString(ACCOUNT_RUNTIME_ACTION_THRESHOLD),
-                    " by ",
-                    vm.toString(runtime - ACCOUNT_RUNTIME_ACTION_THRESHOLD)
-                )
-            );
+            report = "N8-6 STOP: runtime / target / action threshold";
         } else if (runtime > ACCOUNT_RUNTIME_BUDGET) {
-            console.log(
-                string.concat(
-                    "N8-6 above normative target: GlauxAccount runtime ",
-                    vm.toString(runtime),
-                    " exceeds ",
-                    vm.toString(ACCOUNT_RUNTIME_BUDGET),
-                    " by ",
-                    vm.toString(runtime - ACCOUNT_RUNTIME_BUDGET)
-                )
-            );
+            report = "N8-6 above target: runtime / target / action threshold";
         }
+        console.log(report, runtime, ACCOUNT_RUNTIME_BUDGET, ACCOUNT_RUNTIME_ACTION_THRESHOLD);
         assertLe(runtime, MAX_RUNTIME, "account runtime above EIP-170");
     }
 

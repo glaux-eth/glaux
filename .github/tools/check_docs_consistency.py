@@ -177,17 +177,26 @@ PQSPEND_FALLBACK_RE = re.compile(
 )
 BASE_SCOPE_RE = re.compile(r"\bUPGRADED\b|(?i:\bbase\s+(?:core|copy)\b)")
 # Specification §7.9 discovery needs MODE_PQ and UPGRADED clear. Pairing ANCHORED with clear MODE_PQ alone is stale.
-DISCOVERY_STATE_RE = re.compile(r"\bANCHORED\b[^.;]{0,40}?(?:\bMODE_PQ\s+(?:is\s+)?clear\b|\bclear\s+MODE_PQ\b)")
+_MODE_PQ_CLEAR = r"(?:\bMODE_PQ\s+(?:(?:is|must\s+be)\s+)?clear\b|\bclear\s+MODE_PQ\b)"
+DISCOVERY_STATE_RE = re.compile(rf"\bANCHORED\b[^.;]*?{_MODE_PQ_CLEAR}|{_MODE_PQ_CLEAR}[^.;]*?\bANCHORED\b")
+DISCOVERY_SCOPE_RE = re.compile(
+    r"\bUPGRADED\s+(?:(?:is|must\s+be|are)\s+)?(?:clear|unset|not\s+set)\b|\b(?:clear|unset)\s+UPGRADED\b"
+    r"|(?i:\bbase\s+(?:core|copy)\b)"
+)
 # The v0.15.0 core rejects the two-byte 0xef01 prefix. The three-byte 0xef0100 guard belongs to v0.6.0.
 OLD_MODULE_PREFIX_RE = re.compile(
-    r"\b0xef0100\s+module\s+targets?\b|\bfirst\s+three\s+code\s+bytes\b[^.;]*\b0xef0100\b", re.IGNORECASE
+    r"\b0xef0100\s+module\s+targets?\b|\bfirst\s+(?:three|3)\s+code\s+bytes\b[^.;]*\b0xef0100\b"
+    r"|\bmodule\s+targets?\b[^.;]*?\b(?:start|begin)s?\s+with\s+(?:the\s+)?(?:prefix\s+)?0xef0100\b",
+    re.IGNORECASE,
 )
 V060_SCOPE_RE = re.compile(r"\bv0\.6\.0\b", re.IGNORECASE)
 SAFARI_DENOMINATOR_RE = re.compile(
-    r"(?:\b(?:\d+|one|two)\s+(?:out\s+)?of\s+(?:the\s+)?(?:eight|8)|\b\d+\s*/\s*8)\s+Safari\b", re.IGNORECASE
+    r"\b(?:eight|8)\s+Safari\s+(?:passkey\s+)?rows?\b"
+    r"|(?:\b(?:\d+|one|two)\s+(?:out\s+)?of\s+(?:the\s+)?(?:eight|8)|\b\d+\s*/\s*8)\s+Safari\b",
+    re.IGNORECASE,
 )
 STALE_SENTENCE_QUALIFIERS = {
-    DISCOVERY_STATE_RE: BASE_SCOPE_RE,
+    DISCOVERY_STATE_RE: DISCOVERY_SCOPE_RE,
     OLD_MODULE_PREFIX_RE: V060_SCOPE_RE,
     SAFARI_DENOMINATOR_RE: None,
     FANOUT_MIGRATION_RE: None,
@@ -333,7 +342,7 @@ SDK_STALE_CLAIMS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 # First SDK version whose npm publication is recorded. Older package versions keep the npm guard inactive.
 SDK_NPM_PUBLISHED = (0, 12, 0)
-CLAUSE_BREAK_RE = re.compile(r"[.!?](?=\s|$)|;")
+CLAUSE_BREAK_RE = re.compile(r"[.!?](?=\s|$)|;|,\s*(?:while|whereas|although|but)\b", re.IGNORECASE)
 VERSION_TRIPLE_RE = re.compile(r"(?<![\d.])(\d+)\.(\d+)\.(\d+)(?!\d)")
 # The `latest` dist-tag was promoted to that version on 2026-12-22, so an open promotion is stale as well.
 _NPM_PUBLICATION = (
@@ -350,7 +359,7 @@ _NPM_OPEN = (
     r"(?:pending|open|outstanding|planned|incomplete|unpublished|a\s+publication-stage\s+item"
     r"|not\s+(?:yet\s+)?(?:complete|completed|done|published))\b"
 )
-# Stop at another predicate or a contrast, so "publication is complete, while promotion remains open" passes.
+# Stop at another predicate or contrast so each status is checked against its own subject.
 _NPM_BOUNDARY = r"\b(?:is|are|was|were|has|have|while|whereas|although|but)\b"
 _NOT_PUBLISHED = r"(?:unpublished|(?:not|never)\s+(?:(?:yet|currently|been)\s+)*published)"
 SDK_NPM_PENDING_RE = re.compile(
@@ -1371,27 +1380,54 @@ def _check_stale_claims(repo_root: Path, md_files: list[Path], latest_version: s
 
 
 OPTIONAL_DEPLOYMENT_RE = re.compile(r"\boptional\s+(?:core\s+)?deployment\b", re.IGNORECASE)
+P256_VERIFIER_RE = re.compile(r"\bp256(?:-verifier|softverifier|verifier)\b", re.IGNORECASE)
+FROZEN_CORE_COMPONENTS_RE = re.compile(r"\b(?:6|six)\s+frozen\s+core\s+components\b", re.IGNORECASE)
 CHECKOUT_TENSE_RE = re.compile(r"\bprepared\s+in\s+this\s+checkout\b|\bthis\s+checkout\s+embeds\b", re.IGNORECASE)
 SPEC_SIZE_TARGET_RE = re.compile(r"Normative runtime target for `GlauxAccount`:\*\*\s+at most `([\d,]+) B`")
-SIZE_BUDGET_RE = re.compile(r"\bACCOUNT_RUNTIME_BUDGET\s*=\s*([\d_]+)\s*;")
-SOLIDITY_EVENT_RE = re.compile(r"^[ \t]*event\s+\w+\s*\(", re.MULTILINE)
+SPEC_SIZE_ACTION_RE = re.compile(r"Action threshold \(`GlauxAccount` and `GlauxCold`\):\*\*\s+`([\d,]+) B`")
+SOLIDITY_EVENT_RE = re.compile(r"\bevent\s+\w+\s*\(")
 _NUMBER_WORDS = ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve")
 EVENT_LAYOUT_COUNT_RE = re.compile(
-    rf"\b(\d+|{'|'.join(_NUMBER_WORDS)})\s+(?:core\s+)?event\s+layouts\b", re.IGNORECASE
+    rf"\b(\d+|{'|'.join(_NUMBER_WORDS)})\s+(?:core\s+)?event\s+layouts?\b", re.IGNORECASE
 )
 
 
 def _check_licence_scope(repo_root: Path) -> list[Finding]:
-    """The core constructors require the software P-256 verifier, so its deployment is not optional."""
-    rel = "docs/licences.md"
-    path = repo_root / rel
-    if not path.is_file():
-        return []
-    return [
-        Finding("FACTUAL_REGRESSION", rel, line_no, "P256SoftVerifier is a required core deployment")
-        for line_no, line in _strip_fences(path.read_text(encoding="utf-8").splitlines())
-        if "p256" in line.lower() and OPTIONAL_DEPLOYMENT_RE.search(_plain_prose(line))
-    ]
+    """Keep the P-256 verifier's required deployment in the licence and vendor records."""
+    findings = []
+    for rel in ("docs/licences.md", "lib/VENDORED.md"):
+        path = repo_root / rel
+        if not path.is_file():
+            continue
+        lines = _strip_fences(path.read_text(encoding="utf-8").splitlines())
+        # A table row can name the verifier in a different cell from its deployment status.
+        for line_no, block in _markdown_prose_blocks(lines):
+            prose = MARKDOWN_EMPHASIS_RE.sub("", MARKDOWN_LINK_TEXT_RE.sub(r"\1", block))
+            if P256_VERIFIER_RE.search(prose):
+                for match in OPTIONAL_DEPLOYMENT_RE.finditer(prose):
+                    findings.append(Finding(
+                        "FACTUAL_REGRESSION", rel, line_no + prose[:match.start()].count("\n"),
+                        "P256SoftVerifier is a required core deployment",
+                    ))
+    return findings
+
+
+def _check_core_scope(repo_root: Path) -> list[Finding]:
+    """Require a deployed baseline qualifier for references to frozen core components."""
+    findings = []
+    for rel in ("CONTRIBUTING.md", "docs/multichain.md"):
+        path = repo_root / rel
+        if not path.is_file():
+            continue
+        lines = _strip_fences(path.read_text(encoding="utf-8").splitlines())
+        for line_no, sentence in _prose_sentences(lines):
+            prose = _plain_prose(sentence)
+            if FROZEN_CORE_COMPONENTS_RE.search(prose) and not V060_SCOPE_RE.search(prose):
+                findings.append(Finding(
+                    "STALE_K1_SCOPE", rel, line_no,
+                    "Describe the six immutable core contracts or qualify the frozen v0.6.0 baseline.",
+                ))
+    return findings
 
 
 def _check_changelog_tense(repo_root: Path, latest_version: str | None) -> list[Finding]:
@@ -1413,31 +1449,39 @@ def _check_changelog_tense(repo_root: Path, latest_version: str | None) -> list[
 
 
 def _solidity_code(path: Path) -> str:
-    """Drop comments and keep line numbers."""
+    """Mask comments and strings while keeping line numbers and token boundaries."""
     return SOLIDITY_TOKEN_RE.sub(
-        lambda match: "\n" * match[0].count("\n") if match["comment"] is not None else match[0],
+        lambda match: re.sub(r"[^\n]", " ", match[0]),
         path.read_text(encoding="utf-8"),
     )
 
 
 def _check_size_budget(repo_root: Path) -> list[Finding]:
-    """The size test reports against the normative runtime target of Specification §4.1."""
-    spec = repo_root / "docs/spec/spec-part-01.md"
+    """The size test reports against both runtime thresholds in Specification §4.1."""
+    spec_rel = "docs/spec/spec-part-01.md"
+    spec = repo_root / spec_rel
     rel = "test/size/GlauxSize.t.sol"
     size = repo_root / rel
     if not spec.is_file() or not size.is_file():
         return []
-    target = SPEC_SIZE_TARGET_RE.search(spec.read_text(encoding="utf-8"))
-    if target is None:
-        return []
-    expected = int(target[1].replace(",", ""))
+    spec_text = "\n".join(line for _, line in _strip_fences(spec.read_text(encoding="utf-8").splitlines()))
     code = _solidity_code(size)
-    budget = SIZE_BUDGET_RE.search(code)
-    if budget is not None and int(budget[1].replace("_", "")) == expected:
-        return []
-    line_no = code.count("\n", 0, budget.start()) + 1 if budget else 1
-    found = budget[1] if budget else "no constant"
-    return [Finding("SIZE_BUDGET_DRIFT", rel, line_no, f"ACCOUNT_RUNTIME_BUDGET: found {found}, expected {expected}")]
+    findings = []
+    for name, spec_pattern in (
+        ("ACCOUNT_RUNTIME_BUDGET", SPEC_SIZE_TARGET_RE),
+        ("ACCOUNT_RUNTIME_ACTION_THRESHOLD", SPEC_SIZE_ACTION_RE),
+    ):
+        target = spec_pattern.search(spec_text)
+        if target is None:
+            findings.append(Finding("SIZE_BUDGET_DRIFT", spec_rel, 1, f"no specification value for {name}"))
+            continue
+        expected = int(target[1].replace(",", ""))
+        constant = re.search(rf"\bconstant\s+{name}\s*=\s*(\d(?:_?\d)*)\s*;", code)
+        if constant is None or int(constant[1].replace("_", "")) != expected:
+            line_no = code.count("\n", 0, constant.start()) + 1 if constant else 1
+            found = constant[1] if constant else "no constant"
+            findings.append(Finding("SIZE_BUDGET_DRIFT", rel, line_no, f"{name}: found {found}, expected {expected}"))
+    return findings
 
 
 def _check_event_count(repo_root: Path) -> list[Finding]:
@@ -1801,6 +1845,7 @@ def check_repo(repo_root: Path) -> list[Finding]:
     findings.extend(_check_public_abi_ordinal(root))
     findings.extend(_check_release_counts(root, md_files, latest_version))
     findings.extend(_check_licence_scope(root))
+    findings.extend(_check_core_scope(root))
     findings.extend(_check_changelog_tense(root, latest_version))
     findings.extend(_check_size_budget(root))
     findings.extend(_check_event_count(root))

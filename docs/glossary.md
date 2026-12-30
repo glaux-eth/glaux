@@ -180,6 +180,10 @@ An Ethereum helper that sends a recent L1 block hash through the Arbitrum Inbox.
 
 The Arbitrum oracle that authenticates a supplied L1 execution header against the block hash delivered by the aliased L1 pusher. [Finality requirements](l1-l2-keystore-proofs.md#5-what-proves-ethereum-finality)
 
+### GlauxCapabilityFragmentAccount
+
+An experimental, opt-in ERC-4337 v0.7 transfer-only account with a stateful fast signer and a stateless fallback. Two of three guardians can rotate or revoke the class signer. [Local evidence](evidence.md#experimental-capability-fragments)
+
 ### GlauxClassicalPolicyModule
 
 An opt-in, pre-`MIGRA` policy for a hybrid account. It limits immediate module spending over 24 hours and delays queued transfers. A freeze leaves core spending available. See [custody profiles](client-guidance.md#custody-profiles).
@@ -188,9 +192,17 @@ An opt-in, pre-`MIGRA` policy for a hybrid account. It limits immediate module s
 
 A dual ERC-7579 validator and hook installed inside `Glaux7579Adapter`. The hook enforces freezes for adapter-mediated execution.
 
+### GlauxCoa7579Validator
+
+An opt-in ERC-7579 validator for single-call rotations of enrolled seats. The incumbent quorum signs both the rotation and its UserOperation, and self-funded operations have a per-operation fee cap. [ERC-7579 integration](erc7579-interop.md)
+
 ### GlauxCoreReplacementV2
 
 An opt-in `SEL_UPGRADE` target with a pluggable `IPqCoreVerifier`. [Core upgrade channel](post-quantum.md#core-upgrade-channel)
+
+### GlauxDefiSessionValidator
+
+An opt-in ERC-7579 validator and hook for `secp256k1` sessions with allowlisted targets and selectors, a validity window, ETH budgets, and a call cap. The account installs it as both types in the adapter. [DeFi sessions](defi-sessions.md)
 
 ### GlauxKeystoreAnchor
 
@@ -219,6 +231,10 @@ An opt-in module in `src/modules/` for capped everyday post-quantum spending in 
 ### GlauxPqPolicyModule
 
 An opt-in anti-theft policy module in `src/modules/` for a personal account in `MODE_PQ`, installed in the module slot and reached by `DELEGATECALL`. A pinned verifier authenticates each operation of its operating key, and rolling fee and spending rings cap what it allows. It is off by default and locked with `canonical: false` ([Implemented policies](pq-daily-aggregation.md#implemented-policies)).
+
+### GlauxStagioniEscrow
+
+An opt-in succession escrow for time-locked ETH and ERC-20 tranches. The owner account calls it directly, retains control of its keys, and uses each tranche ID once.
 
 ### GlauxStarkDailyValidator
 
@@ -389,6 +405,10 @@ An operation signed by two keys that executes a batch of calls ([Specification Â
 ### StarkBatchAggregator
 
 An opt-in, permissionless ERC-7766 signature aggregator for ERC-4337 EntryPoint v0.7 in `src/modules/`. It records STARK batch headers and lets each user operation prove membership in a verified batch. It is an external contract, not an occupant of the account's module slot. No transparent STARK verifier is qualified. The local tests cover both mock verifier suites and a test-only bridge to the experimental [`TransparentFriBatchVerifier`](#transparentfribatchverifier) integration fixture (`test/modules/TransparentFriBatchVerifier.t.sol`), which does not authenticate `SLH-DSA` signatures ([STARK aggregator specification](pq-stark-aggregator-spec.md)).
+
+### StarkBatchAggregatorV2
+
+An opt-in ERC-7766 signature aggregator for ERC-4337 EntryPoint v0.7. It verifies and records batches of up to 128 operations under the `glaux.stark.op.v2` protocol and checks operation membership. [Wire v2 comparison](pq-stark-aggregator-spec.md#starkbatchaggregatorv2-and-the-v2-wire-protocol)
 
 ### State word
 

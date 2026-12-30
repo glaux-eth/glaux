@@ -2596,8 +2596,8 @@ def discover_accounts_by_topic0(
 
     1. Its runtime code at `B` is exactly the clone of `deployment.implementation`.
     2. Its state word at `B` has `ANCHORED` set and both `MODE_PQ` and `UPGRADED` clear.
-    3. Its configuration, rebuilt from its own events up to `B`, passes the commitment and root checks against the
-       state read at `B`.
+    3. Its configuration, rebuilt from signed calldata located through its own events up to `B`, passes the
+       commitment and root checks against the state read at `B`.
 
     Every emitter that fails a step is counted in the metrics and dropped; candidates are the well-formed
     `Configured` logs of the accounts that pass all three. With `candidate_slot_hashes`, an account is kept only
@@ -2725,8 +2725,8 @@ def discover_accounts_by_slot_hash(
     2. Its state word at `B` has `ANCHORED` set and both `MODE_PQ` and `UPGRADED` clear. An account with either
        flag set is rejected at this step, before any of its logs is read: its base curve seats do not establish
        the active authority.
-    3. Its configuration, rebuilt from its own events up to `B`, passes the commitment and root checks against the
-       state read at `B`, and `slot_hash` occupies a current seat.
+    3. Its configuration, rebuilt from signed calldata located through its own events up to `B`, passes the
+       commitment and root checks against the state read at `B`, and `slot_hash` occupies a current seat.
 
     A log of a clone is considered only in the exact shape the account emits: two topics and empty data. Every
     emitter that fails a step is counted in the metrics and dropped; candidates are the logs of the accounts that
