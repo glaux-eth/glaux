@@ -34,9 +34,17 @@ sequenceDiagram
   U->>M: Authorize ordinary operations with A and B
   M->>G: Submit operations on active networks
   Note over U,M: Phone (A), cloud passkey (B), and original app unavailable
-  U->>I: Supply C, D, and account address or recovery descriptor
-  I->>G: Read state(), pqRoot(), and ordered Configured/KeyChanged/PqChanged events
-  I->>I: Verify BirthSegment and signed history match on-chain commitment
+  U->>I: Connect signers C and D and supply the account address
+  alt Saved GLXC capsule
+    U->>I: Load the capsule
+    I->>I: Verify the descriptor and checkpoint lineage
+    I->>G: Read account code and storage at one canonical EIP-1898 block
+    I->>I: Compare the capsule with the pinned state
+  else Historical reconstruction
+    I->>G: Read state(), pqRoot(), and ordered Configured/KeyChanged/PqChanged logs
+    I->>G: Fetch the signed transaction calldata located by the logs
+    I->>I: Verify BirthSegment and signed history match the on-chain commitment
+  end
   U->>I: Sign two sequential REPLACE blocks (A->E, then B->F) with incoming PoPs
   I->>G: Deliver replacements on funded networks via config or updateAndSpend
   Note over U,G: Same address, new active keys (E, F, C, D)
@@ -46,7 +54,10 @@ sequenceDiagram
 
 Step by step:
 
-1. **Locate the account and verify state.** There are two separate procedures ([Specification §7.9](spec/spec-part-03.md#79-recovery)).
+1. **Locate the account and verify state.** Choose a path based on the records available ([Specification §7.9](spec/spec-part-03.md#79-recovery)).
+   - *Saved capsule.* With a saved `glaux.recovery-capsule.v1` (GLXC), verify the descriptor and checkpoint lineage and compare them with account code and storage at one canonical EIP-1898 block, without historical logs or transaction calldata.
+     In recovery-web, enter the account and network in panel 1, load the capsule in panel 7 and choose “Read the chain and compare”. A second independent RPC is optional. Both providers resolve the selected tag independently and must agree at the lower block, with at most 64 blocks of drift.
+     Offline inspection cannot establish freshness and the browser does not verify imported signatures. Use the SDK’s `verifyRecoveryCapsuleLive` with a trusted genesis commitment for signature verification. See [Recovery capsules](sdk.md#recovery-capsules) and [Recovery web app](../apps/recovery-web/README.md#recovery-capsules).
    - *Known-address reconstruction.* Using the account address or saved `BirthSegment`, the independent client finds `Configured`, `KeyChanged`, and `PqChanged` events as locators, fetches their transactions, and rebuilds the current slot hashes, `updateNonce`, and `pqRoot()` at a pinned block from signed calldata (requiring an RPC with historical logs/calldata or a saved [recovery descriptor](client-guidance.md#optional-independent-exit-profile-and-recovery-descriptor)).
    - *Chain discovery by key.* Without either locator, the client queries `Discover(bytes32 indexed slotHash)` logs for `C` or `D` and runs the three pinned-block checks (canonical clone code, `ANCHORED` with clear `MODE_PQ`, and active seat membership rebuilt from signed calldata) before trusting any candidate ([client guidance](client-guidance.md#12-verify-discover-candidates-before-trusting-them); implemented in `scripts/recovery/chain.py`).
 2. **Replace both lost keys sequentially.** Because each `REPLACE` block changes one classical slot, replacing `A` and `B` requires two sequential `REPLACE` transitions ([Specification §7.4](spec/spec-part-03.md#74-key-replacement-and-deferred-delivery)):
@@ -92,7 +103,7 @@ Two usable keys provide signing authority, not automatic discovery or guaranteed
 
 - **No account address and no `BirthSegment`.** `Configured`, `KeyChanged`, and `PqChanged` have no indexed fields. Hybrid copies in classical mode can be located by slot hash through `Discover`, subject to the three pinned-block checks in [client guidance](client-guidance.md#12-verify-discover-candidates-before-trusting-them); without the account address, `BirthSegment`, or a surviving classical key, locating a copy requires a full-chain `topic0` scan and candidate verification. Post-MIGRA and native `n = 0` accounts are never returned by `Discover` and require a retained address, `BirthSegment`, or [recovery descriptor](client-guidance.md#optional-independent-exit-profile-and-recovery-descriptor).
 - **Missing `BirthSegment` or unpublished updates.** Pre-creation funds on an untouched network cannot be recovered if `BirthSegment` was never saved or published and the original keys are gone; unpublished signed updates lost with their signer cannot be reconstructed.
-- **Pruned RPC history without archival or mirror copies.** Standard RPC nodes that prune old logs or transaction calldata can block reconstruction unless local artifacts or an archival source exist.
+- **Pruned RPC history.** If retained artifacts are insufficient and no archival source has the missing logs or transaction calldata, reconstruction stops. A saved GLXC capsule lets the holder compare a known account with live state without logs. It cannot recover missing unpublished updates, discover an unknown account or replace signing authority.
 - **Credential bound to a vanished WebAuthn domain.** Although the contract ignores `rpIdHash`, browsers and OS passkey managers bind platform passkeys to a relying-party domain; do not rely on a single-domain platform passkey for `C+D` ([verification matrix](evidence.md#verification-matrix)).
 - **No native gas on the recovery network.** A submitter (another wallet, relayer, or eligible ERC-4337 bundler/paymaster) must cover network gas.
 - **Conflicting branches (`equivocation`).** Signing two different updates for the same `updateNonce` or `pqRoot` forks networks irreconcilably.
