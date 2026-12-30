@@ -193,4 +193,4 @@ The v0.6.0 k1 core lets two distinct current SLH-DSA reserve keys authorize a si
 - [Client guidance](client-guidance.md) — safeguards for wallets integrating glaux.
 - [Glossary](glossary.md) — alphabetical definitions of public terms.
 - [Milestones](milestones.md) — release status, phases, and public roadmap.
-- [Specification](spec/README.md) — normative specification (v0.14.0 release, v0.6.0 k1 testnet baseline, and v0.15.0 k2 candidate on main).
+- [Specification](spec/README.md) — normative specification (`v0.15.0` release with the local k2 candidate and the live `v0.6.0` k1 testnet baseline).

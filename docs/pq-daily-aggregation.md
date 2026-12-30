@@ -1,13 +1,13 @@
 # Stateless post-quantum daily authorization
 
-**Opt-in daily authorization in release `v0.14.0`.**
+**Opt-in daily authorization in release `v0.15.0`.**
 [`GlauxPqDailyModule`](../src/modules/GlauxPqDailyModule.sol),
 [`GlauxPqPolicyModule`](../src/modules/GlauxPqPolicyModule.sol),
 [`StarkBatchAggregator`](../src/modules/StarkBatchAggregator.sol) and
 [`Glaux7579Adapter`](../src/modules/Glaux7579Adapter.sol) `1.1.0` live in `src/modules/`.
 They are OFF by default and locked in `codehash.lock` with `canonical: false`.
-The `v0.14.0` release uses the `v0.6.0` (k1) core. No transparent STARK verifier is qualified, and no
-network is qualified for this protocol.
+Release `v0.15.0` includes the local, undeployed k2 core. The live testnet core remains `v0.6.0` (k1).
+No transparent STARK verifier or network is qualified for this protocol.
 
 ## 1. What aggregation changes
 

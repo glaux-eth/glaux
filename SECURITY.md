@@ -6,7 +6,8 @@ This policy covers the glaux contracts, the reference tooling and `@glaux-eth/sd
 
 | Version | Contents | Supported for security reports |
 |---|---|---|
-| `v0.14.0` | Frozen `v0.6.0` core on four Sepolia testnets (`canonical: false`), opt-in `GlauxDefiSessionValidator`, `apps/recovery-web` encrypted backup & offline packager, `glaux-sdk pq-recovery` CLI, `coaGate`, log-free recovery capsules (`FileCapsuleStore`), PQ seed / WebAuthn PQC COSE / ENSIP-5 helpers, and `@glaux-eth/sdk` `0.14.0` (npm currently serves `0.12.0` until `0.14.0` is published) | Yes |
+| `v0.15.0` | Local, undeployed k2 core, opt-in `GlauxCoa7579Validator`, recovery-web two-key signing and capsule verification, and `@glaux-eth/sdk` `0.15.0` (npm `latest` and `alpha` still serve `0.12.0`). The live Sepolia baseline remains frozen at `v0.6.0` (k1). Both baselines are marked `canonical: false`. | Yes |
+| `v0.14.0` | Frozen `v0.6.0` core on four Sepolia testnets (`canonical: false`), opt-in `GlauxDefiSessionValidator`, recovery-web custom chains and encrypted backup decryption, offline `pq-recovery` CLI, and `@glaux-eth/sdk` `0.14.0` | Yes |
 | `v0.13.0` | Frozen `v0.6.0` core on four Sepolia testnets (`canonical: false`), opt-in `StarkBatchAggregatorV2`, `GlauxActivation`, `GlauxStagioniEscrow`, experimental `GlauxCapabilityFragmentAccount`, `apps/recovery-web`, `coa-lint`, and `@glaux-eth/sdk` `0.13.0` | Yes |
 | `v0.12.0` | Frozen `v0.6.0` core on four Sepolia testnets (`canonical: false`), release and qualification tooling, and `@glaux-eth/sdk` `0.12.0` on npm ([Testnet qualification checklist](docs/milestones.md#testnet-qualification-checklist)) | Yes |
 | `v0.11.0` | Frozen `v0.6.0` core plus opt-in `GlauxCoreReplacementV2`, `GlauxClassicalPolicyValidator`, L1 state-root oracles, relayable EIP-8151 vouches, and `@glaux-eth/sdk` `0.11.0` | Yes |
@@ -63,7 +64,7 @@ The following items are known declared limits or outside the scope of this repos
 - Compromise of two classical keys, loss of too many keys for the 2-key threshold, or equivocation across networks. Equivocation includes signing conflicting configuration changes at the same change counter, conflicting reserve certificates or conflicting MIGRA authorizations for the same post-quantum root, conflicting scheme changes for the same post-quantum root and module epoch, or conflicting core replacements at the same core upgrade epoch.
 - Hostile or pruned RPC nodes, loss of off-chain creation artifacts or undelivered signed changes, faulty network P-256 precompiles, or replay across distinct networks that reuse the same chain ID.
 - Open assurance work already tracked in [docs/milestones.md](docs/milestones.md), including formal post-quantum proofs (QROM analysis) and the open quorum-independence question for correlated or third-party-supplied keys.
-- External wallet applications, hardware devices, relayers, bundlers, and paymasters. Specific device compatibility and runtime ERC-4337 bundler acceptance are not yet verified.
+- External wallet applications, hardware devices, relayers, bundlers, and paymasters. Two of eight Safari passkey rows are founder-verified for WebAuthn only ([docs/device-testing.md](docs/device-testing.md)); broader device compatibility, prompt counts, RP ID survival, and runtime ERC-4337 bundler acceptance remain unverified.
 
 ## Response process
 

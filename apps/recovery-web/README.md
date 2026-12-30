@@ -254,6 +254,9 @@ When panel 1 holds an account, a capsule made for another account is refused, bo
 the chain is read. With no account in panel 1 the page warns that the capsule itself names the account. The page
 does not check contracts for unpinned deployments.
 
+On the recorded k1 testnets, `live_fresh` compares the account's clone and storage with the capsule at the selected block.
+Use panel 4 to check the deployed contract code hashes separately.
+
 A self-consistent k2 capsule can be inspected structurally. Its deployment is unpinned, so even a matching chain
 read is reported as `live_unconfirmed` at best, never `live_fresh`. Its descriptor cannot be used for transaction
 planning.

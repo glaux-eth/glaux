@@ -6,23 +6,36 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-30
+
+**Pre-canonical testnet reference release.** The live deployment baseline on four Sepolia testnets remains the frozen `v0.6.0` [k1 core](deploy/glaux-k1-testnet-candidate.json) (`canonical: false`). This release introduces the local, undeployed [k2 core candidate](deploy/glaux-k2-testnet-candidate.json) with `GlauxSlhVerifier.sol` unchanged (`canonical: false`). Opt-in contracts under `src/modules/` are unaudited, disabled by default, and intended for local test benches only. [Release status](README.md#status)
+
 ### Added
 
-- **Two-key signing and recovery capsules in the recovery app (#186).** [`apps/recovery-web/`](apps/recovery-web/README.md) can sign a key replacement or a spend with wallet EIP-712 accounts and passkeys, hand a signature over to a second device as JSON or QR frames, and check recovery capsules offline or against live chain state. The offline packager includes the new modules.
-- **CoA rotation-gate validator.** Added [`GlauxCoa7579Validator`](src/modules/GlauxCoA7579Validator.sol), an opt-in ERC-7579 validator that requires incumbent quorum approval for enrolled-seat rotations and evaluates policy changes through a pinned external verifier.
+- **Core cut k2 candidate (#185).** Adds the `0xef01` delegation guard in `admissible()`, removes the unused `checkCommitment` argument, applies `INIT_POLICY_SLOT` confinement to V2, removes narrowing `uint40`/`uint32` casts, adds a `bumpNonce` overflow guard, and refreshes [`codehash.lock`](codehash.lock) (49/49 Prague and Osaka match, zero diff on frozen `GlauxSlhVerifier.sol`).
+- **Two-key signing and recovery capsules in the recovery app (#186).** [`apps/recovery-web/`](apps/recovery-web/README.md) supports two-key signing for key replacement and spend flows with wallet EIP-712 accounts and passkeys, JSON or QR-frame handoff to a second device, offline `MIGRA`/exit planning, dual-RPC freshness checks, and `GLXC` recovery capsule verification matching `@glaux-eth/sdk`. The offline packager includes the new modules.
+- **SDK helpers for migrated accounts (#200).** Added five TypeScript helpers in [`sdk/src/policy.ts`](sdk/src/policy.ts) (re-exported from [`sdk/src/index.ts`](sdk/src/index.ts)) matching `GlauxActivation` and ERC-7579 v2 policy and namespace encoding in `Glaux7579Adapter` for accounts migrated via `MIGRA` or EIP-7851 `0xef01`.
+- **Seeded fuzz workflow (#184).** Added [`.github/workflows/fuzz-assurance.yml`](.github/workflows/fuzz-assurance.yml) to run pinned Forge fuzz and invariant tests across Prague and Osaka on pushes to `main` and release tags, nightly, and on demand, retaining reports and counterexamples.
+- **Opt-in CoA ERC-7579 validator and device qualification updates (#218).** Added `GlauxCoa7579Validator` with a `uint96 maxOpFeeWei` fee cap (bringing [`codehash.lock`](codehash.lock) to 50 entries, `GlauxSize` to 44 checks, and the mutation catalog to 153 targets), recorded Safari passkey `founder-verified` device reports (#26), enforced post-`MIGRA` snapshot `update_nonce` freeze in Python `descriptor.py`, and aligned [`docs/sdk.md`](docs/sdk.md) and [`sdk/README.md`](sdk/README.md).
 
 ### Changed
 
-- **Seeded fuzz workflow (#184).** The [seeded fuzz workflow](.github/workflows/fuzz-assurance.yml) runs fuzz and invariant tests on Prague and Osaka on pushes to `main` and release tags, nightly and on demand, and keeps reports and counterexamples.
-- **Core cut k2 (#185).** Adds the `0xef01` delegation guard, removes the unused `checkCommitment` argument, applies `INIT_POLICY_SLOT` confinement to V2, removes narrowing casts, adds a nonce overflow guard, and refreshes [`codehash.lock`](codehash.lock). The local `v0.15.0` candidate uses [k2](deploy/glaux-k2-testnet-candidate.json). The frozen `v0.6.0` [k1 core](deploy/glaux-k1-testnet-candidate.json) remains the live baseline on four Sepolia testnets.
-- **Code scanning, documentation and CI (#188, #189, #197).** Resolved a CodeQL finding, synced companion `pq-stark-prover` references to `v1.2.0`, and set CI to cancel superseded pull request runs.
+- **k1/k2 baseline documentation and guards (#207, #210, #211, #212, #213, #214).** Distinguished the live `v0.6.0` k1 Sepolia deployment from the local `v0.15.0` k2 candidate across public documentation, [`docs/overview.md`](docs/overview.md), and SDK examples, corrected the `GlauxAccount` k2 runtime size to `22,948 B` in [`docs/assurance-status.md`](docs/assurance-status.md), aligned SDK npm live status and attribution disclosures, and added `STALE_K1_SCOPE` checks in `check_docs_consistency.py`.
+- **SDK and specification documentation (#187, #199, #202).** Completed the `v0.14.0` API reference in [`docs/sdk.md`](docs/sdk.md) and [`sdk/README.md`](sdk/README.md), aligned ERC-7579 v2 preimages, `GlauxActivation`, dispatch order, and the EIP-7851 caveat under `docs/spec/`, and refreshed cross-document freshness claims, `#47` `verificationGasLimit` figures, and mutation campaign history.
+- **Companion `pq-stark-prover v1.2.0` sync (#189).** Updated references across `README.md`, `docs/evidence.md`, [`docs/post-quantum.md`](docs/post-quantum.md), `docs/pq-aa-matrix.md`, and `docs/pq-stark-aggregator-spec.md` for `pq-stark-prover v1.2.0`, including the `QuorumFp4WindowEval` rewrite (`22,464 B`, `-355,947` execution gas at `C64` and `-356,526` at `C128` compared with `v1.1.0`).
+- **k2 manifest support in Python tooling (#208, #216).** Sized deployment probes from the manifest in `qualify_network.py`, accepted local PQ-AA release manifests in `pq_aa_matrix`, and added `v0.15.0` k2 manifest support alongside the `v0.6.0` k1 baseline in `collect_cost_receipts.py` and `compare_glaux_safe_eoa.py`.
+- **CI workflows and verification gates (#195, #197, #205, `90864ff5`).** Configured [`.github/workflows/ci.yml`](.github/workflows/ci.yml) to cancel superseded pull request runs and raised the `CI/solidity` timeout from 60 to 90 minutes. Hardened compiler pin, public licence, gitleaks allowlist, README strict Osaka size-test count, classical validation CFG, and seeded fuzz minimum/no-skip checks.
 
 ### Fixed
 
-- **Recovery and SDK hardening (#190).** Hardened EntryPoint calldata decoding during recovery and bounded the user operation fee fields in the viem adapter. New passphrase backups use the NFKD form and must pass the passphrase policy unless `allowWeakPassphrase` is set. Existing backups are not held to these rules.
-- **EIP-7851 migration detection (#194).** `GlauxActivation.migrated()` matches the two-byte `0xef01` indicator prefix for an account in post-quantum mode with `ROTATED` clear.
-- **Capsule, CLI and discovery checks (#196).** Recovery capsule checks reject live state that conflicts with snapshots from the same chain, the recovery CLI refuses to sign classical updates against unsafe live states, and account discovery rechecks its pinned block for reorganizations.
-- **Atomic writes (#197).** Hardened recovery journal locking and the writes of the recovery app packager.
+- **EIP-7851 migration detection (#194).** Updated `GlauxActivation.migrated()` to recognize the two-byte `0xef01` delegation indicator prefix for accounts in post-quantum mode with `ROTATED` clear, refreshing `codehash.lock` for `Glaux7579Adapter`, `GlauxPqDailyModule`, and `GlauxPqPolicyModule` with no changes to the six core contracts.
+- **Recovery, backup, and SDK hardening (#188, #190, #192, #196, #209, #215).** Replaced an ASCII character-range regex in `sdk/src/recovery/descriptor.ts` with an explicit `charCode` check to close a CodeQL finding. Hardened EntryPoint calldata decoding, `n=0` UserOperation birth suffix rejection, legacy `MIGRA` event decoding, file-descriptor reads, and viem adapter/bundler fee bounds. Enforced same-chain recovery capsule monotonicity, prevented error masking in `apps/recovery-web/lib/rpc.js`, blocked unsafe `sign-update` states, unpinned implementations, and non-canonical test-candidate manifests in the recovery CLI, and added block-hash reorg guards during discovery. Restored cross-client NFKD, original-spelling, and NFC PBKDF2 passphrase compatibility in `apps/recovery-web/lib/backup.js`, while new backups in the SDK use the NFKD form and must pass the passphrase policy unless `allowWeakPassphrase` is set (existing backups are not held to these rules), and documented fourth-key `ADD`/`REMOVE` operations.
+- **Oracle, testnet, journal, and packager hardening (#193, #197, #198, `90864ff5`).** Rejected zero-residue digests in direct oracle verification helpers and aligned `OP_SET_MODULE` write order. Required `--chain-id` on testnet broadcast, preserved partial transaction hashes, and scaled the block gas floor. Hardened `journal.py` lockfile opening with `O_NOFOLLOW` and `S_ISREG`, and switched `package_recovery_web.py` archive and manifest writes to atomic same-directory temporary files.
+- **Offline recovery app, device-probe, and SDK hardening (#217).** Kept deployment checks and transaction planning in the offline recovery web app pinned to the `v0.6.0` `k1` runtimes, bound the `k2` clone init hash to protocol `0.15.0` in offline capsule checks for SDK parity, enforced offline post-`MIGRA` snapshot `update_nonce` freeze in both `apps/recovery-web` and `@glaux-eth/sdk`, and hardened `LIBRARY`/CSP/`srcdoc` packaging. Hardened WebAuthn verification in `device-probe`. Added `--version`/`-V` CLI support, monotonic EIP-5792 polling, viem adapter/bundler hardening, recovery backup/fanout/capsule/file-journal store fixes, `pq-recovery` CLI hardening, and receipt bounds for `preflightGuards`/`sponsoredSweep`.
+
+### Verification
+
+- **Module and core test hardening (#203, #204).** Expanded Foundry coverage and assertions across `Glaux7579Adapter`, `FalconSessionValidator`, OP oracle, EIP-7851 preseed, `GlauxCoreReplacementV2`, `GlauxCoreReplacementV2Preseed`, `GlauxClassicalPolicyValidatorSecurity`, `GlauxPqDailyModule`, `StarkBatchAggregator`, and `SrcBranchCoverage` (including unoptimized coverage compilation fixes) with no changes to `src/`.
 
 ## [0.14.0] - 2026-12-27
 
@@ -463,7 +476,8 @@ First pre-release of the glaux reference implementation. **Unaudited; runs in th
 - Specific device compatibility, runtime ERC-4337 bundler acceptance of P-256 validation, and end-to-end ERC-6492 checks are not yet verified.
 - Formal post-quantum proofs and quorum-independence proof obligations for correlated or third-party keys remain declared work in [docs/milestones.md](docs/milestones.md).
 
-[Unreleased]: https://github.com/glaux-eth/glaux/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/glaux-eth/glaux/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/glaux-eth/glaux/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/glaux-eth/glaux/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/glaux-eth/glaux/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/glaux-eth/glaux/compare/v0.11.0...v0.12.0

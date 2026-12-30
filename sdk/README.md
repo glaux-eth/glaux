@@ -2,7 +2,7 @@
 
 # `@glaux-eth/sdk`
 
-> **Project status:** see [glaux `v0.14.0` Status](https://github.com/glaux-eth/glaux#status). The embedded `TESTNET_CANDIDATE_K1_MANIFEST` records four Sepolia deployments of the Glaux `v0.6.0` (k1) testnet core (`canonical: false`). Pass `{ allowNonCanonical: true }` to `loadDeploymentManifest`.
+> **Project status:** see [glaux `v0.15.0` Status](https://github.com/glaux-eth/glaux#status). The embedded `TESTNET_CANDIDATE_K1_MANIFEST` records four Sepolia deployments of the Glaux `v0.6.0` (k1) testnet core (`canonical: false`). Pass `{ allowNonCanonical: true }` to `loadDeploymentManifest`.
 
 TypeScript client SDK for [glaux](https://github.com/glaux-eth/glaux), an EVM smart account with two account models: a hybrid 2-of-3 / 2-of-4 classical account with a dormant post-quantum reserve until MIGRA, and a native post-quantum account (`n = 0`) controlled only by two to four SLH-DSA reserve keys from birth. The SDK computes everything a wallet needs off chain: the account address, the signing digests, the compact calldata and the ERC-4337, ERC-1271, ERC-6492 and EIP-5792 wire formats. It holds no keys of its own and sends nothing without a provider and a sender.
 
@@ -16,16 +16,16 @@ On npm, the `latest` tag for `@glaux-eth/sdk` points to `0.12.0`.
 npm install @glaux-eth/sdk@0.12.0
 ```
 
-Build the SDK from the `v0.14.0` tag while npm publication of `0.14.0` is pending.
+Once the `v0.15.0` tag is available, build the SDK from that tag while npm publication of `0.15.0` is pending.
 
 ```bash
-git clone --branch v0.14.0 --depth 1 https://github.com/glaux-eth/glaux.git
+git clone --branch v0.15.0 --depth 1 https://github.com/glaux-eth/glaux.git
 cd glaux/sdk
 npm ci --ignore-scripts
 npm run build
 ```
 
-This MIT-licensed package is prepared at version `0.14.0` in this repository. npm currently serves `0.12.0` under `latest` and `alpha` until `0.14.0` is published. For `0.14.0` APIs, build from source as described in [Development](#development). Pin an exact version in production builds. The standalone Solidity SLH-DSA verifier is a separate package:
+This MIT-licensed package is prepared at version `0.15.0` in this repository. npm currently serves `0.12.0` under `latest` and `alpha` until `0.15.0` is published. For `0.15.0` APIs, build from source as described in [Development](#development). Pin an exact version in production builds. The standalone Solidity SLH-DSA verifier is a separate package:
 
 ```bash
 npm install @glaux-eth/slh-dsa-verifier
@@ -39,7 +39,7 @@ Node.js 20 or later. The package is dual ESM + CommonJS with TypeScript declarat
 | `@glaux-eth/sdk/viem` | A viem-compatible smart account and a `fetch` bundler client. viem is not a dependency. |
 | `@glaux-eth/sdk/node` | `FileJournalStore`, `FileEip5792Store`, and `FileCapsuleStore`, three durable stores for Node.js. |
 
-SDK version `0.14.0` includes `@glaux-eth/sdk/viem`, `FileEip5792Store`, `FileCapsuleStore`, EIP-8141 helpers, `coaLint`, `coaGate`, `stagioni`, `capabilityFragments`, `defiSession`, `pqSeed`, `webauthnPqcCose`, `ensipPqDiscovery`, log-free recovery capsules, and the offline [`pq-recovery` CLI](#post-quantum-recovery-cli). See [Development](#development) for checks and tests.
+SDK version `0.15.0` includes `@glaux-eth/sdk/viem`, `FileEip5792Store`, `FileCapsuleStore`, EIP-8141 helpers, `coaLint`, `coaGate`, `stagioni`, `capabilityFragments`, `defiSession`, `pqSeed`, `webauthnPqcCose`, `ensipPqDiscovery`, log-free recovery capsules, and the offline [`pq-recovery` CLI](#post-quantum-recovery-cli). See [Development](#development) for checks and tests.
 
 ## Quickstart
 
@@ -159,7 +159,7 @@ the pinned owner when available. Validation errors are instances of `EnsipPqDisc
 
 ### GlauxActivation and ERC-7579 v2
 
-The `v0.14.0` tag includes the v1 adapter helpers. The unreleased SDK source for `v0.15.0` exports the following helpers from `@glaux-eth/sdk` for migrated accounts. Native `n = 0` CREATE2 clones use the v1 helpers.
+SDK `0.15.0` exports the following helpers from `@glaux-eth/sdk` for migrated accounts. Native `n = 0` CREATE2 clones use the v1 helpers.
 
 - `computeModuleActivationCommitment(chainId: UintLike, account: AddressLike, opening: BytesLike): Hex32` derives the `initPolicyHash` to sign in `MIGRA` or `pqSetModule`. The commitment binds the opening to the chain ID and account address.
 - `computeModuleActivationSpace(epoch: UintLike, opening: BytesLike): Hex32` derives the storage key that `GlauxActivation.space` uses for the migrated module epoch.

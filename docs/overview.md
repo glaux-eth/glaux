@@ -86,7 +86,7 @@ No core component has an owner, an administrator function, a pause switch, or a 
 
 ### Opt-in contracts
 
-The six shared core contracts above have separate deployment manifests. The following extensions are off by default and each needs its own audit and qualification. The local contracts are pinned in [`codehash.lock`](../codehash.lock) with `canonical: false`. The list covers releases through `v0.14.0` and additions in the current checkout. All sit outside the proposed frozen core audit scope. Offline custody and policy rotation checks are also available via `coa-lint` in [`sdk/src/coaLint.ts`](../sdk/src/coaLint.ts) and `auditCustodyGeometry` in the [survival simulator](survival-simulator/). [SDK builders and client checks](sdk.md#opt-in-contracts-and-client-checks)
+The six shared core contracts above have separate deployment manifests. The following extensions are off by default and each needs its own audit and qualification. The local contracts are pinned in [`codehash.lock`](../codehash.lock) with `canonical: false`. The list covers releases through `v0.15.0`. All sit outside the proposed frozen core audit scope. Offline custody and policy rotation checks are also available via `coa-lint` in [`sdk/src/coaLint.ts`](../sdk/src/coaLint.ts) and `auditCustodyGeometry` in the [survival simulator](survival-simulator/). [SDK builders and client checks](sdk.md#opt-in-contracts-and-client-checks)
 
 | Component | Role | Authority and limits |
 |---|---|---|
@@ -150,7 +150,7 @@ The classical key-type list is closed; each slot holds one of four types in any 
 | Raw secp256k1 | secp256k1 | Client-managed software keys. | `ecrecover` over EIP-2098 compact signatures with low `s` and non-zero address. |
 | secp256k1 with an EIP-712 envelope | secp256k1 | Software and hardware wallets that do not sign raw digests directly. | Signs a flat, readable EIP-712 struct per role under domain `"Glaux"` / `"1"` / account address with no `chainId` in the domain ([client guidance](client-guidance.md#readable-typed-data-for-key-type-4)). |
 
-Compatibility of specific wallet products, passkey managers, FIDO2 authenticators, and hardware wallets is not yet verified ([docs/keys-and-signatures.md](keys-and-signatures.md)). Future post-quantum signature schemes are accommodated after MIGRA through an optional post-quantum module ([post-quantum design](post-quantum.md#optional-post-quantum-module)).
+Two of eight Safari passkey rows are founder-verified for WebAuthn only ([device testing](device-testing.md)); compatibility of the other six device classes, wallet products, FIDO2 authenticators, and hardware wallets remains unverified ([docs/keys-and-signatures.md](keys-and-signatures.md)). Future post-quantum signature schemes are accommodated after MIGRA through an optional post-quantum module ([post-quantum design](post-quantum.md#optional-post-quantum-module)).
 
 ### Possession proofs and per-slot vote binding
 
@@ -298,7 +298,7 @@ The account derives an address from the initial keys, checks possession when a k
 
 ## Usage scenarios
 
-The four [custody profiles](client-guidance.md#custody-profiles) assume one holder. Device compatibility, prompt counts and continued WebAuthn access after loss of the original domain remain unverified.
+The four [custody profiles](client-guidance.md#custody-profiles) assume one holder. Two of eight Safari passkey rows are founder-verified for WebAuthn only ([device testing](device-testing.md)); broader device compatibility, prompt counts, and continued WebAuthn access after loss of the original domain remain unverified.
 
 - **Phone with an independent exit (`2-of-4`).** Test both exit signers without the phone, sync account or original app. A classical policy can cap module spending. Anyone controlling both daily keys can still spend through the core.
 - **Seedless security-key vault (`2-of-3` or `2-of-4`).** Keep roaming FIDO2 keys in separate locations. Check user presence and verification and inspect the calls behind each challenge. Use `auditPasskeyRpIds` to flag a shared relying party ID (`rpId`). A reserve requires separate `SLH-DSA` keys.
@@ -307,7 +307,7 @@ The four [custody profiles](client-guidance.md#custody-profiles) assume one hold
 
 ### Other uses and limits
 
-- **A wallet integrating glaux.** A wallet developer uses glaux as the account layer, choosing its own supported devices, submitter (relayer, bundler, or user account), and client-side policies (spending limits, biometrics), with ERC-1271 sign-in and optional ERC-4337. *Limits:* the TypeScript client SDK `@glaux-eth/sdk` (`0.14.0`, [TypeScript SDK](sdk.md)) is a library, and a full end-user wallet application remains open; bundler acceptance of P-256 validation is not verified at run time on public networks; clients must implement the [client guidance](client-guidance.md).
+- **A wallet integrating glaux.** A wallet developer uses glaux as the account layer, choosing its own supported devices, submitter (relayer, bundler, or user account), and client-side policies (spending limits, biometrics), with ERC-1271 sign-in and optional ERC-4337. *Limits:* the TypeScript client SDK `@glaux-eth/sdk` (`0.15.0`, [TypeScript SDK](sdk.md)) is a library, and a full end-user wallet application remains open; bundler acceptance of P-256 validation is not verified at run time on public networks; clients must implement the [client guidance](client-guidance.md).
 - **Long-term holdings.** A holder registers three or more post-quantum fingerprints so the reserve survives losing one post-quantum key, archives creation data and signed updates off the signing devices, and can sign MIGRA once for delivery on every network without changing address or relying on the project. *Limits:* MIGRA is a per-network race with no automatic alarm; no proven quantum resistance is claimed; recovery depends on available on-chain history or saved artifacts ([Specification §6.7](spec/spec-part-02.md#67-consequences-of-broken-curves)).
 - **Sign-in with the real account.** A user signs a message with two keys to authenticate to a site via a free ERC-1271 `eth_call` (or simulated creation under ERC-6492 before the account exists). *Limits:* signed messages leave no on-chain nonce trace and must be displayed as authorizations; ERC-6492 passes local end-to-end tests and counterfactual `eth_call` probes against the earlier pre-`v0.4.0` candidate DAG of `2026-12-08` on three Sepolia testnets, and deployless probes against the `v0.6.0` deployments on four Sepolia testnets ([Issue #47 matrix](proofs/issue-47/live-v060-matrix.md)), but external third-party verifiers on public networks remain unverified ([Specification §7.3](spec/spec-part-03.md#73-message-signatures)).
 - **Separate-key custody outside the single-holder profile.** While technically any three or four distinct keys can participate, multi-party custody where different people hold separate keys or a third party supplies keys sits outside the analysed single-holder threat model because correlated-key independence remains open ([Specification §10.1](spec/spec-part-04.md#101-assets-and-adversaries)).
@@ -352,11 +352,11 @@ For a payment or swap, compare the total fee for the same result on the same net
 
 ## Release status and planned work
 
-The [README status](../README.md#status) records the current release and its audit status. Release `v0.14.0` uses the frozen `v0.6.0` k1 testnet baseline (`d7dfcb46`). It adds opt-in `GlauxDefiSessionValidator`, custom-chain runtime pinning, encrypted backup decryption, and an offline packager for `apps/recovery-web`, the offline `glaux-sdk pq-recovery` CLI, opt-in `--include-migra` planning, a hardware qualification record format, and `@glaux-eth/sdk` `0.14.0` (`defiSession`, `coaGate`, log-free `recovery/capsule` + `FileCapsuleStore`, `pqSeed`, `webauthnPqcCose`, and `ensipPqDiscovery`). Earlier releases shipped the opt-in ERC-7579 policy validator and hook, replacement core, [L1 root oracles](l1-l2-keystore-proofs.md), [relayable vouches](eip7851-migration.md), `StarkBatchAggregatorV2`, `GlauxStagioniEscrow`, experimental `GlauxCapabilityFragmentAccount`, and published Issue #46 and #47 testnet bundles. The [k1 deployment manifest](../deploy/glaux-k1-testnet-candidate.json) (`canonical: false`) records the [four Tier 1 testnet deployments](multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false) of that `v0.6.0` core. On `main`, the [k2 manifest](../deploy/glaux-k2-testnet-candidate.json) and [`codehash.lock`](../codehash.lock) (`canonical: false`) record the local `v0.15.0` candidate and its build pins. Full release qualification remains open. [Release history](../CHANGELOG.md#0140---2026-12-27)
+The [README status](../README.md#status) records the current release and its audit status. Release `v0.15.0` includes the local, undeployed [k2 core candidate](../deploy/glaux-k2-testnet-candidate.json), with build pins in [`codehash.lock`](../codehash.lock). It adds two-key signing and recovery capsule checks in the recovery web app, SDK helpers for migrated accounts, and the opt-in `GlauxCoa7579Validator`. The [k1 deployment manifest](../deploy/glaux-k1-testnet-candidate.json) records the [four Tier 1 testnet deployments](multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false) of the frozen `v0.6.0` core (`d7dfcb46`). Both baselines are marked `canonical: false`. Full release qualification remains open. [Release history](../CHANGELOG.md#0150---2026-12-30)
 
-All eight rows in the [hardware matrix](device-testing.md#hardware-qualification-matrix) were `untested` at release on 2026-12-27. The [2026-12-29 reports](device-testing.md#safari-reports-from-2026-12-29) mark two Safari passkey rows as `founder-verified` for WebAuthn only. The other six rows remain `untested`. Physical device qualification remains open before mainnet use.
+The [2026-12-29 device reports](device-testing.md#safari-reports-from-2026-12-29) mark two Safari passkey rows as `founder-verified` for WebAuthn only. The other six rows in the [hardware matrix](device-testing.md#hardware-qualification-matrix) remain `untested`. Physical device qualification remains open before mainnet use.
 
-See [what `v0.14.0` adds](milestones.md#what-v0140-adds) for the current release scope and [open items after v0.1.0](milestones.md#open-items-after-v010) for network qualification, device support, and external assurance.
+See [what `v0.15.0` adds](milestones.md#what-v0150-adds) for the current release scope and [open items after v0.1.0](milestones.md#open-items-after-v010) for network qualification, device support, and external assurance.
 
 Contract sources are released under the MIT licence, with offline-vendored dependencies and two test-only exceptions (NIST ACVP SLH-DSA test vectors and an Unlicense file in the test-only `account-abstraction` dependency); see [docs/licences.md](licences.md). Contributions are accepted through issues and pull requests on [`github.com/glaux-eth/glaux`](https://github.com/glaux-eth/glaux) and are reviewed and merged by the repository owner.
 
@@ -382,7 +382,7 @@ Contract sources are released under the MIT licence, with offline-vendored depen
 - [FAQ](faq.md)
 - [Glossary](glossary.md)
 - [Licences](licences.md)
-- [docs/spec/](spec/README.md) — Normative specification (`v0.14.0` release, `v0.6.0` k1 testnet baseline, and local `v0.15.0` k2 candidate on `main`).
+- [docs/spec/](spec/README.md) — Normative specification (`v0.15.0` release with the local k2 candidate and the live `v0.6.0` k1 testnet baseline).
 
 ---
 
