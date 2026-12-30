@@ -233,15 +233,39 @@
       ...(migra === undefined ? {} : { migra: hex(migra, "migra") }) };
   }
 
-  function readCapsule(value) {
-    checkKeys(value, "capsule", CAPSULE_KEYS);
+  function dataProperty(value, key, label) {
+    const property = Object.getOwnPropertyDescriptor(value, key);
+    if (!property || !Object.hasOwn(property, "value")) bad(`${label}: expected an own data property`);
+    return property.value;
+  }
+
+  function readCapsuleRecord(source, label, keys) {
+    if (!G.isObject(source) || ArrayBuffer.isView(source)) bad(`${label}: expected a plain object`);
+    const prototype = Object.getPrototypeOf(source);
+    if (prototype !== Object.prototype && prototype !== null) bad(`${label}: expected a plain object`);
+    const value = Object.create(null);
+    for (const key of Reflect.ownKeys(source)) {
+      if (typeof key !== "string") bad(`${label}: unexpected symbol key`);
+      value[key] = dataProperty(source, key, `${label}.${key}`);
+    }
+    checkKeys(value, label, keys);
+    return value;
+  }
+
+  function readCapsule(source) {
+    const value = readCapsuleRecord(source, "capsule", CAPSULE_KEYS);
     if (value.schema !== CAPSULE_SCHEMA) fail("unknown-schema", "capsule: unknown schema");
     address(value.account, "account");
     for (const field of ["genesis_commitment", "head_digest", "capsule_digest"]) word(value[field], field);
-    if (!Array.isArray(value.lineage) || !value.lineage.length) bad("the lineage is empty");
-    if (value.lineage.length > MAX_CAPSULE_LINEAGE_STEPS + 1) fail("too-long", "capsule: too many lineage entries");
-    const lineage = list(value.lineage, "lineage", (step) => {
-      checkKeys(step, "lineage entry", LINEAGE_KEYS);
+    const entries = value.lineage;
+    if (!Array.isArray(entries) || Object.getPrototypeOf(entries) !== Array.prototype) bad("expected a plain lineage array");
+    const length = dataProperty(entries, "length", "lineage.length");
+    if (!Number.isInteger(length) || length < 1) bad("the lineage is empty or has an invalid length");
+    if (length > MAX_CAPSULE_LINEAGE_STEPS + 1) fail("too-long", "capsule: too many lineage entries");
+    if (Reflect.ownKeys(entries).length !== length + 1) bad("expected a dense lineage array without extra properties");
+    const lineage = Array.from({ length }, (_, index) => {
+      const label = `lineage[${index}]`;
+      const step = readCapsuleRecord(dataProperty(entries, index, label), label, LINEAGE_KEYS);
       if (!["birth", "update", "pq_change"].includes(step.kind)) bad("unknown lineage kind");
       for (const field of ["commitment", "pq_root", "prev_digest", "checkpoint_digest"]) word(step[field], field);
       return { ...step, sequence: small(step.sequence, 16), update_nonce: small(step.update_nonce, 16),
@@ -423,7 +447,7 @@
   }
 
   /** Updates and certificates commute, except INIT_RESERVE which advances both counters. */
-  function reachesLiveState(states, live, reserve) {
+  function reachesLiveState(states, live, reserve, earliestMigrationEpoch, latestMigrationEpoch) {
     const config = states.find((state) => state.nonce === live.updateNonce);
     if (!config) return false;
     for (let i = 1; i < states.length; i++) {
@@ -434,7 +458,8 @@
     }
     if (!live.modePq || config.n === 0) return holdsCommitment(live, config, reserve.pqRoot);
     // MIGRA freezes the classical commitment before any certificates bundled in the migration.
-    return states.some((state) => state.pqEpoch > 0 && state.pqEpoch <= reserve.pqEpoch &&
+    const maxFrozenEpoch = Math.min(reserve.pqEpoch, latestMigrationEpoch);
+    return states.some((state) => state.pqEpoch > 0 && state.pqEpoch >= earliestMigrationEpoch && state.pqEpoch <= maxFrozenEpoch &&
       state.keyIds.filter((id) => id !== G.ZERO32).length >= 2 && holdsCommitment(live, config, state.pqRoot));
   }
 
@@ -466,8 +491,17 @@
     }
     const reserve = states.find((state) => state.pqRoot === root);
     const coreEpoch = anchor.module?.epoch ?? 0;
+    let earliestMigrationEpoch = 0;
+    let latestMigrationEpoch = head.pqEpoch;
     for (const snapshot of chainSnapshots) {
       const snapshotBlock = BigInt(snapshot.block_number);
+      if (snapshotBlock <= blockNumber) {
+        if (snapshot.mode_pq) {
+          latestMigrationEpoch = Math.min(latestMigrationEpoch, snapshot.pq_epoch);
+        } else {
+          earliestMigrationEpoch = Math.max(earliestMigrationEpoch, snapshot.pq_epoch);
+        }
+      }
       if (snapshotBlock === blockNumber) {
         if (snapshot.block_hash !== anchor.block.hash) return diverged("the capsule and provider disagree on the pinned block hash");
         if (snapshot.mode_pq !== live.modePq || snapshot.update_nonce !== live.updateNonce || snapshot.pq_root !== root ||
@@ -479,6 +513,9 @@
             (snapshot.mode_pq && !live.modePq) || (snapshot.upgrade && !live.upgraded) ||
             coreEpoch < (snapshot.upgrade?.epoch ?? 0)) {
           return diverged("the live state regresses from an older snapshot on this chain");
+        }
+        if (snapshot.mode_pq && live.updateNonce !== snapshot.update_nonce) {
+          return diverged("the live state holds a classical update after an older snapshot records the migration");
         }
       } else if (live.updateNonce > snapshot.update_nonce || (reserve && reserve.pqEpoch > snapshot.pq_epoch) ||
           (live.modePq && !snapshot.mode_pq) ||
@@ -493,7 +530,7 @@
     if (head.n !== 0 && !live.rotated) return diverged("the live state word is missing the classical commitment flag");
 
     const configuration = states.find((state) => state.nonce === live.updateNonce);
-    if (anchor.policy && configuration && live.updateNonce > 0) {
+    if (anchor.policy && configuration) {
       const { module, moduleEpoch } = configuration;
       const { address, epoch, codeHash, initPolicyHash } = anchor.policy;
       if (epoch !== moduleEpoch || address !== (module?.module ?? G.ZERO_ADDRESS) ||
@@ -517,7 +554,7 @@
       coreIsRecorded = recorded.length > 0;
     }
     const atHead = live.updateNonce === head.nonce;
-    if (!reserve || !reachesLiveState(states, live, reserve)) {
+    if (!reserve || !reachesLiveState(states, live, reserve, earliestMigrationEpoch, latestMigrationEpoch)) {
       const unknownRoot = root !== G.ZERO32 && !reserve;
       return atHead && unknownRoot && (live.modePq || holdsCommitment(live, head, root))
         ? diverged("the chain holds a PQ root that the capsule does not know at its head updateNonce")

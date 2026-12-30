@@ -382,13 +382,12 @@
     const record = { code, stateWord, pqRoot, implementationCode };
     if (code !== G.cloneRuntime(implementation)) return record;
     const state = G.decodeState(stateWord);
-    const policy = state.anchored && !state.modePq && state.updateNonce > 0 && state.updateNonce <= policyThrough;
+    const policy = state.anchored && !state.upgraded && !state.modePq && state.updateNonce <= policyThrough;
     if (!state.upgraded && !policy) return record;
-    const moduleWord = await readStorageAt(rpc, account, G.MODULE_SLOT, tag, options);
-    const configPresent = moduleWord !== G.ZERO32;
-    const [moduleHash, policyHash] = await Promise.all([
-      state.upgraded || configPresent ? readStorageAt(rpc, account, G.MODULE_HASH_SLOT, tag, options) : G.ZERO32,
-      !state.upgraded && configPresent ? readStorageAt(rpc, account, G.INIT_POLICY_SLOT, tag, options) : G.ZERO32,
+    const [moduleWord, moduleHash, policyHash] = await Promise.all([
+      readStorageAt(rpc, account, G.MODULE_SLOT, tag, options),
+      readStorageAt(rpc, account, G.MODULE_HASH_SLOT, tag, options),
+      policy ? readStorageAt(rpc, account, G.INIT_POLICY_SLOT, tag, options) : G.ZERO32,
     ]);
     const moduleAddress = "0x" + moduleWord.slice(-40);
     const coreCode = state.upgraded ? await readCode(rpc, moduleAddress, tag, options) : undefined;
