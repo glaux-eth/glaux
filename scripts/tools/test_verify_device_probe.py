@@ -1,9 +1,9 @@
 """Regression tests for the browser probe and its public qualification profile."""
 
 import json
-import re
 import shutil
 import subprocess
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
@@ -22,6 +22,26 @@ from scripts.tools.tests.test_verify_device_probe import (
 
 PAGE = Path(__file__).resolve().parents[2] / "docs/device-probe/index.html"
 ORIGIN = "http://localhost:8000"
+
+
+class _InlineScriptParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.script: str | None = None
+        self._in_script = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "script" and self.script is None and "src" not in dict(attrs):
+            self.script = ""
+            self._in_script = True
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script and self.script is not None:
+            self.script += data
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script":
+            self._in_script = False
 
 
 @pytest.mark.parametrize(("fields", "flags"), [
@@ -43,7 +63,11 @@ def run_page():
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is required for the browser probe tests")
-    script = re.search(r"<script>(.*?)</script>", PAGE.read_text(encoding="utf-8"), re.DOTALL)[1]
+    parser = _InlineScriptParser()
+    parser.feed(PAGE.read_text(encoding="utf-8"))
+    parser.close()
+    script = parser.script
+    assert script, "Browser probe page is missing its inline script"
 
     def run(body, payload):
         setup = """

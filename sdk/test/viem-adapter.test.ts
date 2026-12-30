@@ -1042,7 +1042,9 @@ describe("createGlauxBundlerClient", () => {
     const html = fetchWith(async (body) => new Response(body, { headers: { "content-type": "text/html" } }));
     await assert.rejects(html.getSupportedEntryPoints(), fails("response"));
     const invalidUtf8 = fetchWith(async (body) => {
-      const bytes = Buffer.from(body.replace("[", '["?",'));
+      const parsed = JSON.parse(body) as { result: string[] };
+      parsed.result.unshift("?");
+      const bytes = Buffer.from(JSON.stringify(parsed));
       bytes[bytes.indexOf("?")] = 0xff;
       return new Response(bytes);
     });
