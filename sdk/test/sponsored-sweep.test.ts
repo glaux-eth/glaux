@@ -65,7 +65,7 @@ function evidence(plan: SponsoredSweepPlan): SponsoredSweepReceiptParams {
 /** The EntryPoint's UserOperationEvent for a plan built from `sponsored` unless changed. */
 function opEvent(plan: SponsoredSweepPlan, change: {
   readonly address?: Address; readonly sender?: Address; readonly paymaster?: Address;
-  readonly nonce?: bigint; readonly success?: bigint;
+  readonly nonce?: bigint; readonly success?: bigint; readonly actualGasCost?: bigint;
 } = {}): PostSweepLog {
   return {
     address: change.address ?? plan.entryPoint,
@@ -73,7 +73,7 @@ function opEvent(plan: SponsoredSweepPlan, change: {
       hashText("UserOperationEvent(bytes32,address,address,uint256,bool,uint256,uint256)"), plan.userOpHash,
       `0x${word(change.sender ?? source)}`, `0x${word(change.paymaster ?? paymaster)}`,
     ],
-    data: `0x${[change.nonce ?? 42n, change.success ?? 1n, 1_000n, 100n].map(n => word(n)).join("")}`,
+    data: `0x${[change.nonce ?? 42n, change.success ?? 1n, change.actualGasCost ?? 1_000n, 100n].map(n => word(n)).join("")}`,
   };
 }
 
@@ -417,7 +417,9 @@ test("the planned UserOperationEvent binds the logs, alone or beside other opera
   const earlier = planSponsoredVaultSweep({ ...sponsored, nonce: 41 });
   const bare = verifySponsoredSweepReceipt(plan, evidence(plan));
   assert.deepEqual(verifySponsoredSweepReceipt(plan, withLogs(plan, opEvent(plan))), bare);
-  assert.deepEqual(verifySponsoredSweepReceipt(plan, withLogs(plan, opEvent(earlier, { nonce: 41n }), opEvent(plan))), bare);
+  assert.deepEqual(verifySponsoredSweepReceipt(plan, {
+    ...evidence(plan), receipt: { status: 1, logs: [opEvent(earlier, { nonce: 41n }), transfer(), opEvent(plan)] },
+  }), bare);
   const selfFunded = planSponsoredVaultSweep(native);
   const event = opEvent(selfFunded, { paymaster: ZERO_ADDRESS });
   assert.ok(verifySponsoredSweepReceipt(selfFunded, {
@@ -536,5 +538,127 @@ test("polluted Object.prototype cannot supply planning fields or override receip
     assert.throws(() => verifySponsoredSweepReceipt(plan, { ...evidence(plan), finalAccountCode: designator }), /not cleared/);
   } finally {
     for (const key of Object.keys(pollution)) delete prototype[key];
+  }
+});
+
+test("chain ID and nonce preserve exact uint256 boundaries", () => {
+  const max = (1n << 256n) - 1n;
+  const plan = planSponsoredVaultSweep({ ...native, chainId: max, nonce: max });
+  assert.equal(plan.chainId, max);
+  assert.equal(plan.userOp.nonce, max);
+  assert.notEqual(plan.userOpHash, planSponsoredVaultSweep({ ...native, chainId: max - 1n, nonce: max }).userOpHash);
+  assert.equal(planSponsoredVaultSweep({ ...native, chainId: Number.MAX_SAFE_INTEGER }).chainId, BigInt(Number.MAX_SAFE_INTEGER));
+  for (const chainId of [-1n, 0n, 1.5, Number.MAX_SAFE_INTEGER + 1, max + 1n, "1"]) reject({ ...native, chainId });
+  for (const nonce of [-1n, 1.5, Number.MAX_SAFE_INTEGER + 1, max + 1n, "0"]) reject({ ...native, nonce });
+});
+
+test("prefund arithmetic preserves all five uint120 gas limits and the full price ceiling", () => {
+  const max = (1n << 120n) - 1n;
+  const worstCaseFeeWei = 5n * max * max;
+  const params = {
+    ...native, paymasterAndData: header(paymaster, max, max), verificationGasLimit: max, callGasLimit: max,
+    preVerificationGas: max, maxFeePerGas: max, maxPriorityFeePerGas: max, maxFeeWei: worstCaseFeeWei,
+  };
+  const plan = planSponsoredVaultSweep(params);
+  assert.equal(plan.worstCaseFeeWei, worstCaseFeeWei);
+  assert.deepEqual(unpackAccountGasLimits(plan.userOp.accountGasLimits), { verificationGasLimit: max, callGasLimit: max });
+  assert.equal(plan.userOp.preVerificationGas, max);
+  assert.deepEqual(unpackGasFees(plan.userOp.gasFees), { maxFeePerGas: max, maxPriorityFeePerGas: max });
+  reject({ ...params, maxFeeWei: worstCaseFeeWei - 1n }, /worstCaseFeeWei/);
+  for (const field of ["verificationGasLimit", "callGasLimit", "preVerificationGas", "maxFeePerGas", "maxPriorityFeePerGas"]) {
+    reject({ ...params, [field]: max + 1n }, /uint120/);
+  }
+});
+
+test("batch ABI preserves full-width transfer words, token order and a one-wei native remainder", () => {
+  const max = (1n << 256n) - 1n;
+  const plan = planSponsoredVaultSweep({
+    ...native, nativeAmountWei: 3_500_001n, erc20Transfers: [{ token, amount: max }, { token: other, amount: max - 1n }],
+  });
+  const tokenData = [token, other].map((address, index) =>
+    [address, 0, 96, 68].map(n => word(n)).join("") +
+    "a9059cbb" + word(vault) + word(max - BigInt(index)) + "00".repeat(28));
+  assert.equal(plan.userOp.callData, "0x34fcd5be" + [32, 3, 96, 320, 544].map(n => word(n)).join("") +
+    tokenData.join("") + [vault, 1, 96, 0].map(n => word(n)).join(""));
+  assert.equal(plan.postSweepExpectations.native?.minAmount, 1n);
+});
+
+test("percentage quotes use exact wide arithmetic and validate the quoted amount width", () => {
+  const max = (1n << 256n) - 1n;
+  const params = { ...sponsored, erc20Transfers: [{ token, amount: max }], paymasterFee: { token, feeBps: 1 } };
+  const fee = (max + 9_999n) / 10_000n;
+  assert.equal(planSponsoredVaultSweep(params).netExpectedTransfers[0]?.amount, max - fee);
+  reject({ ...params, maxFeeBps: 1 }, /exceeds maxFeeBps/);
+  reject({ ...params, paymasterFee: { token, amount: max + 1n } }, /uint256/);
+  assert.equal(planSponsoredVaultSweep({
+    ...params, maxFeeBps: 0, paymasterFee: { token, amount: 0n },
+  }).netExpectedTransfers[0]?.amount, max);
+});
+
+test("source, token and delegate roles reject known L1 aliases and native system emitters", () => {
+  const alias = applyL1ToL2Alias(other);
+  const knownL1Contracts = [checksumAddress(other)];
+  reject({ ...native, source: alias, knownL1Contracts }, /alias of the known L1 contract/);
+  reject({ ...tokens, erc20Transfers: [{ token: alias, amount: 1 }], knownL1Contracts }, /alias of the known L1 contract/);
+  reject({ ...sponsored, sourceCode: `0xef0100${alias.slice(2)}`, knownL1Contracts }, /alias of the known L1 contract/);
+  reject({ ...tokens, erc20Transfers: [{ token: "0x000000000000000000000000000000000000fffe", amount: 1 }] }, /EIP-7708/);
+});
+
+test("source code and paymaster data reject noncanonical hex and detached byte views", () => {
+  const detached = Uint8Array.of(0xef);
+  structuredClone(detached.buffer, { transfer: [detached.buffer] });
+  for (const bytes of ["0xef0", "0xEF01", "0xEf01", "0Xef01", "0x00 ", "0x\n", detached]) {
+    reject({ ...native, sourceCode: bytes });
+    reject({ ...native, paymasterAndData: bytes });
+  }
+  for (const sourceCode of ["0xef", "0xef01", "0xef0100", "0x6000", `0xef0100${ZERO_ADDRESS.slice(2)}`]) {
+    reject({ ...native, sourceCode }, /params.sourceCode is not an EIP-7702 delegation designator/);
+  }
+  assert.equal(planSponsoredVaultSweep({ ...native, sourceCode: new Uint8Array(0) }).sourceDelegatePin, null);
+});
+
+test("bundle receipt counts only transfer logs between the planned execution boundaries", () => {
+  const plan = planSponsoredVaultSweep(sponsored);
+  const earlier = planSponsoredVaultSweep({ ...sponsored, nonce: 41 });
+  const later = planSponsoredVaultSweep({ ...sponsored, nonce: 43 });
+  const previous = opEvent(earlier, { nonce: 41n });
+  const planned = opEvent(plan);
+  const next = opEvent(later, { nonce: 43n });
+  const before = { address: plan.entryPoint, topics: [hashText("BeforeExecution()")], data: "0x" as const };
+  const verify = (logs: PostSweepLog[]) =>
+    verifySponsoredSweepReceipt(plan, { ...evidence(plan), receipt: { status: 1, logs } });
+  assert.ok(verify([before, previous, transfer(), planned, transfer(1n, other, token, other), next]).safe);
+  assert.throws(() => verify([before, transfer(), previous, planned, next]), /no Transfer/);
+  assert.throws(() => verify([before, previous, planned, transfer(), next]), /no Transfer/);
+  assert.throws(() => verify([transfer(), before, planned]), /no Transfer/);
+  assert.throws(() => verify([before, transfer()]), /lack the planned event/);
+  assert.throws(() => verify([before, previous, transfer(1n, other), transfer(), planned]), /not to the recipient/);
+  assert.throws(() => verify([transfer(1n, other), before, previous, transfer(), planned]), /not to the recipient/);
+  assert.throws(() => verify([before, previous, transfer(), planned, { ...next, removed: true }]), /removed/);
+  assert.ok(verify([transfer(), { ...before, address: other }, planned]).safe);
+});
+
+test("operation evidence rejects dirty bool words and costs above the planned ceiling", () => {
+  const plan = planSponsoredVaultSweep(sponsored);
+  const boundary = opEvent(plan, { actualGasCost: plan.worstCaseFeeWei });
+  assert.ok(verifySponsoredSweepReceipt(plan, withLogs(plan, boundary)).safe);
+  assert.throws(() => verifySponsoredSweepReceipt(plan, withLogs(plan,
+    opEvent(plan, { actualGasCost: plan.worstCaseFeeWei + 1n }))), /gas cost above the planned fee ceiling/);
+  assert.throws(() => verifySponsoredSweepReceipt(plan, withLogs(plan,
+    opEvent(plan, { success: (1n << 248n) | 1n }))), CodecError);
+});
+
+test("planner and receipt diagnostics omit unknown keys and reflection errors", () => {
+  const marker = "diagnostic-marker";
+  const plan = planSponsoredVaultSweep(sponsored);
+  const unexpectedField = { [marker]: 1 };
+  for (const run of [
+    () => planSponsoredVaultSweep({ ...native, ...unexpectedField }),
+    () => planSponsoredVaultSweep({ ...sponsored, paymasterFee: { ...sponsored.paymasterFee, ...unexpectedField } }),
+    () => verifySponsoredSweepReceipt(plan, withLogs(plan, { ...opEvent(plan), ...unexpectedField })),
+    () => planSponsoredVaultSweep(new Proxy(native, { ownKeys() { throw new Error(marker); } })),
+  ]) {
+    assert.throws(run, (error: unknown) =>
+      error instanceof CodecError && !error.message.includes(marker) && !Object.hasOwn(error, "cause"));
   }
 });

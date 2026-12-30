@@ -21,10 +21,11 @@ import {
 import { CodecError, CommitmentError } from "./errors.js";
 import {
   type Eip7702DelegatePin, type PostSweepReceipt, type PostSweepVerdict,
-  assertNotPoisonedAddress, assertSafeDestination, verifyEip7702DelegatePin, verifyPostSweepState,
+  assertNotPoisonedAddress, assertSafeDestination, parseEip7702Designator, readSweepArray, readSweepBytes,
+  readSweepObject, verifyEip7702DelegatePin, verifySweepEvidence,
 } from "./preflightGuards.js";
 import {
-  type Snapshot, addressWord, bytesTail, hashText, readPlainArray, readPlainObject, requireAddress,
+  type Snapshot, addressWord, bytesTail, hashText, requireAddress,
   requireBytes, requireWord, selectorOf, uintWord,
 } from "./strict.js";
 import { requireChainId } from "./support.js";
@@ -100,12 +101,12 @@ export interface SponsoredSweepPlan {
 }
 
 export interface SponsoredSweepReceiptParams {
-  /** From the landed operation receipt. Use logs scoped to this operation and the outer receipt status. */
+  /** From the landed operation receipt. Use the outer receipt status. */
   readonly userOpHash: Hex32;
   readonly success: boolean;
   /**
-   * Keep the EntryPoint's UserOperationEvent among the logs when the source provides it: the logs then prove
-   * which operation they belong to. Logs that carry only another operation's event are refused.
+   * Keep receipt logs in chain order with their EntryPoint events. When those events are absent, supply only
+   * logs authenticated for this operation. Native balance evidence is supplied separately.
    */
   readonly receipt: PostSweepReceipt;
   readonly finalAccountCode: BytesLike;
@@ -129,6 +130,7 @@ const BATCH = requireBytes(selectorOf("executeBatch((address,uint256,bytes)[])")
 const TRANSFER = requireBytes(selectorOf("transfer(address,uint256)"), "transfer");
 /** Identical in EntryPoint v0.7, v0.8 and v0.9. The data is nonce, success, actualGasCost, actualGasUsed. */
 const USER_OP_EVENT = hashText("UserOperationEvent(bytes32,address,address,uint256,bool,uint256,uint256)");
+const BEFORE_EXECUTION = hashText("BeforeExecution()");
 /** The limits verifyPostSweepState applies to a receipt. */
 const MAX_RECEIPT_LOGS = 4096;
 const MAX_LOG_TOPICS = 4;
@@ -141,8 +143,8 @@ function positive(value: unknown, name: string, bits = 256): bigint {
   return amount;
 }
 
-function sourcePin(fields: Snapshot, source: Address): Eip7702DelegatePin | null {
-  const accountCode = requireBytes(fields.sourceCode, "params.sourceCode");
+function sourcePin(fields: Snapshot, source: Address, knownL1Contracts: readonly Address[]): Eip7702DelegatePin | null {
+  const accountCode = readSweepBytes(fields.sourceCode, "params.sourceCode");
   if (accountCode.length === 0) {
     if (fields.delegateCode !== undefined || fields.expectedDelegateCodeHash !== undefined ||
         fields.expectedDelegate !== undefined) {
@@ -150,20 +152,20 @@ function sourcePin(fields: Snapshot, source: Address): Eip7702DelegatePin | null
     }
     return null;
   }
-  const pin = verifyEip7702DelegatePin({
+  const delegate = parseEip7702Designator(accountCode, "params.sourceCode");
+  if (delegate === source) throw new CommitmentError("Source delegates to itself");
+  assertSafeDestination({ destination: delegate, knownL1Contracts });
+  return verifyEip7702DelegatePin({
     accountCode,
     delegateCode: fields.delegateCode as BytesLike,
     expectedDelegateCodeHash: fields.expectedDelegateCodeHash as Hex32,
     ...(fields.expectedDelegate === undefined ? {} : { expectedDelegate: fields.expectedDelegate as Address }),
   });
-  assertSafeDestination({ destination: pin.delegate });
-  if (pin.delegate === source) throw new CommitmentError("Source delegates to itself");
-  return pin;
 }
 
 function funding(fields: Snapshot, knownL1Contracts: readonly Address[]) {
   const data = fields.paymasterAndData === undefined
-    ? new Uint8Array(0) : requireBytes(fields.paymasterAndData, "params.paymasterAndData");
+    ? new Uint8Array(0) : readSweepBytes(fields.paymasterAndData, "params.paymasterAndData");
   if (data.length === 0) {
     if (fields.paymaster !== undefined || fields.paymasterFee !== undefined) {
       throw new CodecError("A paymaster requires non-empty paymasterAndData");
@@ -184,11 +186,12 @@ function funding(fields: Snapshot, knownL1Contracts: readonly Address[]) {
 
 function netTransfers(
   fields: Snapshot, source: Address, destination: Address, gasReserve: bigint, cap: bigint,
+  knownL1Contracts: readonly Address[],
 ): readonly SponsoredSweepTransfer[] {
   const maxBps = fields.maxFeeBps === undefined ? undefined : toUint(fields.maxFeeBps, 16, "params.maxFeeBps");
   if (maxBps !== undefined && maxBps > 2000n) throw new CodecError("maxFeeBps must be at most 2000");
   const quote = fields.paymasterFee === undefined ? undefined
-    : readPlainObject(fields.paymasterFee, ["token", "amount", "feeBps"], "params.paymasterFee", "a paymaster fee");
+    : readSweepObject(fields.paymasterFee, ["token", "amount", "feeBps"], "params.paymasterFee", "a paymaster fee");
   const feeToken = quote?.token === undefined ? undefined : requireAddress(quote.token, "params.paymasterFee.token");
   if (quote !== undefined) {
     if (maxBps === undefined) throw new CodecError("A paymaster fee requires maxFeeBps");
@@ -197,32 +200,33 @@ function netTransfers(
     }
   }
 
-  function net(gross: bigint, token?: Address): bigint {
+  const feeAmount = quote?.amount === undefined ? 0n : toUint(quote.amount, 256, "params.paymasterFee.amount");
+  const feeBps = quote?.feeBps === undefined ? undefined : toUint(quote.feeBps, 16, "params.paymasterFee.feeBps");
+  function net(gross: bigint, name: string, token?: Address): bigint {
     let fee = token === undefined ? gasReserve : 0n;
     if (quote !== undefined && token === feeToken) {
-      fee = quote.amount === undefined
-        ? (gross * toUint(quote.feeBps, 16, "paymasterFee.feeBps") + BPS - 1n) / BPS
-        : toUint(quote.amount, 256, "paymasterFee.amount");
+      fee = feeBps === undefined ? feeAmount : (gross * feeBps + BPS - 1n) / BPS;
     }
-    if (fee >= gross) throw new CommitmentError("Fee must be below the swept amount");
+    if (fee >= gross) throw new CommitmentError(`${name} fee must be below the swept amount`);
     if (token === undefined && fee > cap) throw new CommitmentError("Native fee exceeds maxFeeWei");
-    if (maxBps !== undefined && fee * BPS > gross * maxBps) throw new CommitmentError("Fee exceeds maxFeeBps");
+    if (maxBps !== undefined && fee * BPS > gross * maxBps) throw new CommitmentError(`${name} fee exceeds maxFeeBps`);
     return gross - fee;
   }
 
   const seen = new Set<Address>();
-  const items = fields.erc20Transfers === undefined ? [] : readPlainArray(fields.erc20Transfers, "params.erc20Transfers", 256);
+  const items = fields.erc20Transfers === undefined ? [] : readSweepArray(fields.erc20Transfers, "params.erc20Transfers", 256);
   const transfers: SponsoredSweepTransfer[] = items.map((item, index) => {
     const name = `params.erc20Transfers[${index}]`;
-    const entry = readPlainObject(item, ["token", "amount"], name, "an ERC-20 transfer");
-    const token = assertSafeDestination({ destination: requireAddress(entry.token, `${name}.token`) });
+    const entry = readSweepObject(item, ["token", "amount"], name, "an ERC-20 transfer");
+    const token = assertSafeDestination({ destination: requireAddress(entry.token, `${name}.token`), knownL1Contracts });
     if (token === source || token === destination) throw new CommitmentError("Token must differ from source and vault");
     if (seen.has(token)) throw new CodecError(`${name}.token is listed twice`);
     seen.add(token);
-    return Object.freeze({ kind: "erc20" as const, token, amount: net(positive(entry.amount, `${name}.amount`), token) });
+    return Object.freeze({ kind: "erc20" as const, token, amount: net(positive(entry.amount, `${name}.amount`), name, token) });
   });
   if (fields.nativeAmountWei !== undefined) {
-    transfers.push(Object.freeze({ kind: "native", amount: net(positive(fields.nativeAmountWei, "params.nativeAmountWei")) }));
+    const name = "params.nativeAmountWei";
+    transfers.push(Object.freeze({ kind: "native", amount: net(positive(fields.nativeAmountWei, name), name) }));
   }
   if (!transfers.length) throw new CodecError("At least one transfer is required");
   if (quote !== undefined && (feeToken === undefined ? fields.nativeAmountWei === undefined : !seen.has(feeToken))) {
@@ -255,11 +259,11 @@ function sweepCalldata(destination: Address, transfers: readonly SponsoredSweepT
  * EntryPoint v0.7 cannot bind the delegate in its hash. Recheck code before submission.
  */
 export function planSponsoredVaultSweep(params: PlanSponsoredVaultSweepParams): SponsoredSweepPlan {
-  const fields = readPlainObject(params, PLAN_FIELDS, "params", "a sponsored vault sweep");
-  const source = assertSafeDestination({ destination: requireAddress(fields.source, "params.source") });
+  const fields = readSweepObject(params, PLAN_FIELDS, "params", "a sponsored vault sweep");
   const knownL1Contracts = fields.knownL1Contracts === undefined ? [] :
-    readPlainArray(fields.knownL1Contracts, "params.knownL1Contracts", 4096)
+    readSweepArray(fields.knownL1Contracts, "params.knownL1Contracts", 4096)
       .map((item, index) => requireAddress(item, `params.knownL1Contracts[${index}]`));
+  const source = assertSafeDestination({ destination: requireAddress(fields.source, "params.source"), knownL1Contracts });
   const destination = assertNotPoisonedAddress({
     candidate: requireAddress(fields.destination, "params.destination"),
     expected: requireAddress(fields.expectedDestination, "params.expectedDestination"),
@@ -270,7 +274,7 @@ export function planSponsoredVaultSweep(params: PlanSponsoredVaultSweepParams): 
     ...(fields.destinationCode === undefined ? {} : { destinationCode: fields.destinationCode as BytesLike }),
   });
   if (destination === source) throw new CommitmentError("Refusing a self-sweep");
-  const sourceDelegatePin = sourcePin(fields, source);
+  const sourceDelegatePin = sourcePin(fields, source, knownL1Contracts);
   const expectedFinalDelegate = fields.expectedFinalDelegate === undefined ? undefined
     : requireAddress(fields.expectedFinalDelegate, "params.expectedFinalDelegate");
   if (expectedFinalDelegate !== undefined && expectedFinalDelegate !== sourceDelegatePin?.delegate) {
@@ -292,7 +296,7 @@ export function planSponsoredVaultSweep(params: PlanSponsoredVaultSweepParams): 
   const worstCaseFeeWei = (verification + call + preVerificationGas + gas) * maxFee;
   if (worstCaseFeeWei > cap) throw new CommitmentError("worstCaseFeeWei exceeds maxFeeWei");
   const gasReserve = paymasterAndData === "0x" ? worstCaseFeeWei : 0n;
-  const transfers = netTransfers(fields, source, destination, gasReserve, cap);
+  const transfers = netTransfers(fields, source, destination, gasReserve, cap, knownL1Contracts);
   const delegate = entryPointVersion === "0.7" ? undefined : sourceDelegatePin?.delegate;
   const userOp: PackedUserOperation = Object.freeze({
     sender: source,
@@ -330,23 +334,24 @@ interface ReceiptLog {
   readonly address: Address;
   readonly topics: readonly Hex32[];
   readonly data: Uint8Array;
-  readonly removed?: boolean;
 }
 
 /** Read the receipt once into a plain copy, so the event binding and the post-sweep guard see the same logs. */
 function readReceipt(value: unknown): { readonly status: UintLike; readonly logs: readonly ReceiptLog[] } {
   const name = "receiptParams.receipt";
-  const receipt = readPlainObject(value, ["status", "logs"], name, "a transaction receipt");
-  const logs = readPlainArray(receipt.logs, `${name}.logs`, MAX_RECEIPT_LOGS).map((item, index) => {
+  const receipt = readSweepObject(value, ["status", "logs"], name, "a transaction receipt");
+  const logs = readSweepArray(receipt.logs, `${name}.logs`, MAX_RECEIPT_LOGS).map((item, index) => {
     const label = `${name}.logs[${index}]`;
-    const log = readPlainObject(item, ["address", "topics", "data", "removed"], label, "a receipt log");
+    const log = readSweepObject(item, ["address", "topics", "data", "removed"], label, "a receipt log");
+    if (log.removed !== undefined && typeof log.removed !== "boolean") {
+      throw new CodecError(`${label}.removed must be a boolean`);
+    }
+    if (log.removed === true) throw new CommitmentError(`${label} was removed by a chain reorganization`);
     return {
       address: requireAddress(log.address, `${label}.address`),
-      topics: readPlainArray(log.topics, `${label}.topics`, MAX_LOG_TOPICS)
+      topics: readSweepArray(log.topics, `${label}.topics`, MAX_LOG_TOPICS)
         .map((topic, at) => requireWord(topic, `${label}.topics[${at}]`)),
-      data: requireBytes(log.data, `${label}.data`),
-      // The guard checks status and removed, which are immutable primitives or refused.
-      ...(log.removed === undefined ? {} : { removed: log.removed as boolean }),
+      data: readSweepBytes(log.data, `${label}.data`),
     };
   });
   return { status: receipt.status as UintLike, logs };
@@ -357,30 +362,41 @@ function topicWord(hex: string): Hex32 {
 }
 
 /**
- * Bind the logs to the planned operation through the EntryPoint's own event. The caller's userOpHash and success
- * are assertions; this event is evidence carried by the logs. When any UserOperationEvent is present, the planned
- * operation's must be among them, exactly once, and must report the planned sender, paymaster and nonce and
- * success. Logs holding only another operation's event belong to that operation and are refused. Logs with no
- * such event (some bundlers strip it from operation-scoped logs) rest on the caller's assertions alone.
+ * The planned execution ends at its UserOperationEvent. Its logs start after the previous operation's event
+ * or after BeforeExecution for the first operation. Some bundlers supply operation-scoped logs without these
+ * markers, in which case the caller authenticates the scope.
  */
-function bindOperationEvent(plan: SponsoredSweepPlan, logs: readonly ReceiptLog[]): void {
-  let bound = false;
-  let foreign = false;
+function operationLogRange(
+  plan: SponsoredSweepPlan, logs: readonly ReceiptLog[],
+): { readonly start: number; readonly end: number } | undefined {
+  let start = 0;
+  let end: number | undefined;
+  let marked = false;
   for (const [index, log] of logs.entries()) {
-    if (log.topics[0] !== USER_OP_EVENT) continue;
-    if (log.address !== plan.entryPoint || log.topics[1] !== plan.userOpHash) {
-      foreign = true;
+    const name = `receiptParams.receipt.logs[${index}]`;
+    if (log.address === plan.entryPoint && log.topics[0] === BEFORE_EXECUTION) {
+      if (log.topics.length !== 1 || log.data.length !== 0) {
+        throw new CodecError(`${name} is a malformed BeforeExecution event`);
+      }
+      if (end !== undefined) throw new CommitmentError(`${name} follows the planned UserOperationEvent`);
+      start = index + 1;
+      marked = true;
       continue;
     }
-    const name = `receiptParams.receipt.logs[${index}]`;
-    if (bound) throw new CommitmentError(`${name} repeats the UserOperationEvent of the planned operation`);
-    bound = true;
+    if (log.topics[0] !== USER_OP_EVENT) continue;
+    marked = true;
+    if (log.address !== plan.entryPoint) continue;
     if (log.topics.length !== MAX_LOG_TOPICS || log.data.length !== 4 * WORD_LENGTH) {
       throw new CodecError(`${name} is a malformed UserOperationEvent`);
     }
-    const nonce = bytesToUint(log.data.subarray(0, WORD_LENGTH));
     const success = bytesToUint(log.data.subarray(WORD_LENGTH, 2 * WORD_LENGTH));
     if (success > 1n) throw new CodecError(`${name} has a UserOperationEvent success word that is not a boolean`);
+    if (log.topics[1] !== plan.userOpHash) {
+      if (end === undefined) start = index + 1;
+      continue;
+    }
+    if (end !== undefined) throw new CommitmentError(`${name} repeats the UserOperationEvent of the planned operation`);
+    const nonce = bytesToUint(log.data.subarray(0, WORD_LENGTH));
     // An empty paymasterAndData yields the zero word, which the EntryPoint emits for a self-funded operation.
     const paymaster = topicWord(plan.userOp.paymasterAndData.slice(2, 2 + 2 * ADDRESS_LENGTH));
     if (log.topics[2] !== topicWord(plan.source.slice(2)) || log.topics[3] !== paymaster ||
@@ -388,10 +404,17 @@ function bindOperationEvent(plan: SponsoredSweepPlan, logs: readonly ReceiptLog[
       throw new CommitmentError(`${name} is a UserOperationEvent that contradicts the planned sender, paymaster or nonce`);
     }
     if (success !== 1n) throw new CommitmentError("User operation failed according to its UserOperationEvent");
+    const actualGasCost = bytesToUint(log.data.subarray(2 * WORD_LENGTH, 3 * WORD_LENGTH));
+    if (actualGasCost > plan.worstCaseFeeWei) {
+      throw new CommitmentError(`${name} reports a gas cost above the planned fee ceiling`);
+    }
+    end = index;
   }
-  if (foreign && !bound) {
-    throw new CommitmentError("Receipt logs carry the UserOperationEvent of another operation, not the planned one");
+  if (end !== undefined) return { start, end };
+  if (marked) {
+    throw new CommitmentError("Receipt logs carry EntryPoint markers or the UserOperationEvent of another operation and lack the planned event");
   }
+  return undefined;
 }
 
 /**
@@ -403,14 +426,14 @@ export function verifySponsoredSweepReceipt(
   plan: SponsoredSweepPlan, receiptParams: SponsoredSweepReceiptParams,
 ): PostSweepVerdict {
   if (!plans.has(plan)) throw new CommitmentError("Unknown sponsored sweep plan");
-  const fields = readPlainObject(receiptParams, RECEIPT_FIELDS, "receiptParams", "sweep receipt evidence");
+  const fields = readSweepObject(receiptParams, RECEIPT_FIELDS, "receiptParams", "sweep receipt evidence");
   if (requireWord(fields.userOpHash, "receiptParams.userOpHash") !== plan.userOpHash) {
     throw new CommitmentError("Receipt userOpHash differs from the planned operation");
   }
   if (typeof fields.success !== "boolean") throw new CodecError("receiptParams.success must be a boolean");
   if (!fields.success) throw new CommitmentError("User operation failed");
   const receipt = readReceipt(fields.receipt);
-  bindOperationEvent(plan, receipt.logs);
+  const evidenceRange = operationLogRange(plan, receipt.logs);
   const { account, recipient, erc20 } = plan.postSweepExpectations;
   const expected = plan.postSweepExpectations;
   const before = fields.recipientBalanceBefore;
@@ -419,7 +442,7 @@ export function verifySponsoredSweepReceipt(
   if (!native && (before !== undefined || after !== undefined)) {
     throw new CodecError("Unexpected native balances for a token-only sweep");
   }
-  return verifyPostSweepState({
+  return verifySweepEvidence({
     account, recipient, erc20,
     allowedNativeSinks: plan.userOp.paymasterAndData === "0x" ? [plan.entryPoint] : [],
     ...(Object.hasOwn(expected, "expectedFinalDelegate") ? { expectedFinalDelegate: expected.expectedFinalDelegate! } : {}),
@@ -430,5 +453,5 @@ export function verifySponsoredSweepReceipt(
       recipientBalanceBefore: toUint(before, 256, "receiptParams.recipientBalanceBefore"),
       recipientBalanceAfter: toUint(after, 256, "receiptParams.recipientBalanceAfter"),
     } }),
-  });
+  }, evidenceRange);
 }
