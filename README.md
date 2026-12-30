@@ -11,8 +11,8 @@ address across compatible networks, even when you change phones or wallet apps.
 ## Status
 
 Glaux `v0.14.0` is a testnet-only reference candidate (`canonical: false`).
-Opt-in contracts are for local testing, physical devices are untested, and an
-external audit is pending. Do not hold real funds.
+Opt-in contracts are for local testing, physical device qualification remains
+open, and an external audit is pending. Do not hold real funds.
 
 [Security policy](SECURITY.md) · [Evidence](docs/evidence.md) · [Testnet deployments](#testnet-deployments)
 
@@ -65,7 +65,7 @@ The [k1 deployment manifest](deploy/glaux-k1-testnet-candidate.json) records the
 
 - **Multi-testnet recovery ([Issue #46](docs/proofs/issue-46/README.md)).** Software signers simulated losing `A+B` on Ethereum Sepolia and delivered both signed replacements plus a spend atomically at creation on Arbitrum Sepolia with real testnet gas (`86,112` gas initial spend, `124,651` gas first key replacement, `448,249` gas atomic delivery on Arbitrum Sepolia; [runbook](docs/recovery-proof-runbook.md)).
 - **Bundler and deployless ERC-6492 probes ([Issue #47](docs/proofs/issue-47/live-v060-matrix.md)).** Read-only probes across all four Sepolia testnets recorded valid deployless ERC-6492 checks on all four networks and verification gas below `500,000` on six of eight network-bundler pairs (neither Ethereum Sepolia probe met the `500,000` cap). Live UserOperation admission, inclusion, and third-party verifier checks remain open ([PQ-AA matrix](docs/pq-aa-matrix.md)).
-- **Test your own phone.** Every entry in the [hardware qualification matrix](docs/device-testing.md#hardware-qualification-matrix) is still `untested`. Run the zero-backend [device compatibility probe](docs/device-probe/README.md) with an unfunded throwaway wallet and share the JSON report on [Issue #26](https://github.com/glaux-eth/glaux/issues/26).
+- **Test your own phone.** The two Safari passkey rows in the [hardware qualification matrix](docs/device-testing.md#hardware-qualification-matrix) are `founder-verified` for WebAuthn only. The other six rows remain `untested`. Run the zero-backend [device compatibility probe](docs/device-probe/README.md) with an unfunded throwaway wallet and share the JSON report on [Issue #26](https://github.com/glaux-eth/glaux/issues/26).
 
 ### TypeScript SDK and verifier packages
 
