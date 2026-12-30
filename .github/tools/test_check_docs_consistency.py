@@ -1260,6 +1260,90 @@ class ReleaseCoherenceTests(unittest.TestCase):
         self.append("docs/faq.md", "## Current release\n\nRelease v0.1.0 includes the prototype.")
         self.assertEqual(len(self.findings("STATUS_VERSION_DRIFT")), 1)
 
+    def test_k2_manifest_enables_stale_k1_scope_check(self) -> None:
+        sdk = "docs/sdk.md"
+        self.write(sdk, "# SDK\n\nIt targets the frozen `v0.6.0` core and supports the opt-in module suite.\n")
+        self.assertEqual(self.findings("STALE_K1_SCOPE"), [])
+
+        self.write("deploy/glaux-k2-testnet-candidate.json", "{}")
+        findings = self.findings("STALE_K1_SCOPE")
+        self.assertEqual([(finding.path, finding.line) for finding in findings], [(sdk, 3)])
+
+        self.write(
+            sdk,
+            "# SDK\n\n"
+            "The SDK exposes deployment manifests for the live `v0.6.0` (`k1`) core and the local "
+            "`v0.15.0` (`k2`) candidate through `TESTNET_CANDIDATE_MANIFESTS`. "
+            "It supports the opt-in module suite.\n\n"
+            "The `v0.6.0` (`k1`) core is live on four Sepolia testnets.\n",
+        )
+        self.assertEqual(self.findings("STALE_K1_SCOPE"), [])
+
+    def test_stale_k1_scope_covers_each_guarded_document(self) -> None:
+        self.write("deploy/glaux-k2-testnet-candidate.json", "{}")
+        cases = (
+            ("SECURITY.md",
+             "The core contracts, their [`codehash.lock`](codehash.lock) entries and manifest are frozen at `v0.6.0`.",
+             "[`codehash.lock`](codehash.lock) records the local `v0.15.0` candidate."),
+            ("README.md", "Beyond the frozen `v0.6.0` core, the repository includes opt-in modules.",
+             "The repository includes opt-in modules."),
+            ("docs/evidence.md", "| **Specified** | Covers the candidate with its frozen `v0.6.0` core. |",
+             "| **Specified** | Covers the local `v0.15.0` (`k2`) candidate. |"),
+            ("docs/evidence.md",
+             "| **Exercised in local test bench** | See the [manifest](../deploy/glaux-k1-testnet-candidate.json). |",
+             "| **Exercised in local test bench** | Checks cover `k2`. The "
+             "[k1 manifest](../deploy/glaux-k1-testnet-candidate.json) records the live `v0.6.0` deployments. |"),
+            ("docs/milestones.md", "[`codehash.lock`](../codehash.lock) pins the frozen core.",
+             "[`codehash.lock`](../codehash.lock) pins the local `v0.15.0` (`k2`) core."),
+        )
+        for rel, stale, valid in cases:
+            with self.subTest(stale=stale):
+                self.write(rel, f"# Doc\n\n{stale}\n")
+                self.assertEqual([(f.path, f.line) for f in self.findings("STALE_K1_SCOPE")], [(rel, 3)])
+                self.write(rel, f"# Doc\n\n{valid}\n")
+                self.assertEqual(self.findings("STALE_K1_SCOPE"), [])
+
+    def test_k2_deployment_claims_require_recorded_chains(self) -> None:
+        manifest = "deploy/glaux-k2-testnet-candidate.json"
+        faq = "docs/faq.md"
+        stale = (
+            "The `v0.15.0` (`k2`) core is live on four Sepolia testnets.",
+            "The local `k2` candidate has been deployed to Base Sepolia.",
+            "The [k2 core](../deploy/glaux-k2-testnet-candidate.json) went\nlive on Sepolia.",
+            "Frozen `v0.15.0` core on four Sepolia testnets.",
+            "The live `v0.15.0` contracts use the new guard.",
+            "| `v0.15.0` (`k2`) | Deployed on Sepolia |",
+        )
+        self.write(faq, f"# FAQ\n\n{stale[0]}\n")
+        self.assertEqual(self.findings("STALE_K1_SCOPE"), [])
+        self.write(manifest, "{}")
+        for claim in stale:
+            with self.subTest(stale=claim):
+                self.write(faq, f"# FAQ\n\n{claim}\n")
+                self.assertEqual([(f.path, f.line) for f in self.findings("STALE_K1_SCOPE")], [(faq, 3)])
+        valid = (
+            "The `v0.6.0` (`k1`) core is live on four Sepolia testnets. The `v0.15.0` (`k2`) candidate is local.",
+            "The `v0.6.0` core is live, while `v0.15.0` is a local candidate.",
+            "The `k2` candidate is not deployed.",
+            "Once the `k2` core is live, clients can switch manifests.",
+            "The `k2` candidate is deployed on a local Anvil chain.",
+            "On `k2`, forwarding checks deployed bytecode.",
+            "The `v0.15.0` core accepts a module that is deployed with the expected code hash.",
+            "| Contract | v0.6.0 (k1) live address | v0.15.0 (k2) candidate address |",
+            "```text\nThe k2 core is live on Sepolia.\n```",
+        )
+        for text in valid:
+            with self.subTest(valid=text):
+                self.write(faq, f"# FAQ\n\n{text}\n")
+                self.assertEqual(self.findings("STALE_K1_SCOPE"), [])
+
+        _append_release_notes(self.root / "CHANGELOG.md", stale[0] + "\n")
+        self.assertEqual(self.findings("STALE_K1_SCOPE"), [])
+        self.add_unreleased(stale[0])
+        self.assertEqual([f.path for f in self.findings("STALE_K1_SCOPE")], ["CHANGELOG.md"])
+        self.write(manifest, json.dumps({"chains": {"base-sepolia": {}}}))
+        self.assertEqual(self.findings("STALE_K1_SCOPE"), [])
+
     def test_release_counts_from_lock_size_suite_and_catalog(self) -> None:
         self.write("codehash.lock", json.dumps({"contracts": [{"name": "Core"}, {"name": "Extra"}]}))
         size = "\n".join(f'string constant ART{i} = "C{i}.sol:C{i}";' for i in range(7))
