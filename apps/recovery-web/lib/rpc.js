@@ -372,13 +372,14 @@
   }
 
   /** The raw answers about one account. Nothing is judged here, so that two RPCs can be compared first. */
-  async function readRecord(rpc, account, implementation, tag, options, policyThrough) {
-    const [code, stateWord, pqRoot] = await Promise.all([
+  async function readRecord(rpc, account, implementation, tag, options, { policyThrough, checkImplementation }) {
+    const [code, stateWord, pqRoot, implementationCode] = await Promise.all([
       readCode(rpc, account, tag, options),
       readStorageAt(rpc, account, G.STATE_SLOT, tag, options),
       readStorageAt(rpc, account, G.PQ_ROOT_SLOT, tag, options),
+      checkImplementation ? readCode(rpc, implementation, tag, options) : undefined,
     ]);
-    const record = { code, stateWord, pqRoot };
+    const record = { code, stateWord, pqRoot, implementationCode };
     if (code !== G.cloneRuntime(implementation)) return record;
     const state = G.decodeState(stateWord);
     const policy = state.anchored && !state.modePq && state.updateNonce > 0 && state.updateNonce <= policyThrough;
@@ -396,7 +397,7 @@
 
   /** An anchor exists only for an address that is empty or holds the pinned clone. */
   function anchorFrom({ chainId, block, account, implementation }, record) {
-    const { code, stateWord, pqRoot } = record;
+    const { code, stateWord, pqRoot, implementationCode } = record;
     if (code.startsWith("0xef01")) {
       fail("wrong-state", "the account address holds an EIP-7702 delegation, not a glaux account");
     }
@@ -406,6 +407,12 @@
     }
     if (!deployed && (stateWord !== G.ZERO32 || pqRoot !== G.ZERO32)) {
       throw new RpcError("shape", "the RPC reports account storage at an address without code");
+    }
+    if (implementationCode !== undefined) {
+      const pin = G.CONTRACTS.find((item) => item.role === "I").codeHash;
+      if (implementationCode === "0x" || implementationCode.startsWith("0xef01") || G.keccakHex(implementationCode) !== pin) {
+        fail("wrong-deployment", `the GlauxAccount runtime code does not match the v${G.PROTOCOL_VERSION} pin`);
+      }
     }
     const state = G.decodeState(stateWord);
     // The anchor names the implementation it was read for, so that a custom one is never taken for the pinned one.
@@ -430,9 +437,9 @@
   }
 
   /**
-   * Reads what a capsule is compared with. Custom chains need all six pinned contracts first. Another implementation
-   * than the pinned one has no pins to be checked against: such an anchor says what the address holds and nothing
-   * about a glaux account of this release. Compare `anchor.implementation` with the pin before trusting it as one.
+   * Reads what a capsule is compared with. Recorded chains check the pinned implementation runtime. Custom chains
+   * need all six pinned contracts first. An anchor for a custom implementation describes the address and its state.
+   * Compare `anchor.implementation` with the pin to identify an anchor for this release.
    */
   async function readAnchor(rpc, {
     account, toBlock, blockTag, expectedBlockHash, expectedChainId, signal,
@@ -444,10 +451,14 @@
     const chainId = await readAnchorChain(rpc, expectedChainId, options);
     const block = await pinBlock(rpc, { toBlock, blockTag, expectedBlockHash, signal });
     const selector = blockSelector(block);
-    if (implementation === G.IMPLEMENTATION && !G.chainById(chainId)) {
+    const pinned = implementation === G.IMPLEMENTATION;
+    const recorded = G.chainById(chainId) !== undefined;
+    if (pinned && !recorded) {
       await requireDeploymentAt(rpc, chainId, block, options, selector);
     }
-    const record = await readRecord(rpc, address, implementation, selector, options, policyThrough);
+    const record = await readRecord(rpc, address, implementation, selector, options, {
+      policyThrough, checkImplementation: pinned && recorded,
+    });
     const anchor = anchorFrom({ chainId, block, account: address, implementation }, record);
     await confirmBlock(rpc, block, options);
     await readAnchorChain(rpc, chainId, options);
@@ -517,10 +528,13 @@
     const blockDiffs = differences([["block.hash", block.hash, second.hash], ["block.timestamp", block.timestamp, second.timestamp]]);
     if (blockDiffs.length) return mismatch(blockDiffs, { chainId, block });
     const selector = blockSelector(block);
-    if (implementation === G.IMPLEMENTATION && !G.chainById(chainId)) {
+    const pinned = implementation === G.IMPLEMENTATION;
+    const recorded = G.chainById(chainId) !== undefined;
+    if (pinned && !recorded) {
       await Promise.all(sides.map((rpc) => requireDeploymentAt(rpc, chainId, block, options, selector)));
     }
-    const [a, b] = await Promise.all(sides.map((rpc) => readRecord(rpc, address, implementation, selector, options, policyThrough)));
+    const recordOptions = { policyThrough, checkImplementation: pinned && recorded };
+    const [a, b] = await Promise.all(sides.map((rpc) => readRecord(rpc, address, implementation, selector, options, recordOptions)));
     const after = await Promise.all(
       sides.map(async (rpc) => [await readBlock(rpc, tag, options), await readAnchorChain(rpc, undefined, options)]),
     );
@@ -542,6 +556,9 @@
         [`chainId of RPC ${"AB"[i]} after the reads`, chainId, id],
       ]),
     ]);
+    if (a.implementationCode !== b.implementationCode) {
+      diffs.push({ field: "implementation runtime", a: G.keccakHex(a.implementationCode), b: G.keccakHex(b.implementationCode) });
+    }
     if (diffs.length) return mismatch(diffs, { chainId, block });
     const anchor = anchorFrom({ chainId, block, account: address, implementation }, a);
     return { ok: true, status: "agree", diffs, rpcs, account: address, chainId, block, anchor };

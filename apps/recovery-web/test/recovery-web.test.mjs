@@ -4254,6 +4254,26 @@ describe("recovery capsule", () => {
   });
 });
 
+// Reconstruct the recorded GlauxAccount runtime by applying the constructor's immutable writes.
+const implementationRuntime = (() => {
+  const { calldata, constructor_args: args } = manifest.steps.find(({ role }) => role === "I");
+  const { runtime_bytes: size } = manifest.chains["ethereum-sepolia"].steps.find(({ role }) => role === "I");
+  const end = calldata.length - args.length * 64;
+  const runtime = Buffer.from(calldata.slice(end - size * 2, end), "hex");
+  const [fallback, cold, checks] = args;
+  const immutables = [
+    [glaux.INIT_HASH, [0x05d9, 0x10c5, 0x1617, 0x2fd3, 0x311e, 0x3376]],
+    [fallback, [0x2b75]],
+    [cold, [0x07fa]],
+    [checks, [0x09e3, 0x1756, 0x20c7, 0x266f]],
+  ];
+  for (const [value, offsets] of immutables) {
+    const immutable = Buffer.from(word(value).slice(2), "hex");
+    for (const offset of offsets) immutable.copy(runtime, offset);
+  }
+  return "0x" + runtime.toString("hex");
+})();
+
 /** A node that also answers eth_getStorageAt and the named block tags. */
 function anchorNode({
   chainId = 11155111, account = ACCOUNT, runtime = glaux.cloneRuntime(IMPLEMENTATION), state, root = ZERO32,
@@ -4261,7 +4281,7 @@ function anchorNode({
 } = {}) {
   const node = mockNode({
     chainId,
-    codes: { [account]: runtime, ...codes },
+    codes: { [IMPLEMENTATION]: implementationRuntime, [account]: runtime, ...codes },
     ...(blockHash ? { blockHash } : {}),
     ...(head === undefined ? {} : { head }),
   });
@@ -4335,6 +4355,53 @@ const customDeployment = () => recorded((d) => {
   d.account = glaux.create2Address(d.birth.commitment, d.deployment.init_hash);
 });
 
+describe("capsule implementation runtime pin", () => {
+  for (const [mode, count] of [["single RPC", 1], ["dual RPC", 2]]) {
+    for (const [label, runtime] of [
+      ["wrong", "0x6000"],
+      ["empty", "0x"],
+      ["EIP-7702 delegated", "0xef0100" + "11".repeat(20)],
+    ]) {
+      test(`${mode} refuses ${label} implementation runtime`, async (t) => {
+        const node = anchorNode({ codes: { [IMPLEMENTATION]: runtime } });
+        const get = livePage(t, { first: node, second: count === 2 ? node : undefined, account: ACCOUNT });
+        await loadCapsule(get);
+        const output = await liveCheck(get);
+        assert.notEqual(badgeOf(output)[1], "live_fresh");
+        assert.deepEqual(greens(output), []);
+        assert.match(textOf(output), /GlauxAccount runtime code does not match the v0\.6\.0 pin/);
+      });
+    }
+
+    test(`${mode} accepts pinned implementation runtime at the checked block`, async (t) => {
+      const { runtime_codehash: pin } = manifest.steps.find(({ role }) => role === "I");
+      assert.equal(glaux.keccakHex(implementationRuntime), pin);
+      const requests = [];
+      const first = anchorNode({ blockHash: word });
+      const second = count === 2 ? anchorNode({ head: LAST + 1, blockHash: word }) : undefined;
+      const get = livePage(t, { first, second, account: ACCOUNT, requests });
+      await loadCapsule(get);
+      assert.deepEqual(badgeOf(await liveCheck(get)), ["badge good", "live_fresh"]);
+      const reads = requests.filter(({ method, params }) => method === "eth_getCode" && params[0] === IMPLEMENTATION);
+      const selector = { blockHash: word(LAST), requireCanonical: true };
+      assert.deepEqual(reads.map(({ params }) => params), Array(count).fill([IMPLEMENTATION, selector]));
+      assert.equal(new Set(reads.map(({ url }) => url)).size, count);
+    });
+  }
+
+  test("dual RPC refuses disagreement on implementation runtime", async (t) => {
+    const get = livePage(t, {
+      second: anchorNode({ codes: { [IMPLEMENTATION]: "0x6001" } }),
+      account: ACCOUNT,
+    });
+    await loadCapsule(get);
+    const output = await liveCheck(get);
+    assert.deepEqual(badgeOf(output), ["badge bad", "mismatch"]);
+    assert.deepEqual(greens(output), []);
+    assert.match(textOf(output), /implementation runtime/);
+  });
+});
+
 describe("anchors and freshness", () => {
   const verify = (descriptor) => glaux.verifyCapsuleOffline(glaux.encodeCapsule(glaux.buildCapsule(descriptor)));
   const read = (node, more = {}) => glaux.readAnchor(rpcFor(anchorNode(node)), { account: more.account ?? ACCOUNT, ...more });
@@ -4373,7 +4440,9 @@ describe("anchors and freshness", () => {
     assert.deepEqual(slotsRead.map(({ params }) => params), [
       [ACCOUNT, glaux.STATE_SLOT, selector], [ACCOUNT, glaux.PQ_ROOT_SLOT, selector], [ACCOUNT, glaux.MODULE_SLOT, selector],
     ]);
-    assert.deepEqual(requests.find(({ method }) => method === "eth_getCode").params, [ACCOUNT, selector]);
+    assert.deepEqual(requests.filter(({ method }) => method === "eth_getCode").map(({ params }) => params), [
+      [ACCOUNT, selector], [IMPLEMENTATION, selector],
+    ]);
     assert.deepEqual(requests.slice(-2).map(({ method }) => method), ["eth_getBlockByNumber", "eth_chainId"]);
     assert.deepEqual([anchor.anchored, anchor.state.updateNonce], [true, 2]);
   });
