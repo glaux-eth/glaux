@@ -18,7 +18,7 @@ installation path that works under that lock. [Adapter source](../src/modules/Gl
 | `GlauxClassicalPolicyValidator` (types 1 and 4) | Install as an ERC-7579 validator and hook in `Glaux7579Adapter`. | The hook enforces freezes for adapter-mediated execution. |
 | `GlauxStarkDailyValidator` (type 1) | Install as an ERC-7579 validator with the adapter’s configured aggregator pin. | The validator checks enrolled signer IDs and the threshold before returning the aggregator. |
 | `GlauxDefiSessionValidator` (types 1 and 4) | Install as both an ERC-7579 validator (`0x01`) and execution hook (`0x04 \|\| abi.encode(guardian)`) in the same `Glaux7579Adapter` namespace. | Occupies the adapter's single hook slot; enforces `(target, selector)` allowlists, ETH and call caps, and guardian `emergencyFreeze`. See [DeFi session keys](defi-sessions.md). |
-| `GlauxCoA7579Validator` (type 1) | Install as a namespace-aware validator in `Glaux7579Adapter` with the domain universe root, domain count, blocking floor, policy mode, `uint96 maxOpFeeWei`, and initial signer roster, in that order. Deployment pins the adapter and the external policy verifier. | Validates only single-call rotation UserOperations with separate incumbent quorum signatures for the rotation and the UserOperation. The low 32 bits of the nonce key must be zero. ERC-1271 returns failure. |
+| `GlauxCoa7579Validator` (type 1) | Install as a namespace-aware validator in `Glaux7579Adapter` with the domain universe root, domain count, blocking floor, policy mode, `uint96 maxOpFeeWei`, and initial signer roster, in that order. Deployment pins the adapter and the external policy verifier. | Validates only single-call rotation UserOperations with separate incumbent quorum signatures for the rotation and the UserOperation. The low 32 bits of the nonce key must be zero. ERC-1271 returns failure. |
 | Namespace-aware validator (type 1) | Standard validator ABI plus the Glaux install and live context interfaces. | The same address can be installed again with state and authorization scoped to the current account, namespace, and generation. |
 
 For self-funded CoA rotations, `maxOpFeeWei` caps the sum of the verification,
@@ -39,7 +39,7 @@ present, must be at least 52 bytes and start with a nonzero paymaster address.
   that report `IFalconSessionChargeable` through ERC-165 at installation
   (such as `FalconSessionValidator` and `GlauxDefiSessionValidator`)
   instead require `op.nonce >> 64 == 0` and a 32-byte session ID after the
-  60-byte prefix. `GlauxCoA7579Validator` uses the address-based nonce with
+  60-byte prefix. `GlauxCoa7579Validator` uses the address-based nonce with
   zero in the 32-bit free key space and its quorum signatures directly
   after the prefix. Use the validator's own signing rules for the inner
   signature. The in-repository OwnableValidator reference signs the EIP-191
