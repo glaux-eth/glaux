@@ -666,6 +666,159 @@ def test_release_manifest_pins_addresses_and_runtime_code(tmp_path: Path, capsys
         assert "empty path" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("mode", ["pre-canonical", "non-canonical"])
+def test_release_manifest_rejects_noncanonical_checks_mode_for_canonical_release(mode: str) -> None:
+    manifest = _release_manifest(_deployment(), _release_codes())
+    with pytest.raises(descriptor.DescriptorError, match=r"checks_hash\.mode"):
+        descriptor.load_release_manifest({**manifest, "canonical": True, "checks_hash": {"mode": mode}})
+
+
+def test_release_manifest_rejects_canonical_mode_when_noncanonical_and_checks_hash_mismatches() -> None:
+    dep = _deployment()
+    codes = _release_codes()
+    manifest = _release_manifest(dep, codes)
+    with pytest.raises(descriptor.DescriptorError, match=r"checks_hash\.mode"):
+        descriptor.load_release_manifest({**manifest, "canonical": False, "checks_hash": {"mode": "canonical"}})
+
+    valid_checks_hash = {
+        "mode": "pre-canonical",
+        "addresses": {
+            "F": "0x" + dep.p256_soft.hex(),
+            "V": "0x" + dep.slh_verifier.hex(),
+            "C": "0x" + dep.checks.hex(),
+            "R": "0x" + dep.cold.hex(),
+        },
+        "pins": {
+            "P256_SOFT_HASH": "0x" + keccak(codes["p256_soft"]).hex(),
+            "SLH_VERIFIER_HASH": "0x" + keccak(codes["slh_verifier"]).hex(),
+            "CHECKS_HASH": "0x" + keccak(codes["checks"]).hex(),
+            "COLD_HASH": "0x" + keccak(codes["cold"]).hex(),
+        },
+    }
+    assert descriptor.load_release_manifest({**manifest, "checks_hash": valid_checks_hash}).canonical is False
+
+    bad_addr = {**valid_checks_hash, "addresses": {**valid_checks_hash["addresses"], "C": "0x" + dep.cold.hex()}}
+    with pytest.raises(descriptor.DescriptorError, match=r"checks_hash\.addresses\.C"):
+        descriptor.load_release_manifest({**manifest, "checks_hash": bad_addr})
+
+    bad_pin = {
+        **valid_checks_hash,
+        "pins": {**valid_checks_hash["pins"], "CHECKS_HASH": "0x" + keccak(codes["cold"]).hex()},
+    }
+    with pytest.raises(descriptor.DescriptorError, match=r"checks_hash\.pins\.CHECKS_HASH"):
+        descriptor.load_release_manifest({**manifest, "checks_hash": bad_pin})
+
+
+@pytest.mark.parametrize(
+    "candidate_file",
+    ["deploy/glaux-k2-testnet-candidate.json", "deploy/glaux-k1-testnet-candidate.json"],
+)
+def test_release_manifest_rejects_known_test_candidates_relabeled_as_canonical(candidate_file: str) -> None:
+    raw = json.loads((Path(__file__).resolve().parents[3] / candidate_file).read_text(encoding="utf-8"))
+    assert descriptor.load_release_manifest(raw).canonical is False
+
+    relabeled_with_canonical_mode = {
+        **raw,
+        "canonical": True,
+        "checks_hash": {**raw["checks_hash"], "mode": "canonical"},
+    }
+    with pytest.raises(descriptor.DescriptorError, match="known non-canonical test deployment"):
+        descriptor.load_release_manifest(relabeled_with_canonical_mode)
+
+    relabeled_without_checks_hash = {k: v for k, v in raw.items() if k != "checks_hash"}
+    relabeled_without_checks_hash["canonical"] = True
+    with pytest.raises(descriptor.DescriptorError, match="known non-canonical test deployment"):
+        descriptor.load_release_manifest(relabeled_without_checks_hash)
+
+
+@pytest.mark.parametrize("command", ["plan-exit", "inspect", "export-descriptor", "discover"])
+def test_cli_commands_reject_reorg_during_release_component_reads(
+    command: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fx = _build_three_step_account()
+    desc = _three_step_descriptor(fx)
+    dep = desc.deployment
+    codes = _release_codes()
+    desc_path = tmp_path / "descriptor.json"
+    desc_path.write_text(descriptor.dump_descriptor_json(desc), encoding="utf-8")
+    dep_path = tmp_path / "deployment.json"
+    dep_path.write_text(
+        json.dumps(
+            {
+                "deployer": "0x" + dep.deployer.hex(),
+                "implementation": "0x" + dep.implementation.hex(),
+                "entry": "0x" + dep.entry.hex(),
+                "p256_soft": "0x" + dep.p256_soft.hex(),
+                "slh_verifier": "0x" + dep.slh_verifier.hex(),
+                "checks": "0x" + dep.checks.hex(),
+                "cold": "0x" + dep.cold.hex(),
+                "init_hash": "0x" + dep.init_hash.hex(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(_release_manifest(dep, codes)), encoding="utf-8")
+    block_number = 49
+
+    class ComponentReorgRpc(FakeRpcClient):
+        reorged = False
+
+        def get_code(self, address: bytes, *, block_number: int | None = None) -> bytes:
+            code = super().get_code(address, block_number=block_number)
+            if address == dep.cold:
+                self.reorged = True
+            return code
+
+        def get_block(self, block_number: int) -> tuple[int, bytes]:
+            number, block_hash = super().get_block(block_number)
+            return number, bytes.fromhex("ee" * 32) if self.reorged else block_hash
+
+    if command == "export-descriptor":
+        seeded, _ = _seeded_three_step_rpc(fx, head_block=block_number)
+        rpc = ComponentReorgRpc(head_block=block_number)
+        rpc.codes.update(seeded.codes)
+        rpc.calls.update(seeded.calls)
+        rpc.logs.extend(seeded.logs)
+        rpc.txs.update(seeded.txs)
+    else:
+        rpc = ComponentReorgRpc(head_block=block_number)
+    rpc.codes.update({getattr(dep, field): code for field, code in codes.items()})
+
+    out_path = tmp_path / "exported.json"
+    if command == "plan-exit":
+        args = [
+            "plan-exit", "--rpc", "mock", "--descriptor", str(desc_path),
+            "--release-manifest", str(manifest_path), "--accept-reorg",
+        ]
+    elif command == "inspect":
+        args = [
+            "inspect", "--rpc", "mock", "--descriptor", str(desc_path),
+            "--release-manifest", str(manifest_path), "--accept-reorg",
+        ]
+    elif command == "export-descriptor":
+        args = [
+            "export-descriptor", "--rpc", "mock", "--account", "0x" + desc.account.hex(),
+            "--deployment", str(dep_path), "--out", str(out_path),
+            "--release-manifest", str(manifest_path),
+        ]
+    else:
+        args = [
+            "discover", "--rpc", "mock", "--deployment", str(dep_path),
+            "--release-manifest", str(manifest_path),
+        ]
+
+    assert cli.main(args, rpc_factory=lambda _url: rpc) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"block {block_number} was pinned at hash" in captured.err
+    assert "reorganized" in captured.err
+    assert rpc.reorged
+    assert rpc.recorded_code_blocks[-len(codes) :] == [block_number] * len(codes)
+    if command == "export-descriptor":
+        assert not out_path.exists()
+
+
 def test_snapshot_anchor_accepts_a_reorganization_that_removed_the_account() -> None:
     fx = _build_three_step_account()
     desc = _three_step_descriptor(fx)

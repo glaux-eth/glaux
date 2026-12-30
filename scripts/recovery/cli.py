@@ -98,6 +98,18 @@ def _pin_deployment(dep: descriptor.DeploymentRef, release: descriptor.ReleaseMa
     descriptor.validate_deployment(dep, release=None if release is None else release.deployment)
 
 
+def _verify_release_at_block(
+    rpc: chain.RpcClient,
+    release: descriptor.ReleaseManifest | None,
+    block_number: int,
+    block_hash: bytes,
+) -> None:
+    """Verify every release component's runtime code at `block_number` and recheck the pinned block hash."""
+    if release is not None:
+        chain.verify_release_code(rpc, release, block_number=block_number)
+        chain._verify_pinned_block(rpc, block_number, block_hash)
+
+
 def _release_report(release: descriptor.ReleaseManifest | None) -> dict[str, object]:
     """Return the release fields of a command result and print the matching warnings."""
     if release is None:
@@ -233,9 +245,8 @@ def _cmd_inspect(args: argparse.Namespace, rpc_factory: RpcFactory) -> int:
         view = chain.reconstruct_chain_state(
             rpc, account, dep, from_block=args.from_block, to_block=args.to_block, chunk_size=args.chunk_size
         )
-    if release is not None:
-        # The components are checked at the block the view is pinned to.
-        chain.verify_release_code(rpc, release, block_number=view.block_number)
+    # The components are checked at the block the view is pinned to, and the block hash is rechecked after.
+    _verify_release_at_block(rpc, release, view.block_number, view.block_hash)
     _emit_json(
         {
             "chain_id": view.chain_id,
@@ -265,8 +276,7 @@ def _cmd_export_descriptor(args: argparse.Namespace, rpc_factory: RpcFactory) ->
     view = chain.reconstruct_chain_state(
         rpc, account, dep, from_block=args.from_block, to_block=args.to_block, chunk_size=args.chunk_size
     )
-    if release is not None:
-        chain.verify_release_code(rpc, release, block_number=view.block_number)
+    _verify_release_at_block(rpc, release, view.block_number, view.block_hash)
     desc = signers.export_descriptor_from_view(
         view, deployment=dep, protocol_version=args.protocol_version, allow_mode_pq=args.allow_mode_pq
     )
@@ -400,16 +410,20 @@ def _cmd_discover(args: argparse.Namespace, rpc_factory: RpcFactory) -> int:
     slot_hashes = [_parse_hex(item, "slot_hash", crypto.WORD_LEN) for item in args.slot_hash]
     if slot_hashes:
         return _discover_by_slot_hash(args, rpc, dep, slot_hashes, release)
+    target_to = args.to_block
+    target_hash: bytes | None = None
+    if release is not None:
+        target_to, target_hash = chain._resolve_target_block(rpc, args.to_block)
     res = chain.discover_accounts_by_topic0(
         rpc,
         dep,
         from_block=args.from_block,
-        to_block=args.to_block,
+        to_block=target_to,
         chunk_size=args.chunk_size,
     )
-    if release is not None:
+    if release is not None and target_to is not None and target_hash is not None:
         # The components are checked at the fixed block the scan authenticated its emitters at.
-        chain.verify_release_code(rpc, release, block_number=res.metrics.to_block)
+        _verify_release_at_block(rpc, release, target_to, target_hash)
     _emit_json(
         {
             "candidates": [
@@ -451,9 +465,8 @@ def _cmd_plan_exit(args: argparse.Namespace, rpc_factory: RpcFactory) -> int:
     view = chain.reconstruct_with_descriptor(
         rpc, desc, chunk_size=args.log_chunk_size, accept_reorg=args.accept_reorg
     )
-    if release is not None:
-        # The planned transactions go to these components: their code is checked at the block of the view.
-        chain.verify_release_code(rpc, release, block_number=view.block_number)
+    # The planned transactions go to these components: their code is checked at the block of the view.
+    _verify_release_at_block(rpc, release, view.block_number, view.block_hash)
     mode_pq = view.state is not None and view.state.mode_pq
     # MODE_PQ closed the updates a migrated copy never ran: none of them can be sent.
     pending_blocks = (

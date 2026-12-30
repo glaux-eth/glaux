@@ -675,6 +675,7 @@ const NO_LIVE_READ = deepFreeze<CapsuleFreshnessVerdict>({
 interface OfflineProof {
   readonly verified: VerifiedRecoveryCapsule;
   readonly states: readonly LineageState[];
+  readonly manifest: DeploymentManifest | undefined;
 }
 
 /** Everything a capsule proves by itself, with the options shared by the offline and the live verification. */
@@ -703,7 +704,7 @@ function proveOffline(frame: Uint8Array, options: Fields): OfflineProof {
     });
   }
   const lineageDigests = Object.freeze(capsule.lineage.map((entry) => entry.checkpoint_digest));
-  return { verified: Object.freeze({ capsule, derivedState, lineageDigests, freshness: NO_LIVE_READ }), states };
+  return { verified: Object.freeze({ capsule, derivedState, lineageDigests, freshness: NO_LIVE_READ }), states, manifest };
 }
 
 /**
@@ -781,9 +782,24 @@ async function readBlock(provider: Eip1193Provider, tag: string): Promise<Pinned
   };
 }
 
+function verifyImplementationCode(code: Uint8Array, manifest?: DeploymentManifest): void {
+  if (code.length === 0) {
+    throw new CommitmentError("the implementation has no contract code at this block");
+  }
+  if (hasDelegationPrefix(code)) {
+    throw new CommitmentError("the implementation code has a delegation prefix (0xef01)");
+  }
+  if (manifest !== undefined) {
+    const implementation = manifest.nick_dag.nodes.find((node) => node.role === "I");
+    if (bytesToHex(keccak_256(code)) !== implementation?.runtime_codehash.toLowerCase()) {
+      throw new CommitmentError("the implementation code hash does not match the trusted manifest");
+    }
+  }
+}
+
 /** Read code and storage by block hash so that even a temporary reorg cannot mix states from two forks. */
 async function readAnchor(
-  descriptor: RecoveryDescriptor, states: readonly LineageState[], request: LiveRequest,
+  descriptor: RecoveryDescriptor, states: readonly LineageState[], request: LiveRequest, manifest?: DeploymentManifest,
 ): Promise<LiveRead> {
   const { provider, expectedBlockHash } = request;
   const { account, deployment } = descriptor;
@@ -822,6 +838,9 @@ async function readAnchor(
       throw new CommitmentError("clone verification refuses the 0xef01 delegation prefix");
     } else if (code !== bytesToHex(cloneRuntime(deployment.implementation))) {
       throw new CommitmentError("the account code is not the clone runtime of the implementation");
+    }
+    if (cloneVerified) {
+      verifyImplementationCode(hexToBytes(await readCode(deployment.implementation)), manifest);
     }
 
     const stateWord = decodeStateWord(state);
@@ -1067,9 +1086,10 @@ function judge(descriptor: RecoveryDescriptor, states: readonly LineageState[], 
  * Verify a capsule offline, then compare the end of its history with the storage of the account at one block.
  *
  * The capsule is proven before the first request. The comparison reads code and storage using EIP-1898 block hashes,
- * including the module slots when needed. A chain ahead of the capsule is `stale_against_chain`, a chain on another history is
- * `diverged_from_chain`, and both throw unless `failOnStaleOrDiverged` is `false`. A chain that only has to catch up is
- * `chain_lagging` and never throws.
+ * including the module slots when needed, and checks the implementation runtime of a deployed clone (including its
+ * code hash against any trusted manifest). A chain ahead of the capsule is `stale_against_chain`, a chain on another
+ * history is `diverged_from_chain`, and both throw unless `failOnStaleOrDiverged` is `false`. A chain that only has to
+ * catch up is `chain_lagging` and never throws.
  *
  * The answer is as good as the provider: one that serves an old block makes an old capsule look fresh. Pin the block
  * with `expectedBlockHash` or the head with `expectedHeadCommitment` and `expectedHeadPqRoot` from another source, or
@@ -1082,7 +1102,7 @@ export async function verifyRecoveryCapsuleLive(
   const fields = readPlainObject(options, LIVE_KEYS, "options", "VerifyCapsuleLiveOptions");
   requireSignatures(fields);
   const request = readLiveRequest(fields);
-  const { verified, states } = proveOffline(frame, fields);
+  const { verified, states, manifest } = proveOffline(frame, fields);
   const { capsule, derivedState } = verified;
   if (request.expectedHeadCommitment !== undefined && request.expectedHeadCommitment !== derivedState.commitment) {
     throw new CommitmentError("the capsule does not end in the expected head commitment");
@@ -1090,7 +1110,7 @@ export async function verifyRecoveryCapsuleLive(
   if (request.expectedHeadPqRoot !== undefined && request.expectedHeadPqRoot !== derivedState.pqRoot) {
     throw new CommitmentError("the capsule does not end in the expected head PQ root");
   }
-  const observed = await readAnchor(capsule.descriptor, states, request);
+  const observed = await readAnchor(capsule.descriptor, states, request, manifest);
   const { freshness, refusal } = judge(capsule.descriptor, states, observed);
   if (refusal !== undefined && request.failOnStaleOrDiverged) {
     throw refusal;
