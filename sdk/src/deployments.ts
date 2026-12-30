@@ -593,7 +593,7 @@ export function deploymentInitHash(manifest: DeploymentManifest): Hex32 {
 
 /** Clone creation hash of the current v0.15.0 candidate, derived from its implementation address. */
 export const CANDIDATE_INIT_HASH: Hex32 = initHash("0x1f69833dbcf9b90e6aee54c9a4544b5ec10f5e1d");
-/** Clone creation hashes of the superseded testnet candidate families. */
+/** Clone creation hashes of earlier testnet candidate families, including the live `v0.6.0` baseline. */
 export const V060_CANDIDATE_INIT_HASH: Hex32 = "0xbd6395082d01ccc117201e039861fec195ca8abc740682d61df84285839a6ce6";
 export const V050_CANDIDATE_INIT_HASH: Hex32 = "0xe7aa4c93f7865c4eabfa5d1c7c58b2daea3024f58bb060142f3e83c6b274bd7a";
 export const V040_CANDIDATE_INIT_HASH: Hex32 = "0xe69d9c52a1a0b2399091e19a04441cd563c78e1dba278dd28cebdb5b5e428952";
@@ -779,8 +779,7 @@ export const PRE_V040_CANDIDATE_INIT_HASH: Hex32 = "0x8447dabf3bee9808548b9786b3
 
 /**
  * Clone creation hashes of every test deployment ever published. A manifest that declares `canonical: true` and
- * carries one of them is always refused. A superseded candidate stays on this list when a newer one replaces
- * `CANDIDATE_INIT_HASH`.
+ * carries one of them is always refused. The list retains earlier hashes when `CANDIDATE_INIT_HASH` changes.
  */
 export const KNOWN_TEST_INIT_HASHES: ReadonlySet<Hex32> = new Set<Hex32>([
   CANDIDATE_INIT_HASH,
@@ -823,7 +822,7 @@ export const TEST_CANDIDATE_IDENTIFIERS: ReadonlySet<string> = new Set<string>([
 export const TESTNET_CANDIDATE_K2_MANIFEST: NonCanonicalDeploymentManifest = candidateManifest(candidateNodes, {});
 
 /**
- * The superseded test candidate recorded in `deploy/glaux-k1-testnet-candidate.json`.
+ * The live `v0.6.0` k1 testnet baseline recorded in `deploy/glaux-k1-testnet-candidate.json`.
  *
  * The v0.6.0 candidate is deployed on four Sepolia testnets. Its addresses serve testing only, and
  * `canonical` is `false` in both the value and its type. The JSON file also contains the creation calldata.

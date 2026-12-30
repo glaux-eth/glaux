@@ -1008,6 +1008,70 @@ describe("Recovery events and Multicall3 extraction", () => {
 });
 
 describe("Recovery chain reconstruction and authenticated discovery", () => {
+  it("rejects upgraded classical emitters before reading their history", async (t) => {
+    const deployment = manifestDeployment();
+    const slots = [bytesToHex(seed(1)), bytesToHex(seed(2)), bytesToHex(seed(3))] as const;
+    const commitment = commitC(slots.length, slots, commitX(ZERO_WORD, ZERO_WORD));
+    const account = create2Address(commitment, deployment.init_hash);
+    const stateWord = bytesToHex(uintToBytes((BigInt(commitment) & ~((1n << 64n) - 1n)) | ANCHORED | UPGRADED, 32));
+    const coreRecord = bytesToHex(concatBytes(
+      wordAddress(deployment.implementation), uintToBytes(1n, 32), keccak_256(hexToBytes(IMPLEMENTATION_CODE)),
+    ));
+    const blockNumber = "0x14";
+    const blockHash = bytesToHex(seed(0xaa));
+    const locator = { address: account, blockNumber, blockHash, transactionHash: bytesToHex(seed(0xbb)), logIndex: "0x0" };
+    const provider: Eip1193Provider = {
+      async request({ method, params }) {
+        if (method === "eth_chainId") return `0x${CHAIN_ID.toString(16)}`;
+        if (method === "eth_getBlockByNumber") return { number: blockNumber, hash: blockHash, timestamp: "0x6553f100" };
+        if (method === "eth_getCode") {
+          if (params?.[0] === account) return bytesToHex(cloneRuntime(deployment.implementation));
+          if (params?.[0] === deployment.implementation) return IMPLEMENTATION_CODE;
+        }
+        if (method === "eth_call") {
+          const [tx] = params as readonly [{ data: Hex }];
+          if (tx.data === ABI_STATE) return stateWord;
+          if (tx.data === ABI_PQ_ROOT) return ZERO_WORD;
+          if (tx.data === ABI_MODULE) return coreRecord;
+        }
+        if (method === "eth_getStorageAt") return ZERO_WORD;
+        if (method === "eth_getLogs") {
+          const [filter] = params as readonly [{ address?: Address; topics: readonly unknown[] }];
+          assert.equal(filter.address, undefined, "discovery must reject the emitter before fetching its history");
+          if (filter.topics[0] === TOPIC_CONFIGURED) {
+            return [{ ...locator, topics: [TOPIC_CONFIGURED], data: configuredData(slots, 0n, [], ZERO_WORD) }];
+          }
+          if (filter.topics[0] === TOPIC_DISCOVER) {
+            return [{ ...locator, topics: [TOPIC_DISCOVER, slots[0]], data: "0x" }];
+          }
+        }
+        throw new Error(`unexpected ${method}`);
+      },
+    };
+    const state = await verifyCloneAtBlock(provider, account, deployment, TRUSTED_MANIFEST, blockNumber);
+    assert.equal(state.anchored, true);
+    assert.equal(state.upgraded, true);
+    assert.equal(state.modePq, false);
+
+    const options = { provider, deployment, trustedManifest: TRUSTED_MANIFEST, toBlock: 20n };
+    const slotOptions = { ...options, slotHashes: [slots[0]] };
+    await t.test("discoverAccountsByTopic0", async () => {
+      const result = await discoverAccountsByTopic0(options);
+      assert.deepEqual(result.candidates, []);
+      assert.equal(result.metrics.logsMatched, 1);
+      assert.equal(result.metrics.rejectedCount, 1);
+    });
+    await t.test("discoverAccountsBySlotHash", async () => {
+      const result = await discoverAccountsBySlotHash(slotOptions);
+      assert.deepEqual(result.candidates, []);
+      assert.equal(result.metrics.logsMatched, 1);
+      assert.equal(result.metrics.rejectedCount, 1);
+    });
+    await t.test("discoverAccount by slot hash", async () => {
+      await assert.rejects(discoverAccount(slotOptions), /no account of the deployment published the slot hashes/);
+    });
+  });
+
   for (const version of ["0.4.0", "0.5.0"] as const) {
     it(`reconstructs the certificate bundled in a legacy v${version} MIGRA`, async () => {
       const deployment = manifestDeployment(TESTNET_CANDIDATE_MANIFESTS[version]);
