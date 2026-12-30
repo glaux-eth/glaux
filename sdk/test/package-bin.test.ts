@@ -2,7 +2,9 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { accessSync, constants, readFileSync } from "node:fs";
+import { accessSync, constants, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -40,7 +42,25 @@ for (const [mode, path, nodeArgs] of [
   });
 }
 
-test("package.json keeps canonical npm publish metadata, exports, and runtime dependencies", () => {
+test("glaux-sdk --version and -V work through npm's bin symlink", { skip: process.platform === "win32" }, () => {
+  const sdk = new URL("../", import.meta.url);
+  const { version, bin } = JSON.parse(readFileSync(new URL("package.json", sdk), "utf8"));
+  const dir = mkdtempSync(join(tmpdir(), "glaux-bin-"));
+  try {
+    const link = join(dir, "glaux-sdk");
+    symlinkSync(fileURLToPath(new URL(bin["glaux-sdk"], sdk)), link);
+    for (const flag of ["--version", "-V"]) {
+      const result = spawnSync(process.execPath, [link, flag], { cwd: dir, encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, `${version}\n`);
+      assert.equal(result.stderr, "");
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("package.json keeps canonical npm publish metadata,exports, and runtime dependencies", () => {
   const sdk = new URL("../", import.meta.url);
   const manifest = JSON.parse(readFileSync(new URL("package.json", sdk), "utf8"));
 

@@ -329,6 +329,17 @@ test("unknown flags still exit 2 with a usage error", () => {
   }
 });
 
+test("the version flags are accepted only as the sole argument", () => {
+  for (const flag of ["--version", "-V"]) {
+    for (const args of [[flag, "foo"], [flag, flag], ["verify-address", flag], ["daily-auth", flag], ["pq-recovery", flag], ["pq-recovery", "plan", flag]]) {
+      const result = run(args);
+      assert.equal(result.status, 2, args.join(" "));
+      assert.equal(result.stdout, "", args.join(" "));
+      assert.match(result.stderr, /^(?:verify_address: USAGE|daily_auth: ERROR|pq_recovery: ERROR) \([^\n]+\)\n$/);
+    }
+  }
+});
+
 test("verify-address --help keeps its first line", () => {
   for (const flag of ["--help", "-h"]) {
     const result = run(["verify-address", flag]);
