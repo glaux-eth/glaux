@@ -311,11 +311,21 @@ test("--help lists both commands, with the flags of daily-auth", () => {
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /^Usage: glaux-sdk verify-address --claim FILE\|- \[options\]$/m);
     assert.match(result.stdout, /^\s+glaux-sdk daily-auth \[--allow-exceeded-fee\] \[--json\] <daily-auth\.json\|->$/m);
+    assert.match(result.stdout, /--version/);
     assert.match(result.stdout, /verify-address/);
     assert.match(result.stdout, /daily-auth/);
     assert.match(result.stdout, /--allow-exceeded-fee\s+build even when the estimated fee is above the fee cap/);
     assert.match(result.stdout, /--json\s+print one JSON line/);
     assert.match(result.stdout, /--proofs all\|pq\|none/);
+  }
+});
+
+test("unknown flags still exit 2 with a usage error", () => {
+  for (const args of [["--unknown"], ["--version", "--unknown"], ["verify-address", "--unknown"]]) {
+    const result = run(args);
+    assert.equal(result.status, 2);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /^verify_address: USAGE \([^\n]+\)\n$/);
   }
 });
 
