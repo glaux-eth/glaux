@@ -6,7 +6,8 @@ This policy covers the glaux contracts, the reference tooling and `@glaux-eth/sd
 
 | Version | Contents | Supported for security reports |
 |---|---|---|
-| `v0.14.0` | Frozen `v0.6.0` core on four Sepolia testnets (`canonical: false`), opt-in `GlauxDefiSessionValidator`, `apps/recovery-web` encrypted backup & offline packager, `glaux-sdk pq-recovery` CLI, `coaGate`, log-free recovery capsules (`FileCapsuleStore`), PQ seed / WebAuthn PQC COSE / ENSIP-5 helpers, and `@glaux-eth/sdk` `0.14.0` (npm currently serves `0.12.0` until `0.14.0` is published) | Yes |
+| `v0.15.0` | Local, undeployed k2 core, opt-in `GlauxCoa7579Validator`, recovery-web two-key signing and capsule verification, and `@glaux-eth/sdk` `0.15.0` (npm `latest` and `alpha` still serve `0.12.0`). The live Sepolia baseline remains frozen at `v0.6.0` (k1). Both baselines are marked `canonical: false`. | Yes |
+| `v0.14.0` | Frozen `v0.6.0` core on four Sepolia testnets (`canonical: false`), opt-in `GlauxDefiSessionValidator`, recovery-web custom chains and encrypted backup decryption, offline `pq-recovery` CLI, and `@glaux-eth/sdk` `0.14.0` | Yes |
 | `v0.13.0` | Frozen `v0.6.0` core on four Sepolia testnets (`canonical: false`), opt-in `StarkBatchAggregatorV2`, `GlauxActivation`, `GlauxStagioniEscrow`, experimental `GlauxCapabilityFragmentAccount`, `apps/recovery-web`, `coa-lint`, and `@glaux-eth/sdk` `0.13.0` | Yes |
 | `v0.12.0` | Frozen `v0.6.0` core on four Sepolia testnets (`canonical: false`), release and qualification tooling, and `@glaux-eth/sdk` `0.12.0` on npm ([Testnet qualification checklist](docs/milestones.md#testnet-qualification-checklist)) | Yes |
 | `v0.11.0` | Frozen `v0.6.0` core plus opt-in `GlauxCoreReplacementV2`, `GlauxClassicalPolicyValidator`, L1 state-root oracles, relayable EIP-8151 vouches, and `@glaux-eth/sdk` `0.11.0` | Yes |

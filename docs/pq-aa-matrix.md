@@ -75,7 +75,7 @@ quorum UserOperations. ERC-4337 admission for this profile remains unverified.
 ## Historical Sepolia measurements (`v0.4.0`, 2026-12-14)
 
 All three networks used the same `v0.4.0` addresses. The runtime bytecode of
-`F` and `V` remains byte-identical through `v0.14.0`. The birth simulations
+`F` and `V` remains byte-identical through `v0.15.0`. The birth simulations
 cover the deployed `v0.4.0` account and entry contracts only.
 
 | Role | Contract | Deployed address |
@@ -267,9 +267,9 @@ source. Use separate inputs for each release, provider, or run.
 
 | Provenance | Required evidence |
 | --- | --- |
-| `v0.6.0-candidate` | Identifies the frozen `v0.6.0` core contract baseline carried forward through `v0.14.0`. Use `source: "local-measured"` with a reproducible reference and local measurements, or `source: "live-probe"` with checked-chain probe data once the candidate is deployed. |
+| `v0.6.0-candidate` | Identifies the frozen `v0.6.0` k1 baseline. Use `source: "local-measured"` with a reproducible reference and local measurements, or `source: "live-probe"` with checked-chain probe data for its recorded deployments. |
 | `historical-v0.4.0` | The same source rules, with evidence from `v0.4.0`. Historical observations leave candidate coverage pending. |
-| `local-simulation` | `source: "local-measured"` with a bench reference and local measurements. An optional `release` records the tested version. |
+| `local-simulation` | `source: "local-measured"` with a bench reference and local measurements. An optional `release` records the tested version. Use `release: "v0.15.0"` for measurements of the local k2 candidate. |
 | `pending-live-run` | `status: "pending-live-run"` with optional structural measurements or a dry-run payload list. |
 
 For local measurements, pass a `reference` identifying the reproducible

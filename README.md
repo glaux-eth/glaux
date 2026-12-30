@@ -10,7 +10,9 @@ address across compatible networks, even when you change phones or wallet apps.
 
 ## Status
 
-Glaux `v0.14.0` is a testnet-only reference candidate (`canonical: false`).
+Glaux `v0.15.0` includes the local, undeployed k2 reference candidate.
+The frozen `v0.6.0` k1 core (`d7dfcb46`) remains live on four Sepolia
+testnets. Both baselines are marked `canonical: false`.
 Opt-in contracts are for local testing, physical device qualification remains
 open, and an external audit is pending. Do not hold real funds.
 
@@ -76,7 +78,7 @@ npm install @glaux-eth/sdk
 npm install @glaux-eth/slh-dsa-verifier
 ```
 
-`@glaux-eth/slh-dsa-verifier` (`0.2.0`) is a separate Solidity package. `@glaux-eth/sdk` (`0.14.0` in this release; npm currently serves `0.12.0` under `latest` and `alpha` until `0.14.0` is published; runtime dependencies `@noble/curves` and `@noble/hashes` only) ships with:
+`@glaux-eth/slh-dsa-verifier` (`0.2.0`) is a separate Solidity package. `@glaux-eth/sdk` (`0.15.0` in this release; npm currently serves `0.12.0` under `latest` and `alpha` until `0.15.0` is published; runtime dependencies `@noble/curves` and `@noble/hashes` only) ships with:
 
 - **Offline pre-deposit checks:** verify counterfactual addresses and every classical and `SLH-DSA` birth proof (`glaux-sdk verify-address`), screen destinations for lookalikes and EIP-7702 delegates (`preflightGuards`), and catch shared passkey relying-party IDs (`auditPasskeyRpIds`).
 - **Server-free recovery:** rebuild account state from chain history, export AES-256-GCM recovery descriptors (`glaux.encrypted-backup.v1`), decode calldata risks before signing via the [independent intent verifier](sdk/src/intent/verifier.ts), and support EIP-5792 and EntryPoint v0.7 (v0.8/v0.9 operation hashes are for off-chain tooling only; the account accepts v0.7).

@@ -1,6 +1,6 @@
 # Transparent STARK aggregator for post-quantum daily authorization
 
-**Aggregator contract and proposed proof system in release `v0.14.0`.** The release uses the `v0.6.0` (k1) core (`d7dfcb46`).
+**Aggregator contract and proposed proof system in release `v0.15.0`.** The release includes the local, undeployed k2 core. The live testnet core remains `v0.6.0` (k1, `d7dfcb46`).
 `StarkBatchAggregator` is implemented in
 [`src/modules/StarkBatchAggregator.sol`](../src/modules/StarkBatchAggregator.sol) and the
 [standalone daily module](../src/modules/GlauxPqDailyModule.sol) uses a different
