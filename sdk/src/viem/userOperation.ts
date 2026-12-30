@@ -7,12 +7,17 @@
  * and become the canonical lowercase text of the SDK.
  */
 
-import { type Address, type Hex, bytesToHex, concatBytes, hexToBytes, toHex, toUint, uintToBytes } from "../bytes.js";
+import {
+  type Address, type Hex, ADDRESS_LENGTH, bytesToHex, bytesToUint, concatBytes, hexToBytes, toUint, uintToBytes,
+} from "../bytes.js";
 import type { Encodable } from "../codec/primitives.js";
-import { type PackedUserOperation, packAccountGasLimits, packGasFees } from "../erc4337.js";
+import { ZERO_ADDRESS } from "../constants.js";
+import {
+  type PackedUserOperation, packAccountGasLimits, packGasFees, unpackAccountGasLimits, unpackGasFees,
+} from "../erc4337.js";
 import { CodecError } from "../errors.js";
-import { readUserOperation, requireAddress } from "../strict.js";
-import { requireRecord } from "../support.js";
+import { readPaymasterAndData, readPlainObject, readUserOperation, requireAddress, requireBytes } from "../strict.js";
+import { type Fields, requireRecord, rpcQuantity } from "../support.js";
 
 /** The gas and fee fields of an unpacked user operation. */
 export interface GlauxViemUserOperationGas {
@@ -50,7 +55,45 @@ export type GlauxUserOperationInput<Unpacked = GlauxViemUserOperation> = Unpacke
 
 /** Bytes given as a `Uint8Array` or as hex text of either case, as canonical hex text. */
 export function anyCaseHex(value: unknown, name: string, length?: number): Hex {
-  return toHex(typeof value === "string" && value.startsWith("0x") ? value.toLowerCase() : value, name, length);
+  return bytesToHex(requireBytes(
+    typeof value === "string" && value.startsWith("0x") ? value.toLowerCase() : value, name, length,
+  ));
+}
+
+/** Read own data fields from a record whose keys depend on the input. */
+export function snapshotRecord(value: unknown, name: string): Fields {
+  return readPlainObject(value, Object.keys(requireRecord(value, name)), name, name);
+}
+
+/** JSON-RPC quantities use the shortest hexadecimal representation. */
+export function readQuantity(value: unknown, bits: number, name: string): bigint {
+  if (typeof value === "string" && value.length > 3 && value.startsWith("0x0")) {
+    throw new CodecError(`${name} must be a hex quantity without leading zeros`);
+  }
+  return toUint(rpcQuantity(value, name), bits, name);
+}
+
+/** EntryPoint v0.7 rejects larger gas or fee values with AA94. */
+const GAS_BITS = 120;
+const PACKED_ONLY_FIELDS = ["initCode", "paymasterAndData", "gasFees"] as const;
+
+function validatePacked(op: PackedUserOperation, name: string): PackedUserOperation {
+  const { initCode } = op;
+  if (initCode !== "0x" && (initCode.length < 2 + 2 * ADDRESS_LENGTH || initCode.startsWith(ZERO_ADDRESS))) {
+    throw new CodecError(`${name}.initCode must be empty or include a nonzero factory address`);
+  }
+  const paymaster = readPaymasterAndData(op.paymasterAndData, `${name}.paymasterAndData`);
+  const gas = {
+    ...unpackAccountGasLimits(op.accountGasLimits),
+    ...unpackGasFees(op.gasFees),
+    preVerificationGas: op.preVerificationGas,
+    paymasterVerificationGasLimit: bytesToUint(paymaster.subarray(ADDRESS_LENGTH, ADDRESS_LENGTH + 16)),
+    paymasterPostOpGasLimit: bytesToUint(paymaster.subarray(ADDRESS_LENGTH + 16, ADDRESS_LENGTH + 32)),
+  };
+  for (const [field, value] of Object.entries(gas)) {
+    toUint(value, GAS_BITS, `${name}.${field}`);
+  }
+  return op;
 }
 
 /**
@@ -65,22 +108,25 @@ export function packUserOperation(
   missingGas: "refuse" | "zero",
   sender?: Address,
 ): PackedUserOperation {
-  const fields = requireRecord(op, name);
+  const fields = snapshotRecord(op, name);
+  if (fields["authorization"] != null || fields["eip7702Auth"] != null) {
+    throw new CodecError(`${name} cannot carry an EIP-7702 authorization with EntryPoint v0.7`);
+  }
   if (fields["accountGasLimits"] !== undefined) {
-    return readUserOperation(op, name);
+    return validatePacked(readUserOperation(fields, name), name);
   }
   // Ignoring these would drop a factory, a paymaster or gas fees that the caller asked for.
-  for (const field of ["initCode", "paymasterAndData", "gasFees"]) {
+  for (const field of PACKED_ONLY_FIELDS) {
     if (fields[field] !== undefined && (field === "gasFees" || fields[field] !== "0x")) {
       throw new CodecError(`${name}.${field} belongs to the packed form, which requires ${name}.accountGasLimits`);
     }
   }
   const bytes = (field: string): Hex =>
     fields[field] === undefined ? "0x" : anyCaseHex(fields[field], `${name}.${field}`);
-  const gas = (field: string, bits: number): bigint =>
-    fields[field] === undefined && missingGas === "zero" ? 0n : toUint(fields[field], bits, `${name}.${field}`);
+  const gas = (field: string): bigint =>
+    fields[field] === undefined && missingGas === "zero" ? 0n : toUint(fields[field], GAS_BITS, `${name}.${field}`);
   const paymasterGas = (field: string): Uint8Array => {
-    const limit = fields[field] === undefined ? 0n : toUint(fields[field], 128, `${name}.${field}`);
+    const limit = fields[field] === undefined ? 0n : toUint(fields[field], GAS_BITS, `${name}.${field}`);
     if (limit !== 0n && fields["paymaster"] === undefined) {
       throw new CodecError(`${name}.${field} requires ${name}.paymaster`);
     }
@@ -89,6 +135,9 @@ export function packUserOperation(
   const paymasterLimits = concatBytes(
     paymasterGas("paymasterVerificationGasLimit"), paymasterGas("paymasterPostOpGasLimit"),
   );
+  if (fields["factory"] !== undefined && fields["factoryData"] === undefined) {
+    throw new CodecError(`${name}.factory requires ${name}.factoryData`);
+  }
 
   /** `head(20) || middle || data`, or nothing when the address field is absent. */
   const prefixed = (field: string, dataField: string, middle: () => Uint8Array): Hex => {
@@ -100,9 +149,14 @@ export function packUserOperation(
       return "0x";
     }
     const head = requireAddress(fields[field], `${name}.${field}`);
+    if (field === "factory" && head === ZERO_ADDRESS) {
+      throw new CodecError(`${name}.${field} must be nonzero`);
+    }
     return bytesToHex(concatBytes(hexToBytes(head), middle(), hexToBytes(data)));
   };
 
+  const paymasterAndData = prefixed("paymaster", "paymasterData", () => paymasterLimits);
+  readPaymasterAndData(paymasterAndData, `${name}.paymasterAndData`);
   return {
     sender:
       fields["sender"] === undefined && sender !== undefined
@@ -111,10 +165,10 @@ export function packUserOperation(
     nonce: toUint(fields["nonce"], 256, `${name}.nonce`),
     initCode: prefixed("factory", "factoryData", () => new Uint8Array(0)),
     callData: anyCaseHex(fields["callData"], `${name}.callData`),
-    accountGasLimits: packAccountGasLimits(gas("verificationGasLimit", 128), gas("callGasLimit", 128)),
-    preVerificationGas: gas("preVerificationGas", 256),
-    gasFees: packGasFees(gas("maxPriorityFeePerGas", 128), gas("maxFeePerGas", 128)),
-    paymasterAndData: prefixed("paymaster", "paymasterData", () => paymasterLimits),
+    accountGasLimits: packAccountGasLimits(gas("verificationGasLimit"), gas("callGasLimit")),
+    preVerificationGas: gas("preVerificationGas"),
+    gasFees: packGasFees(gas("maxPriorityFeePerGas"), gas("maxFeePerGas")),
+    paymasterAndData,
     signature: bytes("signature"),
   };
 }

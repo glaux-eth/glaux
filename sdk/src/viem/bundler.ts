@@ -14,21 +14,18 @@ import {
   type UintLike,
   ADDRESS_LENGTH,
   WORD_LENGTH,
-  toUint,
 } from "../bytes.js";
 import { ENTRYPOINT } from "../constants.js";
 import type { Eip5792Log } from "../eip5792.js";
 import { computeUserOpHash, encodeUserOpForBundlerRpc } from "../erc4337.js";
 import { CodecError, GlauxError } from "../errors.js";
+import { readPlainArray, readPlainObject } from "../strict.js";
 import {
   type Fields,
   type Mutable,
-  optionalRecord,
   requireChainId,
-  requireKnownFields,
   requireRecord,
   rpcData,
-  rpcQuantity,
 } from "../support.js";
 import {
   type GlauxUserOperationInput,
@@ -36,6 +33,8 @@ import {
   type GlauxViemUserOperationDraft,
   anyCaseHex,
   packUserOperation,
+  readQuantity,
+  snapshotRecord,
 } from "./userOperation.js";
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -97,6 +96,15 @@ function isTransient(error: unknown): boolean {
 export interface GlauxFetchResponse {
   readonly ok: boolean;
   readonly status: number;
+  readonly headers?: { get(name: string): string | null };
+  readonly body?: {
+    cancel(): Promise<void>;
+    getReader(): {
+      read(): Promise<{ readonly done: boolean; readonly value?: Uint8Array | undefined }>;
+      cancel(): Promise<void>;
+      releaseLock(): void;
+    };
+  } | null;
   text(): Promise<string>;
 }
 
@@ -116,7 +124,7 @@ export type GlauxFetch = (url: string, init: GlauxFetchInit) => Promise<GlauxFet
 export interface GlauxBundlerClientOptions {
   /** The HTTP or HTTPS endpoint of the bundler. */
   readonly url: string;
-  /** The network. With it, a user operation hash answered by the bundler must be the one computed here. */
+  /** The expected network, checked before typed RPC calls. It also enables local user operation hash checks. */
   readonly chainId?: UintLike;
   /** It defaults to the global `fetch`. */
   readonly fetch?: GlauxFetch;
@@ -214,9 +222,20 @@ export interface GlauxBundlerClient {
 // ---------------------------------------------------------------------------------------------------------------
 
 /** The globals the client uses, which Node.js and browsers share. */
+interface RequestSignal {
+  readonly aborted: boolean;
+  addEventListener(type: "abort", handler: () => void): void;
+  removeEventListener(type: "abort", handler: () => void): void;
+}
+
 interface Runtime {
   readonly fetch?: GlauxFetch;
-  readonly AbortController: new () => { readonly signal: unknown; abort(): void };
+  readonly AbortController: new () => { readonly signal: RequestSignal; abort(): void };
+  readonly performance: { now(): number };
+  readonly TextEncoder: new () => { encode(value: string): Uint8Array };
+  readonly TextDecoder: new (label: string, options: { fatal: boolean }) => {
+    decode(input?: Uint8Array, options?: { stream: boolean }): string;
+  };
   readonly URL: new (input: string) => {
     readonly href: string;
     readonly origin: string;
@@ -234,6 +253,8 @@ const runtime = globalThis as unknown as Runtime;
 
 /** The largest delay `setTimeout` takes: a longer one would fire at once. */
 const DELAY_MAX = 0x7fff_ffff;
+const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const JSON_MEDIA_TYPE = /^application\/(?:json|json-rpc|[^\s/;]+\+json)$/i;
 
 function requireDelay(value: unknown, fallback: number, name: string): number {
   if (value === undefined) {
@@ -248,10 +269,11 @@ function requireDelay(value: unknown, fallback: number, name: string): number {
 /** Run a task that may ignore its abort signal, and give up on it after `milliseconds`. */
 async function withTimeout<T>(
   milliseconds: number,
-  run: (signal: unknown) => Promise<T>,
+  run: (signal: RequestSignal) => Promise<T>,
   expired: () => Error,
 ): Promise<T> {
   const controller = new runtime.AbortController();
+  const deadline = runtime.performance.now() + milliseconds;
   let timer: unknown;
   const expiry = new Promise<never>((_, reject) => {
     timer = runtime.setTimeout(() => {
@@ -260,9 +282,83 @@ async function withTimeout<T>(
     }, milliseconds);
   });
   try {
-    return await Promise.race([run(controller.signal), expiry]);
+    const result = await Promise.race([run(controller.signal), expiry]);
+    if (runtime.performance.now() >= deadline) {
+      controller.abort();
+      throw expired();
+    }
+    return result;
   } finally {
     runtime.clearTimeout(timer);
+  }
+}
+
+function cancelBody(body: { cancel(): Promise<void> } | null | undefined): void {
+  try {
+    void body?.cancel().catch(() => undefined);
+  } catch {
+    // A custom transport's cancellation cannot replace the original request failure.
+  }
+}
+
+async function readResponseText(
+  response: GlauxFetchResponse,
+  signal: RequestSignal,
+  invalid: (detail: string) => GlauxBundlerError,
+): Promise<string> {
+  const contentType = response.headers?.get("content-type");
+  const mediaType = contentType?.split(";", 1)[0]?.trim();
+  if (mediaType !== undefined && !JSON_MEDIA_TYPE.test(mediaType)) {
+    cancelBody(response.body);
+    throw invalid("a non-JSON content type");
+  }
+  const contentLength = response.headers?.get("content-length");
+  if (contentLength != null && Number(contentLength) > MAX_RESPONSE_BYTES) {
+    cancelBody(response.body);
+    throw invalid(`a body larger than ${MAX_RESPONSE_BYTES} bytes`);
+  }
+  if (response.body == null) {
+    const body = await response.text();
+    if (body.length > MAX_RESPONSE_BYTES || new runtime.TextEncoder().encode(body).length > MAX_RESPONSE_BYTES) {
+      throw invalid(`a body larger than ${MAX_RESPONSE_BYTES} bytes`);
+    }
+    return body;
+  }
+
+  const reader = response.body.getReader();
+  const abort = (): void => cancelBody(reader);
+  signal.addEventListener("abort", abort);
+  const decoder = new runtime.TextDecoder("utf-8", { fatal: true });
+  const decode = (value?: Uint8Array): string => {
+    try {
+      return decoder.decode(value, { stream: value !== undefined });
+    } catch {
+      throw invalid("an invalid UTF-8 body");
+    }
+  };
+  let bytes = 0;
+  let text = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        return text + decode();
+      }
+      if (value === undefined) {
+        throw invalid("an invalid body stream");
+      }
+      bytes += value.byteLength;
+      if (bytes > MAX_RESPONSE_BYTES) {
+        throw invalid(`a body larger than ${MAX_RESPONSE_BYTES} bytes`);
+      }
+      text += decode(value);
+    }
+  } catch (error) {
+    abort();
+    throw error;
+  } finally {
+    signal.removeEventListener("abort", abort);
+    reader.releaseLock();
   }
 }
 
@@ -292,10 +388,6 @@ function data(value: unknown, name: string, length?: number): Hex {
   return hex;
 }
 
-function quantity(value: unknown, bits: number, name: string): bigint {
-  return toUint(rpcQuantity(value, name), bits, name);
-}
-
 function list(value: unknown, name: string): readonly unknown[] {
   if (!Array.isArray(value)) {
     throw new CodecError(`${name} must be an array`);
@@ -318,16 +410,21 @@ function requirePinnedEntryPoint(value: unknown): Address {
  */
 const ESTIMATE_GAS_BITS = 64;
 
-function readEstimate(value: unknown): GlauxUserOperationGasEstimate {
+function readEstimate(value: unknown, sponsored: boolean): GlauxUserOperationGasEstimate {
   const fields = requireRecord(value, "the estimate");
   const estimate: Mutable<GlauxUserOperationGasEstimate> = {
-    preVerificationGas: quantity(fields["preVerificationGas"], ESTIMATE_GAS_BITS, "preVerificationGas"),
-    verificationGasLimit: quantity(fields["verificationGasLimit"], ESTIMATE_GAS_BITS, "verificationGasLimit"),
-    callGasLimit: quantity(fields["callGasLimit"], ESTIMATE_GAS_BITS, "callGasLimit"),
+    preVerificationGas: readQuantity(fields["preVerificationGas"], ESTIMATE_GAS_BITS, "preVerificationGas"),
+    verificationGasLimit: readQuantity(fields["verificationGasLimit"], ESTIMATE_GAS_BITS, "verificationGasLimit"),
+    callGasLimit: readQuantity(fields["callGasLimit"], ESTIMATE_GAS_BITS, "callGasLimit"),
   };
   for (const field of ["paymasterVerificationGasLimit", "paymasterPostOpGasLimit"] as const) {
     if (!isAbsent(fields[field])) {
-      estimate[field] = quantity(fields[field], ESTIMATE_GAS_BITS, field);
+      const limit = readQuantity(fields[field], ESTIMATE_GAS_BITS, field);
+      if (sponsored) {
+        estimate[field] = limit;
+      } else if (limit !== 0n) {
+        throw new CodecError(`${field} requires a paymaster`);
+      }
     }
   }
   return estimate;
@@ -336,13 +433,13 @@ function readEstimate(value: unknown): GlauxUserOperationGasEstimate {
 function readUserOperationFields(fields: Fields): GlauxViemUserOperation {
   const operation: Mutable<GlauxViemUserOperation> = {
     sender: data(fields["sender"], "sender", ADDRESS_LENGTH),
-    nonce: quantity(fields["nonce"], 256, "nonce"),
+    nonce: readQuantity(fields["nonce"], 256, "nonce"),
     callData: data(fields["callData"], "callData"),
-    callGasLimit: quantity(fields["callGasLimit"], 128, "callGasLimit"),
-    verificationGasLimit: quantity(fields["verificationGasLimit"], 128, "verificationGasLimit"),
-    preVerificationGas: quantity(fields["preVerificationGas"], 256, "preVerificationGas"),
-    maxFeePerGas: quantity(fields["maxFeePerGas"], 128, "maxFeePerGas"),
-    maxPriorityFeePerGas: quantity(fields["maxPriorityFeePerGas"], 128, "maxPriorityFeePerGas"),
+    callGasLimit: readQuantity(fields["callGasLimit"], 128, "callGasLimit"),
+    verificationGasLimit: readQuantity(fields["verificationGasLimit"], 128, "verificationGasLimit"),
+    preVerificationGas: readQuantity(fields["preVerificationGas"], 256, "preVerificationGas"),
+    maxFeePerGas: readQuantity(fields["maxFeePerGas"], 128, "maxFeePerGas"),
+    maxPriorityFeePerGas: readQuantity(fields["maxPriorityFeePerGas"], 128, "maxPriorityFeePerGas"),
     signature: data(fields["signature"], "signature"),
   };
   for (const field of ["factory", "paymaster"] as const) {
@@ -357,7 +454,7 @@ function readUserOperationFields(fields: Fields): GlauxViemUserOperation {
   }
   for (const field of ["paymasterVerificationGasLimit", "paymasterPostOpGasLimit"] as const) {
     if (!isAbsent(fields[field])) {
-      operation[field] = quantity(fields[field], 128, field);
+      operation[field] = readQuantity(fields[field], 128, field);
     }
   }
   return operation;
@@ -366,13 +463,17 @@ function readUserOperationFields(fields: Fields): GlauxViemUserOperation {
 function readByHash(value: unknown, hash: Hex32, chainId: bigint | undefined): GlauxUserOperationByHash {
   const fields = requireRecord(value, "the answer");
   const rawOperation = requireRecord(fields["userOperation"], "userOperation");
+  if (!isAbsent(rawOperation["accountGasLimits"])) {
+    throw new CodecError("userOperation must use the unpacked RPC form");
+  }
   const userOperation = readUserOperationFields(rawOperation);
   const packed = packUserOperation({
     ...userOperation,
-    accountGasLimits: rawOperation["accountGasLimits"] ?? undefined,
     gasFees: rawOperation["gasFees"] ?? undefined,
     initCode: rawOperation["initCode"] ?? undefined,
     paymasterAndData: rawOperation["paymasterAndData"] ?? undefined,
+    authorization: rawOperation["authorization"],
+    eip7702Auth: rawOperation["eip7702Auth"],
   }, "userOperation", "refuse");
   const result: Mutable<GlauxUserOperationByHash> = {
     userOperation,
@@ -387,7 +488,11 @@ function readByHash(value: unknown, hash: Hex32, chainId: bigint | undefined): G
     }
   }
   if (!isAbsent(fields["blockNumber"])) {
-    result.blockNumber = quantity(fields["blockNumber"], 256, "blockNumber");
+    result.blockNumber = readQuantity(fields["blockNumber"], 256, "blockNumber");
+  }
+  const inclusionFields = [result.transactionHash, result.blockHash, result.blockNumber];
+  if (inclusionFields.some((field) => field !== undefined) && inclusionFields.some((field) => field === undefined)) {
+    throw new CodecError("transactionHash, blockHash and blockNumber must be present together");
   }
   return result;
 }
@@ -402,27 +507,43 @@ function readReceipt(value: unknown, hash: Hex32): GlauxUserOperationReceipt {
     throw new CodecError("success must be a boolean");
   }
   const transaction = requireRecord(fields["receipt"], "receipt");
+  const transactionHash = data(transaction["transactionHash"], "receipt.transactionHash", WORD_LENGTH);
+  const blockHash = data(transaction["blockHash"], "receipt.blockHash", WORD_LENGTH);
+  const blockNumber = readQuantity(transaction["blockNumber"], 256, "receipt.blockNumber");
+  if (transaction["status"] !== undefined && transaction["status"] !== "0x1") {
+    throw new CodecError("receipt.status must be 0x1 for an included operation");
+  }
   const receipt: Mutable<GlauxUserOperationReceipt> = {
     userOpHash: hash,
     sender: data(fields["sender"], "sender", ADDRESS_LENGTH),
-    nonce: quantity(fields["nonce"], 256, "nonce"),
-    actualGasCost: quantity(fields["actualGasCost"], 256, "actualGasCost"),
-    actualGasUsed: quantity(fields["actualGasUsed"], 256, "actualGasUsed"),
+    nonce: readQuantity(fields["nonce"], 256, "nonce"),
+    actualGasCost: readQuantity(fields["actualGasCost"], 256, "actualGasCost"),
+    actualGasUsed: readQuantity(fields["actualGasUsed"], 256, "actualGasUsed"),
     success,
     logs: list(fields["logs"], "logs").map((item, index) => {
       const log = requireRecord(item, `logs[${index}]`);
+      if (log["removed"] !== undefined && log["removed"] !== false) {
+        throw new CodecError(`logs[${index}].removed must be false for an included operation`);
+      }
+      const topics = list(log["topics"], `logs[${index}].topics`);
+      if (topics.length > 4) {
+        throw new CodecError(`logs[${index}] has more than four topics`);
+      }
+      if (
+        (log["transactionHash"] !== undefined && data(log["transactionHash"], "log.transactionHash", WORD_LENGTH) !== transactionHash) ||
+        (log["blockHash"] !== undefined && data(log["blockHash"], "log.blockHash", WORD_LENGTH) !== blockHash) ||
+        (log["blockNumber"] !== undefined && readQuantity(log["blockNumber"], 256, "log.blockNumber") !== blockNumber)
+      ) {
+        throw new CodecError(`logs[${index}] belongs to another transaction or block`);
+      }
       return {
         address: data(log["address"], `logs[${index}].address`, ADDRESS_LENGTH),
-        topics: list(log["topics"], `logs[${index}].topics`).map((topic, position) =>
+        topics: topics.map((topic, position) =>
           data(topic, `logs[${index}].topics[${position}]`, WORD_LENGTH)),
         data: data(log["data"], `logs[${index}].data`),
       };
     }),
-    receipt: {
-      transactionHash: data(transaction["transactionHash"], "receipt.transactionHash", WORD_LENGTH),
-      blockHash: data(transaction["blockHash"], "receipt.blockHash", WORD_LENGTH),
-      blockNumber: quantity(transaction["blockNumber"], 256, "receipt.blockNumber"),
-    },
+    receipt: { transactionHash, blockHash, blockNumber },
   };
   if (!isAbsent(fields["entryPoint"])) {
     receipt.entryPoint = requirePinnedEntryPoint(fields["entryPoint"]);
@@ -448,11 +569,11 @@ interface RpcFailure {
 /** The well-formed JSON-RPC error of an answer, or `undefined` when it has none. */
 function readFailure(answer: Fields | undefined): RpcFailure | undefined {
   const error = answer?.["error"];
-  if (typeof error !== "object" || error === null) {
+  if (typeof error !== "object" || error === null || Array.isArray(error)) {
     return undefined;
   }
   const { code, message, data: detail } = error as Fields;
-  return Number.isInteger(code) && typeof message === "string"
+  return Number.isSafeInteger(code) && typeof message === "string"
     ? { code: code as number, message, data: detail }
     : undefined;
 }
@@ -488,8 +609,9 @@ function requireFetch(value: unknown): GlauxFetch {
 }
 
 function readHeaders(value: unknown): Record<string, string> {
-  const headers: Record<string, string> = {};
-  for (const [name, text] of Object.entries(optionalRecordOfAny(value, "options.headers"))) {
+  const headers = Object.create(null) as Record<string, string>;
+  const entries = value === undefined ? [] : Object.entries(snapshotRecord(value, "options.headers"));
+  for (const [name, text] of entries) {
     if (typeof text !== "string") {
       throw new CodecError(`options.headers.${name} must be a string`);
     }
@@ -497,10 +619,6 @@ function readHeaders(value: unknown): Record<string, string> {
   }
   headers["content-type"] = "application/json";
   return headers;
-}
-
-function optionalRecordOfAny(value: unknown, name: string): Fields {
-  return value === undefined ? {} : requireRecord(value, name);
 }
 
 const NON_SECRET_HEADERS = new Set([
@@ -612,8 +730,7 @@ function redactRpcData(value: unknown, redact: (text: string) => string): unknow
  * refused with `CodecError` before any request, and a request that fails throws a `GlauxBundlerError`.
  */
 export function createGlauxBundlerClient(options: GlauxBundlerClientOptions): GlauxBundlerClient {
-  const fields = requireRecord(options, "options");
-  requireKnownFields(fields, OPTION_FIELDS, "options", "the options of the bundler client");
+  const fields = readPlainObject(options, OPTION_FIELDS, "options", "the options of the bundler client");
   const url = fields["url"];
   if (typeof url !== "string" || !/^https?:\/\/\S+$/i.test(url)) {
     throw new CodecError("options.url must be an HTTP or HTTPS URL");
@@ -635,38 +752,64 @@ export function createGlauxBundlerClient(options: GlauxBundlerClientOptions): Gl
     const safeMethod = redact(method);
     let body: string;
     try {
-      body = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+      body = JSON.stringify({ jsonrpc: "2.0", id, method, params }, (_key, value: unknown) => {
+        if (typeof value === "number" && !Number.isFinite(value)) {
+          throw new CodecError("args.params contains a nonfinite number");
+        }
+        if (Array.isArray(value)) readPlainArray(value, "args.params array");
+        return value;
+      });
     } catch {
       throw new CodecError("args.params must be JSON serializable");
     }
+    let status: number | undefined;
+    let httpFailure: GlauxBundlerError | undefined;
+    let responseFailure: GlauxBundlerError | undefined;
+    const invalid = (detail: string): GlauxBundlerError => {
+      responseFailure = new GlauxBundlerError(
+        "response", safeMethod, `${safeMethod} got ${detail}`, status === undefined ? {} : { status },
+      );
+      return responseFailure;
+    };
     const reply = await withTimeout(
       timeoutMs,
       async (signal) => {
         try {
           const response = await send(url, { method: "POST", headers: { ...headers }, body, signal });
-          return { ok: response.ok, status: response.status, text: await response.text() };
-        } catch {
-          throw new GlauxBundlerError("network", safeMethod, `${safeMethod} did not reach the bundler`);
+          status = response.status;
+          if (!Number.isInteger(status) || response.ok !== (status >= 200 && status < 300)) {
+            cancelBody(response.body);
+            throw invalid("an invalid HTTP response");
+          }
+          if (!response.ok) {
+            httpFailure = new GlauxBundlerError("http", safeMethod, `${safeMethod} got HTTP status ${status}`, { status });
+          }
+          // A non-transient 4xx can carry a useful JSON-RPC error.
+          if (signal.aborted || (httpFailure !== undefined && (status < 400 || status >= 500 || isTransient(httpFailure)))) {
+            cancelBody(response.body);
+            if (httpFailure !== undefined) throw httpFailure;
+            throw invalid("an aborted HTTP response");
+          }
+          return await readResponseText(response, signal, invalid);
+        } catch (error) {
+          if (httpFailure !== undefined) throw httpFailure;
+          if (responseFailure !== undefined && error === responseFailure) throw responseFailure;
+          throw new GlauxBundlerError("network", safeMethod, `${safeMethod} could not read the bundler response`);
         }
       },
-      () => new GlauxBundlerError("timeout", safeMethod, `${safeMethod} got no answer within ${timeoutMs} ms`),
+      () => httpFailure ?? new GlauxBundlerError("timeout", safeMethod, `${safeMethod} got no answer within ${timeoutMs} ms`),
     );
 
-    const { status } = reply;
-    const answer = parseJsonObject(reply.text);
+    const answer = parseJsonObject(reply);
     const failure = readFailure(answer);
-    // Some bundlers answer a JSON-RPC error with a 4xx status. HTTP 408, 429 and 5xx are transport failures whatever their body.
-    if (!reply.ok && (failure === undefined || status >= 500 || status === 429 || status === 408)) {
-      throw new GlauxBundlerError("http", safeMethod, `${safeMethod} got HTTP status ${status}`, { status });
-    }
-    // An error about a request that the server could not read has a null id.
-    const answersThis = answer?.["id"] === id || (failure !== undefined && answer?.["id"] === null);
+    const answersThis = answer?.["id"] === id ||
+      (answer?.["id"] === null && (failure?.code === -32700 || failure?.code === -32600));
     if (answer === undefined || answer["jsonrpc"] !== "2.0" || !answersThis) {
-      throw new GlauxBundlerError("response", safeMethod, `${safeMethod} did not get a JSON-RPC answer to its request`, { status });
+      throw httpFailure ?? invalid("no JSON-RPC answer to its request");
     }
     const hasResult = Object.hasOwn(answer, "result");
     if (hasResult === Object.hasOwn(answer, "error") || (!hasResult && failure === undefined)) {
-      throw new GlauxBundlerError("response", safeMethod, `${safeMethod} got an invalid JSON-RPC result or error`, { status });
+      throw httpFailure ?? invalid("an invalid JSON-RPC result or error");
     }
     if (failure !== undefined) {
       let rpcData: unknown;
@@ -676,12 +819,37 @@ export function createGlauxBundlerClient(options: GlauxBundlerClientOptions): Gl
         // A deeply nested error must not prevent the client from reporting the RPC code.
       }
       throw new GlauxBundlerError("rpc", safeMethod, `${safeMethod} was refused (${failure.code}): ${redact(failure.message)}`, {
-        status,
+        ...(status === undefined ? {} : { status }),
         rpcCode: failure.code,
         rpcData,
       });
     }
+    if (httpFailure !== undefined) throw httpFailure;
     return answer["result"];
+  };
+
+  const checkChain = async (timeoutMs?: number): Promise<void> => {
+    if (chainId === undefined) return;
+    const method = "eth_chainId";
+    const answer = await call(method, [], timeoutMs);
+    parse(method, () => {
+      if (requireChainId(readQuantity(answer, 256, method), method) !== chainId) {
+        throw new CodecError(`the bundler is not on the configured chain ${chainId}`);
+      }
+    });
+  };
+
+  const supportedEntryPoints = async (): Promise<readonly Address[]> => {
+    const method = "eth_supportedEntryPoints";
+    const answer = await call(method, []);
+    return parse(method, () =>
+      list(answer, "the answer").map((item, index) => data(item, `entryPoints[${index}]`, ADDRESS_LENGTH)));
+  };
+
+  const checkEntryPoint = async (): Promise<void> => {
+    if (!(await supportedEntryPoints()).includes(ENTRYPOINT)) {
+      throw new GlauxBundlerError("response", "eth_supportedEntryPoints", `the bundler does not support EntryPoint ${ENTRYPOINT}`);
+    }
   };
 
   const receiptOf = async (hash: Hex32, timeoutMs?: number): Promise<GlauxUserOperationReceipt | undefined> => {
@@ -689,34 +857,32 @@ export function createGlauxBundlerClient(options: GlauxBundlerClientOptions): Gl
     return isAbsent(answer) ? undefined : parse(RECEIPT_METHOD, () => readReceipt(answer, hash));
   };
   const hashOf = (params: unknown): Hex32 =>
-    anyCaseHex(requireRecord(params, "params")["hash"], "params.hash", WORD_LENGTH);
+    anyCaseHex(snapshotRecord(params, "params")["hash"], "params.hash", WORD_LENGTH);
 
   const bundler: GlauxBundlerClient = {
     request: async (args) => {
-      const request = requireRecord(args, "args");
+      const request = readPlainObject(args, ["method", "params"], "args", "a JSON-RPC request");
       const method = request["method"];
       if (typeof method !== "string" || method.length === 0) {
         throw new CodecError("args.method must be a non-empty string");
       }
       const params = request["params"];
-      if (params !== undefined && !Array.isArray(params)) {
-        throw new CodecError("args.params must be an array");
-      }
-      return call(method, params ?? []);
+      return call(method, params === undefined ? [] : readPlainArray(params, "args.params"));
     },
 
     getSupportedEntryPoints: async () => {
-      const method = "eth_supportedEntryPoints";
-      const answer = await call(method, []);
-      return parse(method, () =>
-        list(answer, "the answer").map((item, index) => data(item, `entryPoints[${index}]`, ADDRESS_LENGTH)));
+      await checkChain();
+      return supportedEntryPoints();
     },
 
     estimateUserOperationGas: async (userOperation) => {
       const method = "eth_estimateUserOperationGas";
       const packed = packUserOperation(userOperation, "userOperation", "zero");
-      const answer = await call(method, [encodeUserOpForBundlerRpc(packed), ENTRYPOINT]);
-      return parse(method, () => readEstimate(answer));
+      const params = [encodeUserOpForBundlerRpc(packed), ENTRYPOINT];
+      await checkChain();
+      await checkEntryPoint();
+      const answer = await call(method, params);
+      return parse(method, () => readEstimate(answer, packed.paymasterAndData !== "0x"));
     },
 
     sendUserOperation: async (userOperation) => {
@@ -725,7 +891,10 @@ export function createGlauxBundlerClient(options: GlauxBundlerClientOptions): Gl
       if (packed.signature === "0x") {
         throw new CodecError("userOperation.signature must not be empty");
       }
-      const answer = await call(method, [encodeUserOpForBundlerRpc(packed), ENTRYPOINT]);
+      const params = [encodeUserOpForBundlerRpc(packed), ENTRYPOINT];
+      await checkChain();
+      await checkEntryPoint();
+      const answer = await call(method, params);
       return parse(method, () => {
         const hash = data(answer, "the hash", WORD_LENGTH);
         if (chainId !== undefined && hash !== computeUserOpHash(packed, chainId)) {
@@ -738,40 +907,47 @@ export function createGlauxBundlerClient(options: GlauxBundlerClientOptions): Gl
     getUserOperation: async (params) => {
       const method = "eth_getUserOperationByHash";
       const hash = hashOf(params);
+      await checkChain();
       const answer = await call(method, [hash]);
       return isAbsent(answer) ? undefined : parse(method, () => readByHash(answer, hash, chainId));
     },
 
-    getUserOperationReceipt: async (params) => receiptOf(hashOf(params)),
+    getUserOperationReceipt: async (params) => {
+      const hash = hashOf(params);
+      await checkChain();
+      return receiptOf(hash);
+    },
 
     waitForUserOperationReceipt: async (params) => {
-      const settings = optionalRecord(params, "params", WAIT_FIELDS);
-      const hash = hashOf(params);
+      const settings = readPlainObject(params, WAIT_FIELDS, "params", "receipt polling parameters");
+      const hash = anyCaseHex(settings["hash"], "params.hash", WORD_LENGTH);
       const timeoutMs = requireDelay(settings["timeoutMs"], 120_000, "params.timeoutMs");
       const interval = requireDelay(settings["pollingIntervalMs"], 1_000, "params.pollingIntervalMs");
-      const deadline = Date.now() + timeoutMs;
-      let remaining = timeoutMs;
+      const deadline = runtime.performance.now() + timeoutMs;
+      const remaining = (): number => deadline - runtime.performance.now();
       let lastFailure: unknown;
-      while (remaining > 0) {
+      while (remaining() > 0) {
         try {
-          const receipt = await receiptOf(hash, Math.min(requestTimeout, remaining));
-          if (receipt !== undefined) {
+          await checkChain(Math.min(requestTimeout, remaining()));
+          if (remaining() <= 0) break;
+          const receipt = await receiptOf(hash, Math.min(requestTimeout, remaining()));
+          if (receipt !== undefined && remaining() > 0) {
             return receipt;
           }
           lastFailure = undefined;
         } catch (error) {
           if (!isTransient(error)) {
+            if (remaining() <= 0) break;
             throw error;
           }
           lastFailure = error;
         }
-        const pause = Math.min(interval, deadline - Date.now());
+        const pause = Math.min(interval, remaining());
         if (pause > 0) {
           await new Promise<void>((resolve) => {
             runtime.setTimeout(resolve, pause);
           });
         }
-        remaining = Math.min(timeoutMs, deadline - Date.now());
       }
       throw new GlauxBundlerError("timeout", RECEIPT_METHOD, `no receipt of ${hash} within ${timeoutMs} ms`, {
         cause: lastFailure,

@@ -9,9 +9,9 @@ import { keccak_256 } from "@noble/hashes/sha3";
 
 import { type Hex, type Hex32, WORD_LENGTH, bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "../bytes.js";
 import { CodecError } from "../errors.js";
-import { addressWord, requireAddress, uintWord } from "../strict.js";
-import { type Fields, requireRecord } from "../support.js";
-import { anyCaseHex } from "./userOperation.js";
+import { addressWord, readPlainArray, readPlainObject, requireAddress, uintWord } from "../strict.js";
+import type { Fields } from "../support.js";
+import { anyCaseHex, snapshotRecord } from "./userOperation.js";
 
 /** A message to sign: text, or raw bytes. */
 export type GlauxSignableMessage = string | { readonly raw: Hex | Uint8Array };
@@ -38,11 +38,11 @@ export interface GlauxTypedData {
 }
 
 /** `keccak256("\x19Ethereum Signed Message:\n" || length || message)`, as EIP-191 defines it. */
-export function hashPersonalMessage(message: GlauxSignableMessage): Hex32 {
+export function hashPersonalMessage(message: unknown): Hex32 {
   const bytes =
     typeof message === "string"
       ? utf8ToBytes(message)
-      : hexToBytes(anyCaseHex(requireRecord(message, "message")["raw"], "message.raw"));
+      : hexToBytes(anyCaseHex(readPlainObject(message, ["raw"], "message", "a raw message")["raw"], "message.raw"));
   return bytesToHex(
     keccak_256(concatBytes(utf8ToBytes(`\x19Ethereum Signed Message:\n${bytes.length}`), bytes)),
   );
@@ -91,15 +91,15 @@ function isMemberType(type: string, types: StructTypes): boolean {
 
 function readTypes(value: unknown, domain: Fields): StructTypes {
   const types = new Map<string, readonly GlauxTypedDataField[]>();
-  for (const [name, list] of Object.entries(requireRecord(value, "types"))) {
-    if (!IDENTIFIER_PATTERN.test(name) || isBuiltIn(name) || name === "uint" || name === "int" || !Array.isArray(list)) {
+  for (const [name, list] of Object.entries(snapshotRecord(value, "types"))) {
+    if (!IDENTIFIER_PATTERN.test(name) || isBuiltIn(name) || name === "uint" || name === "int") {
       throw new CodecError(`types.${name} must be the member list of a struct type`);
     }
     const seen = new Set<string>();
     types.set(
       name,
-      (list as readonly unknown[]).map((item, index) => {
-        const member = requireRecord(item, `types.${name}[${index}]`);
+      readPlainArray(list, `types.${name}`).map((item, index) => {
+        const member = readPlainObject(item, ["name", "type"], `types.${name}[${index}]`, "a struct member");
         const { name: memberName, type } = member;
         if (typeof memberName !== "string" || !IDENTIFIER_PATTERN.test(memberName) || typeof type !== "string") {
           throw new CodecError(`types.${name}[${index}] must have a name and a type`);
@@ -161,20 +161,22 @@ function integerWord(value: unknown, signed: boolean, bits: number, name: string
 }
 
 /** The 32-byte word of one member, as `encodeData` of EIP-712 places it. */
-function encodeValue(type: string, value: unknown, types: StructTypes, name: string): Uint8Array {
+function encodeValue(type: string, value: unknown, types: StructTypes, name: string, ancestors: Set<unknown>): Uint8Array {
   const array = ARRAY_PATTERN.exec(type);
   if (array !== null) {
     const [, item = "", size = ""] = array;
-    if (!Array.isArray(value) || (size !== "" && value.length !== Number(size))) {
+    const entries = readPlainArray(value, name);
+    if (size !== "" && entries.length !== Number(size)) {
       throw new CodecError(`${name} must be an array that fits ${type}`);
     }
-    return keccak_256(
-      concatBytes(...Array.from(value as readonly unknown[], (entry, index) =>
-        encodeValue(item, entry, types, `${name}[${index}]`))),
-    );
+    const hash = keccak_256.create();
+    for (const [index, entry] of entries.entries()) {
+      hash.update(encodeValue(item, entry, types, `${name}[${index}]`, ancestors));
+    }
+    return hash.digest();
   }
   if (types.has(type)) {
-    return hashStruct(type, value, types, name);
+    return hashStruct(type, value, types, name, ancestors);
   }
   if (type === "string") {
     if (typeof value !== "string") {
@@ -207,15 +209,19 @@ function encodeValue(type: string, value: unknown, types: StructTypes, name: str
   throw new CodecError(`${name} has the unknown type ${type}`);
 }
 
-function hashStruct(type: string, value: unknown, types: StructTypes, name: string): Uint8Array {
-  const record = requireRecord(value, name);
+function hashStruct(type: string, value: unknown, types: StructTypes, name: string, ancestors: Set<unknown>): Uint8Array {
+  if (ancestors.has(value)) {
+    throw new CodecError(`${name} contains a circular struct reference`);
+  }
+  const record = snapshotRecord(value, name);
   const members = types.get(type) ?? [];
-  return keccak_256(
-    concatBytes(
-      keccak_256(utf8ToBytes(encodeType(type, types))),
-      ...members.map((member) => encodeValue(member.type, record[member.name], types, `${name}.${member.name}`)),
-    ),
-  );
+  const hash = keccak_256.create().update(keccak_256(utf8ToBytes(encodeType(type, types))));
+  ancestors.add(value);
+  for (const member of members) {
+    hash.update(encodeValue(member.type, record[member.name], types, `${name}.${member.name}`, ancestors));
+  }
+  ancestors.delete(value);
+  return hash.digest();
 }
 
 /**
@@ -225,19 +231,27 @@ function hashStruct(type: string, value: unknown, types: StructTypes, name: stri
  * its type does not list are not part of the hash.
  */
 export function hashTypedData(typedData: GlauxTypedData): Hex32 {
-  const fields = requireRecord(typedData, "typedData");
-  const domain = fields["domain"] === undefined ? {} : requireRecord(fields["domain"], "domain");
-  const types = readTypes(fields["types"], domain);
+  const fields = snapshotRecord(typedData, "typedData");
+  const domain = fields["domain"] === undefined ? Object.create(null) as Fields : snapshotRecord(fields["domain"], "domain");
   const primaryType = fields["primaryType"];
-  if (typeof primaryType !== "string" || primaryType === DOMAIN_TYPE || !types.has(primaryType)) {
-    throw new CodecError("primaryType must name a struct of types other than EIP712Domain");
+  const types = readTypes(primaryType === DOMAIN_TYPE && fields["types"] === undefined ? {} : fields["types"], domain);
+  if (typeof primaryType !== "string" || !types.has(primaryType)) {
+    throw new CodecError("primaryType must name a struct of types");
+  }
+  const domainHash = hashStruct(DOMAIN_TYPE, domain, types, "domain", new Set());
+  const prefix = Uint8Array.of(0x19, 0x01);
+  if (primaryType === DOMAIN_TYPE) {
+    if (fields["message"] !== undefined) {
+      throw new CodecError("message must be absent when primaryType is EIP712Domain");
+    }
+    return bytesToHex(keccak_256(concatBytes(prefix, domainHash)));
   }
   return bytesToHex(
     keccak_256(
       concatBytes(
-        Uint8Array.of(0x19, 0x01),
-        hashStruct(DOMAIN_TYPE, domain, types, "domain"),
-        hashStruct(primaryType, fields["message"], types, "message"),
+        prefix,
+        domainHash,
+        hashStruct(primaryType, fields["message"], types, "message", new Set()),
       ),
     ),
   );

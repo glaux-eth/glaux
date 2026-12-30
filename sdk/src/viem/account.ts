@@ -41,11 +41,13 @@ import {
   type CurveSig,
   type DecodedCall,
   type Encodable,
+  AD_LEN_MAX,
+  CALLS_MAX,
   curveOpeningCommitment,
-  requireArray,
 } from "../codec/primitives.js";
 import { create2Address, decodeStateWord } from "../commitment.js";
-import { ABI_STATE, ENTRYPOINT, KIND_P256_WEBAUTHN, ZERO_WORD } from "../constants.js";
+import { ABI_STATE, CF_LEN_MAX, ENTRYPOINT, KIND_P256_WEBAUTHN, ZERO_ADDRESS, ZERO_WORD } from "../constants.js";
+import { deploymentInitHash, TESTNET_CANDIDATE_MANIFESTS } from "../deployments.js";
 import type { Call } from "../digests.js";
 import { signErc1271Message } from "../erc1271.js";
 import { buildGlauxInitCode, signUserOperation, unpackAccountGasLimits } from "../erc4337.js";
@@ -53,24 +55,21 @@ import { buildGlauxErc6492Signature } from "../erc6492.js";
 import { CodecError, CommitmentError } from "../errors.js";
 import { type EstimateSignedCallGasOptions, batchCallGasFloor, estimateSignedCallGas } from "../gas.js";
 import type { CurveSigner, Eip1193Provider } from "../signers/types.js";
-import { addressWord, maxOperationFeeOf, readPaymasterAndData, requireAddress, selectorOf, uintWord } from "../strict.js";
+import { addressWord, maxOperationFeeOf, readPlainArray, readPlainObject, requireAddress, selectorOf, uintWord } from "../strict.js";
 import {
   matchesClone,
-  pinBlockTag,
   readCode,
   requireChainId,
-  requireKnownFields,
   requireProvider,
   requireQuorum,
-  requireRecord,
   resolveInitHash,
   rpcData,
-  rpcQuantity,
   rpcRead,
+  toQuantity,
   zeroFingerprintBirth,
 } from "../support.js";
 import { type GlauxSignableMessage, type GlauxTypedData, hashPersonalMessage, hashTypedData } from "./messages.js";
-import { type GlauxUserOperationInput, anyCaseHex, packUserOperation } from "./userOperation.js";
+import { type GlauxUserOperationInput, anyCaseHex, packUserOperation, readQuantity, snapshotRecord } from "./userOperation.js";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Types.
@@ -130,15 +129,18 @@ export interface ToGlauxViemSmartAccountOptions<TClient extends GlauxViemClient 
   readonly maxOperationFeeWei?: UintLike;
 }
 
-const ENTRYPOINT_ABI = [
-  {
+const ENTRYPOINT_ABI = Object.freeze([
+  Object.freeze({
     type: "function",
     name: "getNonce",
     stateMutability: "view",
-    inputs: [{ name: "sender", type: "address" }, { name: "key", type: "uint192" }],
-    outputs: [{ name: "nonce", type: "uint256" }],
-  },
-] as const;
+    inputs: Object.freeze([
+      Object.freeze({ name: "sender", type: "address" }),
+      Object.freeze({ name: "key", type: "uint192" }),
+    ] as const),
+    outputs: Object.freeze([Object.freeze({ name: "nonce", type: "uint256" })] as const),
+  }),
+] as const);
 
 /** The account, with the members of a viem `SmartAccount` for EntryPoint v0.7. */
 export interface GlauxViemSmartAccount<TClient extends GlauxViemClient = GlauxViemClient> {
@@ -190,6 +192,7 @@ const OPTION_FIELDS = [
   "validUntil", "estimateGasOptions", "maxOperationFeeWei",
 ] as const;
 const CALL_FIELDS = ["to", "value", "data", "minCallGas"] as const;
+const ESTIMATE_FIELDS = ["minGas", "maxGas", "safetyMarginGas", "blockTag"] as const;
 const GET_NONCE = hexToBytes(selectorOf("getNonce(address,uint192)"));
 const DEFAULT_VALIDITY_SECONDS = 3_600;
 
@@ -197,13 +200,11 @@ const DEFAULT_VALIDITY_SECONDS = 3_600;
 const STUB_VALID_UNTIL = 0xff_ffff_ffffn;
 /** Words below half the order of both curves, so that a verifier does its whole work before it refuses them. */
 const STUB_SCALAR: Hex32 = `0x${"11".repeat(WORD_LENGTH)}`;
-/** The shortest authenticator data, with every flag set. */
-const STUB_AUTHENTICATOR_DATA: Hex = `0x${"ff".repeat(37)}`;
-/** Room for the origin and the other client data members of common browsers. */
-const STUB_CLIENT_DATA_FIELDS: Hex = `0x${"ff".repeat(160)}`;
+/** The maximum encoded WebAuthn lengths, with nonzero bytes for the calldata gas estimate. */
+const STUB_AUTHENTICATOR_DATA: Hex = `0x${"ff".repeat(AD_LEN_MAX)}`;
+const STUB_CLIENT_DATA_FIELDS: Hex = `0x${"ff".repeat(CF_LEN_MAX)}`;
 
-function stubCurveSig(signer: CurveSigner): CurveSig {
-  const kind = signer.kind;
+function stubCurveSig(kind: CurveSigner["kind"]): CurveSig {
   return kind === KIND_P256_WEBAUTHN
     ? {
         kind,
@@ -213,6 +214,17 @@ function stubCurveSig(signer: CurveSigner): CurveSig {
         s: STUB_SCALAR,
       }
     : { kind, r: STUB_SCALAR, s: STUB_SCALAR };
+}
+
+function snapshotSigner(signer: CurveSigner): CurveSigner {
+  return {
+    kind: signer.kind,
+    key: signer.key,
+    slotHash: signer.slotHash,
+    signVote: signer.signVote.bind(signer),
+    signDigest: (...args) => signer.signDigest(...args),
+    signProof: (...args) => signer.signProof(...args),
+  };
 }
 
 /** The state of the account that its operations and signatures depend on. */
@@ -231,21 +243,40 @@ interface Creation {
 /**
  * Make a viem `SmartAccount` of an account and two of its curve signers.
  *
- * It asks the client for its chain id once. Refused before any key is used: signers that do not hold the keys of
+ * It checks the client's chain id before reading account state. Refused before any key is used: signers that do not hold the keys of
  * `opening` (`SignerError`), a client of another network than `chainId`, a birth with a post-quantum fingerprint and
  * a birth that the account would not accept (`CommitmentError`).
  */
 export async function toGlauxViemSmartAccount<TClient extends GlauxViemClient>(
-  options: ToGlauxViemSmartAccountOptions<TClient>,
+  input: ToGlauxViemSmartAccountOptions<TClient>,
 ): Promise<GlauxViemSmartAccount<TClient>> {
-  requireKnownFields(requireRecord(options, "options"), OPTION_FIELDS, "options", "the options of the viem account");
-  const { client, estimateGasOptions } = options;
+  const options = readPlainObject(input, OPTION_FIELDS, "options", "the options of the viem account") as unknown as
+    ToGlauxViemSmartAccountOptions<TClient>;
+  const { client } = options;
   requireProvider(client);
-  const provider: Eip1193Provider = { request: (args) => client.request(args) };
+  const provider: Eip1193Provider = { request: client.request.bind(client) };
+  const estimateGasOptions = options.estimateGasOptions === undefined ? undefined
+    : readPlainObject(options.estimateGasOptions, ESTIMATE_FIELDS, "options.estimateGasOptions", "gas estimate options");
   const address = requireAddress(options.address, "options.address");
-  const { opening, signer0, signer1 } = requireQuorum(options.opening, options.signer0, options.signer1, "options");
+  const quorum = requireQuorum(options.opening, options.signer0, options.signer1, "options");
+  const { opening } = quorum;
+  const signer0 = snapshotSigner(quorum.signer0);
+  const signer1 = snapshotSigner(quorum.signer1);
   const commitment = curveOpeningCommitment(opening);
-  const initHash = resolveInitHash(options.initHash, options.impl, "options");
+  const impl = typeof options.impl === "string" ? requireAddress(options.impl, "options.impl")
+    : options.impl === undefined ? undefined : anyCaseHex(options.impl, "options.impl", ADDRESS_LENGTH);
+  const entry = options.entry === undefined ? undefined : requireAddress(options.entry, "options.entry");
+  const expectedChainId = options.chainId === undefined ? undefined : requireChainId(options.chainId, "options.chainId");
+  const entryManifest = Object.values(TESTNET_CANDIDATE_MANIFESTS).find((manifest) => manifest.addresses.Entry === entry);
+  const entryInitHash = entryManifest === undefined ? undefined : deploymentInitHash(entryManifest);
+  const configuredInitHash = resolveInitHash(
+    options.initHash === undefined ? undefined : anyCaseHex(options.initHash, "options.initHash", WORD_LENGTH),
+    impl, "options",
+  );
+  if (entryInitHash !== undefined && configuredInitHash !== undefined && entryInitHash !== configuredInitHash) {
+    throw new CommitmentError("options.entry belongs to another clone implementation");
+  }
+  const initHash = configuredInitHash ?? entryInitHash;
   const nonceKey = options.nonceKey === undefined ? 0n : toUint(options.nonceKey, 192, "options.nonceKey");
   const feeCeiling = options.maxOperationFeeWei;
   const maxOperationFeeWei = feeCeiling === undefined ? undefined : toUint(feeCeiling, 256, "options.maxOperationFeeWei");
@@ -256,21 +287,33 @@ export async function toGlauxViemSmartAccount<TClient extends GlauxViemClient>(
 
   let creation: Creation | undefined;
   if (options.birth !== undefined) {
-    if (options.entry === undefined) {
+    if (entry === undefined) {
       throw new CodecError("options.entry is required with options.birth");
     }
+    if (entry === ZERO_ADDRESS) {
+      throw new CodecError("options.entry must be nonzero");
+    }
+    if (initHash === undefined) {
+      throw new CodecError("options.initHash or options.impl is required with an unknown options.entry");
+    }
     const birth = zeroFingerprintBirth(options.birth, "options.birth");
-    const entry = requireAddress(options.entry, "options.entry");
-    if (initHash !== undefined && create2Address(birthCommitment(birth), initHash) !== address) {
+    if (create2Address(birthCommitment(birth), initHash) !== address) {
       throw new CommitmentError("options.birth does not give options.address");
     }
     creation = { birth, entry, initCode: buildGlauxInitCode(entry, birth, address) };
   }
 
-  const chainId = requireChainId(rpcQuantity(await rpcRead(provider, "eth_chainId", []), "eth_chainId"), "eth_chainId");
-  if (options.chainId !== undefined && requireChainId(options.chainId, "options.chainId") !== chainId) {
+  const readChainId = async (): Promise<bigint> =>
+    requireChainId(readQuantity(await rpcRead(provider, "eth_chainId", []), 256, "eth_chainId"), "eth_chainId");
+  const chainId = await readChainId();
+  if (expectedChainId !== undefined && expectedChainId !== chainId) {
     throw new CommitmentError(`options.client is on the network ${chainId}, not on options.chainId`);
   }
+  const checkChain = async (): Promise<void> => {
+    if (await readChainId() !== chainId) {
+      throw new CommitmentError("options.client has switched networks");
+    }
+  };
 
   const requireCreation = (): Creation => {
     if (creation === undefined) {
@@ -283,7 +326,9 @@ export async function toGlauxViemSmartAccount<TClient extends GlauxViemClient>(
   };
 
   const readView = async (): Promise<AccountView> => {
-    const block = await pinBlockTag(provider, "latest");
+    await checkChain();
+    const header = snapshotRecord(await rpcRead(provider, "eth_getBlockByNumber", ["latest", false]), "block");
+    const block = toQuantity(readQuantity(header["number"], 256, "block.number"));
     const code = await readCode(provider, address, block);
     if (code === "0x") {
       return { status: "undeployed", updateNonce: 0 };
@@ -324,17 +369,19 @@ export async function toGlauxViemSmartAccount<TClient extends GlauxViemClient>(
     return origin === undefined ? signature : buildGlauxErc6492Signature(origin.entry, origin.birth, signature);
   };
 
-  const readCall = async (value: unknown, name: string): Promise<Call> => {
-    const fields = requireRecord(value, name);
+  const readCall = (value: unknown, name: string) => {
     // A call given as `abi` and `functionName` would otherwise lose its calldata.
-    requireKnownFields(fields, CALL_FIELDS, name, "an encoded call");
+    const fields = readPlainObject(value, CALL_FIELDS, name, "an encoded call");
     const to = requireAddress(fields["to"], `${name}.to`);
     const amount = fields["value"] === undefined ? 0n : toUint(fields["value"], 256, `${name}.value`);
     const data = fields["data"] === undefined ? "0x" : anyCaseHex(fields["data"], `${name}.data`);
     const minCallGas =
       fields["minCallGas"] === undefined
-        ? await estimateSignedCallGas(provider, { from: address, to, value: amount, data }, estimateGasOptions)
+        ? undefined
         : toUint(fields["minCallGas"], 32, `${name}.minCallGas`);
+    if (minCallGas === 0n) {
+      throw new CodecError(`${name}.minCallGas must not be zero`);
+    }
     return { to, value: amount, minCallGas, data };
   };
 
@@ -342,11 +389,14 @@ export async function toGlauxViemSmartAccount<TClient extends GlauxViemClient>(
     type: "smart",
     client,
     address,
-    entryPoint: { abi: ENTRYPOINT_ABI, address: ENTRYPOINT, version: "0.7" },
+    entryPoint: Object.freeze({ abi: ENTRYPOINT_ABI, address: ENTRYPOINT, version: "0.7" }),
 
     getAddress: async () => address,
 
-    isDeployed: async () => (await readCode(provider, address, "latest")) !== "0x",
+    isDeployed: async () => {
+      await checkChain();
+      return (await readCode(provider, address, "latest")) !== "0x";
+    },
 
     getFactoryArgs: async () => {
       const { status } = await readView();
@@ -361,7 +411,9 @@ export async function toGlauxViemSmartAccount<TClient extends GlauxViemClient>(
     },
 
     getNonce: async (parameters) => {
-      const key = parameters?.key === undefined ? nonceKey : toUint(parameters.key, 192, "key");
+      const fields = parameters === undefined ? {} : readPlainObject(parameters, ["key"], "parameters", "nonce parameters");
+      const key = fields["key"] === undefined ? nonceKey : toUint(fields["key"], 192, "key");
+      await checkChain();
       const data = bytesToHex(concatBytes(GET_NONCE, addressWord(address), uintWord(key)));
       const answer = await rpcRead(provider, "eth_call", [{ to: ENTRYPOINT, data }, "latest"]);
       const nonce = BigInt(anyCaseHex(rpcData(answer, "getNonce()"), "getNonce()", WORD_LENGTH));
@@ -372,11 +424,12 @@ export async function toGlauxViemSmartAccount<TClient extends GlauxViemClient>(
     },
 
     encodeCalls: async (calls) => {
-      requireArray(calls, "calls");
+      const batch = readPlainArray(calls, "calls", CALLS_MAX).map((call, index) => readCall(call, `calls[${index}]`));
       const { updateNonce } = await readView();
       const encoded: Call[] = [];
-      for (const [index, call] of calls.entries()) {
-        encoded.push(await readCall(call, `calls[${index}]`));
+      for (const { to, value, data, minCallGas } of batch) {
+        const gas = minCallGas ?? await estimateSignedCallGas(provider, { from: address, to, value, data }, estimateGasOptions);
+        encoded.push({ to, value, data, minCallGas: gas });
       }
       return bytesToHex(
         encodeExecute4337Calldata({ expectedConfig: commitment, expectedUpdateNonce: updateNonce, calls: encoded }),
@@ -387,27 +440,28 @@ export async function toGlauxViemSmartAccount<TClient extends GlauxViemClient>(
 
     getStubSignature: async () => {
       const { status } = await readView();
+      const origin = status === "initialized" ? undefined : requireCreation();
       const authorization = {
         validUntil: STUB_VALID_UNTIL,
         opening,
-        sig0: stubCurveSig(signer0),
-        sig1: stubCurveSig(signer1),
+        sig0: stubCurveSig(signer0.kind),
+        sig1: stubCurveSig(signer1.kind),
       };
       return bytesToHex(
         encodeUserOpSignature(
-          status === "uninitialized" ? { ...authorization, birth: requireCreation().birth } : authorization,
+          status === "uninitialized" && origin !== undefined ? { ...authorization, birth: origin.birth } : authorization,
         ),
       );
     },
 
-    sign: async ({ hash }) => signHash(anyCaseHex(hash, "hash", WORD_LENGTH)),
+    sign: async (parameters) => signHash(anyCaseHex(snapshotRecord(parameters, "parameters")["hash"], "hash", WORD_LENGTH)),
 
-    signMessage: async ({ message }) => signHash(hashPersonalMessage(message)),
+    signMessage: async (parameters) => signHash(hashPersonalMessage(snapshotRecord(parameters, "parameters")["message"])),
 
     signTypedData: async (typedData) => signHash(hashTypedData(typedData)),
 
     signUserOperation: async (parameters) => {
-      const { chainId: requested, ...operation } = requireRecord(parameters, "userOperation");
+      const { chainId: requested, ...operation } = snapshotRecord(parameters, "userOperation");
       if (requested !== undefined && requireChainId(requested, "userOperation.chainId") !== chainId) {
         throw new CommitmentError(`userOperation.chainId is not the network of the account, ${chainId}`);
       }
@@ -415,10 +469,7 @@ export async function toGlauxViemSmartAccount<TClient extends GlauxViemClient>(
       if (userOp.sender !== address) {
         throw new CommitmentError(`userOperation.sender must be ${address}`);
       }
-      if (
-        maxOperationFeeWei !== undefined &&
-        readPaymasterAndData(userOp.paymasterAndData, "userOperation.paymasterAndData").length === 0
-      ) {
+      if (maxOperationFeeWei !== undefined && userOp.paymasterAndData === "0x") {
         const fee = maxOperationFeeOf(userOp.accountGasLimits, userOp.preVerificationGas, userOp.gasFees);
         if (fee > maxOperationFeeWei) {
           throw new CommitmentError(`userOperation maximum fee of ${fee} wei exceeds maxOperationFeeWei (${maxOperationFeeWei} wei)`);
