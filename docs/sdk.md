@@ -395,7 +395,7 @@ Live verification takes a `provider` that accepts EIP-1898 block hash selectors.
 | `stale_against_chain` | The chain is ahead of the capsule. Throws `StaleCapsuleError`. |
 | `diverged_from_chain` | The chain state does not fit the signed history. Throws `EquivocationError` or `CommitmentError`, or `StaleCapsuleError` for an unknown PQ root at the head update nonce. |
 
-The last two statuses are returned instead of thrown with `failOnStaleOrDiverged: false`. `live_fresh` covers the configuration, the PQ root and the core upgrade. It also checks the classical policy record for a classical copy with a nonzero update nonce before a core upgrade. In PQ mode, read the installed policy module separately using the `schemeAddress`, `schemeEpoch` and `schemeCodeHash` returned by `verifyCloneAtBlock`. A provider that serves an old block can make an old capsule look fresh, so pin values from an independent source or keep a durable store.
+The last two statuses are returned instead of thrown with `failOnStaleOrDiverged: false`. `live_fresh` covers the configuration, the PQ root and the core upgrade. It also checks the classical policy record for any anchored classical copy at or below the head update nonce (including update nonce `0`) before a core upgrade. In PQ mode, read the installed policy module separately using the `schemeAddress`, `schemeEpoch` and `schemeCodeHash` returned by `verifyCloneAtBlock`. A provider that serves an old block can make an old capsule look fresh, so pin values from an independent source or keep a durable store.
 
 ### Accepted capsule heads
 
