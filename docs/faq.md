@@ -60,7 +60,7 @@ No for external ERC-20 token approvals, which live on token contracts and must b
 
 ### Can I sign in to applications with my glaux account without paying gas?
 
-Yes. Before `MIGRA`, glaux verifies two-key classical ERC-1271 signatures—binding `chainId`, the account, the message hash, and a non-zero expiry—via a free `eth_call`; after `MIGRA`, classical verification stops and `isValidSignature` answers only through an admissible post-quantum module (else `0xffffffff`). Uninitialized accounts use ERC-6492 creation simulation through `GlauxEntry`, verified locally and by SDK read-only probes on three testnets, while external third-party ERC-6492 verifiers remain unverified ([concepts](concepts.md#erc-1271-and-erc-6492-gas-free-sign-in), [evidence](evidence.md#public-testnet-candidate-deployment-canonical-false)).
+Yes. Before `MIGRA`, glaux verifies two-key classical ERC-1271 signatures via a free `eth_call`. The signatures bind `chainId`, the account, the message hash, and a non-zero expiry. After `MIGRA`, `isValidSignature` uses an admissible post-quantum module or returns `0xffffffff`. Uninitialized accounts without post-quantum fingerprints can use ERC-6492 creation simulation through `GlauxEntry`. Local tests and read-only probes of the live `v0.6.0` (k1) deployment on four Sepolia testnets verified this path. Third-party ERC-6492 verifiers remain untested. [Concepts](concepts.md#erc-1271-and-erc-6492-gas-free-sign-in) · [Probe results](proofs/issue-47/live-v060-matrix.md#erc-6492-universal-verifier)
 
 ### Can I use my account to prove that it approved a document without publishing the document?
 

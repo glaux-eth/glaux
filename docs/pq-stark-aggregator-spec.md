@@ -1,12 +1,12 @@
 # Transparent STARK aggregator for post-quantum daily authorization
 
-**Aggregator contract and proposed proof system for `v0.11.0`.** The core baseline is `v0.6.0` (`d7dfcb46`).
+**Aggregator contract and proposed proof system in release `v0.14.0`.** The release uses the `v0.6.0` (k1) core (`d7dfcb46`).
 `StarkBatchAggregator` is implemented in
 [`src/modules/StarkBatchAggregator.sol`](../src/modules/StarkBatchAggregator.sol) and the
 [standalone daily module](../src/modules/GlauxPqDailyModule.sol) uses a different
 [signature format](#daily-module-integration). Both are
-opt-in, OFF by default and locked in `codehash.lock` with `canonical: false`. The core
-contracts are unchanged. No transparent STARK verifier, proof program or parameter set is qualified,
+opt-in, OFF by default and locked in `codehash.lock` with `canonical: false`.
+No transparent STARK verifier, proof program or parameter set is qualified,
 and no network is qualified for this protocol. The batch cost figures are `analytical-model` estimates.
 
 The opt-in [`GlauxStarkDailyValidator`](../src/modules/GlauxStarkDailyValidator.sol)

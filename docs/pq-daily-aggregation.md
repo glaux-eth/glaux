@@ -1,12 +1,12 @@
 # Stateless post-quantum daily authorization
 
-**Opt-in modules in `v0.11.0`.**
+**Opt-in daily authorization in release `v0.14.0`.**
 [`GlauxPqDailyModule`](../src/modules/GlauxPqDailyModule.sol),
 [`GlauxPqPolicyModule`](../src/modules/GlauxPqPolicyModule.sol),
 [`StarkBatchAggregator`](../src/modules/StarkBatchAggregator.sol) and
 [`Glaux7579Adapter`](../src/modules/Glaux7579Adapter.sol) `1.1.0` live in `src/modules/`.
 They are OFF by default and locked in `codehash.lock` with `canonical: false`.
-The core contracts are unchanged. No transparent STARK verifier is qualified, and no
+The `v0.14.0` release uses the `v0.6.0` (k1) core. No transparent STARK verifier is qualified, and no
 network is qualified for this protocol.
 
 ## 1. What aggregation changes
@@ -24,7 +24,7 @@ its separate two-key SLH-DSA authority. See [PQ recovery](post-quantum.md).
 
 The [STARK batch protocol](pq-stark-aggregator-spec.md#daily-module-integration)
 uses a different signed digest and requires a Merkle witness in each operation.
-Its aggregator cannot directly serve the one-byte daily route in `v0.11.0`.
+Its aggregator cannot directly serve the one-byte daily route, which shipped in `v0.8.0`.
 [`GlauxStarkDailyValidator`](../src/modules/GlauxStarkDailyValidator.sol) uses
 the separate ERC-7579 adapter route and checks the account’s enrolled keys and threshold.
 STARK registration accepts independent headers with `batchSeq >= 1` and
