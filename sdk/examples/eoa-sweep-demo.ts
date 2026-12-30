@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 /**
+ * Offline sweep to a Glaux v0.6.0 (k1) vault.
  * Run from sdk with node --import tsx examples/eoa-sweep-demo.ts --dry-run
  *
  * All balances, gas limits and sponsorship are hypothetical. Never fund these public test accounts.
@@ -117,6 +118,7 @@ export function buildSweepDemo(options: DemoOptions = {}) {
   const evidence = simulatedReceipt(plan, BigInt(nativeAmountWei));
   return {
     mode: "dry-run", offline: true, broadcast: false,
+    protocolVersion: "v0.6.0 (k1)",
     notice: "Unfunded test EOA. Private keys and broadcast are refused. This draft requires replanning with a pinned EIP-7702 delegate.",
     vault, calls, plan,
     sponsorship: {

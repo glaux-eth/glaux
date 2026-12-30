@@ -2,7 +2,7 @@
 
 # `@glaux-eth/sdk`
 
-> **Project status:** see [glaux `v0.14.0` Status](https://github.com/glaux-eth/glaux#status). The embedded `TESTNET_CANDIDATE_K1_MANIFEST` records four Sepolia deployments of the Glaux `v0.6.0` frozen core (`canonical: false`). Pass `{ allowNonCanonical: true }` to `loadDeploymentManifest`.
+> **Project status:** see [glaux `v0.14.0` Status](https://github.com/glaux-eth/glaux#status). The embedded `TESTNET_CANDIDATE_K1_MANIFEST` records four Sepolia deployments of the Glaux `v0.6.0` (k1) testnet core (`canonical: false`). Pass `{ allowNonCanonical: true }` to `loadDeploymentManifest`.
 
 TypeScript client SDK for [glaux](https://github.com/glaux-eth/glaux), an EVM smart account with two account models: a hybrid 2-of-3 / 2-of-4 classical account with a dormant post-quantum reserve until MIGRA, and a native post-quantum account (`n = 0`) controlled only by two to four SLH-DSA reserve keys from birth. The SDK computes everything a wallet needs off chain: the account address, the signing digests, the compact calldata and the ERC-4337, ERC-1271, ERC-6492 and EIP-5792 wire formats. It holds no keys of its own and sends nothing without a provider and a sender.
 
@@ -14,7 +14,7 @@ The full technical reference is in [docs/sdk.md](https://github.com/glaux-eth/gl
 npm install @glaux-eth/sdk
 ```
 
-This MIT-licensed package is version `0.14.0`. Pin an exact version in production builds. The standalone Solidity SLH-DSA verifier is a separate package:
+This MIT-licensed package is prepared at version `0.14.0` in this repository. npm currently serves `0.12.0` under `latest` and `alpha` until `0.14.0` is published. For `0.14.0` APIs, build from source as described in [Development](#development). Pin an exact version in production builds. The standalone Solidity SLH-DSA verifier is a separate package:
 
 ```bash
 npm install @glaux-eth/slh-dsa-verifier
@@ -377,7 +377,7 @@ const envelope = await ephemeralPqSeedBuffer(prk, () =>
 
 ## Security and status
 
-- **Testnet candidate.** The frozen core is deployed on four Sepolia testnets for testing. EIP-5792 requires a manifest with a deployment record for the configured network.
+- **Testnet candidate.** The `v0.6.0` (k1) testnet core is deployed on four Sepolia testnets for testing. EIP-5792 requires a manifest with a deployment record for the configured network.
 - **SLH-DSA usage tracking (stateless signatures).** Pure `SLH-DSA-SHA2-128s` is stateless: the signature counter never enters the signature, so losing or rolling back the counter does not expose the secret key or invalidate future signatures. `LocalSlhSigner` increments and persists a `SlhCounterStore` before signing only to track cumulative invocations toward the key's lifetime signing budget (`q_s`). Use a shared, durable `SlhCounterStore` across any installation using the same key, and never restore stale counter copies or let copies sign with independent counters. `LocalSlhSigner` enforces no upper bound; [Specification §6.1](https://github.com/glaux-eth/glaux/blob/main/docs/spec/spec-part-02.md#61-reserve-at-creation) requires evidence of enforced per-installation limits and bounded installation count before PQ qualification, so this remains an open qualification requirement. `InMemorySlhCounterStore` is for tests only.
 - **Journal before signing.** Route every configuration change, post-quantum certificate, MIGRA, post-quantum module change and core upgrade through `guardBeforeSign` with a durable `JournalStore`. Two different authorizations for the same counter or root fork the account across networks.
 - **Message signatures are authorizations.** An ERC-1271 or ERC-6492 signature leaves no nonce on chain. Its `validUntil` is the latest time it can be valid: before then, validity still depends on the account's current configuration commitment and quorum at the verification block. Keep expiries short and show the user what they sign.

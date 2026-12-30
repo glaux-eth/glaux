@@ -1,8 +1,8 @@
 # Concepts
 
-glaux is a general-purpose smart account for EVM networks with no seed phrase. A **hybrid** account is controlled by any two of three or four equal classical keys of any supported type, with an optional dormant `SLH-DSA-SHA2-128s` reserve that takes over only if the holder runs MIGRA; a **native PQ-only** account (`n = 0`) starts directly in `MODE_PQ` with two to four `SLH-DSA-SHA2-128s` keys ([Specification §1.1](spec/spec-part-01.md#11-intent), [post-quantum design](post-quantum.md)). The contracts depend on no app, device, or server and derive the same address on every eligible EVM network. Short definitions live in the [glossary](glossary.md), and the normative rules live in the [Specification](spec/README.md) (frozen `v0.6.0` core).
+glaux is a self-custodial personal smart account for EVM networks with no seed phrase. A **hybrid** account is controlled by any two of three or four equal classical keys of any supported type, with an optional dormant `SLH-DSA-SHA2-128s` reserve that takes over only if the holder runs MIGRA; a **native PQ-only** account (`n = 0`) starts directly in `MODE_PQ` with two to four `SLH-DSA-SHA2-128s` keys ([Specification §1.1](spec/spec-part-01.md#11-intent), [post-quantum design](post-quantum.md)). The contracts depend on no app, device, or server and derive the same address on every eligible EVM network. Short definitions live in the [glossary](glossary.md), and the normative rules live in the [Specification](spec/README.md) (`v0.6.0` k1 testnet baseline; `v0.15.0` k2 candidate on `main`).
 
-Creation with post-quantum fingerprints, certificates, `MIGRA`, built-in post-quantum spending, the PQ-only core upgrade channel, opt-in ERC-7579 modularity, and native `n = 0` PQ-only birth are implemented in the frozen `v0.6.0` contract baseline; formal cryptographic qualification remains open.
+Creation with post-quantum fingerprints, certificates, `MIGRA`, built-in post-quantum spending, the PQ-only core upgrade channel, opt-in ERC-7579 modularity, and native `n = 0` PQ-only birth are implemented in the `v0.6.0` k1 contract baseline; formal cryptographic qualification remains open.
 
 ## Account, key slots, key types, and threshold
 
@@ -180,7 +180,7 @@ glaux implements **ERC-1271** so sites can check a two-key signature (`chainId`,
 
 ### Core upgrade channel
 
-The frozen v0.6.0 core lets two distinct current SLH-DSA reserve keys authorize a single replacement core at the same account address. The signed authorization binds the destination, exact runtime hash, increasing epoch, expiry, full PQ root, and account. The destination must return the expected layout sentinel. Each upgrade replaces the previous target. Public deployment and module qualification remain pending. [Specification §8](spec/spec-part-03.md#8-code-upgrades)
+The v0.6.0 k1 core lets two distinct current SLH-DSA reserve keys authorize a single replacement core at the same account address. The signed authorization binds the destination, exact runtime hash, increasing epoch, expiry, full PQ root, and account. The destination must return the expected layout sentinel. Each upgrade replaces the previous target. Public deployment and module qualification remain pending. [Specification §8](spec/spec-part-03.md#8-code-upgrades)
 
 ## Where to go next
 
@@ -193,4 +193,4 @@ The frozen v0.6.0 core lets two distinct current SLH-DSA reserve keys authorize 
 - [Client guidance](client-guidance.md) — safeguards for wallets integrating glaux.
 - [Glossary](glossary.md) — alphabetical definitions of public terms.
 - [Milestones](milestones.md) — release status, phases, and public roadmap.
-- [Specification](spec/README.md) — normative specification (v0.14.0 candidate, frozen v0.6.0 core).
+- [Specification](spec/README.md) — normative specification (v0.14.0 release, v0.6.0 k1 testnet baseline, and v0.15.0 k2 candidate on main).
