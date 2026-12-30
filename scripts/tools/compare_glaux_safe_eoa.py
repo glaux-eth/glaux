@@ -1,6 +1,8 @@
-"""Compare Glaux v0.6.0, EOA and Safe 2-of-3 receipt costs offline.
+"""Compare Glaux, EOA and Safe 2-of-3 receipt costs offline.
 
-The UTF-8 input is a JSON object with a nonempty `chains` array. Each chain
+The UTF-8 input is a JSON object with a nonempty `chains` array and an optional
+`protocol_version`. The report uses `--protocol-version` if supplied, then the
+bundle's `protocol_version` if present, with `v0.6.0` as the default. Each chain
 object has an integer `chain_id`, a nonempty `receipts` array and, optionally,
 `execution_fork` ("osaka" or "glamsterdam"). A receipt has `wallet`,
 `operation`, `tx_hash`, `block_number`, `gas_used`, `effective_gas_price_wei`,
@@ -11,8 +13,9 @@ must be at least 21,000. Fee components must be disjoint. On Arbitrum
 
 The SHA-256 covers compact UTF-8 JSON with sorted object keys, chains ordered
 by chain ID, and receipts ordered by operation and wallet as listed below.
-Transaction hashes are lowercased and omitted L1 fees are normalized to zero
-on Ethereum. Omitted L2 fees remain absent in the digest input.
+An included protocol version is normalized to `vMAJOR.MINOR.PATCH` in the
+digest input. Transaction hashes are lowercased and omitted L1 fees are
+normalized to zero on Ethereum. Omitted L2 fees remain absent in the digest input.
 
 Ratios use total wei within a chain and operation. An absent operand or zero
 denominator yields null. The optional fresh-EOA model is a gas-only scenario.
@@ -46,8 +49,9 @@ NETWORKS = {
     11155420: "OP Sepolia",
 }
 L2_CHAINS = {ARBITRUM, 84532, 11155420}
+DEFAULT_PROTOCOL_VERSION = "v0.6.0"
 WALLETS = ("glaux", "eoa", "safe_2of3")
-WALLET_LABELS = {"glaux": "Glaux v0.6.0", "eoa": "EOA", "safe_2of3": "Safe 2-of-3"}
+WALLET_LABELS = {"eoa": "EOA", "safe_2of3": "Safe 2-of-3"}
 OPERATIONS = ("deploy", "spend", "key_rotation", "recovery_replace", "pq_migra")
 OPERATION_LABELS = {
     "deploy": "Deploy",
@@ -60,6 +64,7 @@ FORK_LABELS = {"osaka": "Osaka", "glamsterdam": "Glamsterdam"}
 INTEGER_FIELDS = ("block_number", "gas_used", "effective_gas_price_wei", "calldata_bytes")
 RECEIPT_FIELDS = {"tx_hash", "wallet", "operation", *INTEGER_FIELDS}
 TX_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
+_PROTOCOL_VERSION = re.compile(r"v?[0-9]+\.[0-9]+\.[0-9]+")
 CELL_ESCAPES = {ord(char): f"&#{ord(char)};" for char in "\\|`*_[]~"}
 
 
@@ -78,6 +83,11 @@ class Chain(TypedDict):
     chain_id: int
     execution_fork: NotRequired[str]
     receipts: list[Receipt]
+
+
+class Bundle(TypedDict):
+    chains: list[Chain]
+    protocol_version: NotRequired[str]
 
 
 class PricedReceipt(Receipt):
@@ -133,6 +143,13 @@ def _uint64(value: object, label: str) -> int:
     return value
 
 
+def normalize_protocol_version(value: object, *, label: str) -> str:
+    """Validate a numeric release version and return its label with a leading `v`."""
+    if not isinstance(value, str) or not _PROTOCOL_VERSION.fullmatch(value):
+        raise ValueError(f"{label} must use vMAJOR.MINOR.PATCH (the v is optional)")
+    return "v" + value.removeprefix("v")
+
+
 def _receipt(value: object, label: str, *, chain_id: int, allow_zero_l1_fee: bool) -> Receipt:
     row = _object(value, RECEIPT_FIELDS, label, optional=("l1_fee_wei",))
     wallet = row["wallet"]
@@ -168,9 +185,9 @@ def _receipt(value: object, label: str, *, chain_id: int, allow_zero_l1_fee: boo
     return receipt
 
 
-def normalize_bundle(bundle: object, *, allow_zero_l1_fee: bool = False) -> dict[str, list[Chain]]:
+def normalize_bundle(bundle: object, *, allow_zero_l1_fee: bool = False) -> Bundle:
     """Validate the bundle and build its canonical receipt representation."""
-    data = _object(bundle, {"chains"}, "bundle")
+    data = _object(bundle, {"chains"}, "bundle", optional=("protocol_version",))
     chains = data["chains"]
     if not isinstance(chains, list) or not chains:
         raise ValueError("bundle.chains must be a nonempty array")
@@ -214,7 +231,12 @@ def normalize_bundle(bundle: object, *, allow_zero_l1_fee: bool = False) -> dict
         chain["receipts"] = [receipts[key] for key in sorted(receipts)]
         normalized[chain_id] = chain
 
-    return {"chains": [normalized[chain_id] for chain_id in sorted(normalized)]}
+    result = Bundle(chains=[normalized[chain_id] for chain_id in sorted(normalized)])
+    if "protocol_version" in data:
+        result["protocol_version"] = normalize_protocol_version(
+            data["protocol_version"], label="bundle.protocol_version",
+        )
+    return result
 
 
 def _ratio(glaux: int | None, baseline: int | None) -> Ratio | None:
@@ -260,13 +282,20 @@ def _compare_chain(chain: Chain) -> ChainReport:
 
 
 def compare(
-    bundle: object, *, allow_zero_l1_fee: bool = False, glamsterdam_fresh_eoa: bool = False
+    bundle: object,
+    *,
+    allow_zero_l1_fee: bool = False,
+    glamsterdam_fresh_eoa: bool = False,
+    protocol_version: str | None = None,
 ) -> Report:
     """Build the report using exact integer fees and reduced fractions."""
     normalized = normalize_bundle(bundle, allow_zero_l1_fee=allow_zero_l1_fee)
+    version = normalized.get("protocol_version", DEFAULT_PROTOCOL_VERSION)
+    if protocol_version is not None:
+        version = normalize_protocol_version(protocol_version, label="--protocol-version")
     canonical = json.dumps(normalized, sort_keys=True, separators=(",", ":"), allow_nan=False)
     report: Report = {
-        "glaux_version": "v0.6.0",
+        "glaux_version": version,
         "bundle_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
         "chains": [_compare_chain(chain) for chain in normalized["chains"]],
     }
@@ -299,8 +328,10 @@ def _format_ratio(value: Ratio | None) -> str:
 
 def markdown(report: Report) -> str:
     """Render the fee comparisons and the receipt evidence as Markdown tables."""
+    glaux_label = f"Glaux {report['glaux_version']}"
+    wallet_labels = {**WALLET_LABELS, "glaux": glaux_label}
     lines = [
-        f"# Live receipt costs for Glaux {report['glaux_version']}, EOA and Safe 2-of-3",
+        f"# Live receipt costs for {glaux_label}, EOA and Safe 2-of-3",
         "",
         f"Receipt bundle SHA-256 `{report['bundle_sha256']}`.",
         "",
@@ -352,7 +383,7 @@ def markdown(report: Report) -> str:
             if receipt["l1_fee_assumed_zero"]:
                 l1_fee += " (assumed)"
             lines.append(_table_row(
-                OPERATION_LABELS[receipt["operation"]], WALLET_LABELS[receipt["wallet"]], receipt["tx_hash"],
+                OPERATION_LABELS[receipt["operation"]], wallet_labels[receipt["wallet"]], receipt["tx_hash"],
                 f"{receipt['block_number']:,}", f"{receipt['gas_used']:,}", f"{receipt['effective_gas_price_wei']:,}",
                 f"{receipt['calldata_bytes']:,}", f"{receipt['l2_exec_fee_wei']:,}", l1_fee,
             ))
@@ -429,18 +460,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--input", type=Path, required=True, help="receipt bundle JSON")
     parser.add_argument("--json-out", type=Path, help="JSON report path")
     parser.add_argument("--md-out", type=Path, help="Markdown report path (defaults to stdout with no report paths)")
+    parser.add_argument(
+        "--protocol-version", action="append", default=[], metavar="VERSION",
+        help="Glaux version for reports (overrides the bundle's protocol_version, "
+        f"default: {DEFAULT_PROTOCOL_VERSION})",
+    )
     parser.add_argument("--check", action="store_true", help="verify the given report paths byte-for-byte")
     parser.add_argument("--allow-zero-l1-fee", action="store_true", help="assume zero for omitted L2 L1 fees")
     parser.add_argument("--glamsterdam-fresh-eoa", action="store_true", help="include the fresh-EOA rotation gas model")
     args = parser.parse_args(argv)
     if args.check and args.json_out is None and args.md_out is None:
         parser.error("--check requires --json-out or --md-out")
+    if len(args.protocol_version) > 1:
+        parser.error("--protocol-version may be specified only once")
 
     try:
         report = compare(
             strict_json.loads(args.input.read_text(encoding="utf-8")),
             allow_zero_l1_fee=args.allow_zero_l1_fee,
             glamsterdam_fresh_eoa=args.glamsterdam_fresh_eoa,
+            protocol_version=args.protocol_version[0] if args.protocol_version else None,
         )
         outputs: dict[Path, bytes] = {}
         paths = [path for path in (args.json_out, args.md_out) if path is not None]

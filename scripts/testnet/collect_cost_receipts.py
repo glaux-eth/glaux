@@ -1,4 +1,4 @@
-"""Collect live receipts for the Glaux v0.6.0, EOA and Safe 2-of-3 cost comparison.
+"""Collect live receipts for the Glaux, EOA and Safe 2-of-3 cost comparison.
 
 The collector reads a manifest of transaction hashes, fetches every transaction
 and its receipt over JSON-RPC, and writes the receipt bundle that
@@ -14,6 +14,10 @@ rejected)::
 
     {"chains": [{"chain_id": 84532, "execution_fork": "osaka", "rpc_url": "https://...",
                  "txs": [{"wallet": "glaux", "operation": "spend", "tx_hash": "0x..."}]}]}
+
+The manifest may include a top-level `protocol_version`. `--protocol-version`
+overrides it. When either is supplied, the version is saved in the bundle and
+used in the reports. Otherwise reports default to `v0.6.0`.
 
 `execution_fork` and `rpc_url` are optional. `--rpc CHAIN_ID=URL` overrides
 `rpc_url` for one chain, and every RPC URL must be `https://`. The manifest is
@@ -43,7 +47,8 @@ secrets (`scripts.tools.rpc_url.redact`). Each output file is written atomically
 Usage::
 
     python3 -m scripts.testnet.collect_cost_receipts --manifest FILE [--rpc CHAIN_ID=URL ...]
-        [--out FILE] [--report-json FILE] [--report-md FILE] [--allow-zero-l1-fee] [--timeout SECONDS]
+        [--out FILE] [--report-json FILE] [--report-md FILE] [--protocol-version VERSION]
+        [--allow-zero-l1-fee] [--timeout SECONDS]
 
 Without `--out`, the bundle is printed to standard output. The exit status is 0
 on success, 1 for an RPC or receipt validation error, and 2 for an invalid
@@ -88,6 +93,7 @@ MESSAGE_LIMIT = 500
 _TRANSPORT_ERRORS = (TransportError, http.client.HTTPException, OSError, ValueError, OverflowError, RecursionError)
 
 MANIFEST_FIELDS = frozenset({"chains"})
+MANIFEST_OPTIONAL_FIELDS = frozenset({"protocol_version"})
 CHAIN_FIELDS = frozenset({"chain_id", "txs"})
 CHAIN_OPTIONAL_FIELDS = frozenset({"execution_fork", "rpc_url"})
 TX_FIELDS = frozenset({"wallet", "operation", "tx_hash"})
@@ -132,7 +138,18 @@ def _fields(
 
 def load_manifest(document: object) -> list[dict[str, Any]]:
     """Validate a decoded manifest and return its chains in manifest order with lowercase transaction hashes."""
-    data = _fields(document, MANIFEST_FIELDS, "manifest")
+    chains, _ = _parse_manifest(document)
+    return chains
+
+
+def _parse_manifest(document: object) -> tuple[list[dict[str, Any]], str | None]:
+    data = _fields(document, MANIFEST_FIELDS, "manifest", MANIFEST_OPTIONAL_FIELDS)
+    version = None
+    if "protocol_version" in data:
+        try:
+            version = comparator.normalize_protocol_version(data["protocol_version"], label="manifest.protocol_version")
+        except ValueError as exc:
+            raise UsageError(str(exc)) from None
     rows = data["chains"]
     if not isinstance(rows, list) or not rows:
         raise UsageError("manifest.chains must be a nonempty array")
@@ -188,7 +205,7 @@ def load_manifest(document: object) -> list[dict[str, Any]]:
             slots.add(slot)
             chain["txs"].append({"wallet": wallet, "operation": operation, "tx_hash": tx_hash})
         chains.append(chain)
-    return chains
+    return chains, version
 
 
 def parse_rpc_overrides(items: Iterable[str]) -> dict[int, str]:
@@ -384,7 +401,7 @@ def collect(
     transport_factory: TransportFactory = _http_transport,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     allow_zero_l1_fee: bool = False,
-) -> dict[str, Any]:
+) -> comparator.Bundle:
     """Collect every manifest transaction and return the bundle normalized by the comparison tool.
 
     `chains` comes from `load_manifest` and `rpc_urls` from `resolve_rpc_urls`. Raise `RpcError` or
@@ -514,6 +531,11 @@ def main(argv: list[str] | None = None, *, transport_factory: TransportFactory |
     parser.add_argument("--report-json", type=_local_path, metavar="PATH", help="write the comparison JSON report")
     parser.add_argument("--report-md", type=_local_path, metavar="PATH", help="write the comparison Markdown report")
     parser.add_argument(
+        "--protocol-version", action="append", default=[], metavar="VERSION",
+        help="Glaux version for the bundle and reports (overrides the manifest's protocol_version, "
+        f"default for reports: {comparator.DEFAULT_PROTOCOL_VERSION})",
+    )
+    parser.add_argument(
         "--allow-zero-l1-fee", action="store_true",
         help="accept OP Stack receipts without l1Fee and leave l1_fee_wei out (an assumed zero)",
     )
@@ -528,10 +550,14 @@ def main(argv: list[str] | None = None, *, transport_factory: TransportFactory |
 
     secrets = [*args.rpc, *(item.partition("=")[2] for item in args.rpc)]
     try:
+        if len(args.protocol_version) > 1:
+            raise UsageError("--protocol-version may be specified only once")
         overrides = parse_rpc_overrides(args.rpc)
         document = strict_json.loads(args.manifest.read_text(encoding="utf-8"))
         secrets += _manifest_urls(document)
-        chains = load_manifest(document)
+        chains, version = _parse_manifest(document)
+        if args.protocol_version:
+            version = comparator.normalize_protocol_version(args.protocol_version[0], label="--protocol-version")
         rpc_urls = resolve_rpc_urls(chains, overrides)
         _check_output_paths(args.manifest, [p for p in (args.out, args.report_json, args.report_md) if p is not None])
     except (json.JSONDecodeError, strict_json.StrictJsonError, RecursionError) as exc:
@@ -546,6 +572,8 @@ def main(argv: list[str] | None = None, *, transport_factory: TransportFactory |
             timeout=args.timeout,
             allow_zero_l1_fee=args.allow_zero_l1_fee,
         )
+        if version is not None:
+            bundle["protocol_version"] = version
         serialized = _dump(bundle)
         outputs: dict[Path, bytes] = {}
         if args.out is not None:
