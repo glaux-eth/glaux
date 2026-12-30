@@ -21,16 +21,24 @@ from scripts.tools import package_recovery_web as tool
 SCRIPT = Path(tool.__file__).resolve()
 REPO_ROOT = SCRIPT.parents[2]
 
+PAGE_CSP = (
+    '<meta http-equiv="Content-Security-Policy" content="'
+    "default-src 'none'; script-src 'self' file:; style-src 'self' file:; img-src data:; "
+    "connect-src https: http://localhost:* http://127.0.0.1:*; base-uri 'none'; form-action 'none'"
+    '">'
+)
+
 FILES = {
     "LICENSE": "MIT License\n",
     "README.md": "# app\n\nSee <https://docs.example/>.\n",
     "app.mjs": 'import "./lib/hex.js";\n',
     "index.html": (
-        '<!doctype html><link rel="stylesheet" href="./styles.css"><script src="./lib/start.js"></script>'
-        '<a href="https://docs.example/">d</a>\n'
+        f'<!doctype html><html><head><meta charset="utf-8"/>{PAGE_CSP}'
+        '<link rel="stylesheet" href="./styles.css"><script src="./lib/start.js"></script>'
+        '</head><body><a href="https://docs.example/">d</a></body></html>\n'
     ),
     "lib/hex.js": "globalThis.hex = 1;\n",
-    "lib/start.js": "// start\n",
+    "lib/start.js": 'const LIBRARY = ["hex"];\n',
     "styles.css": "body { margin: 0; }\n",
 }
 
@@ -176,6 +184,29 @@ class BuildTest(_TempCase):
         paths = {entry["path"] for entry in json.loads(manifest.read_text(encoding="utf-8"))["files"]}
         self.assertLessEqual({f"lib/{name}.js" for name in names}, paths)
 
+    def test_refuses_missing_classic_script(self) -> None:
+        for prefix in ("", '/* Former loader:\nconst LIBRARY = ["hex"];\n*/\n'):
+            with self.subTest(prefix=prefix):
+                start = prefix + 'const LIBRARY = ["hex", "disk-only"];\n'
+                (self.app / "lib" / "start.js").write_text(start, encoding="utf-8")
+                self.assert_refused("MISSING_ASSET")
+
+    def test_requires_offline_csp_before_assets(self) -> None:
+        original = FILES["index.html"]
+        missing = original.replace(PAGE_CSP, "")
+        cases = {
+            "missing": missing,
+            "weak": original.replace("script-src 'self' file:", "script-src https:"),
+            "late": missing.replace("</head>", PAGE_CSP + "</head>"),
+            "in body": missing.replace("<body>", "<body>" + PAGE_CSP),
+            "duplicate attribute": original.replace(' content="', ' content="default-src *" content="'),
+            "second policy": original.replace("</head>", PAGE_CSP + "</head>"),
+        }
+        for case, html in cases.items():
+            with self.subTest(case=case):
+                (self.app / "index.html").write_text(html, encoding="utf-8")
+                self.assert_refused("CSP")
+
     def test_refuses_external_resources(self) -> None:
         cases = {
             "index.html": (
@@ -207,7 +238,8 @@ class BuildTest(_TempCase):
         for path, texts in cases.items():
             for text in texts:
                 with self.subTest(text=text):
-                    (self.app / path).write_text(text, encoding="utf-8")
+                    source = FILES[path].replace("</head>", text + "</head>") if path == "index.html" else text
+                    (self.app / path).write_text(source, encoding="utf-8")
                     self.assert_refused("EXTERNAL_URL")
                     (self.app / path).write_text(FILES[path], encoding="utf-8")
 
@@ -334,6 +366,15 @@ class VerifyTest(_TempCase):
                 self.replace_archive(archive)
                 self.assert_input_error("BAD_ARCHIVE")
 
+    def test_rejects_bad_gzip_trailer_after_archive_sha256_matches(self) -> None:
+        original = self.archive.read_bytes()
+        for offset in (-8, -4):
+            with self.subTest(offset=offset):
+                data = bytearray(original)
+                data[offset] ^= 1
+                self.replace_archive(bytes(data))
+                self.assert_input_error("BAD_ARCHIVE")
+
     def test_tar_requires_two_complete_end_blocks(self) -> None:
         members = self.members()
         raw = _tar(members)
@@ -359,9 +400,8 @@ class VerifyTest(_TempCase):
         self.replace_tar(bytes(tool.MAX_TAR_BYTES + 1))
         self.assert_input_error("TOO_LARGE")
 
-    def test_verify_checks_asset_references(self) -> None:
-        path = "app.mjs"
-        data = b'import "https://cdn.example/a.js";'
+    def replace_member(self, path: str, data: bytes) -> None:
+        """Replace one file and update both the member and archive hashes."""
         members = []
         for info, content in self.members():
             if info.name == tool.PREFIX + path:
@@ -372,7 +412,18 @@ class VerifyTest(_TempCase):
         entry.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
         self.edit_manifest(files=files)
         self.replace_tar(_tar(members))
+
+    def test_verify_checks_asset_references(self) -> None:
+        self.replace_member("app.mjs", b'import "https://cdn.example/a.js";')
         self.assert_findings("EXTERNAL_URL")
+
+    def test_verify_refuses_missing_classic_script(self) -> None:
+        self.replace_member("lib/start.js", b'const LIBRARY = ["hex", "disk-only"];')
+        self.assert_findings("MISSING_ASSET")
+
+    def test_verify_requires_offline_csp(self) -> None:
+        self.replace_member("index.html", FILES["index.html"].replace(PAGE_CSP, "").encode("utf-8"))
+        self.assert_findings("CSP")
 
     def test_earlier_manifest_without_license_still_verifies(self) -> None:
         files = json.loads(self.manifest.read_text(encoding="utf-8"))["files"]

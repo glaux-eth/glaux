@@ -413,6 +413,10 @@
           there, the capsule itself names the account that is read.
         </p>
         <p class="muted">
+          On the recorded k1 testnets, <code>live_fresh</code> compares the account's clone and storage with the
+          capsule at the selected block. Use panel 4 to check the deployed contract code hashes separately.
+        </p>
+        <p class="muted">
           A self-consistent k2 capsule can be inspected structurally. Its deployment is unpinned, so even a matching
           chain read is reported as <code>live_unconfirmed</code> at best, never <code>live_fresh</code>. Its
           descriptor cannot be used for transaction planning.

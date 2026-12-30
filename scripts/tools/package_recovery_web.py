@@ -62,6 +62,10 @@ FILE_KEYS = frozenset({"path", "bytes", "sha256"})
 VERSION_TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}")
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
+OFFLINE_CSP = (
+    "default-src 'none'", "script-src 'self' file:", "style-src 'self' file:", "img-src data:",
+    "connect-src https: http://localhost:* http://127.0.0.1:*", "base-uri 'none'", "form-action 'none'",
+)
 FETCHING_ATTRIBUTES = frozenset({"src", "poster", "background"})
 FETCHING_HREF_TAGS = frozenset({"link", "use", "image", "feimage", "script", "mpath", "textpath"})
 SVG_CSS_ATTRIBUTES = frozenset(
@@ -236,15 +240,33 @@ def _srcset_urls(value: str) -> list[str]:
 class _PageReferences(HTMLParser):
     """Collect asset references. Links a user can choose to follow are allowed."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, main_page: bool) -> None:
         super().__init__()
         self.assets: list[str] = []
         self.scripts: list[tuple[str, bool, bool]] = []
         self.documents: list[str] = []
         self._raw_tag = ""
+        self._main_page = main_page
+        self._in_head = False
+        self._has_csp = False
+
+    def _check_csp_tag(self, tag: str, attributes: dict[str, str | None]) -> None:
+        if tag == "meta" and (attributes.get("http-equiv") or "").lower() == "content-security-policy":
+            directives = (part.strip(" \t\r\n\f") for part in (attributes.get("content") or "").split(";"))
+            policy = sorted(re.sub(r"[ \t\r\n\f]+", " ", part) for part in directives if part)
+            if self._has_csp or not self._in_head or policy != sorted(OFFLINE_CSP):
+                raise InputError("CSP: index.html must use the offline policy once at the start of its head")
+            self._has_csp = True
+        elif not self._has_csp:
+            if tag == "head":
+                self._in_head = True
+            elif tag != "html" and not (self._in_head and tag == "meta" and attributes.keys() == {"charset"}):
+                raise InputError("CSP: index.html must declare the offline policy before loading assets")
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        attributes = dict(attrs)
+        attributes = dict(reversed(attrs))  # The first spelling of a duplicate HTML attribute wins.
+        if self._main_page:
+            self._check_csp_tag(tag, attributes)
         if tag in ("style", "script"):
             self._raw_tag = tag
         if tag == "script" and (attributes.get("type") or "").strip().lower() == "importmap":
@@ -274,14 +296,23 @@ class _PageReferences(HTMLParser):
                 self.assets.append(target.strip(" \t'\""))
 
     def handle_endtag(self, tag: str) -> None:
+        if self._main_page and not self._has_csp and tag != "meta":
+            raise InputError("CSP: index.html ended an element before declaring the offline policy")
         if tag == self._raw_tag:
             self._raw_tag = ""
 
     def handle_data(self, data: str) -> None:
+        if self._main_page and not self._has_csp and data.strip(" \t\r\n\f"):
+            raise InputError("CSP: index.html has content before the offline policy")
         if self._raw_tag == "style":
             self.assets.extend(_css_references(data))
         elif self._raw_tag == "script":
             self.scripts.extend(_js_references(data))
+
+    def close(self) -> None:
+        super().close()
+        if self._main_page and not self._has_csp:
+            raise InputError("CSP: index.html is missing the offline policy")
 
 
 def _check_reference(
@@ -314,14 +345,15 @@ def _check_content(path: str, data: bytes, files: dict[str, bytes]) -> None:
     assets: list[str] = []
     scripts: list[tuple[str, bool, bool]] = []
     if path.endswith(".html"):
-        documents = [text]
+        documents = [(text.removeprefix("\ufeff"), True)]
         while documents:
-            parser = _PageReferences()
-            parser.feed(documents.pop())
+            document, main_page = documents.pop()
+            parser = _PageReferences(main_page=main_page)
+            parser.feed(document)
             parser.close()
             assets.extend(parser.assets)
             scripts.extend(parser.scripts)
-            documents.extend(parser.documents)
+            documents.extend((embedded, False) for embedded in parser.documents)
     elif path.endswith(".css"):
         assets = _css_references(text)
     elif path.endswith((".js", ".mjs")):
@@ -332,9 +364,44 @@ def _check_content(path: str, data: bytes, files: dict[str, bytes]) -> None:
         _check_reference(path, url, files, module=module, local=local)
 
 
+def _check_classic_library(contents: dict[str, bytes]) -> None:
+    # lib/start.js builds these paths at runtime for file://, so the module import scan cannot find them.
+    path = "lib/start.js"
+    tokens = (match[0] for match in JS_TOKENS.finditer(contents[path].decode("utf-8"))
+              if not match[0].startswith(("//", "/*")))
+    invalid = "CLASSIC_LIBRARY: lib/start.js must declare a nonempty array of literal library names"
+    for token in tokens:
+        if token == "const" and next(tokens, None) == "LIBRARY":
+            break
+    else:
+        raise InputError(invalid)
+    if (next(tokens, None), next(tokens, None)) != ("=", "["):
+        raise InputError(invalid)
+    names = []
+    for token in tokens:
+        if token == "]":
+            break
+        name = f"lib/{token[1:-1]}.js"
+        if token[0] not in ("'", '"') or not LIB_FILE.fullmatch(name):
+            raise InputError(invalid)
+        names.append(name)
+        separator = next(tokens, None)
+        if separator == "]":
+            break
+        if separator != ",":
+            raise InputError(invalid)
+    else:
+        raise InputError(invalid)
+    if not names:
+        raise InputError(invalid)
+    for name in names:
+        _check_reference(path, f"./{name}", contents)
+
+
 def _check_contents(contents: dict[str, bytes]) -> None:
     for path, data in contents.items():
         _check_content(path, data, contents)
+    _check_classic_library(contents)
 
 
 def collect(root: Path) -> dict[str, bytes]:
