@@ -150,7 +150,7 @@ The classical key-type list is closed; each slot holds one of four types in any 
 | Raw secp256k1 | secp256k1 | Client-managed software keys. | `ecrecover` over EIP-2098 compact signatures with low `s` and non-zero address. |
 | secp256k1 with an EIP-712 envelope | secp256k1 | Software and hardware wallets that do not sign raw digests directly. | Signs a flat, readable EIP-712 struct per role under domain `"Glaux"` / `"1"` / account address with no `chainId` in the domain ([client guidance](client-guidance.md#readable-typed-data-for-key-type-4)). |
 
-Compatibility of specific wallet products, passkey managers, FIDO2 authenticators, and hardware wallets is not yet verified ([docs/keys-and-signatures.md](keys-and-signatures.md)). Future post-quantum signature schemes are accommodated after MIGRA through an optional post-quantum module ([post-quantum design](post-quantum.md#optional-post-quantum-module)).
+Two of eight Safari passkey rows are founder-verified for WebAuthn only ([device testing](device-testing.md)); compatibility of the other six device classes, wallet products, FIDO2 authenticators, and hardware wallets remains unverified ([docs/keys-and-signatures.md](keys-and-signatures.md)). Future post-quantum signature schemes are accommodated after MIGRA through an optional post-quantum module ([post-quantum design](post-quantum.md#optional-post-quantum-module)).
 
 ### Possession proofs and per-slot vote binding
 
@@ -298,7 +298,7 @@ The account derives an address from the initial keys, checks possession when a k
 
 ## Usage scenarios
 
-The four [custody profiles](client-guidance.md#custody-profiles) assume one holder. Device compatibility, prompt counts and continued WebAuthn access after loss of the original domain remain unverified.
+The four [custody profiles](client-guidance.md#custody-profiles) assume one holder. Two of eight Safari passkey rows are founder-verified for WebAuthn only ([device testing](device-testing.md)); broader device compatibility, prompt counts, and continued WebAuthn access after loss of the original domain remain unverified.
 
 - **Phone with an independent exit (`2-of-4`).** Test both exit signers without the phone, sync account or original app. A classical policy can cap module spending. Anyone controlling both daily keys can still spend through the core.
 - **Seedless security-key vault (`2-of-3` or `2-of-4`).** Keep roaming FIDO2 keys in separate locations. Check user presence and verification and inspect the calls behind each challenge. Use `auditPasskeyRpIds` to flag a shared relying party ID (`rpId`). A reserve requires separate `SLH-DSA` keys.
