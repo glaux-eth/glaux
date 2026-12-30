@@ -208,6 +208,8 @@ async function signedFixture() {
   const certified = await certify(four, keys);
   const twiceCertified = await certify(certified, keys);
   const full = await setModule(twiceCertified, word(0x25));
+  const reservedFirst = await initReserve(born, keys, keyIds, word(0x26));
+  const updatedAfterReserve = await setModule(reservedFirst, word(0x27));
 
   // Another branch signed by the same seats from the same birth.
   const forkOne = await seatKey(born, OP_REPLACE, curve(6), word(0x31));
@@ -230,6 +232,7 @@ async function signedFixture() {
     born: packed(born.descriptor), one: packed(one.descriptor), two: packed(two.descriptor),
     three: packed(three.descriptor), four: packed(four.descriptor), certified: packed(certified.descriptor),
     twiceCertified: packed(twiceCertified.descriptor), full: packed(full.descriptor),
+    updatedAfterReserve: packed(updatedAfterReserve.descriptor),
     forkOne: packed(forkOne.descriptor), forkTwo: packed(forkTwo.descriptor), forkThree: packed(forkThree.descriptor),
     migrated: packed({ ...twiceCertified.descriptor, migra }),
     migratedWithCertificate: packed({ ...twiceCertified.descriptor, migra: bundledMigra }),
@@ -646,6 +649,22 @@ test("a native PQ birth and a migrated history verify", async () => {
   // MIGRA moves neither counter: the lineage is the same and the capsule is not.
   assert.deepEqual(verifyRecoveryCapsuleOffline(migrated.frame, offline).capsule.lineage, twiceCertified.capsule.lineage);
   assert.notEqual(migrated.capsule.capsule_digest, twiceCertified.capsule.capsule_digest);
+});
+
+test("offline capsule verification freezes the classical update nonce after MIGRA", async () => {
+  const { updatedAfterReserve: { capsule }, offline } = await fixture;
+  const [, first, second] = capsule.lineage;
+  const snapshot = (entry: RecoveryCapsule["lineage"][number], block: number) => ({
+    chain_id: 1n, block_number: BigInt(block), block_hash: word(block), mode_pq: true,
+    update_nonce: entry.update_nonce, pq_epoch: entry.pq_epoch, pq_root: entry.pq_root, commitment: entry.commitment,
+  });
+  const verify = (later: typeof first) => {
+    const descriptor = { ...capsule.descriptor, snapshots: [snapshot(first!, 100), snapshot(later!, 200)] };
+    const frame = encodeRecoveryCapsule(sealed({ ...capsule, descriptor }));
+    return verifyRecoveryCapsuleOffline(frame, offline);
+  };
+  assert.equal(verify(first).capsule.descriptor.snapshots[1]!.update_nonce, 1);
+  assert.throws(() => verify(second), { name: "CommitmentError", message: /update_nonce changed after MIGRA/ });
 });
 
 test("the genesis and the manifest are pinned, and a test deployment needs the opt-in", async () => {

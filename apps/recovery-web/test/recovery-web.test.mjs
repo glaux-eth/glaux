@@ -743,6 +743,24 @@ describe("PQ reserve changes and MIGRA", () => {
   const pack = (edit) => glaux.parsePackage(descriptor(edit));
   const withMigra = (migra) => pack((d) => (d.migra = migra));
 
+  test("offline capsule verification freezes the classical update nonce after MIGRA", () => {
+    const { capsule_digest: _digest, ...body } = glaux.buildCapsule(JSON.parse(descriptor((d) => {
+      d.pq_changes = [];
+      d.updates.forEach((record) => { record.block_bytes = update(record.update_nonce, 1); });
+    })));
+    const snapshot = (entry, block) => ({
+      chain_id: 1, block_number: block, block_hash: word(block), mode_pq: true,
+      update_nonce: entry.update_nonce, pq_epoch: entry.pq_epoch, pq_root: entry.pq_root, commitment: entry.commitment,
+    });
+    const [, first, second] = body.lineage;
+    const verify = (later) => {
+      const content = { ...body, descriptor: { ...body.descriptor, snapshots: [snapshot(first, 100), snapshot(later, 200)] } };
+      return glaux.verifyCapsuleOffline(frameOf(canon({ ...content, capsule_digest: capsuleHash("capsule", content) })));
+    };
+    assert.equal(verify(first).descriptor.snapshots[1].update_nonce, 1);
+    assert.throws(() => verify(second), code("state-mismatch"));
+  });
+
   const config = (nonce, epoch) => SELECTORS["glaux.config"] + update(nonce, epoch).slice(2);
   /** glaux.pqCert with MODE_PQ clear: count 1, then n and slot hashes, the stored opening, the salt, the rest. */
   const pqCert = (epoch, nonce) =>
@@ -4169,6 +4187,38 @@ describe("recovery capsule", () => {
       [[0, 0, ZERO32, 0], [1, 1, root, 0], [2, 1, root, 1]],
     );
     assert.equal(lineage[2].commitment, glaux.commitC(3, slots, glaux.commitX(root, word(2))));
+  });
+
+  test("offline capsule verification pins the k2 deployment to protocol 0.15.0", async (t) => {
+    const k2 = repoJson("deploy/glaux-k2-testnet-candidate.json");
+    const { I, Entry, F, V, C, R } = k2.addresses;
+    const descriptor = recorded((d) => {
+      d.protocol_version = "0.15.0";
+      d.deployment = {
+        deployer: k2.deployer.toLowerCase(), implementation: I.toLowerCase(), entry: Entry.toLowerCase(),
+        p256_soft: F.toLowerCase(), slh_verifier: V.toLowerCase(), checks: C.toLowerCase(), cold: R.toLowerCase(),
+        init_hash: glaux.cloneInitHash(I),
+      };
+      d.account = glaux.create2Address(d.birth.commitment, d.deployment.init_hash);
+    });
+    const capsule = glaux.buildCapsule(descriptor);
+    const verified = glaux.verifyCapsuleOffline(glaux.encodeCapsule(capsule));
+    assert.equal(verified.descriptor.protocol_version, "0.15.0");
+    assert.equal(verified.status, "offline_unverified_freshness");
+    assert.equal(glaux.isPinnedDeployment(verified.descriptor.deployment), false);
+    assert.throws(() => glaux.parsePackage(JSON.stringify(descriptor)), code("wrong-version"));
+
+    const { capsule_digest: _digest, ...body } = capsule;
+    for (const protocol_version of ["0.5.0", "0.6.0"]) {
+      const content = { ...body, descriptor: { ...body.descriptor, protocol_version } };
+      const frame = frameOf(canon({ ...content, capsule_digest: capsuleHash("capsule", content) }));
+      assert.throws(() => glaux.verifyCapsuleOffline(frame), code("wrong-version"), protocol_version);
+    }
+
+    const first = anchorNode({ account: descriptor.account, runtime: glaux.cloneRuntime(I) });
+    const get = livePage(t, { first, account: descriptor.account });
+    await loadCapsule(get, descriptor);
+    assert.deepEqual(badgeOf(await liveCheck(get)), ["badge warn", "live_unconfirmed"]);
   });
 
   test("tampered digests and commitments are refused", () => {
