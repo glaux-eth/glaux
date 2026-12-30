@@ -12,7 +12,7 @@ Clients use `planMultichainFanout` in `@glaux-eth/sdk` to plan eager delivery of
 
 ## 3. v0.15.0 core cut
 
-`v0.15.0` ships a single pre-audit core cut. The cut rejects module and core upgrade targets whose code begins with `0xef01`, covering the deployed EIP-7702 designator and later versions in that prefix range. The same cut includes the Issue #42 compaction that removes the unused argument from `checkCommitment`. The five event layouts are retained, and `Discover(bytes32 indexed slotHash)` continues to provide key-to-account discovery. [Issue #42](https://github.com/glaux-eth/glaux/issues/42), [Module admissibility](spec/spec-part-02.md#510-dispatch-and-standard-interfaces)
+`v0.15.0` ships a single pre-audit core cut. The cut rejects module and core upgrade targets whose code begins with `0xef01`, covering the deployed EIP-7702 designator and later versions in that prefix range. The same cut includes the Issue #42 compaction that removes the unused argument from `checkCommitment`. All eight core event layouts are retained, and `Discover(bytes32 indexed slotHash)` continues to provide key-to-account discovery. [Issue #42](https://github.com/glaux-eth/glaux/issues/42), [Module admissibility](spec/spec-part-02.md#510-dispatch-and-standard-interfaces)
 
 The cut rotates `GlauxCold`, `GlauxAccount`, the clone `init_hash`, and `GlauxEntry`. It reuses `P256Verifier`, `GlauxSlhVerifier`, `GlauxChecks`, and `CHECKS_HASH`. The 2,058-byte `GlauxSlhVerifier` remains frozen at runtime hash `0xe12f569992d5fe0c2c122e12f661ee1af45c14df882f3c4f37258f42b4207039`. The per-operation readable EIP-712 structs are covered in [§4](#4-readable-eip-712-structs).
 

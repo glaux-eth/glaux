@@ -40,9 +40,9 @@ contract GlauxSizeTest is Test {
 
     uint256 internal constant MAX_RUNTIME = 24_576; // EIP-170
     uint256 internal constant MAX_INITCODE = 49_152; // EIP-3860: twice MAX_RUNTIME
-    // Runtime budget of the account that keeps room for the update channel (spec §8.1, line 2267) below EIP-170.
-    // Above it the result is a STOP marker for the reader, not a failure: the margin is a measurement.
-    uint256 internal constant ACCOUNT_RUNTIME_BUDGET = 22_528;
+    // Account runtime target and action threshold from Specification §4.1. The test enforces EIP-170.
+    uint256 internal constant ACCOUNT_RUNTIME_BUDGET = 23_500;
+    uint256 internal constant ACCOUNT_RUNTIME_ACTION_THRESHOLD = 24_064;
 
     string internal constant DEFAULT_CONFIG = "foundry.toml";
     string internal constant OSAKA_CONFIG = "foundry.osaka.toml";
@@ -93,27 +93,17 @@ contract GlauxSizeTest is Test {
         assertLe(initcode.length, MAX_INITCODE, "account initcode above EIP-3860");
     }
 
-    /// @notice Reports the account runtime against the 22,528 B budget (room for spec §8.1, line 2267). Above
-    /// the budget it prints the STOP marker; it fails only above EIP-170.
+    /// @notice Reports the runtime, 23,500 B target and 24,064 B action threshold in that order.
+    /// @dev The report marks target overruns and prints STOP above the action threshold.
     function test_N8_6_accountRuntime_reported() public view {
         uint256 runtime = vm.getDeployedCode(ACCOUNT_ARTIFACT).length;
-        console.log(
-            string.concat(
-                "N8-6 GlauxAccount runtime=", vm.toString(runtime), " limit=", vm.toString(ACCOUNT_RUNTIME_BUDGET)
-            )
-        );
-        if (runtime > ACCOUNT_RUNTIME_BUDGET) {
-            console.log(
-                string.concat(
-                    "N8-6 STOP: GlauxAccount runtime ",
-                    vm.toString(runtime),
-                    " exceeds ",
-                    vm.toString(ACCOUNT_RUNTIME_BUDGET),
-                    " by ",
-                    vm.toString(runtime - ACCOUNT_RUNTIME_BUDGET)
-                )
-            );
+        string memory report = "N8-6 runtime / target / action threshold";
+        if (runtime > ACCOUNT_RUNTIME_ACTION_THRESHOLD) {
+            report = "N8-6 STOP: runtime / target / action threshold";
+        } else if (runtime > ACCOUNT_RUNTIME_BUDGET) {
+            report = "N8-6 above target: runtime / target / action threshold";
         }
+        console.log(report, runtime, ACCOUNT_RUNTIME_BUDGET, ACCOUNT_RUNTIME_ACTION_THRESHOLD);
         assertLe(runtime, MAX_RUNTIME, "account runtime above EIP-170");
     }
 

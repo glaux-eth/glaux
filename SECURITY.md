@@ -64,7 +64,7 @@ The following items are known declared limits or outside the scope of this repos
 - Compromise of two classical keys, loss of too many keys for the 2-key threshold, or equivocation across networks. Equivocation includes signing conflicting configuration changes at the same change counter, conflicting reserve certificates or conflicting MIGRA authorizations for the same post-quantum root, conflicting scheme changes for the same post-quantum root and module epoch, or conflicting core replacements at the same core upgrade epoch.
 - Hostile or pruned RPC nodes, loss of off-chain creation artifacts or undelivered signed changes, faulty network P-256 precompiles, or replay across distinct networks that reuse the same chain ID.
 - Open assurance work already tracked in [docs/milestones.md](docs/milestones.md), including formal post-quantum proofs (QROM analysis) and the open quorum-independence question for correlated or third-party-supplied keys.
-- External wallet applications, hardware devices, relayers, bundlers, and paymasters. Two of eight Safari passkey rows are founder-verified for WebAuthn only ([docs/device-testing.md](docs/device-testing.md)); broader device compatibility, prompt counts, RP ID survival, and runtime ERC-4337 bundler acceptance remain unverified.
+- External wallet applications, hardware devices, relayers, bundlers, and paymasters. Two of eight hardware qualification matrix rows (both Safari passkey rows) are founder-verified for WebAuthn only; the other six rows remain untested ([docs/device-testing.md](docs/device-testing.md)). Broader device compatibility, prompt counts, RP ID survival, and runtime ERC-4337 bundler acceptance remain unverified.
 
 ## Response process
 

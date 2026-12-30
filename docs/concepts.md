@@ -180,7 +180,7 @@ glaux implements **ERC-1271** so sites can check a two-key signature (`chainId`,
 
 ### Core upgrade channel
 
-The v0.6.0 k1 core lets two distinct current SLH-DSA reserve keys authorize a single replacement core at the same account address. The signed authorization binds the destination, exact runtime hash, increasing epoch, expiry, full PQ root, and account. The destination must return the expected layout sentinel. Each upgrade replaces the previous target. Public deployment and module qualification remain pending. [Specification §8](spec/spec-part-03.md#8-code-upgrades)
+The v0.6.0 k1 core lets two distinct current SLH-DSA reserve keys authorize a single replacement core at the same account address. The signed authorization binds the destination, exact runtime hash, increasing epoch, expiry, full PQ root, and account. The destination must return the expected layout sentinel. Each upgrade replaces the previous target. Canonical deployment and replacement core qualification remain pending. [Specification §8](spec/spec-part-03.md#8-code-upgrades)
 
 ## Where to go next
 

@@ -1405,9 +1405,17 @@ class ReleaseCoherenceTests(unittest.TestCase):
         )
 
     def test_readme_strict_osaka_size_suite_count(self) -> None:
+        self.append(
+            "docs/spec/spec-part-01.md",
+            "- **Normative runtime target for `GlauxAccount`:** at most `23,500 B`.\n"
+            "- **Action threshold (`GlauxAccount` and `GlauxCold`):** `24,064 B`.",
+        )
         self.write(
             "test/size/GlauxSize.t.sol",
-            "contract GlauxSize {\n" + "\n".join(f"function testSize{i}() public {{}}" for i in range(43)) + "\n}",
+            "contract GlauxSize {\n"
+            "uint256 constant ACCOUNT_RUNTIME_BUDGET = 23_500;\n"
+            "uint256 constant ACCOUNT_RUNTIME_ACTION_THRESHOLD = 24_064;\n"
+            + "\n".join(f"function testSize{i}() public {{}}" for i in range(43)) + "\n}",
         )
         claim = "The strict Osaka size suite runs `43` checks (`GlauxSize`)."
         self.append("README.md", claim)
@@ -1533,6 +1541,15 @@ class ReleaseCoherenceTests(unittest.TestCase):
             "`@glaux-eth/sdk` has not yet been published.",
             "Version `0.12.0` is not published on npm.",
             "No public client SDK is published on npm yet.",
+            "Published `@glaux-eth/sdk` `0.12.0` on the npm `alpha` channel. Promotion of the npm `latest` dist-tag "
+            "(currently `0.1.0-alpha.0`) remains open.",
+            "Promoting `latest` from `0.1.0-alpha.0` to `0.12.0` remains open.",
+            "Publication of `0.12.0` to the npm `latest` tag remains open.",
+            "npm publication is complete, while `latest` promotion remains open.",
+            "| [#5](https://example.com/5) SDK npm publication | Published on `alpha`. `latest` promotion is open. |",
+            "`@glaux-eth/sdk` `0.12.0` is on the `alpha` channel; `latest` still points to `0.1.0-alpha.0`.",
+            "`latest` promotion: pending",
+            "Version `0.12.0` is not published on npm, while `0.13.0` is under development.",
         )
         for claim in stale:
             with self.subTest(stale=claim):
@@ -1541,14 +1558,12 @@ class ReleaseCoherenceTests(unittest.TestCase):
                     [(f.path, f.line) for f in self.findings("SDK_NPM_STATUS")], [("docs/milestones.md", 3)]
                 )
         valid = (
-            "Published `@glaux-eth/sdk` `0.12.0` on the npm `alpha` channel. Promotion of the npm `latest` dist-tag "
-            "(currently `0.1.0-alpha.0`) remains open.",
-            "Promoting `latest` from `0.1.0-alpha.0` to `0.12.0` remains open.",
-            "Publication of `0.12.0` to the npm `latest` tag remains open.",
-            "npm publication is complete, while `latest` promotion remains open.",
-            "| [#5](https://example.com/5) SDK npm publication | Published on `alpha`. `latest` promotion is open. |",
-            "`@glaux-eth/sdk` `0.12.0` is on the `alpha` channel; `latest` still points to `0.1.0-alpha.0`.",
+            "`@glaux-eth/sdk` `0.12.0` was promoted to `latest` on 2026-12-22.",
+            "The npm `latest` and `alpha` tags point to `0.12.0`.",
             "Publication of `@glaux-eth/sdk` `0.13.0` to npm remains open.",
+            "`latest` promotion of `0.13.0` remains open.",
+            "Version `0.12.0` is published on npm, while npm publication of `0.13.0` remains open.",
+            "Promotion of the latest candidate to canonical status remains pending.",
             "The SDK cannot rebuild authorizations that were never published.",
             "Canonical salts remain unpublished.",
             "```text\nSDK npm publication remains open.\n```",
@@ -1692,6 +1707,161 @@ class ReleaseCoherenceTests(unittest.TestCase):
         self.assertEqual([(f.path, f.line) for f in self.findings("SPEC_ABI_COUNT")], [(part_3, 3)])
         self.write(part_3, "# Part 03\n\n" + claim.format("fourteenth"))
         self.assertEqual(self.findings("SPEC_ABI_COUNT"), [])
+
+    def assert_stale_claim(self, rel: str, stale: str, valid: str) -> None:
+        self.write(rel, f"## Example\n\n{stale}\n")
+        self.assertEqual([(f.path, f.line) for f in self.findings("STALE_CLAIM")], [(rel, 3)])
+        self.write(rel, f"## Example\n\n{valid}\n")
+        self.assertEqual(self.findings("STALE_CLAIM"), [])
+
+    def test_discovery_prose_requires_upgraded_clear(self) -> None:
+        valid = "The state word has `ANCHORED` set and both `MODE_PQ` and `UPGRADED` clear."
+        for stale in (
+            "The state word has `ANCHORED` set and `MODE_PQ` clear.",
+            "Verify clone code, `ANCHORED` with clear `MODE_PQ`, and seats.",
+            "Accept an emitter if `ANCHORED` is set,\n`MODE_PQ` is clear, and the seat matches.",
+            "Authenticate code, `ANCHORED`, clear `MODE_PQ`, and calldata.",
+            "Require `MODE_PQ` clear and `ANCHORED` set.",
+            "Require `ANCHORED` set and `MODE_PQ` clear even when `UPGRADED` is set.",
+        ):
+            with self.subTest(stale=stale):
+                self.assert_stale_claim("docs/faq.md", stale, valid)
+        self.write("docs/faq.md", "# FAQ\n\nWith `ANCHORED` set and `MODE_PQ` clear in the base core, check `c`.\n")
+        self.assertEqual(self.findings("STALE_CLAIM"), [])
+        self.write("docs/faq.md", "# FAQ\n\nRequire `MODE_PQ` clear and `ANCHORED` set, with `UPGRADED` not set.\n")
+        self.assertEqual(self.findings("STALE_CLAIM"), [])
+        # The SDK documents are exempt until their own update lands.
+        for rel in ("docs/sdk.md", "sdk/README.md"):
+            self.write(rel, "# SDK\n\nThe state word has `ANCHORED` set and `MODE_PQ` clear.\n")
+        self.assertEqual(self.findings("STALE_CLAIM"), [])
+
+    def test_current_module_prefix_is_two_bytes(self) -> None:
+        self.assert_stale_claim(
+            "docs/comparison.md",
+            "[Status](../README.md#status). `v0.15.0` rejects `0xef0100` module targets.",
+            "[Status](../README.md#status). `v0.6.0` rejects `0xef0100` module targets.",
+        )
+        self.assert_stale_claim(
+            "docs/primitives.md",
+            "The first three code bytes are not the designator prefix `0xef0100`.",
+            "The code does not start with the delegation prefix `0xef01`.",
+        )
+        self.assert_stale_claim(
+            "docs/overview.md",
+            "The core rejects module targets whose code begins with `0xef0100`.",
+            "The core rejects module targets whose code begins with `0xef01`.",
+        )
+
+    def test_safari_reports_are_counted_against_matrix_rows(self) -> None:
+        valid = "Two of eight hardware qualification matrix rows (both Safari passkey rows) are verified."
+        for stale in (
+            "Two of eight Safari passkey rows are verified.",
+            "2/8 Safari passkey rows are verified.",
+            "The matrix lists eight Safari passkey rows.",
+        ):
+            with self.subTest(stale=stale):
+                self.assert_stale_claim("docs/milestones.md", stale, valid)
+
+    def test_software_verifier_deployment_is_not_optional(self) -> None:
+        for rel, claim, offset in (
+            ("docs/licences.md", "| `p256-verifier` | Tests and {status} |", 0),
+            ("lib/VENDORED.md", "| `lib/p256-verifier` | Tests and {status} as `P256SoftVerifier` |", 0),
+            (
+                "lib/VENDORED.md",
+                "- The software verifier is compiled\n  for tests and {status} as `P256SoftVerifier`.",
+                1,
+            ),
+        ):
+            with self.subTest(path=rel, claim=claim):
+                self.write(rel, "# Licences\n\n" + claim.format(status="optional deployment"))
+                self.assertEqual(
+                    [(f.path, f.line) for f in self.findings("FACTUAL_REGRESSION")], [(rel, 3 + offset)],
+                )
+                self.write(rel, "# Licences\n\n" + claim.format(status="required core deployment"))
+                self.assertEqual(self.findings("FACTUAL_REGRESSION"), [])
+        self.write("lib/VENDORED.md", "# Vendored\n\n| Add-on | Tests and optional deployment |\n")
+        self.assertEqual(self.findings("FACTUAL_REGRESSION"), [])
+
+    def test_frozen_core_component_claims_require_historical_scope(self) -> None:
+        for rel, stale, valid in (
+            (
+                "CONTRIBUTING.md",
+                "Covers 6 frozen\ncore components.",
+                "Covers 6 core contracts (the local v0.15.0 k2 candidate).",
+            ),
+            (
+                "docs/multichain.md",
+                "The six frozen core components are immutable.",
+                "The six immutable core contracts are network independent.",
+            ),
+        ):
+            with self.subTest(path=rel):
+                self.write(rel, f"# Core\n\n{stale}\n")
+                self.assertEqual([(f.path, f.line) for f in self.findings("STALE_K1_SCOPE")], [(rel, 3)])
+                self.write(rel, f"# Core\n\n{valid}\n")
+                self.assertEqual(self.findings("STALE_K1_SCOPE"), [])
+                self.write(rel, "# Core\n\nThe six frozen core components of v0.6.0 are live on testnets.\n")
+                self.assertEqual(self.findings("STALE_K1_SCOPE"), [])
+
+    def test_older_changelog_sections_do_not_describe_the_checkout(self) -> None:
+        clean = (self.root / "CHANGELOG.md").read_text(encoding="utf-8")
+        older_footer = "[0.1.0]: https://example.com/glaux/releases/tag/v0.1.0\n"
+        for claim in ("The SDK is prepared in this\ncheckout.", "This checkout embeds the pins."):
+            with self.subTest(claim=claim):
+                body, footer = clean.split("[Unreleased]:", 1)
+                older = f"## [0.1.0] - 2026-12-01\n\n{claim}\n\n"
+                self.write("CHANGELOG.md", body + older + "[Unreleased]:" + footer + older_footer)
+                self.assertEqual([f.path for f in self.findings("STALE_CLAIM")], ["CHANGELOG.md"])
+        self.write("CHANGELOG.md", clean)
+        _append_release_notes(self.root / "CHANGELOG.md", "The SDK is prepared in this checkout.\n")
+        self.assertEqual(self.findings("STALE_CLAIM"), [])
+
+    def test_size_budget_follows_the_specification_thresholds(self) -> None:
+        rel = "test/size/GlauxSize.t.sol"
+        spec = "docs/spec/spec-part-01.md"
+        target = "- **Normative runtime target for `GlauxAccount`:** at most `23,500 B`."
+        threshold = "- **Action threshold (`GlauxAccount` and `GlauxCold`):** `24,064 B`."
+        self.append(spec, f"{target}\n{threshold}")
+        source = (
+            "uint256 internal constant ACCOUNT_RUNTIME_BUDGET = 23_500;\n"
+            "uint256 internal constant ACCOUNT_RUNTIME_ACTION_THRESHOLD = 24_064;\n"
+        )
+        for old, new, name in (
+            ("23_500", "22_528", "ACCOUNT_RUNTIME_BUDGET"),
+            ("24_064", "24_576", "ACCOUNT_RUNTIME_ACTION_THRESHOLD"),
+            (
+                "uint256 internal constant ACCOUNT_RUNTIME_BUDGET",
+                "// constant ACCOUNT_RUNTIME_BUDGET",
+                "ACCOUNT_RUNTIME_BUDGET",
+            ),
+            (
+                "uint256 internal constant ACCOUNT_RUNTIME_BUDGET = 23_500;",
+                'string x = "constant ACCOUNT_RUNTIME_BUDGET = 23_500;";',
+                "ACCOUNT_RUNTIME_BUDGET",
+            ),
+        ):
+            with self.subTest(new=new):
+                self.write(rel, source.replace(old, new))
+                findings = self.findings("SIZE_BUDGET_DRIFT")
+                self.assertEqual([f.path for f in findings], [rel])
+                self.assertIn(name, findings[0].message)
+        self.write(rel, source)
+        self.assertEqual(self.findings("SIZE_BUDGET_DRIFT"), [])
+        self.write(spec, f"{target}\n")
+        self.assertEqual([f.path for f in self.findings("SIZE_BUDGET_DRIFT")], [spec])
+
+    def test_adr_event_layout_count_follows_the_core_events(self) -> None:
+        rel = "docs/adr-pre-canonical-v1.md"
+        events = " ".join(f"event E{i}(uint8 n);" for i in range(8))
+        self.write("src/lib/GlauxConstants.sol", events + '\n// event Retired(uint8 n);\nstring x = "event Fake(";\n')
+        self.write(rel, "# ADR\n\nThe five event layouts are retained.\n")
+        self.assertEqual(
+            [(f.path, f.line, f.message) for f in self.findings("EVENT_COUNT_DRIFT")],
+            [(rel, 3, "core event layouts: found 5, expected 8")],
+        )
+        for valid in ("All eight core event layouts are retained.", "All 8 core event layouts are retained."):
+            self.write(rel, f"# ADR\n\n{valid}\n")
+            self.assertEqual(self.findings("EVENT_COUNT_DRIFT"), [])
 
 
 if __name__ == "__main__":
