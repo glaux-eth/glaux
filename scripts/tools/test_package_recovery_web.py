@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -184,28 +185,98 @@ class BuildTest(_TempCase):
         paths = {entry["path"] for entry in json.loads(manifest.read_text(encoding="utf-8"))["files"]}
         self.assertLessEqual({f"lib/{name}.js" for name in names}, paths)
 
+        # Every library file is bundled, so only a missing one shows that the array was read to its last line.
+        shutil.rmtree(self.tmp / "out")
+        (self.app / "lib" / "descriptor.js").unlink()
+        self.assert_refused("MISSING_ASSET: 'lib/start.js' loads './lib/descriptor.js'")
+
     def test_refuses_missing_classic_script(self) -> None:
         for prefix in ("", '/* Former loader:\nconst LIBRARY = ["hex"];\n*/\n'):
             with self.subTest(prefix=prefix):
                 start = prefix + 'const LIBRARY = ["hex", "disk-only"];\n'
                 (self.app / "lib" / "start.js").write_text(start, encoding="utf-8")
-                self.assert_refused("MISSING_ASSET")
+                self.assert_refused("MISSING_ASSET: 'lib/start.js' loads './lib/disk-only.js'")
+
+    def test_refuses_classic_library_it_cannot_read_completely(self) -> None:
+        cases = {
+            "absent": "load(name);",
+            "only in a comment": '// const LIBRARY = ["hex"];',
+            "only in a string": """const text = 'const LIBRARY = ["hex"];';""",
+            "not an array": 'const LIBRARY = "hex";',
+            "empty": "const LIBRARY = [];",
+            "unterminated": 'const LIBRARY = ["hex"',
+            "missing comma": 'const LIBRARY = ["hex" "hex2"];',
+            "computed name": 'const LIBRARY = ["hex", name];',
+            "template name": "const LIBRARY = [`hex`];",
+            "escaped name": r'const LIBRARY = ["he\x78"];',
+            "traversal": 'const LIBRARY = ["../app"];',
+            "external": 'const LIBRARY = ["https://cdn.example/a"];',
+            "duplicate name": 'const LIBRARY = ["hex", "hex"];',
+            "extended array": 'const LIBRARY = ["hex"].concat(["disk-only"]);',
+            "second declaration": '{ const LIBRARY = ["hex"]; }\nconst LIBRARY = ["disk-only"];',
+        }
+        for case, start in cases.items():
+            with self.subTest(case=case):
+                (self.app / "lib" / "start.js").write_text(start, encoding="utf-8")
+                self.assert_refused("CLASSIC_LIBRARY")
+
+    def test_library_array_allows_comments_and_both_quotes(self) -> None:
+        start = "const /* a */ LIBRARY = [ // ] \"disk-only\"\n  'hex', /* \"disk-only\", */\n] /* end */;\n"
+        (self.app / "lib" / "start.js").write_text(start, encoding="utf-8")
+        self.build(self.root, "out")
 
     def test_requires_offline_csp_before_assets(self) -> None:
         original = FILES["index.html"]
         missing = original.replace(PAGE_CSP, "")
+        undeclared = "CSP: index.html must declare the offline policy before loading assets"
+        misused = "CSP: index.html must use the offline policy once at the start of its head"
         cases = {
-            "missing": missing,
-            "weak": original.replace("script-src 'self' file:", "script-src https:"),
-            "late": missing.replace("</head>", PAGE_CSP + "</head>"),
-            "in body": missing.replace("<body>", "<body>" + PAGE_CSP),
-            "duplicate attribute": original.replace(' content="', ' content="default-src *" content="'),
-            "second policy": original.replace("</head>", PAGE_CSP + "</head>"),
+            "missing": (missing, undeclared),
+            "commented out": (original.replace(PAGE_CSP, f"<!-- {PAGE_CSP} -->"), undeclared),
+            "weak": (original.replace("script-src 'self' file:", "script-src https:"), misused),
+            "extra source": (original.replace("img-src data:", "img-src data: https:"), misused),
+            "late": (missing.replace("</head>", PAGE_CSP + "</head>"), undeclared),
+            "in body": (
+                f"<!doctype html><html><head></head><body>{PAGE_CSP}</body></html>",
+                "CSP: index.html ended an element before declaring the offline policy",
+            ),
+            "no head": (f"<!doctype html><html>{PAGE_CSP}</html>", misused),
+            "after text": (original.replace(PAGE_CSP, "text" + PAGE_CSP), "CSP: index.html has content before"),
+            "no elements": ("<!doctype html>\n", "CSP: index.html is missing the offline policy"),
+            "duplicate attribute": (
+                original.replace(PAGE_CSP, PAGE_CSP.replace(' content="', ' content="default-src *" content="')),
+                misused,
+            ),
+            "second policy": (original.replace("</head>", PAGE_CSP + "</head>"), misused),
+            # Python versions read these two tags differently, but browsers ignore the policy in both.
+            "doubled equals sign": (original.replace("http-equiv=", "http-equiv=="), "CSP"),
+            "no-break space": (original.replace("<meta http-equiv", "<meta \u00a0http-equiv"), "CSP"),
+        }
+        for case, (html, error) in cases.items():
+            with self.subTest(case=case):
+                (self.app / "index.html").write_text(html, encoding="utf-8")
+                self.assert_refused(error)
+
+    def test_accepts_equivalent_csp_spellings(self) -> None:
+        original = FILES["index.html"]
+        cases = {
+            "uppercase names": original.replace("<meta http-equiv", "<META HTTP-EQUIV").replace("content=", "CONTENT="),
+            "unquoted name": original.replace('"Content-Security-Policy"', "content-security-policy"),
+            "earlier comment": original.replace(PAGE_CSP, "<!-- policy -->\n" + PAGE_CSP),
         }
         for case, html in cases.items():
             with self.subTest(case=case):
+                self.assertNotEqual(html, original)
                 (self.app / "index.html").write_text(html, encoding="utf-8")
-                self.assert_refused("CSP")
+                self.build(self.root, "out")
+
+    def test_refuses_comments_that_parsers_end_differently(self) -> None:
+        # In the first case a browser still reads the policy as part of the comment.
+        for markup in ("<!-- -- >", "<!-->", "<!--->", "<!-- --!>", "<![CDATA[>"):
+            with self.subTest(markup=markup):
+                html = FILES["index.html"].replace(PAGE_CSP, f"{markup}{PAGE_CSP}<!-- -->")
+                (self.app / "index.html").write_text(html, encoding="utf-8")
+                self.assert_refused("AMBIGUOUS_COMMENT")
 
     def test_refuses_external_resources(self) -> None:
         cases = {

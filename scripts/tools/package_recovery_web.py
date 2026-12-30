@@ -66,6 +66,12 @@ OFFLINE_CSP = (
     "default-src 'none'", "script-src 'self' file:", "style-src 'self' file:", "img-src data:",
     "connect-src https: http://localhost:* http://127.0.0.1:*", "base-uri 'none'", "form-action 'none'",
 )
+# HTMLParser accepts `==` and Unicode spaces between attributes. Browsers then see no policy at all.
+CSP_TAG = re.compile(
+    r"""<meta(?:[ \t\r\n\f]+(?:http-equiv|content)=(?:"[^"]*"|'[^']*'|[a-z-]+))+[ \t\r\n\f]*/?>""", re.IGNORECASE
+)
+# Browsers and some HTMLParser versions end these comments and sections at different places.
+AMBIGUOUS_COMMENT = re.compile(r"<!---?>|--!>|--\s+>|<!\[")
 FETCHING_ATTRIBUTES = frozenset({"src", "poster", "background"})
 FETCHING_HREF_TAGS = frozenset({"link", "use", "image", "feimage", "script", "mpath", "textpath"})
 SVG_CSS_ATTRIBUTES = frozenset(
@@ -254,7 +260,8 @@ class _PageReferences(HTMLParser):
         if tag == "meta" and (attributes.get("http-equiv") or "").lower() == "content-security-policy":
             directives = (part.strip(" \t\r\n\f") for part in (attributes.get("content") or "").split(";"))
             policy = sorted(re.sub(r"[ \t\r\n\f]+", " ", part) for part in directives if part)
-            if self._has_csp or not self._in_head or policy != sorted(OFFLINE_CSP):
+            well_formed = CSP_TAG.fullmatch(self.get_starttag_text() or "") is not None
+            if self._has_csp or not self._in_head or not well_formed or policy != sorted(OFFLINE_CSP):
                 raise InputError("CSP: index.html must use the offline policy once at the start of its head")
             self._has_csp = True
         elif not self._has_csp:
@@ -345,6 +352,8 @@ def _check_content(path: str, data: bytes, files: dict[str, bytes]) -> None:
     assets: list[str] = []
     scripts: list[tuple[str, bool, bool]] = []
     if path.endswith(".html"):
+        if AMBIGUOUS_COMMENT.search(text):
+            raise InputError(f"AMBIGUOUS_COMMENT: {path!r} has a comment that HTML parsers can end at different places")
         documents = [(text.removeprefix("\ufeff"), True)]
         while documents:
             document, main_page = documents.pop()
@@ -367,22 +376,22 @@ def _check_content(path: str, data: bytes, files: dict[str, bytes]) -> None:
 def _check_classic_library(contents: dict[str, bytes]) -> None:
     # lib/start.js builds these paths at runtime for file://, so the module import scan cannot find them.
     path = "lib/start.js"
-    tokens = (match[0] for match in JS_TOKENS.finditer(contents[path].decode("utf-8"))
-              if not match[0].startswith(("//", "/*")))
-    invalid = "CLASSIC_LIBRARY: lib/start.js must declare a nonempty array of literal library names"
-    for token in tokens:
-        if token == "const" and next(tokens, None) == "LIBRARY":
-            break
-    else:
+    source = [match[0] for match in JS_TOKENS.finditer(contents[path].decode("utf-8"))
+              if not match[0].startswith(("//", "/*"))]
+    invalid = (
+        "CLASSIC_LIBRARY: lib/start.js must declare `const LIBRARY` once, as a nonempty array of "
+        "distinct literal library names that ends with `];`"
+    )
+    declarations = [index for index in range(len(source)) if source[index : index + 2] == ["const", "LIBRARY"]]
+    if len(declarations) != 1 or source[declarations[0] + 2 : declarations[0] + 4] != ["=", "["]:
         raise InputError(invalid)
-    if (next(tokens, None), next(tokens, None)) != ("=", "["):
-        raise InputError(invalid)
-    names = []
+    tokens = iter(source[declarations[0] + 4 :])
+    names: list[str] = []
     for token in tokens:
         if token == "]":
             break
         name = f"lib/{token[1:-1]}.js"
-        if token[0] not in ("'", '"') or not LIB_FILE.fullmatch(name):
+        if token[0] not in ("'", '"') or not LIB_FILE.fullmatch(name) or name in names:
             raise InputError(invalid)
         names.append(name)
         separator = next(tokens, None)
@@ -392,7 +401,8 @@ def _check_classic_library(contents: dict[str, bytes]) -> None:
             raise InputError(invalid)
     else:
         raise InputError(invalid)
-    if not names:
+    # Anything but `;` here, such as `.concat(...)`, could add names that this scan does not see.
+    if not names or next(tokens, None) != ";":
         raise InputError(invalid)
     for name in names:
         _check_reference(path, f"./{name}", contents)
