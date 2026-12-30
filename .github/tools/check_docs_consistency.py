@@ -175,13 +175,35 @@ PQSPEND_FALLBACK_RE = re.compile(
     rf"|\bfall\s+back\s+to\s+(?:the\s+)?{_BUILTIN_PQSPEND}",
     re.IGNORECASE,
 )
-PQSPEND_SCOPE_RE = re.compile(r"\bUPGRADED\b|(?i:\bbase\s+(?:core|copy)\b)")
+BASE_SCOPE_RE = re.compile(r"\bUPGRADED\b|(?i:\bbase\s+(?:core|copy)\b)")
+# Specification §7.9 discovery needs MODE_PQ and UPGRADED clear. Pairing ANCHORED with clear MODE_PQ alone is stale.
+_MODE_PQ_CLEAR = r"(?:\bMODE_PQ\s+(?:(?:is|must\s+be)\s+)?clear\b|\bclear\s+MODE_PQ\b)"
+DISCOVERY_STATE_RE = re.compile(rf"\bANCHORED\b[^.;]*?{_MODE_PQ_CLEAR}|{_MODE_PQ_CLEAR}[^.;]*?\bANCHORED\b")
+DISCOVERY_SCOPE_RE = re.compile(
+    r"\bUPGRADED\s+(?:(?:is|must\s+be|are)\s+)?(?:clear|unset|not\s+set)\b|\b(?:clear|unset)\s+UPGRADED\b"
+    r"|(?i:\bbase\s+(?:core|copy)\b)"
+)
+# The v0.15.0 core rejects the two-byte 0xef01 prefix. The three-byte 0xef0100 guard belongs to v0.6.0.
+OLD_MODULE_PREFIX_RE = re.compile(
+    r"\b0xef0100\s+module\s+targets?\b|\bfirst\s+(?:three|3)\s+code\s+bytes\b[^.;]*\b0xef0100\b"
+    r"|\bmodule\s+targets?\b[^.;]*?\b(?:start|begin)s?\s+with\s+(?:the\s+)?(?:prefix\s+)?0xef0100\b",
+    re.IGNORECASE,
+)
+V060_SCOPE_RE = re.compile(r"\bv0\.6\.0\b", re.IGNORECASE)
+SAFARI_DENOMINATOR_RE = re.compile(
+    r"\b(?:eight|8)\s+Safari\s+(?:passkey\s+)?rows?\b"
+    r"|(?:\b(?:\d+|one|two)\s+(?:out\s+)?of\s+(?:the\s+)?(?:eight|8)|\b\d+\s*/\s*8)\s+Safari\b",
+    re.IGNORECASE,
+)
 STALE_SENTENCE_QUALIFIERS = {
+    DISCOVERY_STATE_RE: DISCOVERY_SCOPE_RE,
+    OLD_MODULE_PREFIX_RE: V060_SCOPE_RE,
+    SAFARI_DENOMINATOR_RE: None,
     FANOUT_MIGRATION_RE: None,
     FINALIZED_L1_ROOT_RE: DESTINATION_FINALITY_RE,
     ERC1271_VOUCH_RE: None,
     MODULE_PREFLIGHT_RE: DELEGATION_PREFIX_RE,
-    PQSPEND_FALLBACK_RE: PQSPEND_SCOPE_RE,
+    PQSPEND_FALLBACK_RE: BASE_SCOPE_RE,
 }
 
 _OLD_CHECKS_INITCODE = r"`?18,(?:403|428)\s*(?:B|bytes?)\b`?"
@@ -263,6 +285,22 @@ STALE_CLAIMS: tuple[tuple[str, re.Pattern[str], frozenset[str]], ...] = (
         PQSPEND_FALLBACK_RE,
         frozenset({"CHANGELOG.md"}),
     ),
+    (
+        "discovery requires ANCHORED set and both MODE_PQ and UPGRADED clear",
+        DISCOVERY_STATE_RE,
+        # docs/sdk.md is updated with the SDK documentation; drop its exemption after that change merges.
+        frozenset({"CHANGELOG.md", "docs/sdk.md", "sdk/README.md"}),
+    ),
+    (
+        "the v0.15.0 core rejects module targets by the 0xef01 prefix (0xef0100 belongs to v0.6.0)",
+        OLD_MODULE_PREFIX_RE,
+        frozenset({"CHANGELOG.md"}),
+    ),
+    (
+        "count the Safari reports against the eight hardware matrix rows, not eight Safari passkey rows",
+        SAFARI_DENOMINATOR_RE,
+        frozenset({"CHANGELOG.md"}),
+    ),
 )
 
 # Retired client-kit negations, enforced only once the TypeScript SDK package exists (sdk/package.json).
@@ -304,23 +342,25 @@ SDK_STALE_CLAIMS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 # First SDK version whose npm publication is recorded. Older package versions keep the npm guard inactive.
 SDK_NPM_PUBLISHED = (0, 12, 0)
-CLAUSE_BREAK_RE = re.compile(r"[.!?](?=\s|$)|;")
+CLAUSE_BREAK_RE = re.compile(r"[.!?](?=\s|$)|;|,\s*(?:while|whereas|although|but)\b", re.IGNORECASE)
 VERSION_TRIPLE_RE = re.compile(r"(?<![\d.])(\d+)\.(\d+)\.(\d+)(?!\d)")
-# Promotion of the `latest` dist-tag is a separate open item, so a publication "to latest" never matches.
+# The `latest` dist-tag was promoted to that version on 2026-12-22, so an open promotion is stale as well.
 _NPM_PUBLICATION = (
     r"(?:\bnpm\s+(?:(?:registry|alpha|channel|package)\s+)*(?:publication|publishing|release)\b"
     r"|\b(?:publication|publishing|release)\s+(?:of\s+[^;]{1,60}?\s+)?(?:to|on)\s+(?:the\s+)?(?:public\s+)?npm\b"
-    r"|\bSDK\s+publication\b)(?!\s+latest\b)"
+    r"|\bSDK\s+publication\b)"
+)
+_LATEST_PROMOTION = (
+    r"(?:\bpromot(?:ion|ing)\s+(?:of\s+)?(?:(?:the|npm|SDK|@glaux-eth/sdk|0\.12\.0\s+to)\s+)*latest\b"
+    r"(?!\s+(?:release|version|candidate|build|commit)\b)"
+    r"|\blatest\s+(?:dist-tag\s+)?promotion\b)"
 )
 _NPM_OPEN = (
     r"(?:pending|open|outstanding|planned|incomplete|unpublished|a\s+publication-stage\s+item"
     r"|not\s+(?:yet\s+)?(?:complete|completed|done|published))\b"
 )
-# Stop at another predicate or a contrast, so "publication is complete, while promotion remains open" passes.
-_NPM_BOUNDARY = (
-    r"(?:\b(?:is|are|was|were|has|have|while|whereas|although|but)\b"
-    r"|\b(?:to|on|under|of)\s+(?:the\s+)?(?:npm\s+)?latest\b)"
-)
+# Stop at another predicate or contrast so each status is checked against its own subject.
+_NPM_BOUNDARY = r"\b(?:is|are|was|were|has|have|while|whereas|although|but)\b"
 _NOT_PUBLISHED = r"(?:unpublished|(?:not|never)\s+(?:(?:yet|currently|been)\s+)*published)"
 SDK_NPM_PENDING_RE = re.compile(
     rf"{_NPM_PUBLICATION}(?:(?!{_NPM_BOUNDARY})[^;]){{0,120}}?"
@@ -330,9 +370,14 @@ SDK_NPM_PENDING_RE = re.compile(
     rf"(?:(?:the|its|first|SDK|@glaux-eth/sdk|v?\d+\.\d+\.\d+)\s+)*{_NPM_PUBLICATION}"
     r"|(?:@glaux-eth/sdk|\bSDK\b|(?<![\w.])0\.12\.0\b)"
     r"(?:(?!\b(?:that|which|whose|if|when)\b)[^;|]){0,60}?"
-    rf"\b(?:is|are|was|remains?|stays?|has|have)\s+(?:(?:still|currently)\s+)?{_NOT_PUBLISHED}\b(?![^;]*\blatest\b)"
-    rf"|\b(?:{_NOT_PUBLISHED}|not\s+(?:(?:yet|currently)\s+)?available)\s+(?:on|to)\s+(?:the\s+)?npm\b(?!\s+latest\b)"
-    r"|\bno\s+(?:public\s+)?(?:client\s+)?(?:SDK|package)\b[^;]{0,40}?\bpublished\s+(?:on|to)\s+(?:the\s+)?npm\b",
+    rf"\b(?:is|are|was|remains?|stays?|has|have)\s+(?:(?:still|currently)\s+)?{_NOT_PUBLISHED}\b"
+    rf"|\b(?:{_NOT_PUBLISHED}|not\s+(?:(?:yet|currently)\s+)?available)\s+(?:on|to)\s+(?:the\s+)?npm\b"
+    r"|\bno\s+(?:public\s+)?(?:client\s+)?(?:SDK|package)\b[^;]{0,40}?\bpublished\s+(?:on|to)\s+(?:the\s+)?npm\b"
+    rf"|{_LATEST_PROMOTION}(?:(?!{_NPM_BOUNDARY})[^;]){{0,120}}?"
+    rf"\b(?:remains?|is|are|stays?)\s+(?:(?:still|currently)\s+)?{_NPM_OPEN}"
+    rf"|{_LATEST_PROMOTION}\s*[:|(–—-]+\s*{_NPM_OPEN}"
+    rf"|\b(?:pending|open|outstanding|planned|awaits?|awaiting)\s+(?:(?:the|its|npm)\s+)*{_LATEST_PROMOTION}"
+    r"|\blatest\b[^;]{0,40}?\b(?:points?\s+to|serves?|remains?\s+(?:at|on)|stays?\s+(?:at|on))\s+0\.1\.0-alpha\.0\b",
     re.IGNORECASE,
 )
 
@@ -1169,7 +1214,7 @@ def _check_sdk_npm_status(repo_root: Path, md_files: list[Path]) -> list[Finding
             if SDK_NPM_PENDING_RE.search(clause):
                 findings.append(Finding(
                     "SDK_NPM_STATUS", rel, line_no,
-                    "@glaux-eth/sdk 0.12.0 is published on npm under alpha; only latest promotion remains open",
+                    "@glaux-eth/sdk 0.12.0 is published on npm and promoted to latest; neither step remains open",
                 ))
     return findings
 
@@ -1331,6 +1376,131 @@ def _check_stale_claims(repo_root: Path, md_files: list[Path], latest_version: s
                         continue
                     findings.append(Finding("STALE_CLAIM", rel, line_no, desc))
                     break
+    return findings
+
+
+OPTIONAL_DEPLOYMENT_RE = re.compile(r"\boptional\s+(?:core\s+)?deployment\b", re.IGNORECASE)
+P256_VERIFIER_RE = re.compile(r"\bp256(?:-verifier|softverifier|verifier)\b", re.IGNORECASE)
+FROZEN_CORE_COMPONENTS_RE = re.compile(r"\b(?:6|six)\s+frozen\s+core\s+components\b", re.IGNORECASE)
+CHECKOUT_TENSE_RE = re.compile(r"\bprepared\s+in\s+this\s+checkout\b|\bthis\s+checkout\s+embeds\b", re.IGNORECASE)
+SPEC_SIZE_TARGET_RE = re.compile(r"Normative runtime target for `GlauxAccount`:\*\*\s+at most `([\d,]+) B`")
+SPEC_SIZE_ACTION_RE = re.compile(r"Action threshold \(`GlauxAccount` and `GlauxCold`\):\*\*\s+`([\d,]+) B`")
+SOLIDITY_EVENT_RE = re.compile(r"\bevent\s+\w+\s*\(")
+_NUMBER_WORDS = ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve")
+EVENT_LAYOUT_COUNT_RE = re.compile(
+    rf"\b(\d+|{'|'.join(_NUMBER_WORDS)})\s+(?:core\s+)?event\s+layouts?\b", re.IGNORECASE
+)
+
+
+def _check_licence_scope(repo_root: Path) -> list[Finding]:
+    """Keep the P-256 verifier's required deployment in the licence and vendor records."""
+    findings = []
+    for rel in ("docs/licences.md", "lib/VENDORED.md"):
+        path = repo_root / rel
+        if not path.is_file():
+            continue
+        lines = _strip_fences(path.read_text(encoding="utf-8").splitlines())
+        # A table row can name the verifier in a different cell from its deployment status.
+        for line_no, block in _markdown_prose_blocks(lines):
+            prose = MARKDOWN_EMPHASIS_RE.sub("", MARKDOWN_LINK_TEXT_RE.sub(r"\1", block))
+            if P256_VERIFIER_RE.search(prose):
+                for match in OPTIONAL_DEPLOYMENT_RE.finditer(prose):
+                    findings.append(Finding(
+                        "FACTUAL_REGRESSION", rel, line_no + prose[:match.start()].count("\n"),
+                        "P256SoftVerifier is a required core deployment",
+                    ))
+    return findings
+
+
+def _check_core_scope(repo_root: Path) -> list[Finding]:
+    """Require a deployed baseline qualifier for references to frozen core components."""
+    findings = []
+    for rel in ("CONTRIBUTING.md", "docs/multichain.md"):
+        path = repo_root / rel
+        if not path.is_file():
+            continue
+        lines = _strip_fences(path.read_text(encoding="utf-8").splitlines())
+        for line_no, sentence in _prose_sentences(lines):
+            prose = _plain_prose(sentence)
+            if FROZEN_CORE_COMPONENTS_RE.search(prose) and not V060_SCOPE_RE.search(prose):
+                findings.append(Finding(
+                    "STALE_K1_SCOPE", rel, line_no,
+                    "Describe the six immutable core contracts or qualify the frozen v0.6.0 baseline.",
+                ))
+    return findings
+
+
+def _check_changelog_tense(repo_root: Path, latest_version: str | None) -> list[Finding]:
+    """Sections of older releases must not describe the current checkout."""
+    path = repo_root / "CHANGELOG.md"
+    if latest_version is None or not path.is_file():
+        return []
+    findings = []
+    version = None
+    for line_no, block in _markdown_prose_blocks(_strip_fences(path.read_text(encoding="utf-8").splitlines())):
+        if heading := CHANGELOG_VERSION_RE.match(block):
+            version = heading[1]
+        elif version not in (None, latest_version) and CHECKOUT_TENSE_RE.search(_plain_prose(block)):
+            findings.append(Finding(
+                "STALE_CLAIM", path.name, line_no,
+                f"the v{version} section describes the current checkout; state it in the past tense",
+            ))
+    return findings
+
+
+def _solidity_code(path: Path) -> str:
+    """Mask comments and strings while keeping line numbers and token boundaries."""
+    return SOLIDITY_TOKEN_RE.sub(
+        lambda match: re.sub(r"[^\n]", " ", match[0]),
+        path.read_text(encoding="utf-8"),
+    )
+
+
+def _check_size_budget(repo_root: Path) -> list[Finding]:
+    """The size test reports against both runtime thresholds in Specification §4.1."""
+    spec_rel = "docs/spec/spec-part-01.md"
+    spec = repo_root / spec_rel
+    rel = "test/size/GlauxSize.t.sol"
+    size = repo_root / rel
+    if not spec.is_file() or not size.is_file():
+        return []
+    spec_text = "\n".join(line for _, line in _strip_fences(spec.read_text(encoding="utf-8").splitlines()))
+    code = _solidity_code(size)
+    findings = []
+    for name, spec_pattern in (
+        ("ACCOUNT_RUNTIME_BUDGET", SPEC_SIZE_TARGET_RE),
+        ("ACCOUNT_RUNTIME_ACTION_THRESHOLD", SPEC_SIZE_ACTION_RE),
+    ):
+        target = spec_pattern.search(spec_text)
+        if target is None:
+            findings.append(Finding("SIZE_BUDGET_DRIFT", spec_rel, 1, f"no specification value for {name}"))
+            continue
+        expected = int(target[1].replace(",", ""))
+        constant = re.search(rf"\bconstant\s+{name}\s*=\s*(\d(?:_?\d)*)\s*;", code)
+        if constant is None or int(constant[1].replace("_", "")) != expected:
+            line_no = code.count("\n", 0, constant.start()) + 1 if constant else 1
+            found = constant[1] if constant else "no constant"
+            findings.append(Finding("SIZE_BUDGET_DRIFT", rel, line_no, f"{name}: found {found}, expected {expected}"))
+    return findings
+
+
+def _check_event_count(repo_root: Path) -> list[Finding]:
+    """The ADR event layout count follows the events declared by the core."""
+    rel = "docs/adr-pre-canonical-v1.md"
+    adr = repo_root / rel
+    constants = repo_root / "src/lib/GlauxConstants.sol"
+    if not adr.is_file() or not constants.is_file():
+        return []
+    expected = len(SOLIDITY_EVENT_RE.findall(_solidity_code(constants)))
+    findings = []
+    for line_no, block in _markdown_prose_blocks(_strip_fences(adr.read_text(encoding="utf-8").splitlines())):
+        for match in EVENT_LAYOUT_COUNT_RE.finditer(_plain_prose(block)):
+            word = match[1].lower()
+            cited = int(word) if word.isdigit() else _NUMBER_WORDS.index(word) + 1
+            if cited != expected:
+                findings.append(Finding(
+                    "EVENT_COUNT_DRIFT", rel, line_no, f"core event layouts: found {cited}, expected {expected}",
+                ))
     return findings
 
 
@@ -1674,6 +1844,11 @@ def check_repo(repo_root: Path) -> list[Finding]:
     findings.extend(_check_planned_networks(root, md_files))
     findings.extend(_check_public_abi_ordinal(root))
     findings.extend(_check_release_counts(root, md_files, latest_version))
+    findings.extend(_check_licence_scope(root))
+    findings.extend(_check_core_scope(root))
+    findings.extend(_check_changelog_tense(root, latest_version))
+    findings.extend(_check_size_budget(root))
+    findings.extend(_check_event_count(root))
     return findings
 
 
