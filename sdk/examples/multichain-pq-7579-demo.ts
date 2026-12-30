@@ -20,6 +20,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { keccak_256 } from "@noble/hashes/sha3";
 import { shake256 } from "@noble/hashes/sha3";
 import * as g from "../src/index.js";
+import { deploymentProtocolVersion } from "../src/deployments.js";
 import { verifyAddressClaim } from "../src/verifyAddress.js";
 import type { Address, Hex, Hex32, PackedUserOperation } from "../src/index.js";
 import { buildFeeProfile, parseFeeProfile, type FeeProfile } from "./fee-profiles.js";
@@ -135,7 +136,7 @@ async function accounts(seed: Hex, impl: Address, module: Triple) {
 type Accounts = Awaited<ReturnType<typeof accounts>>;
 export async function offline(seed: Hex) {
   const a = await accounts(seed, g.TESTNET_CANDIDATE_K1_MANIFEST.addresses.I, zeroModule);
-  return { mode: "offline", proofMode: "all", hybrid: a.hybrid, native: a.native,
+  return { mode: "offline", protocolVersion: "v0.6.0 (k1)", proofMode: "all", hybrid: a.hybrid, native: a.native,
     hybridBytes: size(a.hybridWire), nativeBytes: size(a.nativeWire), hybridProofs: 6, nativeProofs: 3,
     chainIds: CHAINS, chainBoundSpends: CHAINS.map(chain => g.spendDigest(a.hybrid, chain, 0, UNTIL, g.callsHash(calls))),
     livePillars: 0 };
@@ -672,7 +673,10 @@ export async function live(seed: Hex, manifestPath: string, pricing: SessionFees
     for (const chain of [left, right]) await preFund(chain, a, s, rows);
     const gas = await hybridLane(left, right, a, s, p, manifest, seed, rows, pricing);
     for (const chain of [left, right]) await nativeLane(chain, a, s, p, manifest.addresses.Entry, rows);
-    return { mode: "live", hardfork: "osaka", pillars: 8, chainIds: CHAINS, hybrid: a.hybrid, native: a.native, gas, rows };
+    const candidateInitHash = g.deploymentInitHash(manifest);
+    const version = deploymentProtocolVersion(candidateInitHash);
+    return { mode: "live", protocolVersion: version === undefined ? "unknown" : `v${version}`, candidateInitHash,
+      hardfork: "osaka", pillars: 8, chainIds: CHAINS, hybrid: a.hybrid, native: a.native, gas, rows };
   } finally {
     try { await stop(); } finally {
       process.off("SIGINT", interrupt);
@@ -695,6 +699,7 @@ async function main() {
   });
   if (args.json) await writeFile(args.json, JSON.stringify(report, null, 2) + "\n");
   if ("rows" in report) {
+    console.log(`Glaux protocol ${report.protocolVersion}, candidate init hash ${report.candidateInitHash}`);
     console.table(report.rows);
     console.table([report.gas.session]);
     console.table(report.gas.compactSpends);

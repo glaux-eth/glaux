@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 /**
- * Multi-testnet, read-only walkthrough of `@glaux-eth/sdk` against the testnet candidate deployment
+ * Multi-testnet, read-only walkthrough of `@glaux-eth/sdk` against the Glaux v0.6.0 (k1) testnet candidate
  * `TESTNET_CANDIDATE_K1_MANIFEST` (`canonical: false`), which records four Sepolia networks.
  *
  * Offline by default. The demo makes three throwaway curve keys in memory (fresh random bytes on every run, never
@@ -474,7 +474,7 @@ async function main(): Promise<void> {
   const broadcast = recorded.length > 0;
   const targets: readonly ChainTarget[] = broadcast ? recorded : PREVIEW_NETWORKS;
 
-  heading("Testnet candidate manifest (canonical: false, testing only)");
+  heading("Glaux v0.6.0 (k1) testnet candidate manifest (canonical: false, testing only)");
   line(`deployer         ${manifest.deployer}`);
   for (const node of manifest.nick_dag.nodes) {
     line(`${node.role.padEnd(2)} ${node.contract.padEnd(17)} ${node.address}`);
@@ -560,14 +560,13 @@ async function main(): Promise<void> {
   }
 
   // 4. An EOA sweep plan, without a provider: nothing is read, signed or sent.
-  //    A wallet sets birthConfirmedPersisted only after writing the birth to durable storage. This demo keeps the
-  //    birth in memory only, so the plan is printed and then discarded.
+  //    A wallet sets birthConfirmedPersisted only after writing the birth to durable storage.
   const plan = await planEoaSweep({
     eoa: demo.eoa,
     targetClone: demo.address,
     birth: demo.birth,
     initHash: initHashValue,
-    birthConfirmedPersisted: true,
+    birthConfirmedPersisted: true, // Demo only: the birth is kept in memory.
     nativeValueWei: SAMPLE_SWEEP_WEI,
   });
   heading("EOA sweep plan (offline, never signed or sent)");

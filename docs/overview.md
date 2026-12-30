@@ -86,7 +86,7 @@ No core component has an owner, an administrator function, a pause switch, or a 
 
 ### Opt-in contracts
 
-The six shared core contracts above have a separate deployment manifest. The following extensions are off by default and each needs its own audit and qualification. The local contracts are pinned in [`codehash.lock`](../codehash.lock) with `canonical: false`. They shipped in releases through `v0.14.0`, and all sit outside the proposed frozen core audit scope. Offline custody and policy rotation checks are also available via `coa-lint` in [`sdk/src/coaLint.ts`](../sdk/src/coaLint.ts) and `auditCustodyGeometry` in the [survival simulator](survival-simulator/). [SDK builders and client checks](sdk.md#opt-in-contracts-and-client-checks)
+The six shared core contracts above have separate deployment manifests. The following extensions are off by default and each needs its own audit and qualification. The local contracts are pinned in [`codehash.lock`](../codehash.lock) with `canonical: false`. They shipped in releases through `v0.14.0`, and all sit outside the proposed core audit scope. Offline custody and policy rotation checks are also available via `coa-lint` in [`sdk/src/coaLint.ts`](../sdk/src/coaLint.ts) and `auditCustodyGeometry` in the [survival simulator](survival-simulator/). [SDK builders and client checks](sdk.md#opt-in-contracts-and-client-checks)
 
 | Component | Role | Authority and limits |
 |---|---|---|
@@ -230,7 +230,7 @@ With any two usable keys in a network's active configuration, the holder replace
 
 ### Network support
 
-The contracts use network-independent constructor code ([Specification §5.1](spec/spec-part-02.md#51-components-and-addresses)). Account creation is planned on Ethereum, Base, and Arbitrum; the final set of supported networks depends on deployment and support. The frozen core is live on [four Tier 1 testnets](multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false). Full release qualification remains open.
+The contracts use network-independent constructor code ([Specification §5.1](spec/spec-part-02.md#51-components-and-addresses)). Account creation is planned on Ethereum, Base, and Arbitrum; the final set of supported networks depends on deployment and support. The frozen `v0.6.0` k1 core is live on [four Tier 1 testnets](multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false); the `v0.15.0` k2 candidate on `main` is local only. Full release qualification remains open.
 
 ---
 
@@ -264,7 +264,7 @@ The candidate includes the external singleton `Glaux7579Adapter` for holders who
 
 ### Core upgrade channel
 
-The frozen `v0.6.0` core accepts `SEL_UPGRADE` before or after `MIGRA` and on native post-quantum accounts. Two distinct current `SLH-DSA` reserve keys (`m >= 2`) must authorize each replacement at the same account address. The signed authorization binds the destination, exact runtime hash, increasing epoch, expiry, full PQ root, and account. The destination must return the expected layout sentinel, and each upgrade replaces the previous target. Mainnet deployment, canonical replacement-core deployment, and module qualification remain pending ([Specification §8](spec/spec-part-03.md#8-code-upgrades)).
+Both the live `v0.6.0` k1 testnet core and the local `v0.15.0` k2 candidate accept `SEL_UPGRADE` before or after `MIGRA` and on native post-quantum accounts. Two distinct current `SLH-DSA` reserve keys (`m >= 2`) must authorize each replacement at the same account address. The signed authorization binds the destination, exact runtime hash, increasing epoch, expiry, full PQ root, and account. The destination must return the expected layout sentinel, and each upgrade replaces the previous target. Mainnet deployment, canonical replacement-core deployment, and module qualification remain pending ([Specification §8](spec/spec-part-03.md#8-code-upgrades)).
 
 ---
 
@@ -351,7 +351,7 @@ For a payment or swap, compare the total fee for the same result on the same net
 
 ## Release status and planned work
 
-The [README status](../README.md#status) records the current release and its audit status. Release `v0.14.0` uses the frozen `v0.6.0` (`d7dfcb46`) core contract baseline. It adds opt-in `GlauxDefiSessionValidator`, custom-chain runtime pinning, encrypted backup decryption, and an offline packager for `apps/recovery-web`, the offline `glaux-sdk pq-recovery` CLI, opt-in `--include-migra` planning, a hardware qualification record format (every device is still `untested`), and `@glaux-eth/sdk` `0.14.0` (`defiSession`, `coaGate`, log-free `recovery/capsule` + `FileCapsuleStore`, `pqSeed`, `webauthnPqcCose`, and `ensipPqDiscovery`). Earlier releases shipped the opt-in ERC-7579 policy validator and hook, replacement core, [L1 root oracles](l1-l2-keystore-proofs.md), [relayable vouches](eip7851-migration.md), `StarkBatchAggregatorV2`, `GlauxStagioniEscrow`, experimental `GlauxCapabilityFragmentAccount`, and published Issue #46 and #47 testnet bundles. The candidate manifest and code-hash pins are marked `canonical: false`. The manifest records the [four Tier 1 testnet deployments](multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false). Full release qualification remains open. [Release history](../CHANGELOG.md#0140---2026-12-27)
+The [README status](../README.md#status) records the current release and its audit status. Release `v0.14.0` uses the frozen `v0.6.0` k1 testnet baseline (`d7dfcb46`). It adds opt-in `GlauxDefiSessionValidator`, custom-chain runtime pinning, encrypted backup decryption, and an offline packager for `apps/recovery-web`, the offline `glaux-sdk pq-recovery` CLI, opt-in `--include-migra` planning, a hardware qualification record format (every device is still `untested`), and `@glaux-eth/sdk` `0.14.0` (`defiSession`, `coaGate`, log-free `recovery/capsule` + `FileCapsuleStore`, `pqSeed`, `webauthnPqcCose`, and `ensipPqDiscovery`). Earlier releases shipped the opt-in ERC-7579 policy validator and hook, replacement core, [L1 root oracles](l1-l2-keystore-proofs.md), [relayable vouches](eip7851-migration.md), `StarkBatchAggregatorV2`, `GlauxStagioniEscrow`, experimental `GlauxCapabilityFragmentAccount`, and published Issue #46 and #47 testnet bundles. The [k1 deployment manifest](../deploy/glaux-k1-testnet-candidate.json) (`canonical: false`) records the [four Tier 1 testnet deployments](multichain.md#live-tier-1-testnets-v060-pre-canonical-candidate-canonical-false) of that `v0.6.0` core. On `main`, the [k2 manifest](../deploy/glaux-k2-testnet-candidate.json) and [`codehash.lock`](../codehash.lock) (`canonical: false`) record the local `v0.15.0` candidate and its build pins. Full release qualification remains open. [Release history](../CHANGELOG.md#0140---2026-12-27)
 
 See [what `v0.14.0` adds](milestones.md#what-v0140-adds) for the current release scope and [open items after v0.1.0](milestones.md#open-items-after-v010) for network qualification, device support, and external assurance.
 
@@ -379,7 +379,7 @@ Contract sources are released under the MIT licence, with offline-vendored depen
 - [FAQ](faq.md)
 - [Glossary](glossary.md)
 - [Licences](licences.md)
-- [docs/spec/](spec/README.md) — Normative specification (`v0.14.0` candidate, frozen `v0.6.0` core).
+- [docs/spec/](spec/README.md) — Normative specification (`v0.14.0` release, `v0.6.0` k1 testnet baseline, and local `v0.15.0` k2 candidate on `main`).
 
 ---
 

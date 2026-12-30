@@ -225,10 +225,19 @@ def test_four_chain_collection_round_trips_into_the_comparator() -> None:
     assert "(assumed)" not in markdown
 
 
+@pytest.mark.parametrize(("manifest_version", "version_args", "expected"), [
+    (None, [], "v0.6.0"),
+    (None, ["--protocol-version", "v0.15.0"], "v0.15.0"),
+    ("0.15.0", [], "v0.15.0"),
+    ("v0.6.0", ["--protocol-version", "v0.15.0"], "v0.15.0"),
+])
 def test_cli_writes_bundle_and_reports_that_the_comparator_verifies(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    manifest_version: str | None, version_args: list[str], expected: str,
 ) -> None:
     manifest, nodes = _four_chain_world()
+    if manifest_version is not None:
+        manifest["protocol_version"] = manifest_version
     manifest_path = _write_json(tmp_path / "manifest.json", manifest)
     out, report_json, report_md = tmp_path / "bundle.json", tmp_path / "report.json", tmp_path / "report.md"
     out.write_text("stale\n", encoding="utf-8")
@@ -236,7 +245,7 @@ def test_cli_writes_bundle_and_reports_that_the_comparator_verifies(
     status = collector.main(
         [
             "--manifest", str(manifest_path), "--out", str(out),
-            "--report-json", str(report_json), "--report-md", str(report_md),
+            "--report-json", str(report_json), "--report-md", str(report_md), *version_args,
         ],
         transport_factory=_factory(nodes),
     )
@@ -247,7 +256,16 @@ def test_cli_writes_bundle_and_reports_that_the_comparator_verifies(
     assert "collected 60 receipts on 4 chains" in captured.err
     bundle = json.loads(out.read_text(encoding="utf-8"))
     assert bundle == comparator.normalize_bundle(bundle)
-    assert json.loads(report_json.read_text(encoding="utf-8")) == comparator.compare(bundle)
+    if manifest_version is None and not version_args:
+        assert set(bundle) == {"chains"}
+    else:
+        assert bundle["protocol_version"] == expected
+    assert json.loads(report_json.read_text(encoding="utf-8"))["glaux_version"] == expected
+    markdown = report_md.read_text(encoding="utf-8")
+    assert markdown.splitlines()[0] == f"# Live receipt costs for Glaux {expected}, EOA and Safe 2-of-3"
+    assert f"| Spend | Glaux {expected} |" in markdown
+    if expected == "v0.15.0":
+        assert "v0.6.0" not in markdown
     check = ["--input", str(out), "--json-out", str(report_json), "--md-out", str(report_md), "--check"]
     assert comparator.main(check) == 0
     assert sorted(path.name for path in tmp_path.iterdir()) == [
@@ -679,6 +697,7 @@ def _second_chain(tx_hash: str) -> dict[str, Any]:
         (lambda m: m["chains"][0]["txs"][0].update(note="x"), "unexpected field"),
         (lambda m: m["chains"][0].update(receipts=[]), "unexpected field"),
         (lambda m: m.update(version=1), "unexpected field"),
+        (lambda m: m.update(protocol_version=None), "manifest.protocol_version"),
         (lambda m: m["chains"][0]["txs"][0].pop("tx_hash"), "missing tx_hash"),
         (lambda m: m["chains"][0].pop("txs"), "missing txs"),
         (lambda m: m.pop("chains"), "missing chains"),
@@ -756,6 +775,48 @@ def test_cli_requires_an_rpc_url_for_every_chain(tmp_path: Path, capsys: pytest.
     manifest_path = _write_json(tmp_path / "manifest.json", {"chains": [_second_chain("0x" + "aa" * 32)]})
     assert collector.main(["--manifest", str(manifest_path)], transport_factory=_factory({})) == 2
     assert f"--rpc {ETHEREUM}=URL" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("source", ["manifest", "cli"])
+@pytest.mark.parametrize("version", ["", "v0.15", "v0.15.0-rc1", "v0.15.0\n", "v0.15.0 | injected", LEAK_URL])
+def test_cli_rejects_a_malformed_protocol_version_before_any_request(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], source: str, version: str
+) -> None:
+    manifest = _valid_manifest()
+    # A valid manifest version must not stand in for a malformed override.
+    manifest["protocol_version"] = version if source == "manifest" else "v0.15.0"
+    manifest_path = _write_json(tmp_path / "manifest.json", manifest)
+    argv = ["--manifest", str(manifest_path), "--out", str(tmp_path / "bundle.json")]
+    if source == "cli":
+        argv += ["--protocol-version", version]
+    factory = Mock()
+
+    status = collector.main(argv, transport_factory=factory)
+    captured = capsys.readouterr()
+
+    assert status == 2
+    label = "manifest.protocol_version" if source == "manifest" else "--protocol-version"
+    assert f"{label} must use vMAJOR.MINOR.PATCH" in captured.err
+    _assert_no_secret(captured.err, captured.out)
+    factory.assert_not_called()
+    assert list(tmp_path.iterdir()) == [manifest_path]
+
+
+def test_cli_rejects_repeated_protocol_version_before_any_request(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest_path = _write_json(tmp_path / "manifest.json", _valid_manifest())
+    factory = Mock()
+    status = collector.main(
+        ["--manifest", str(manifest_path), "--out", str(tmp_path / "bundle.json"),
+         "--protocol-version", "v0.15", "--protocol-version", "v0.15.0"],
+        transport_factory=factory,
+    )
+
+    assert status == 2
+    assert "--protocol-version may be specified only once" in capsys.readouterr().err
+    factory.assert_not_called()
+    assert list(tmp_path.iterdir()) == [manifest_path]
 
 
 @pytest.mark.parametrize("timeout", ["0", "-1", "nan", "inf", "-inf", "abc", ""])
