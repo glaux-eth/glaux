@@ -347,6 +347,33 @@ OPTIMISM_MAINNET_RE = re.compile(r"\b(?i:Optimism)\b(?!\s+Sepolia\b)|\bOP\b(?!\s
 PUBLIC_ABI_COUNT_RE = re.compile(r"\bPublic ABI functions \(13\)")
 THIRTEENTH_ABI_FUNCTION_RE = re.compile(r"\bthirteenth\s+(?:public\s+)?ABI\s+function\b", re.IGNORECASE)
 
+# The k2 candidate is local until its manifest records a chain. Only nouns that name the core may separate the
+# version from the predicate, so "the v0.15.0 core checks that a module is deployed" does not match.
+K2_MANIFEST_PATH = "deploy/glaux-k2-testnet-candidate.json"
+_K2_SUBJECT = (
+    r"(?:\bk2\b|\bv0\.15\.0\b)\)?"
+    r"(?:\s+(?:core|candidate|contracts?|cut|build|baseline|implementation|release|deployment|addresses|Glaux\w*)\b"
+    r"|\s*\([^()]*\)){0,5}"
+)
+K2_DEPLOYED_RE = re.compile(
+    rf"{_K2_SUBJECT}(?:,\s+which)?\s+"
+    r"(?:(?:is|are|was|were|has\s+been|have\s+been|remains?)\s+"
+    r"(?:(?:now|also|already|currently|both|fully|still)\s+){0,2}(?:live|deployed|broadcast)|went\s+live)\b"
+    rf"|^(?:[-+]\s+)?(?:(?:the|frozen|current|local|live|six)\s+){{0,3}}{_K2_SUBJECT}"
+    r"(?:\s+(?:runs|live|deployed|broadcast))?\s+(?:on|across)\s+"
+    r"(?:(?!(?:local|simulated|no)\b)[\w-]+\s+){0,5}(?:Sepolia|testnets?)\b"
+    r"|\b(?:live|deployed)\s+(?:(?:the|six|glaux|frozen|core|candidate|contracts?|testnet|Sepolia|pre-canonical)\s+)"
+    r"{0,4}\(?(?:k2|v0\.15\.0)\b"
+    rf"|{_K2_SUBJECT}\s*\|\s*(?:live|deployed|broadcast)\s*(?:\||(?:on|to|across)\b)",
+    re.IGNORECASE,
+)
+K2_CONDITIONAL_RE = re.compile(
+    r"\b(?:no|not|never|once|when|until|before|after|if|unless|whether)\b[^,;|]*$", re.IGNORECASE
+)
+K2_LOCAL_RE = re.compile(
+    r"^(?:(?!\b(?:Sepolia|testnets?)\b)[^,;|])*\b(?:local(?:ly)?|anvil|simulated)\b", re.IGNORECASE
+)
+
 README_REQUIRED_TOKENS: tuple[str, ...] = (
     "COLD_HASH",
     "CHECKS_HASH",
@@ -1182,6 +1209,34 @@ def _check_public_abi_ordinal(repo_root: Path) -> list[Finding]:
     return findings
 
 
+def _check_k2_deployment_claims(repo_root: Path, md_files: list[Path]) -> list[Finding]:
+    """Reject claims that k2 is deployed while its manifest records no chain."""
+    manifest = repo_root / K2_MANIFEST_PATH
+    if not manifest.is_file() or json.loads(manifest.read_text(encoding="utf-8")).get("chains"):
+        return []
+    findings = []
+    for path in md_files:
+        rel = path.relative_to(repo_root).as_posix()
+        lines = _current_lines(rel, _strip_fences(path.read_text(encoding="utf-8").splitlines()))
+        # Sentences end at table cells, so whole rows are checked as well.
+        texts = _prose_sentences(lines) + [
+            (line_no, MARKDOWN_LINK_TEXT_RE.sub(r"\1", block))
+            for line_no, block in _markdown_prose_blocks(lines) if block.startswith("|")
+        ]
+        stale = set()
+        for line_no, text in texts:
+            prose = _plain_prose(text)
+            for match in K2_DEPLOYED_RE.finditer(prose):
+                if K2_CONDITIONAL_RE.search(prose[:match.start()]) or K2_LOCAL_RE.search(prose[match.end():]):
+                    continue
+                stale.add(line_no)
+        findings.extend(Finding(
+            "STALE_K1_SCOPE", rel, line_no,
+            "The v0.15.0 k2 manifest records no deployment. Only the v0.6.0 k1 core is live on Sepolia.",
+        ) for line_no in sorted(stale))
+    return findings
+
+
 def _stale_upgrade_lines(lines: list[tuple[int, str]], rel: str) -> set[int]:
     def link_label(link: re.Match[str]) -> str:
         label, target = link.groups()
@@ -1212,9 +1267,30 @@ def _check_stale_claims(repo_root: Path, md_files: list[Path], latest_version: s
     """Fail closed on retired claims that contradict the current tree, outside fenced code blocks."""
     findings: list[Finding] = []
     sdk_claims = SDK_STALE_CLAIMS if (repo_root / SDK_PACKAGE_PATH).is_file() else ()
+    k1_scope_patterns = {
+        "SECURITY.md": r"\bcore contracts, their codehash\.lock entries\b.*\bfrozen at v0\.6\.0\b",
+        "README.md": r"\bbeyond the frozen v0\.6\.0 core, the repository includes\b",
+        "docs/evidence.md": (
+            r"^\|\s*specified\s*\|.*\bcandidate with its frozen v0\.6\.0 core\b"
+            r"|^\|\s*exercised in local test bench\s*\|(?!.*\b(?:k2|v0\.15\.0)\b)"
+            r".*\bglaux-k1-testnet-candidate\.json\b"
+        ),
+        "docs/milestones.md": r"\bcodehash\.lock\b.*\bpins the frozen core\b",
+        "docs/sdk.md": r"\btargets (?:only )?the frozen v0\.6\.0 core and supports the opt-in\b",
+    } if (repo_root / K2_MANIFEST_PATH).is_file() else {}
     for path in md_files:
         rel = path.relative_to(repo_root).as_posix()
         lines = _strip_fences(path.read_text(encoding="utf-8").splitlines())
+        if pattern := k1_scope_patterns.get(rel):
+            historical = _historical_release_lines(lines, latest_version)
+            for start, block in _markdown_prose_blocks(lines):
+                # The evidence rows can cite a manifest through a link destination.
+                prose = _plain_prose(block if rel == "docs/evidence.md" else MARKDOWN_LINK_TEXT_RE.sub(r"\1", block))
+                if start not in historical and re.search(pattern, prose, re.IGNORECASE):
+                    findings.append(Finding(
+                        "STALE_K1_SCOPE", rel, start,
+                        "Distinguish the live v0.6.0 k1 deployment from the local v0.15.0 k2 candidate.",
+                    ))
         active_claims = [(desc, pattern) for desc, pattern, exempt in STALE_CLAIMS if rel not in exempt]
         sentences = [
             (line_no, " ".join(MARKDOWN_EMPHASIS_RE.sub("", sentence).split()))
@@ -1592,6 +1668,7 @@ def check_repo(repo_root: Path) -> list[Finding]:
     findings.extend(_check_author_voice(root, md_files))
     findings.extend(_check_factual_regressions(root))
     findings.extend(_check_stale_claims(root, md_files, latest_version))
+    findings.extend(_check_k2_deployment_claims(root, md_files))
     findings.extend(_check_sdk_versions(root, md_files, latest_version))
     findings.extend(_check_sdk_npm_status(root, md_files))
     findings.extend(_check_planned_networks(root, md_files))

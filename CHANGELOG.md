@@ -13,6 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - **Seeded fuzz workflow (#184).** The [seeded fuzz workflow](.github/workflows/fuzz-assurance.yml) runs fuzz and invariant tests on Prague and Osaka on pushes to `main` and release tags, nightly and on demand, and keeps reports and counterexamples.
+- **Core cut k2 (#185).** Adds the `0xef01` delegation guard, removes the unused `checkCommitment` argument, applies `INIT_POLICY_SLOT` confinement to V2, removes narrowing casts, adds a nonce overflow guard, and refreshes [`codehash.lock`](codehash.lock). The local `v0.15.0` candidate uses [k2](deploy/glaux-k2-testnet-candidate.json). The frozen `v0.6.0` [k1 core](deploy/glaux-k1-testnet-candidate.json) remains the live baseline on four Sepolia testnets.
 - **Code scanning, documentation and CI (#188, #189, #197).** Resolved a CodeQL finding, synced companion `pq-stark-prover` references to `v1.2.0`, and set CI to cancel superseded pull request runs.
 
 ### Fixed
