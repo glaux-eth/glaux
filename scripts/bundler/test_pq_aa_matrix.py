@@ -371,6 +371,27 @@ class MatrixTest(unittest.TestCase):
         for label in ("Ethereum", "Base", "Arbitrum", "historical-v0.4.0", "GlauxEntry", "EIP-7623", "OP Stack L1 DA"):
             self.assertIn(label, rendered)
 
+    def test_local_simulation_preserves_optional_release_without_live_coverage(self):
+        local = envelope(
+            "base", "local-simulation", source="local-measured", reference="bench run",
+            measurements=[{"local_execution_gas": 100_000, "local_simulation_verdict": "accepted"}],
+        )
+        releases = ("v0.14.0", "v0.15.0", "v1.2.3-rc.1+build.9")
+        documents = [local, *({**local, "release": release} for release in releases)]
+        observed = cell(matrix.build_matrix(documents), "base")
+        self.assertEqual({row["release"] for row in observed["observations"]}, {None, *releases})
+        self.assertEqual(observed["status"], "pending-live-run")
+        self.assertEqual(observed["live_provenance"], [])
+
+    def test_local_simulation_rejects_malformed_releases(self):
+        local = envelope(
+            "base", "local-simulation", source="local-measured", reference="bench run",
+            measurements=[{"local_execution_gas": 100_000}],
+        )
+        for release in ("v0.15", "v0.015.0", "v0.15.0-01", "v0.15.0\n", "historical-v0.4.0", 15):
+            with self.subTest(release=release), self.assertRaisesRegex(ValueError, "release"):
+                matrix.build_matrix([{**local, "release": release}])
+
     def test_missing_conflicting_or_unsupported_provenance_is_rejected(self):
         local = envelope(
             "base", "v0.6.0-candidate", source="local-measured", reference="bench run",
@@ -379,6 +400,8 @@ class MatrixTest(unittest.TestCase):
         bad_inputs = (
             {key: value for key, value in local.items() if key != "provenance"},
             {**local, "release": "v0.4.0"},
+            {**local, "provenance": "historical-v0.4.0", "release": "v0.14.0"},
+            envelope("base", "pending-live-run", status="pending-live-run", release="v0.15.0"),
             {**local, "source": "live-probe"},
             {**local, "measurements": [{"onchain_inclusion_gas": 100_000}]},
             envelope("base", "pending-live-run", status="pending-live-run", measurements=[{"l1_data_fee_wei": 5}]),
@@ -405,6 +428,10 @@ class MatrixTest(unittest.TestCase):
             "base", "v0.6.0-candidate", source="live-probe", probe=probe.report_document(report),
             provider="Example vendor", reference=f"EVM run {ENDPOINT} example-credential", rpc_url=ENDPOINT,
         )
+        with self.assertRaisesRegex(ValueError, "release conflicts"):
+            matrix.build_matrix([{**document, "release": "v0.15.0"}])
+        with self.assertRaisesRegex(ValueError, "source"):
+            matrix.build_matrix([{**document, "provenance": "local-simulation", "release": "v0.15.0"}])
         result = matrix.build_matrix([document])
         row = cell(result, "base")["observations"][0]
         self.assertEqual(row["simulation_verdict"], "rejected")

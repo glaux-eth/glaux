@@ -3,6 +3,7 @@
 import argparse
 import html
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +57,14 @@ LIVE_STAGES = {
 }
 PENDING = "pending-live-run"
 RELEASES = {"v0.6.0-candidate": "v0.6.0", "historical-v0.4.0": "v0.4.0"}
+# SemVer permits leading zeroes in build identifiers, but not in numeric prerelease identifiers.
+_NUMBER = r"(?:0|[1-9][0-9]*)"
+_PRERELEASE_ID = rf"(?:{_NUMBER}|[0-9]*[A-Za-z-][A-Za-z0-9-]*)"
+_LOCAL_RELEASE = re.compile(
+    rf"v{_NUMBER}\.{_NUMBER}\.{_NUMBER}"
+    rf"(?:-{_PRERELEASE_ID}(?:\.{_PRERELEASE_ID})*)?"
+    r"(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?"
+)
 LOCAL_SIMULATION = "local-simulation"
 LIVE = "live-probe"
 LOCAL = "local-measured"
@@ -259,7 +268,10 @@ def _observations(document: Any) -> tuple[str, str, list[dict[str, Any]]]:
     if not isinstance(provenance, str) or provenance not in (*RELEASES, LOCAL_SIMULATION, PENDING):
         raise ValueError("each input requires explicit matrix provenance")
     release = document.get("release", RELEASES.get(provenance))
-    if release not in (*RELEASES.values(), None) or (provenance in RELEASES and RELEASES[provenance] != release):
+    if provenance == LOCAL_SIMULATION:
+        if release is not None and (not isinstance(release, str) or not _LOCAL_RELEASE.fullmatch(release)):
+            raise ValueError("local-simulation release must be a v-prefixed semantic version")
+    elif release not in (*RELEASES.values(), None) or (provenance in RELEASES and RELEASES[provenance] != release):
         raise ValueError("release conflicts with matrix provenance")
     source, status = document.get("source"), document.get("status")
     if status != (PENDING if provenance == PENDING else None):
