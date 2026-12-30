@@ -17,6 +17,7 @@ import {
   type Eip1193Provider,
   type Hex,
   type Hex32,
+  type WalletSendCallsParams,
   ANCHORED,
   ABI_STATE,
   ABI_IS_PQ_MODE,
@@ -61,6 +62,7 @@ import {
   Secp256k1Eip712Signer,
   Secp256k1RawSigner,
   TESTNET_CANDIDATE_K1_MANIFEST,
+  TESTNET_CANDIDATE_K2_MANIFEST,
   TOPIC_USER_OPERATION_EVENT,
   UPGRADED,
   ZERO_ADDRESS,
@@ -73,6 +75,7 @@ import {
   callGasThreshold,
   callsHash,
   cloneRuntime,
+  checksumAddress,
   concatBytes,
   create2Address,
   decodeEip5792BundleId,
@@ -269,6 +272,7 @@ describe("EIP-5792 adapter", () => {
     for (const chainId of [1n, 10n, 8453n, 42161n]) {
       assert.throws(() => build(chainId, CANDIDATE), /records no deployment on the network/);
     }
+    assert.throws(() => build(CHAIN_BASE_SEPOLIA, TESTNET_CANDIDATE_K2_MANIFEST), /records no deployment/);
   });
 
   it("reports only genuine capabilities and gates paymasterService cleanly", async () => {
@@ -320,6 +324,80 @@ describe("EIP-5792 adapter", () => {
       atomic: { status: "supported" },
     });
     assert.equal(Object.keys(capsPq).length, 1);
+  });
+
+  it("rejects malformed queries and batches before contacting the chain", async t => {
+    const account: Address = "0x52908400098527886e0f7030069857d2e4169ee7";
+    const baseProvider = makeChainProvider(CHAIN_BASE_SEPOLIA);
+    let queries = 0;
+    let submissions = 0;
+    const adapter = new GlauxEip5792Adapter({
+      chains: [{
+        chainId: CHAIN_BASE_SEPOLIA,
+        provider: { request: req => { queries++; return baseProvider.request(req); } },
+        manifest: MANIFEST,
+        allowNonCanonical: true,
+      }],
+      getAccountStatus: from => {
+        assert.equal(from, account);
+        return { anchored: true, birthPqFingerprints: 0 };
+      },
+      sendUserOperation: req => {
+        assert.equal(req.account, account);
+        submissions++;
+        return { userOpHash: bytesToHex(seed(0xcd)), validUntil: 1_700_000_600n };
+      },
+    });
+    const from = checksumAddress(account);
+    const chainId = "0x14A34";
+    const call = { to: TARGET_ADDR, minCallGas: 25_000 };
+    const request = { version: EIP5792_VERSION, from, chainId, atomicRequired: false, calls: [call] };
+    const invalid = (error: unknown) =>
+      error instanceof Eip5792RpcError && error.rpcCode === EIP5792_ERR_INVALID_PARAMS;
+
+    for (const badChain of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, 1n << 256n, "84532", "0x"]) {
+      await assert.rejects(adapter.wallet_getCapabilities(from, [badChain]), invalid, String(badChain));
+      await assert.rejects(adapter.wallet_sendCalls({ ...request, chainId: badChain }), invalid, String(badChain));
+    }
+    await t.test("rejects leading zeros in hex quantities", async () => {
+      await assert.rejects(adapter.wallet_getCapabilities(from, ["0x014a34"]), invalid);
+      await assert.rejects(adapter.wallet_sendCalls({ ...request, chainId: "0x014a34" }), invalid);
+      await assert.rejects(adapter.wallet_sendCalls({ ...request, calls: [{ ...call, value: "0x00" }] }), invalid);
+    });
+    await t.test("rejects sparse arrays", async () => {
+      const sparseCalls = new Array<WalletSendCallsParams["calls"][number]>(1);
+      const results = await Promise.allSettled([
+        adapter.wallet_getCapabilities(from, new Array<bigint>(1)),
+        adapter.wallet_sendCalls({ ...request, calls: sparseCalls }),
+      ]);
+      for (const result of results) {
+        assert.equal(result.status, "rejected");
+        assert.ok(invalid(result.reason), String(result.reason));
+      }
+    });
+    for (const change of [
+      { from: "0x52908400098527886e0F7030069857D2E4169EE7" },
+      { atomicRequired: "false" },
+      { calls: [] },
+      { calls: [{ ...call, data: "0xf" }] },
+      { calls: [{ ...call, minCallGas: 0 }] },
+      { capabilities: { extra: { optional: 1 } } },
+    ]) {
+      await assert.rejects(adapter.wallet_sendCalls({ ...request, ...change } as WalletSendCallsParams), invalid);
+    }
+    assert.equal(queries, 0);
+    assert.equal(submissions, 0);
+
+    assert.deepEqual(await adapter.wallet_getCapabilities(from, [chainId, Number(CHAIN_BASE_SEPOLIA)]), {
+      "0x14a34": { atomic: { status: "supported" } },
+    });
+    const { id } = await adapter.wallet_sendCalls({
+      ...request,
+      capabilities: { extra: { optional: true } },
+      calls: [{ ...call, capabilities: { extra: { optional: true } } }],
+    });
+    assert.equal(submissions, 1);
+    assert.equal((await adapter.wallet_getCallsStatus(id)).atomic, true);
   });
 
   it("validates pure CALLs, estimates minCallGas, enforces EIP-5792 error codes, and tracks native & 4337 status", async () => {
@@ -506,6 +584,11 @@ describe("EIP-5792 adapter", () => {
     );
     const senderTopic = bytesToHex(concatBytes(new Uint8Array(12), hexToBytes(EOA_ADDR)));
     const paymasterTopic = bytesToHex(concatBytes(new Uint8Array(12), hexToBytes(SUBMITTER_ADDR)));
+    const failedOpLog = {
+      address: ENTRYPOINT,
+      topics: [TOPIC_USER_OPERATION_EVENT, userOpHash, senderTopic, paymasterTopic],
+      data: falseData,
+    };
     const sponsored = () => {
       const current = adapter.getBundle(opSent.id);
       assert.equal(current?.lane, "erc4337");
@@ -520,15 +603,19 @@ describe("EIP-5792 adapter", () => {
       blockNumber: "0x66",
       gasUsed: "0x10000",
       logs: [
+        { address: TARGET_ADDR, topics: [ZERO_WORD], data: "0x1234" },
         {
           address: ENTRYPOINT,
-          topics: [TOPIC_USER_OPERATION_EVENT, userOpHash, senderTopic, paymasterTopic],
-          data: falseData,
+          topics: [TOPIC_USER_OPERATION_EVENT, bytesToHex(seed(0xaa)), senderTopic, ZERO_WORD],
+          data: trueData,
         },
+        failedOpLog,
       ],
     });
     const opFailed = await adapter.wallet_getCallsStatus(opSent.id);
     assert.equal(opFailed.status, EIP5792_STATUS_REVERTED);
+    assert.equal(opFailed.receipts?.[0]?.status, "0x0");
+    assert.deepEqual(opFailed.receipts?.[0]?.logs, [failedOpLog]);
     assert.equal(sponsored(), true);
 
     receipts.set(txHash4337, {
@@ -1437,9 +1524,12 @@ describe("EIP-5792 adapter edge cases, race handling, and estimateGasOptions gua
       blockHash: ZERO_WORD,
       blockNumber: "0x66",
       gasUsed: "0x5208",
-      logs: [],
+      logs: [{ address: TARGET_ADDR, topics: [ZERO_WORD], data: "0x1234" }],
     });
-    assert.equal((await adapter.wallet_getCallsStatus(noLogRes.id)).status, EIP5792_STATUS_REVERTED);
+    const failed = await adapter.wallet_getCallsStatus(noLogRes.id);
+    assert.equal(failed.status, EIP5792_STATUS_REVERTED);
+    assert.equal(failed.receipts?.[0]?.status, "0x0");
+    assert.deepEqual(failed.receipts?.[0]?.logs, []);
 
     // validUntil expiry race: 1st receipt lookup null, chainTimePassed true, 2nd lookup finds receipt -> 200
     const raceRes = await adapter.wallet_sendCalls({
@@ -1871,8 +1961,16 @@ describe("EIP-5792 native lane: Executed(digest) lookup after a replacement or a
   });
 });
 
-describe("module-dependent capabilities", () => {
-  it("uses the ERC-165 guard and the pinned active core and scheme for claims and submission", async () => {
+for (const [family, candidate] of [
+  ["k1", TESTNET_CANDIDATE_K1_MANIFEST],
+  ["k2", TESTNET_CANDIDATE_K2_MANIFEST],
+] as const) {
+  it(`checks the pinned ${family} clone, core and scheme before advertising or submitting`, async () => {
+    const implementation = candidate.addresses.I;
+    const manifest = {
+      ...candidate,
+      chains: { "base-sepolia": { ...MANIFEST.chains["base-sepolia"]!, init_hash: initHash(implementation) } },
+    };
     const coreCode = "0x6020";
     const schemeCode = "0x6030";
     const hash = (code: Hex) => bytesToHex(keccak_256(hexToBytes(code)));
@@ -1886,15 +1984,18 @@ describe("module-dependent capabilities", () => {
     let modeCalls = 0;
     let reads = 0;
     let reportedMode: bigint | undefined;
-    let servedCore = coreCode;
+    let cloneCode = bytesToHex(cloneRuntime(implementation));
+    let servedCore: Hex = coreCode;
+    let servedScheme: Hex = schemeCode;
     const provider: Eip1193Provider = { async request({ method, params }) {
       if (method === "eth_chainId") return "0x14a34";
+      if (method === "eth_blockNumber") return "0x64";
       if (method === "eth_getBlockByNumber") return { number: "0x64" };
       assert.equal(params?.at(-1), "0x64");
       if (method === "eth_getCode") {
-        if (params?.[0] === EOA_ADDR) return bytesToHex(cloneRuntime(IMPL_ADDR));
+        if (params?.[0] === EOA_ADDR) return cloneCode;
         if (params?.[0] === TOKEN_20) return servedCore;
-        if (params?.[0] === TOKEN_721) return schemeCode;
+        if (params?.[0] === TOKEN_721) return servedScheme;
       }
       if (method === "eth_getStorageAt") {
         assert.ok(upgraded);
@@ -1919,7 +2020,7 @@ describe("module-dependent capabilities", () => {
       throw new Error(`unexpected ${method}`);
     } };
     const qualified = { qualifiedCoreHash: coreHash, qualifiedSchemeHash: schemeHash };
-    const capabilities = () => readAccountCapabilities(provider, EOA_ADDR, IMPL_ADDR, qualified);
+    const capabilities = () => readAccountCapabilities(provider, EOA_ADDR, implementation, qualified);
     const expected = (atomic: boolean, validates: boolean) => ({ anchored: true, atomic, erc1271: validates, erc4337: validates });
     assert.deepEqual(await capabilities(), expected(true, true));
     assert.equal(modeCalls, 0);
@@ -1933,20 +2034,54 @@ describe("module-dependent capabilities", () => {
     assert.deepEqual(await capabilities(), expected(true, true));
     assert.equal(modeCalls, 1);
     assert.equal(reads, 2);
-    assert.deepEqual(await readAccountCapabilities(provider, EOA_ADDR, IMPL_ADDR), expected(false, false));
+    for (const qualification of [{}, { ...qualified, qualifiedCoreHash: ZERO_WORD }, { ...qualified, qualifiedSchemeHash: ZERO_WORD }]) {
+      assert.deepEqual(await readAccountCapabilities(provider, EOA_ADDR, implementation, qualification), expected(false, false));
+    }
+    let submissions = 0;
     const adapter = new GlauxEip5792Adapter({
-      chains: [{ chainId: CHAIN_BASE_SEPOLIA, provider, manifest: MANIFEST, allowNonCanonical: true, paymasterConfigured: true }],
+      chains: [{ chainId: CHAIN_BASE_SEPOLIA, provider, manifest, allowNonCanonical: true, paymasterConfigured: true }],
       getAccountStatus: () => ({ ...qualified, anchored: true, birthPqFingerprints: 2 }),
-      sendUserOperation: async () => { throw new Error("unexpected submission"); },
+      sendNativeSpend: req => {
+        assert.equal(req.selector, SEL_SPEND);
+        submissions++;
+        return { txHash: bytesToHex(seed(0xab)), submitterAddress: SUBMITTER_ADDR, nonce: 1n, validUntil: 1_700_000_600n };
+      },
+      sendUserOperation: req => {
+        assert.equal(req.selector, SEL_EXEC4337);
+        submissions++;
+        return { userOpHash: bytesToHex(seed(0xcd)), validUntil: 1_700_000_600n };
+      },
     });
+    const request = { version: EIP5792_VERSION, from: EOA_ADDR, chainId: CHAIN_BASE_SEPOLIA, atomicRequired: true,
+      calls: [{ to: TOKEN_20, minCallGas: 25_000 }] };
     assert.deepEqual(await adapter.wallet_getCapabilities(EOA_ADDR), {
       "0x14a34": { atomic: { status: "supported" }, paymasterService: { supported: true } },
     });
+    const native = await adapter.wallet_sendCalls(request);
+    assert.equal(adapter.getBundle(native.id)?.lane, "native");
+    const sponsored = await adapter.wallet_sendCalls({ ...request, capabilities: { paymasterService: {} } });
+    assert.equal(adapter.getBundle(sponsored.id)?.lane, "erc4337");
+    const delegatedCode: Hex = `0xef0100${TOKEN_20.slice(2)}`;
+    cloneCode = delegatedCode;
+    await assert.rejects(adapter.wallet_sendCalls(request), /outside the expected clone family/);
+    cloneCode = bytesToHex(cloneRuntime(implementation));
+    servedCore = "0xef01";
+    await assert.rejects(adapter.wallet_getCapabilities(EOA_ADDR), /delegation prefix/);
+    await assert.rejects(adapter.wallet_sendCalls(request), /delegation prefix/);
+    servedCore = coreCode;
+    servedScheme = delegatedCode;
+    await assert.rejects(adapter.wallet_getCapabilities(EOA_ADDR), /delegation prefix/);
+    await assert.rejects(adapter.wallet_sendCalls(request), /delegation prefix/);
+    servedScheme = schemeCode;
     installed = false;
     assert.deepEqual(await capabilities(), expected(false, false));
     assert.deepEqual(await adapter.wallet_getCapabilities(EOA_ADDR), {});
-    await assert.rejects(adapter.wallet_sendCalls({ version: EIP5792_VERSION, from: EOA_ADDR, chainId: CHAIN_BASE_SEPOLIA,
-      atomicRequired: true, calls: [{ to: TOKEN_20, minCallGas: 25000 }] }), /atomic execution is unavailable/);
+    await assert.rejects(adapter.wallet_sendCalls(request), (error: unknown) => {
+      assert.ok(error instanceof Eip5792RpcError);
+      assert.equal(error.rpcCode, 5760);
+      return true;
+    });
+    assert.equal(submissions, 2);
     migrated = false;
     assert.deepEqual(await capabilities(), expected(true, true));
     servedCore = "0x00";
@@ -1954,4 +2089,4 @@ describe("module-dependent capabilities", () => {
     reportedMode = 2n;
     await assert.rejects(capabilities(), /disagrees with state/);
   });
-});
+}

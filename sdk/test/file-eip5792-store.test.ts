@@ -9,6 +9,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setImmediate } from "node:timers/promises";
 
 import {
   type Eip1193Provider,
@@ -176,6 +177,8 @@ test("a corrupt or altered file is refused and left as it is", t => {
     "", "{", "null", "{}", "[]", raw.slice(0, -2), `${raw} `, raw.replace("/v1", "/v2"),
     raw.replace(callsHash, txHash), raw.replace('"status":100', '"status":200'),
     `{"schema":null,${raw.slice(1)}`, `${JSON.stringify({ ...parsed, extra: true })}\n`,
+    raw.replace('"bundle":{', '"bundle":{"__proto__":{"glauxPolluted":true},'),
+    raw.replace('"bundle":{', '"bundle":{"constructor":{"prototype":{"glauxPolluted":true}},'),
     `${JSON.stringify({ ...parsed, bundles: [parsed.bundles[0], parsed.bundles[0]] })}\n`,
   ]) {
     assert.notEqual(broken, raw);
@@ -192,6 +195,7 @@ test("a corrupt or altered file is refused and left as it is", t => {
     }
     assert.equal(readFileSync(path, "utf8"), broken);
     assert.equal(existsSync(`${path}.lock`), false);
+    assert.equal(Object.hasOwn(Object.prototype, "glauxPolluted"), false);
   }
 });
 
@@ -286,6 +290,52 @@ test("an adapter answers for a batch that an earlier adapter submitted", async t
   assert.equal((await restarted.wallet_getCallsStatus(id)).status, EIP5792_STATUS_OFFCHAIN_FAILURE);
   assert.equal(new FileEip5792Store(path).get(id)?.status, EIP5792_STATUS_OFFCHAIN_FAILURE);
   assert.equal(submissions, 1);
+});
+
+test("overlapping polls cannot replace a confirmed status with an older pending observation", async t => {
+  const store = new FileEip5792Store(storePath(t));
+  const baseProvider = pendingChain(() => 1_700_000_000n);
+  let startFirstRead!: () => void;
+  const firstRead = new Promise<void>(resolve => { startFirstRead = resolve; });
+  let finishFirstRead!: (value: null) => void;
+  const firstReceipt = new Promise<null>(resolve => { finishFirstRead = resolve; });
+  let receiptReads = 0;
+  let digest = ZERO_WORD;
+  const adapter = new GlauxEip5792Adapter({
+    chains: [{
+      chainId: CHAIN_ID, manifest, allowNonCanonical: true,
+      provider: { async request(req) {
+        if (req.method !== "eth_getTransactionReceipt") return baseProvider.request(req);
+        if (++receiptReads === 1) {
+          startFirstRead();
+          return firstReceipt;
+        }
+        return {
+          transactionHash: native.txHash, blockHash: ZERO_WORD, blockNumber: "0x65", gasUsed: "0x5208",
+          status: "0x1", logs: [{ address: account, topics: [digest], data: "0x" }],
+        };
+      } },
+    }],
+    bundleStore: store,
+    getAccountStatus: () => ({ anchored: true, birthPqFingerprints: 0 }),
+    sendNativeSpend: () => ({
+      txHash: native.txHash, submitterAddress: native.submitterAddress, nonce: native.nonce, validUntil: native.validUntil,
+    }),
+  });
+  const { id } = await adapter.wallet_sendCalls({
+    version: EIP5792_VERSION, from: account, chainId: CHAIN_ID, calls: [{ to: target, minCallGas: 50_000 }],
+  });
+  const bundle = adapter.getBundle(id);
+  assert.ok(bundle?.lane === "native");
+  digest = bundle.digest;
+  const older = adapter.wallet_getCallsStatus(id);
+  await firstRead;
+  const newer = adapter.wallet_getCallsStatus(id);
+  await setImmediate();
+  finishFirstRead(null);
+  assert.equal((await older).status, EIP5792_STATUS_PENDING);
+  assert.equal((await newer).status, EIP5792_STATUS_CONFIRMED);
+  assert.equal(store.get(id)?.status, EIP5792_STATUS_CONFIRMED);
 });
 
 test("an unreadable store stops a batch before it is submitted, and a failed save is retried", async t => {
