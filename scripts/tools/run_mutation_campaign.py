@@ -112,6 +112,7 @@ STARK = "src/modules/StarkBatchAggregator.sol"
 STARK_V2 = "src/modules/StarkBatchAggregatorV2.sol"
 FALCON = "src/modules/FalconSessionValidator.sol"
 DEFI_SESSION = "src/modules/GlauxDefiSessionValidator.sol"
+COA = "src/modules/GlauxCoA7579Validator.sol"
 ADAPTER = "src/modules/Glaux7579Adapter.sol"
 CLASSICAL_POLICY = "src/modules/GlauxClassicalPolicyModule.sol"
 CLASSICAL_VALIDATOR = "src/modules/GlauxClassicalPolicyValidator.sol"
@@ -137,6 +138,7 @@ STARK_TESTS = "test/modules/StarkBatchAggregatorProd.t.sol"
 STARK_V2_TESTS = "test/modules/StarkBatchAggregatorV2.t.sol"
 ADAPTER_TESTS = "test/modules/Glaux7579Adapter.t.sol"
 DEFI_SESSION_TESTS = "test/modules/GlauxDefiSessionValidator.t.sol"
+COA_TESTS = "test/modules/GlauxCoA7579Validator.t.sol"
 ADAPTER_AGGREGATOR_TESTS = "test/modules/Glaux7579AdapterAggregator.t.sol"
 CLASSICAL_POLICY_TESTS = "test/modules/GlauxClassicalPolicyModule.t.sol"
 CLASSICAL_VALIDATOR_TESTS = "test/GlauxClassicalPolicyValidator.t.sol"
@@ -1283,6 +1285,127 @@ CATALOG: tuple[Mutant, ...] = (
         test_path=STAGIONI_TESTS,
         test_contracts=("StagioniReservesTest",),
         test_names=("testMalformedTransferFromReturnRevertsFunding", "testFalseTransferFromRevertsFunding"),
+    ),
+    # ------------------------------------------------------------------------ GlauxCoA7579Validator
+    Mutant(
+        mutant_id="coa-max-op-fee",
+        path=COA,
+        original=_i(8, "if (!_withinFeeCap(op, config.maxOpFeeWei)) return SIG_VALIDATION_FAILED;"),
+        replacement="",
+        guard="every CoA rotation UserOperation caps the account's native fee",
+        test_path=COA_TESTS,
+        test_contracts=("CoaFeeCapTest",),
+        test_names=("test_rotationRejectsExcessivePreVerificationGas",),
+    ),
+    Mutant(
+        mutant_id="coa-constructor-pin",
+        path=COA,
+        original=_i(
+            8,
+            "if (!GlauxState.admissible(adapter, adapterHash) || !GlauxState.admissible(verifier, verifierHash)) {",
+        ),
+        replacement=_i(8, "if (!GlauxState.admissible(adapter, adapterHash)) {"),
+        guard="constructor pins both the adapter and the CoA policy verifier runtimes",
+        test_path=COA_TESTS,
+        test_contracts=("CoaInstallationTest",),
+        test_names=("test_constructorRequiresBothAdmissibleRuntimesAndModuleSurface",),
+    ),
+    Mutant(
+        mutant_id="coa-rotate-epoch",
+        path=COA,
+        original=_i(8, "if (expectedEpoch != config.epoch) revert InvalidEpoch();"),
+        replacement="",
+        guard="rotation execution rechecks the expected epoch",
+        test_path=COA_TESTS,
+        test_contracts=("CoaRoutingTest",),
+        test_names=("test_executionEpochRecheckRejectsSecondValidatedOperation",),
+    ),
+    Mutant(
+        mutant_id="coa-rotate-deadline",
+        path=COA,
+        original=_i(8, "if (validUntil == 0 || block.timestamp > validUntil) revert InvalidDeadline();"),
+        replacement=_i(8, "if (validUntil == 0) revert InvalidDeadline();"),
+        guard="rotation execution rejects expired deadlines",
+        test_path=COA_TESTS,
+        test_contracts=("CoaRoutingTest",),
+        test_names=("test_expiryIsReturnedToEntryPointAndEnforcedOnExecution",),
+    ),
+    Mutant(
+        mutant_id="coa-rotate-incumbent",
+        path=COA,
+        original=_i(8, "if (!_isIncumbent(config, oldHash)) revert InvalidIncumbent();"),
+        replacement="",
+        guard="rotation requires the presented incumbent roster to match the active policy hash",
+        test_path=COA_TESTS,
+        test_contracts=("CoaAuthorizationTest",),
+        test_names=("test_incumbentHashRejectsSubstitutedRoster",),
+    ),
+    Mutant(
+        mutant_id="coa-require-policy",
+        path=COA,
+        original=_i(8, "_requirePolicy(config, oldPolicy, newPolicy);"),
+        replacement="",
+        guard="rotation enforces the configured conservation-of-authority verifier verdict",
+        test_path=COA_TESTS,
+        test_contracts=("CoaPolicyTest",),
+        test_names=(
+            "test_safetyRejectsAuthorityExpansionWithWitness",
+            "test_exactDispatchReportsLostCoalitionAndAcceptsEquivalentReplacement",
+        ),
+    ),
+    Mutant(
+        mutant_id="coa-retained-key-domain",
+        path=COA,
+        original=_i(
+            16,
+            "if (incumbent.keys[i] == proposal.keys[j] && incumbent.domains[i] != proposal.domains[j])"
+            " return false;",
+        ),
+        replacement="",
+        guard="a retained key cannot move between domains across a rotation",
+        test_path=COA_TESTS,
+        test_contracts=("CoaAuthorizationTest",),
+        test_names=("test_retainedKeyCannotChangeDomainsEvenWithSameCoalitions",),
+    ),
+    Mutant(
+        mutant_id="coa-quorum-low-s",
+        path=COA,
+        original=_i(12, "if (uint256(s) > HALF_ORDER || (v != 27 && v != 28)) return false;"),
+        replacement=_i(12, "if (v != 27 && v != 28) return false;"),
+        guard="quorum signatures reject high-s malleability",
+        test_path=COA_TESTS,
+        test_contracts=("CoaAuthorizationTest",),
+        test_names=("test_rotationQuorumRejectsHighSBadVAndShortSignatures",),
+    ),
+    Mutant(
+        mutant_id="coa-verifier-pin",
+        path=COA,
+        original=_i(8, "if (!GlauxState.admissible(verifier, VERIFIER_HASH)) return (false, 0, 0);"),
+        replacement="",
+        guard="policy verification fails closed if the pinned verifier code changes",
+        test_path=COA_TESTS,
+        test_contracts=("CoaVerifierTest",),
+        test_names=("test_verifierCodePinIsRechecked",),
+    ),
+    Mutant(
+        mutant_id="coa-live-generation",
+        path=COA,
+        original=_i(8, "if (generation != configs[ns][msg.sender].generation) return 0;"),
+        replacement="",
+        guard="live namespace resolution requires the adapter generation to match the stored generation",
+        test_path=COA_TESTS,
+        test_contracts=("CoaLifecycleTest",),
+        test_names=("test_liveGenerationMustMatchStoredGeneration",),
+    ),
+    Mutant(
+        mutant_id="coa-account-upgraded",
+        path=COA,
+        original=_i(8, "if (!ok || result.length != 32 || uint256(bytes32(result)) & G.UPGRADED != 0) return false;"),
+        replacement=_i(8, "if (!ok || result.length != 32) return false;"),
+        guard="an upgraded core account loses live validator authority",
+        test_path=COA_TESTS,
+        test_contracts=("CoaLifecycleTest",),
+        test_names=("test_noLiveAuthorityAfterAdapterEpochChangeOrUpgrade",),
     ),
 )
 
