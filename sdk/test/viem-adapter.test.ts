@@ -961,6 +961,29 @@ describe("createGlauxBundlerClient", () => {
     });
   });
 
+  it("redacts numeric credentials and the raw text of query credentials, but not a chain id", async () => {
+    const numeric = "9081726354";
+    const rawQuery = "fixture+raw%2fvalue";
+    const bareQuery = "fixture-bare-value";
+    const url = `https://bundler.example.invalid/v2/11155111/rpc?${"api" + "key"}=${rawQuery}&${bareQuery}`;
+    const error = {
+      code: -32000,
+      message: `denied ${numeric}, ${rawQuery}, ${bareQuery} on chain 11155111`,
+      data: { chain: "11155111", echoed: [numeric, rawQuery, bareQuery] },
+    };
+    const fetch: GlauxFetch = async (_url, init) => {
+      const { id } = JSON.parse(init.body) as RpcRequest;
+      return { ok: true, status: 200, text: async () => JSON.stringify({ jsonrpc: "2.0", id, error }) };
+    };
+    for (const [name, value] of [["X-Api-Key", numeric], ["Authorization", `Bearer ${numeric}`]] as const) {
+      const client = createGlauxBundlerClient({ url, fetch, headers: { [name]: value } });
+      await assert.rejects(client.getSupportedEntryPoints(), fails("rpc", {
+        message: "eth_supportedEntryPoints was refused (-32000): denied ****, ****, **** on chain 11155111",
+        rpcData: { chain: "11155111", echoed: ["****", "****", "****"] },
+      }));
+    }
+  });
+
   it("refuses malformed answers", async () => {
     const entryPoints = (reply: Reply) =>
       bundler(() => assert.fail(), {}, { eth_supportedEntryPoints: reply }).client.getSupportedEntryPoints();

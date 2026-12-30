@@ -243,6 +243,7 @@ interface Runtime {
     readonly password: string;
     readonly pathname: string;
     readonly hash: string;
+    readonly search: string;
     readonly searchParams: { forEach(callback: (value: string, key: string) => void): void };
   };
   setTimeout(handler: () => void, milliseconds: number): unknown;
@@ -656,8 +657,10 @@ const GENERIC_TOKENS = new Set([
   "true", "false", "null",
 ]);
 
-function isRedactableToken(value: string, minLength: number): boolean {
-  return value.length >= minLength && !NUMERIC_TOKEN_PATTERN.test(value) && !GENERIC_TOKENS.has(value.toLowerCase());
+/** Digits alone may be a chain id, so they are redacted only where the endpoint or a header declares a secret. */
+function isRedactableToken(value: string, minLength: number, secret: boolean): boolean {
+  return value.length >= minLength && (secret || !NUMERIC_TOKEN_PATTERN.test(value)) &&
+    !GENERIC_TOKENS.has(value.toLowerCase());
 }
 
 function diagnosticRedactor(url: string, headers: Readonly<Record<string, string>>): (text: string) => string {
@@ -667,42 +670,45 @@ function diagnosticRedactor(url: string, headers: Readonly<Record<string, string
     values.add(`${endpoint.origin}${endpoint.pathname}`);
     values.add(endpoint.origin);
   }
-  const addToken = (value: string, minLength: number): void => {
-    if (isRedactableToken(value, minLength)) {
+  const addToken = (value: string, minLength: number, secret = false): void => {
+    if (isRedactableToken(value, minLength, secret)) {
       values.add(value);
     }
     try {
       const decoded = decodeURIComponent(value);
-      if (isRedactableToken(decoded, minLength)) {
+      if (isRedactableToken(decoded, minLength, secret)) {
         values.add(decoded);
       }
     } catch {
       // The literal value still needs redaction when it qualifies.
     }
   };
-  addToken(endpoint.username, 6);
-  addToken(endpoint.password, 6);
+  addToken(endpoint.username, 6, true);
+  addToken(endpoint.password, 6, true);
   addToken(endpoint.hash.slice(1), 8);
   for (const segment of endpoint.pathname.split("/")) {
     addToken(segment, 12);
   }
   endpoint.searchParams.forEach((value, key) => {
-    const minLength = SECRET_KEY_PATTERN.test(key) ? 6 : 8;
-    addToken(value, minLength);
-    const encoded = encodeURIComponent(value);
-    if (isRedactableToken(encoded, minLength)) {
-      values.add(encoded);
-    }
+    const secret = SECRET_KEY_PATTERN.test(key);
+    addToken(value, secret ? 6 : 8, secret);
+    addToken(encodeURIComponent(value), secret ? 6 : 8, secret);
   });
+  // `searchParams` turns `+` into a space, normalizes escapes and reads a bare `?token` as a name with no value.
+  for (const part of endpoint.search.slice(1).split("&")) {
+    const separator = part.indexOf("=");
+    const secret = separator !== -1 && SECRET_KEY_PATTERN.test(part.slice(0, separator));
+    addToken(part.slice(separator + 1), secret ? 6 : 8, secret);
+  }
   for (const [name, rawValue] of Object.entries(headers)) {
     if (NON_SECRET_HEADERS.has(name)) {
       continue;
     }
     const value = rawValue.trim();
-    const minLength = AUTH_HEADERS.has(name) || SECRET_KEY_PATTERN.test(name) ? 6 : 8;
-    addToken(value, minLength);
+    const secret = AUTH_HEADERS.has(name) || SECRET_KEY_PATTERN.test(name);
+    addToken(value, secret ? 6 : 8, secret);
     if (name === "authorization" || name === "proxy-authorization") {
-      addToken(value.replace(/^\S+\s+/, "").trim(), 6);
+      addToken(value.replace(/^\S+\s+/, "").trim(), 6, true);
     }
   }
   const alternatives = [...values].sort((a, b) => b.length - a.length)
