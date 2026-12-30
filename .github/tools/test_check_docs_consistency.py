@@ -1754,6 +1754,7 @@ class ReleaseCoherenceTests(unittest.TestCase):
             "Retain the address because both discovery scans exclude `MODE_PQ` copies.",
             "**Chain discovery** finds an unknown address; it works only for hybrid copies with `MODE_PQ` clear.",
             "Key-based discovery excludes copies with `UPGRADED` set.",
+            "Discovery clients apply [§7.9](spec/spec-part-03.md#79-recovery), including `MODE_PQ` clear and history.",
         ):
             with self.subTest(stale=stale):
                 self.assert_stale_claim("docs/client-guidance.md", stale, valid)

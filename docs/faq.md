@@ -108,7 +108,7 @@ Give any compatible client two usable keys in the active group plus the account 
 
 ### Do I really need only two keys, and can two signing devices alone find an unknown account address?
 
-Two keys provide signing authority, not missing history. Hybrid accounts emit `Discover(bytes32 indexed slotHash)` on creation and on classical `REPLACE`/`ADD` so a holder of one current classical key can query `eth_getLogs` without a full-chain `topic0` scan, while native `n = 0` and `MODE_PQ` accounts emit no `Discover` and still require the retained address or `BirthSegment`.
+Two keys provide signing authority, not missing history. Hybrid accounts emit `Discover(bytes32 indexed slotHash)` on creation and on classical `REPLACE`/`ADD` so a holder of one current classical key can query `eth_getLogs` without a full-chain `topic0` scan, while native `n = 0` and `MODE_PQ` accounts emit no `Discover` and still require the retained address or `BirthSegment`. Upgraded copies require the same locator because key-based discovery rejects them.
 
 Because any contract or installed `DELEGATECALL` module can forge `Discover` logs, clients must verify every candidate's clone bytecode, state word (`ANCHORED` set and both `MODE_PQ` and `UPGRADED` clear), and signed transaction calldata before trusting or displaying it; see the exact three-step check in [verify `Discover` candidates](client-guidance.md#12-verify-discover-candidates-before-trusting-them).
 

@@ -192,7 +192,8 @@ DISCOVERY_COPY_RE = re.compile(
 )
 DISCOVERY_MODE_RE = re.compile(
     r"\bdiscovery(?: scans?)? excludes? (?:copies (?:in|with) )?(?:MODE_PQ|UPGRADED)\b"
-    r"|\bworks only for hybrid copies with (?:both )?(?:MODE_PQ|UPGRADED)\b",
+    r"|\bworks only for hybrid copies with (?:both )?(?:MODE_PQ|UPGRADED)\b"
+    r"|\bdiscovery clients?\b.*\bincluding (?:MODE_PQ|UPGRADED) clear\b",
     re.IGNORECASE,
 )
 DISCOVERY_BOTH_MODES_RE = re.compile(
