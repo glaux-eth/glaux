@@ -352,11 +352,13 @@ def _check_content(path: str, data: bytes, files: dict[str, bytes]) -> None:
     assets: list[str] = []
     scripts: list[tuple[str, bool, bool]] = []
     if path.endswith(".html"):
-        if AMBIGUOUS_COMMENT.search(text):
-            raise InputError(f"AMBIGUOUS_COMMENT: {path!r} has a comment that HTML parsers can end at different places")
         documents = [(text.removeprefix("\ufeff"), True)]
         while documents:
             document, main_page = documents.pop()
+            if AMBIGUOUS_COMMENT.search(document):
+                raise InputError(
+                    f"AMBIGUOUS_COMMENT: {path!r} has a comment that HTML parsers can end at different places"
+                )
             parser = _PageReferences(main_page=main_page)
             parser.feed(document)
             parser.close()

@@ -15,6 +15,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from html import escape
 from pathlib import Path
 
 from scripts.tools import package_recovery_web as tool
@@ -136,11 +137,12 @@ class BuildTest(_TempCase):
             data = bytes(index % 251 for index in range(size))
             self.assertEqual(gzip.decompress(tool._gzip_stored(data)), data)
 
-    def assert_refused(self, code: str) -> None:
-        result = _run("build", "--root", self.root, "--out-dir", self.tmp / "out", "--json")
+    def assert_refused(self, code: str, *, out: str = "out") -> None:
+        out_dir = self.tmp / out
+        result = _run("build", "--root", self.root, "--out-dir", out_dir, "--json")
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertTrue(json.loads(result.stdout)["error"].startswith(code), result.stdout)
-        self.assertFalse((self.tmp / "out").exists())
+        self.assertFalse(out_dir.exists())
 
     def test_refuses_symlink(self) -> None:
         (self.app / "lib" / "link.js").symlink_to(self.app / "app.mjs")
@@ -272,11 +274,18 @@ class BuildTest(_TempCase):
 
     def test_refuses_comments_that_parsers_end_differently(self) -> None:
         # In the first case a browser still reads the policy as part of the comment.
-        for markup in ("<!-- -- >", "<!-->", "<!--->", "<!-- --!>", "<![CDATA[>"):
-            with self.subTest(markup=markup):
+        comments = ("<!-- -- >", "<!-->", "<!--->", "<!-- --!>", "<![CDATA[>")
+        for index, markup in enumerate(comments):
+            with self.subTest(markup=markup, document="page"):
                 html = FILES["index.html"].replace(PAGE_CSP, f"{markup}{PAGE_CSP}<!-- -->")
                 (self.app / "index.html").write_text(html, encoding="utf-8")
                 self.assert_refused("AMBIGUOUS_COMMENT")
+            with self.subTest(markup=markup, document="srcdoc"):
+                srcdoc = escape(f"{markup}<span>Offline</span><!-- -->")
+                iframe = f'<iframe srcdoc="{srcdoc}"></iframe>'
+                html = FILES["index.html"].replace("</body>", f"{iframe}</body>")
+                (self.app / "index.html").write_text(html, encoding="utf-8")
+                self.assert_refused("AMBIGUOUS_COMMENT", out=f"srcdoc-{index}")
 
     def test_refuses_external_resources(self) -> None:
         cases = {
