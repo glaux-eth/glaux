@@ -550,7 +550,10 @@ async function reconstruct(record: Fields): Promise<ChainAccountView> {
   return view;
 }
 
-/** The history of `account` at the block `scan` is pinned to, checked against the clone there. */
+/**
+ * The history of `account` at the block `scan` is pinned to, checked against the clone there.
+ * In `classicalOnly` mode, require `ANCHORED` set and both `MODE_PQ` and `UPGRADED` clear before reading history.
+ */
 async function readHistory(
   scan: Scan,
   account: Address,
@@ -558,8 +561,8 @@ async function readHistory(
 ): Promise<{ view: ChainAccountView; slotHashes: readonly Hex32[] }> {
   const { provider, deployment, pinned } = scan;
   const liveState = await verifyCloneAtBlock(provider, account, deployment, scan.trustedManifest, scan.blockTag);
-  if (classicalOnly && (!liveState.anchored || liveState.modePq)) {
-    throw new CommitmentError("discovery requires an anchored account in classical mode");
+  if (classicalOnly && (!liveState.anchored || liveState.modePq || liveState.upgraded)) {
+    throw new CommitmentError("discovery requires an anchored, non-upgraded account in classical mode");
   }
   const topics = [[TOPIC_CONFIGURED, TOPIC_KEY_CHANGED, TOPIC_PQ_CHANGED, EVENT_UPGRADED]];
   let lastUpgrade: UpgradedEvent | undefined;
@@ -908,7 +911,8 @@ async function openDiscovery(options: unknown): Promise<{ scan: Scan; record: Fi
 }
 
 /**
- * Every verified clone that emitted a `Configured` event opening its own address. A spoofer is only counted.
+ * Every verified clone that emitted a `Configured` event opening its own address. At the pinned block, the clone
+ * must have `ANCHORED` set and both `MODE_PQ` and `UPGRADED` clear.
  *
  * `rejectedCount` counts emitters, not events: an address that emitted several `Configured` events that do not
  * authenticate it, such as the `publishConfig` events of an account whose configuration moved since its birth,
@@ -962,7 +966,10 @@ export async function discoverAccountsByTopic0(options: DiscoverOptions): Promis
   return { chainId, blockNumber, blockHash, candidates, metrics };
 }
 
-/** Every verified classical clone that emitted `Discover` for a requested slot hash it still holds. */
+/**
+ * Every verified clone that emitted `Discover` for a requested slot hash it still holds. At the pinned block,
+ * the clone must have `ANCHORED` set and both `MODE_PQ` and `UPGRADED` clear.
+ */
 export async function discoverAccountsBySlotHash(options: DiscoverOptions): Promise<SlotHashDiscoveryResult> {
   const { scan, record, max } = await openDiscovery(options);
   if (!Array.isArray(record.slotHashes) || record.slotHashes.length === 0) {
@@ -1030,7 +1037,8 @@ export async function discoverAccountsBySlotHash(options: DiscoverOptions): Prom
 
 /**
  * The view of one account: `options.account` when given, else the verified clone that matches the most of
- * `options.slotHashes`. Refuses a tie or a search with more authenticated matches than `maxCandidates`.
+ * `options.slotHashes`. Slot-hash lookup requires `ANCHORED` set and both `MODE_PQ` and `UPGRADED` clear.
+ * Refuses a tie or a search with more authenticated matches than `maxCandidates`.
  */
 export async function discoverAccount(
   options: Omit<DiscoverOptions, "slotHashes"> & { readonly account?: Address; readonly slotHashes?: readonly BytesLike[] },
