@@ -1,6 +1,6 @@
 # Security Policy
 
-This policy covers the glaux contracts, the reference tooling and `@glaux-eth/sdk` in this repository. The current release, its deployment records and its audit status are summarized in the [README status](README.md#status). The core contracts, their `codehash.lock` entries and `deploy/glaux-k1-testnet-candidate.json` are frozen at `v0.6.0` (`d7dfcb46`, `canonical: false`) and deployed across four Tier 1 Sepolia testnets (Ethereum, Arbitrum, Base and OP Sepolia on 2026-12-17, following the earlier 2026-12-10 `v0.4.0` broadcasts on three networks).
+This policy covers the glaux contracts, the reference tooling and `@glaux-eth/sdk` in this repository. The current release, its deployment records and its audit status are summarized in the [README status](README.md#status). The [k1 deployment manifest](deploy/glaux-k1-testnet-candidate.json) records the frozen `v0.6.0` core (`d7dfcb46`, `canonical: false`), deployed on 2026-12-17 across four Tier 1 Sepolia testnets (Ethereum, Arbitrum, Base and OP Sepolia), following the earlier 2026-12-10 `v0.4.0` broadcasts on three networks. The [k2 manifest](deploy/glaux-k2-testnet-candidate.json) and [`codehash.lock`](codehash.lock) record the local `v0.15.0` candidate and its build pins.
 
 ## Supported versions
 

@@ -12,8 +12,8 @@ See the [historical deployment record](#public-testnet-candidate-deployment-cano
 
 | Level | Meaning |
 |---|---|
-| **Specified** | Defined in the normative [Specification](spec/README.md) for the `v0.14.0` candidate with its frozen `v0.6.0` core. |
-| **Exercised in local test bench** | Compiled and tested in Foundry/Python with constructor pins that bind the deterministic NICK CREATE2 addresses of a testnet-qualification candidate (`deploy/glaux-k1-testnet-candidate.json`; `codehash.lock` records `canonical: false`; this is not a canonical deployment), subject to documented CI exclusions. |
+| **Specified** | Defined in the normative [Specification](spec/README.md), which covers the protocol for the local `v0.15.0` (`k2`) candidate. |
+| **Exercised in local test bench** | Foundry and Python checks cover the local `v0.15.0` (`k2`) candidate, subject to documented CI exclusions. The [k2 manifest](../deploy/glaux-k2-testnet-candidate.json) records deterministic NICK CREATE2 addresses and constructor pins, and [`codehash.lock`](../codehash.lock) records the build pins (`canonical: false`). The [k1 manifest](../deploy/glaux-k1-testnet-candidate.json) records the live `v0.6.0` testnet deployments. |
 | **Reproduced independently** | Demonstrated end to end from a clean environment by a separately implemented client or external comparison fixture with pinned commit and inputs. |
 | **Qualified on real devices/networks** | Measured and verified on real commercial signing hardware, public networks, and bundlers under the release qualification criteria ([Specification §4.4](spec/spec-part-01.md#44-network-and-release-qualification), [§9](spec/spec-part-03.md#9-device-compatibility)). |
 

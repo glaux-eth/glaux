@@ -2240,6 +2240,33 @@ describe("encrypted backups", () => {
     assert.equal((await open(backup, passphrase)).text, PLAINTEXT);
   });
 
+  // The SDK vector includes a ligature that NFKD expands and NFD preserves.
+  const nfc = "Caf\u00e9 \ufb01reflies orbit the harbor";
+  const nfd = nfc.normalize("NFD");
+  const nfkd = nfc.normalize("NFKD");
+
+  test("NFKD backups open with NFC, NFD and NFKD spellings", async () => {
+    const backup = seal(PLAINTEXT, { passphrase: nfkd });
+    for (const entered of [nfc, nfd, nfkd]) {
+      assert.deepEqual(await open(backup, entered), { account: ACCOUNT, text: PLAINTEXT });
+    }
+  });
+
+  test("legacy NFD backups open with the exact original spelling", async () => {
+    const backup = seal(PLAINTEXT, { passphrase: nfd });
+    assert.deepEqual(await open(backup, nfd), { account: ACCOUNT, text: PLAINTEXT });
+  });
+
+  test("legacy NFC backups open with the NFD spelling", async () => {
+    const backup = seal(PLAINTEXT, { passphrase: nfc });
+    assert.deepEqual(await open(backup, nfd), { account: ACCOUNT, text: PLAINTEXT });
+  });
+
+  test("NFKD backups reject an NFC passphrase with an extra space", async () => {
+    const backup = seal(PLAINTEXT, { passphrase: nfkd });
+    await assert.rejects(open(backup, nfc + " "), redacted("backup-authentication"));
+  });
+
   test("a wrong passphrase or any changed field opens nothing", async () => {
     const backup = seal();
     await assert.rejects(open(backup, PASSPHRASE + " "), redacted("backup-authentication"));

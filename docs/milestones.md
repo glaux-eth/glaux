@@ -73,7 +73,7 @@ The table tracks open and in-progress workstreams since `v0.1.0` alongside avail
 
 ## Before any mainnet use
 
-[`codehash.lock`](../codehash.lock) pins the frozen core and opt-in contracts for reproducible builds. The [candidate manifest](../deploy/glaux-k1-testnet-candidate.json) and its salts and constructor pins serve testnet qualification only. The post-audit ceremony will establish canonical salts, literals and addresses. Mainnet use requires all pre-mainnet items in the [roadmap](#open-items-after-v010) and [verification matrix](evidence.md#verification-matrix), including the following checks.
+[`codehash.lock`](../codehash.lock) pins the local `v0.15.0` (`k2`) core and opt-in contracts for reproducible builds. The [k2 manifest](../deploy/glaux-k2-testnet-candidate.json) records local salts and constructor pins for testnet qualification. The [k1 manifest](../deploy/glaux-k1-testnet-candidate.json) records the live `v0.6.0` testnet deployments. The post-audit ceremony will establish canonical salts, literals and addresses. Mainnet use requires all pre-mainnet items in the [roadmap](#open-items-after-v010) and [verification matrix](evidence.md#verification-matrix), including the following checks.
 
 1. Residual quorum assurance for correlated or third-party keys.
 2. Remaining fault injection, mutation testing, and long fuzzing campaigns recorded per commit.

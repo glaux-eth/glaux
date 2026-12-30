@@ -4,7 +4,7 @@ This page is the technical reference for `@glaux-eth/sdk`, the TypeScript client
 
 ## Package
 
-The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.14.0`. It targets the frozen `v0.6.0` core and supports the opt-in `src/modules/` suite, including `@glaux-eth/sdk/viem`, `FileEip5792Store`, `FileCapsuleStore`, EIP-8141 helpers, `coaLint`, `coaGate`, `stagioni`, `capabilityFragments`, `defiSession`, `pqSeed`, `webauthnPqcCose`, `ensipPqDiscovery`, log-free recovery capsules, and the offline `pq-recovery` CLI. The [specification](spec/README.md) defines the core wire formats.
+The MIT-licensed `@glaux-eth/sdk` package in this checkout is version `0.14.0`. The SDK exposes deployment manifests for the live `v0.6.0` (`k1`) core and the local `v0.15.0` (`k2`) candidate through `TESTNET_CANDIDATE_MANIFESTS`. It supports the opt-in `src/modules/` suite, including `@glaux-eth/sdk/viem`, `FileEip5792Store`, `FileCapsuleStore`, EIP-8141 helpers, `coaLint`, `coaGate`, `stagioni`, `capabilityFragments`, `defiSession`, `pqSeed`, `webauthnPqcCose`, `ensipPqDiscovery`, log-free recovery capsules, and the offline `pq-recovery` CLI. The [specification](spec/README.md) defines the core wire formats.
 
 The initial npm package `@glaux-eth/sdk` `0.1.0-alpha.0` shipped with repository release `v0.4.0`. Version `0.12.0` shipped on npm under both `latest` and `alpha` dist-tags (initially published under `alpha` on 2026-12-21 and promoted to `latest` on 2026-12-22; install with `npm install @glaux-eth/sdk`, or pin `npm install @glaux-eth/sdk@0.12.0`); publication of `0.14.0` to npm remains pending. To build `0.14.0` from this checkout, use the commands below.
 

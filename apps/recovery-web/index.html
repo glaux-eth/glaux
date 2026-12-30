@@ -169,7 +169,8 @@
             <div id="backup" hidden>
               <p class="note info">
                 This is an encrypted backup. It is decrypted here, in this page. Neither the file nor the passphrase is
-                sent or stored.
+                sent or stored. Passphrase decryption tries NFKD first, followed by the original spelling and NFC
+                when distinct, for compatibility with older backups.
               </p>
               <label class="field"
                 ><span>Backup passphrase</span
@@ -205,8 +206,9 @@
       <section id="panel-deployment" class="panel">
         <h2><span class="number">4</span> Deployment check</h2>
         <p>
-          Hashes the code of the six v0.6.0 contracts on the network in panel 1 and compares it with the values pinned
-          in this app. The v0.6.0 deployment is a testnet candidate. It may be replaced.
+          This app pins the six deployed v0.6.0 (k1) testnet contracts. The v0.15.0 (k2) candidate has no recorded
+          deployment and changes the GlauxCold, GlauxAccount and GlauxEntry addresses. Deployment checks and
+          transaction planning support k1 only.
         </p>
         <fieldset data-app disabled>
           <div class="actions"><button id="verify" type="button">Check deployment</button></div>
@@ -251,9 +253,14 @@
       <section id="panel-sign" class="panel">
         <h2><span class="number">6</span> Sign with two keys</h2>
         <p>
-          Changes the account's keys, or signs a spend for the network in panel 1, with two keys the account still
-          has: a wallet account or a passkey. Your wallet or authenticator keeps the key. Nothing is sent from this
-          panel. Signing needs <code>https</code> or <code>localhost</code>.
+          Sign a key change valid on every chain or a spend for the network in panel 1. Both require two votes from
+          current keys. Your wallet or authenticator keeps the key. Nothing is sent from this panel. Signing needs
+          <code>https</code> or <code>localhost</code>.
+        </p>
+        <p class="muted">
+          <code>REPLACE</code> changes one key. <code>ADD</code> activates seat 3 as the fourth key. Both require
+          proof of possession of the new key. <code>REMOVE</code> removes seat 3 without an incoming proof, leaving
+          three keys. Any of these signed blocks can go to panel 3.
         </p>
         <form id="sign-form">
           <fieldset data-app disabled>
@@ -403,8 +410,12 @@
         </p>
         <p class="muted">
           Enter your account in panel 1 first: a capsule made for any other account is then refused. Without an account
-          there, the capsule itself names the account that is read. A capsule that uses another deployment than the pinned
-          v0.6.0 one is never reported as fresh.
+          there, the capsule itself names the account that is read.
+        </p>
+        <p class="muted">
+          A self-consistent k2 capsule can be inspected structurally. Its deployment is unpinned, so even a matching
+          chain read is reported as <code>live_unconfirmed</code> at best, never <code>live_fresh</code>. Its
+          descriptor cannot be used for transaction planning.
         </p>
         <form id="capsule-form">
           <fieldset data-app disabled>

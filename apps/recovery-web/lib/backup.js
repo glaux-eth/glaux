@@ -71,6 +71,15 @@
     return { ...backup, salt: strictHex(value.salt, "backup.salt", { bytes: 16 }), iterations };
   }
 
+  function backupCandidates(kdf, secret) {
+    if (kdf === "raw-aes256-gcm") return [secret];
+    if (typeof secret !== "string" || secret === "") fail("missing-passphrase", "backup: enter the passphrase of this file");
+    // With the u flag this only matches half of a surrogate pair, which has no UTF-8 form.
+    if (/[\uD800-\uDFFF]/u.test(secret)) fail("bad-passphrase", "backup: the passphrase is not valid Unicode text");
+    // Current SDK backups use NFKD. Older backups used the UTF-8 spelling entered at creation.
+    return new Set([secret.normalize("NFKD"), secret, secret.normalize("NFC")]);
+  }
+
   async function backupKey(subtle, { kdf, salt, iterations }, secret) {
     if (kdf === "raw-aes256-gcm") {
       const isBytes = ArrayBuffer.isView(secret) && Object.prototype.toString.call(secret) === "[object Uint8Array]";
@@ -84,17 +93,34 @@
         copy.fill(0);
       }
     }
-    if (typeof secret !== "string" || secret === "") fail("missing-passphrase", "backup: enter the passphrase of this file");
-    // With the u flag this only matches half of a surrogate pair, which has no UTF-8 form.
-    if (/[\uD800-\uDFFF]/u.test(secret)) fail("bad-passphrase", "backup: the passphrase is not valid Unicode text");
+    const derivation = { name: "PBKDF2", hash: "SHA-256", salt: hexToBytes(salt), iterations };
     const copy = G.utf8(secret);
     try {
       const material = await subtle.importKey("raw", copy, "PBKDF2", false, ["deriveKey"]);
-      const derivation = { name: "PBKDF2", hash: "SHA-256", salt: hexToBytes(salt), iterations };
       return await subtle.deriveKey(derivation, material, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
     } finally {
       copy.fill(0);
+      derivation.salt.fill(0);
     }
+  }
+
+  async function decryptBytes(subtle, backup, candidates, algorithm, ciphertext) {
+    for (const candidate of candidates) {
+      let key;
+      try {
+        key = await backupKey(subtle, backup, candidate);
+      } catch (error) {
+        if (error instanceof G.InputError) throw error;
+        fail("backup-key", "backup: the browser could not prepare the decryption key");
+      }
+      try {
+        return await subtle.decrypt(algorithm, key, ciphertext);
+      } catch (error) {
+        // WebCrypto reports an AES-GCM tag mismatch as OperationError.
+        if (error?.name !== "OperationError") break;
+      }
+    }
+    fail("backup-authentication", "backup: wrong passphrase, or the file was changed. Nothing was decrypted");
   }
 
   /** After the planner checks the schema, all strings except fixed names must be lowercase hex. */
@@ -140,33 +166,27 @@
     if (!subtle) {
       fail("no-webcrypto", "this browser offers no WebCrypto here. Open the page over https, from localhost or from disk");
     }
-    let key;
-    try {
-      key = await backupKey(subtle, backup, secret);
-    } catch (error) {
-      if (error instanceof G.InputError) throw error;
-      fail("backup-key", "backup: the browser could not prepare the decryption key");
-    }
+    const candidates = backupCandidates(backup.kdf, secret);
     const algorithm = {
       name: "AES-GCM",
       tagLength: 128,
       iv: hexToBytes(backup.iv),
       additionalData: G.utf8(`${G.BACKUP_SCHEMA}:${backup.account}`),
     };
+    const ciphertext = hexToBytes(backup.ciphertext, { maxBytes: MAX_BACKUP_CHARS });
     let plaintext;
     try {
-      plaintext = new Uint8Array(await subtle.decrypt(algorithm, key, hexToBytes(backup.ciphertext, { maxBytes: MAX_BACKUP_CHARS })));
-    } catch {
-      fail("backup-authentication", "backup: wrong passphrase, or the file was changed. Nothing was decrypted");
-    }
-    try {
+      plaintext = new Uint8Array(await decryptBytes(subtle, backup, candidates, algorithm, ciphertext));
       const descriptor = readPlaintext(plaintext);
       if (descriptor.account !== backup.account) {
         fail("other-account", "backup: the descriptor inside belongs to another account than the file names");
       }
       return descriptor;
     } finally {
-      plaintext.fill(0);
+      plaintext?.fill(0);
+      ciphertext.fill(0);
+      algorithm.iv.fill(0);
+      algorithm.additionalData.fill(0);
     }
   }
 
