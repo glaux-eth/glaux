@@ -458,7 +458,7 @@ export function planMultichainFanout(
   const explicit = migraCalldata === undefined ? undefined : assertHex(migraCalldata, "options.migraCalldata");
   const timestamp = now === undefined ? undefined : toUint(now, 40, "options.now");
   const copies = readPlainArray(targets, "targets").map(readTarget);
-  if (new Set(copies.map(copy => copy.chainId)).size !== copies.length) throw new CodecError("duplicate chainId in targets");
+  if (new Set(copies.map(copy => copy.chainId)).size !== copies.length) throw new CodecError("Duplicate chainId in targets");
   const history = validatedRecoveryTimeline(descriptor, manifest, explicit);
   const migration = eagerMigra || explicit !== undefined ?
     prepareMigration(history, explicit) : undefined;

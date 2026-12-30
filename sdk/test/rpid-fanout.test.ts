@@ -149,7 +149,8 @@ test("signed module forks share the classical commitment but require distinct ob
 test("fanout refuses duplicate chains, inherited fields and non-data target entries", async () => {
   const { descriptor } = await signedBirth();
   const fresh = { ...anchored, anchored: false };
-  assert.throws(() => planMultichainFanout(descriptor, [anchored, fresh]), /duplicate chainId/);
+  assert.throws(() => planMultichainFanout(descriptor, [anchored, fresh]),
+    { name: "CodecError", message: "Duplicate chainId in targets" });
   assert.throws(() => planMultichainFanout(descriptor, [Object.create(anchored)]), CodecError);
   assert.throws(() => planMultichainFanout(descriptor, [anchored], Object.create({ eagerMigra: true })), CodecError);
   const sparse = new Array<MultichainCopyStatus>(1);
