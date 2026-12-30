@@ -133,7 +133,7 @@ Permanent design boundaries of the contract layer:
 - **Lagging networks and equivocation.** Old keys remain valid on lagging networks until undelivered changes arrive, and signing two conflicting changes at the same `updateNonce` forks the account across networks.
 - **Post-quantum scope.** Formal QROM analysis remains open; on hybrid accounts, classical keys can still spend until `MIGRA` lands on each network (native `n = 0` accounts eliminate that window from block 0).
 - **Active opt-in modules.** Modules are off by default, but an active delegated module runs in the account's storage context and can move funds until revoked.
-- **Chain history, discovery data, and native gas.** Server-free recovery requires the account address or `BirthSegment` (without a locator or a surviving classical key, discovery falls back to a full-chain `topic0` scan and clone verification; native `n = 0` accounts emit no `Discover` logs, and key-based discovery excludes migrated copies), accessible chain history or saved public artifacts, usable signers, and native gas on the target network.
+- **Chain history, discovery data, and native gas.** Server-free recovery requires the account address or `BirthSegment` (without a locator or a surviving classical key, discovery falls back to a full-chain `topic0` scan and clone verification; native `n = 0` accounts emit no `Discover` logs, and key-based discovery excludes migrated and upgraded copies), accessible chain history or saved public artifacts, usable signers, and native gas on the target network.
 
 Full boundary details live in [docs/threat-model.md](docs/threat-model.md) and [docs/client-guidance.md](docs/client-guidance.md).
 
