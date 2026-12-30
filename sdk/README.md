@@ -10,8 +10,19 @@ The full technical reference is in [docs/sdk.md](https://github.com/glaux-eth/gl
 
 ## Installation
 
+On npm, the `latest` tag for `@glaux-eth/sdk` points to `0.12.0`.
+
 ```bash
-npm install @glaux-eth/sdk
+npm install @glaux-eth/sdk@0.12.0
+```
+
+Build the SDK from the `v0.14.0` tag while npm publication of `0.14.0` is pending.
+
+```bash
+git clone --branch v0.14.0 --depth 1 https://github.com/glaux-eth/glaux.git
+cd glaux/sdk
+npm ci --ignore-scripts
+npm run build
 ```
 
 This MIT-licensed package is prepared at version `0.14.0` in this repository. npm currently serves `0.12.0` under `latest` and `alpha` until `0.14.0` is published. For `0.14.0` APIs, build from source as described in [Development](#development). Pin an exact version in production builds. The standalone Solidity SLH-DSA verifier is a separate package:
@@ -28,7 +39,7 @@ Node.js 20 or later. The package is dual ESM + CommonJS with TypeScript declarat
 | `@glaux-eth/sdk/viem` | A viem-compatible smart account and a `fetch` bundler client. viem is not a dependency. |
 | `@glaux-eth/sdk/node` | `FileJournalStore`, `FileEip5792Store`, and `FileCapsuleStore`, three durable stores for Node.js. |
 
-SDK version `0.14.0` includes `@glaux-eth/sdk/viem`, `FileEip5792Store`, `FileCapsuleStore`, EIP-8141 helpers, `coaLint`, `coaGate`, `stagioni`, `capabilityFragments`, `defiSession`, `pqSeed`, `webauthnPqcCose`, `ensipPqDiscovery`, log-free recovery capsules, and the offline `pq-recovery` CLI. To build from source, see [Development](#development).
+SDK version `0.14.0` includes `@glaux-eth/sdk/viem`, `FileEip5792Store`, `FileCapsuleStore`, EIP-8141 helpers, `coaLint`, `coaGate`, `stagioni`, `capabilityFragments`, `defiSession`, `pqSeed`, `webauthnPqcCose`, `ensipPqDiscovery`, log-free recovery capsules, and the offline [`pq-recovery` CLI](#post-quantum-recovery-cli). See [Development](#development) for checks and tests.
 
 ## Quickstart
 
@@ -114,7 +125,8 @@ node --import tsx examples/multi-testnet-demo.ts
 | Passkey independence | `auditPasskeyRpIds` groups slots sharing a relying-party hash from a hostname or WebAuthn authenticator data. `assertNoCorrelatedRpIds` enforces the result. |
 | WebAuthn credential codecs (`webauthnPqcCose`) | `parseAttestationObject` and `parseAuthenticatorData` extract RFC 9964 ML-DSA-44/65/87 and ES256 public keys with strict CBOR, COSE and backup flag checks. `encodeSpkiDerMlDsa` wraps ML-DSA keys for RFC 9881 verification tools. `es256DerToRaw` produces EIP-7951 `r\|\|s` bytes, normalizes high `s` by default, and accepts `{ rejectHighS: true }` for a strict low-`s` policy. Failures throw `CborError` or `WebAuthnError`, both outside `GlauxError`. `parseAttestationObject` and `parseAuthenticatorData` take `{ requireAttestedCredential?: boolean }`, `true` by default. |
 | Independent clear signing | `inspectAccountCalldata` displays operation details, amounts, spenders and risks. `verifyClearSigningIntent` compares the selector and digest against independent expectations using the signing context supplied by the caller. |
-| Post-quantum daily modules | `encodeDailyAuthorization` encodes the EIP-712 struct and `hashDailyAuthorization` computes the digest used by `GlauxPqDailyModule`. `buildDailyAuthorization` takes the packed gas fields and returns both, along with `gasHash` and execution calldata. `hashDailyCalls`, `hashDailyAssetLimits` and `hashDailySignerSet` produce its commitments, and `evaluateFeeCap` applies the wallet fee ceiling. The CLI command is `glaux-sdk daily-auth`. The `pqPolicy` module builds `GlauxPqPolicyModule` inputs, and the `starkBatch` module reproduces `StarkBatchAggregator` commitments and signature framing. The daily and policy modules, `Glaux8151VouchModule` and `Glaux7579Adapter` occupy the account's `MODULE_SLOT` one at a time. `FalconSessionValidator` is an ERC-7579 validator inside the adapter, and `StarkBatchAggregator` is an external ERC-7766 aggregator. `compute7579BootstrapPolicyHash` and `checkModuleCode` supply the adapter policy hash and module code hash that a module triple commits. |
+| Post-quantum daily modules | `encodeDailyAuthorization` encodes the EIP-712 struct and `hashDailyAuthorization` computes the digest used by `GlauxPqDailyModule`. `buildDailyAuthorization` takes the packed gas fields and returns both, along with `gasHash` and execution calldata. `hashDailyCalls`, `hashDailyAssetLimits` and `hashDailySignerSet` produce its commitments, and `evaluateFeeCap` applies the wallet fee ceiling. The CLI command is `glaux-sdk daily-auth`. The `pqPolicy` module builds `GlauxPqPolicyModule` inputs, and the `starkBatch` module reproduces `StarkBatchAggregator` commitments and signature framing. The daily and policy modules, `Glaux8151VouchModule` and `Glaux7579Adapter` occupy the account's `MODULE_SLOT` one at a time. `FalconSessionValidator` is an ERC-7579 validator inside the adapter, and `StarkBatchAggregator` is an external ERC-7766 aggregator. For an unmigrated account, `compute7579BootstrapPolicyHash` supplies the v1 adapter policy hash. Use `checkModuleCode` for the module code hash. |
+| Migrated module activation | [GlauxActivation and ERC-7579 v2 helpers](#glauxactivation-and-erc-7579-v2) derive the signed policy commitment, module storage key and adapter namespace for a migrated account. |
 | Classical policy (`classicalPolicy`) | `buildClassicalPolicyOperation` builds a pre-MIGRA `GlauxClassicalPolicyModule` operation, and `checkClassicalPolicyOperation` replays the module's `validateUserOp` checks off chain. Use the signing role's cancellation ring for emergency fees. A freeze bypasses all rolling fee rings. |
 | L1 and L2 keystore (`l1L2Keystore`) | `encodeKeystoreEnrollCalldata` and `encodeKeystorePublishCheckpointCalldata` build `GlauxKeystoreAnchor` calls. `verifyL1KeystoreProof` checks account and storage inclusion against a supplied root before `encodeKeystoreApplyL1CheckpointProofCalldata` prepares the `GlauxL2KeystoreAdapter` call. The toolkit also decodes L1 headers with `decodeL1ExecutionHeader`, checks header-based proofs with `verifyL1KeystoreProofWithHeader` and encodes oracle calls with `encodeCacheL1OriginCalldata`, `encodeCacheL1HeaderCalldata`, `encodeReceiveL1BlockHashCalldata` and `encodePushL1BlockHashCalldata`. Wait for [destination L2 finality](https://github.com/glaux-eth/glaux/blob/main/docs/l1-l2-keystore-proofs.md#5-what-proves-ethereum-finality) before relying on an import. |
 | Stealth receive (`stealth`) | `parseStealthMetaAddress`, ERC-6538 registration and ERC-5564 announcement builders, ERC-8441-compatible `planStealthReceiveSweep`, and `buildClearStealthMetaAddressCall` to retire a registration. Scheme 3 parsing and registration validate the encoded ML-KEM-768 coefficients. |
@@ -144,6 +156,18 @@ own rules.
 For ENS discovery, call `validateCcipGatewayUrl` before requesting a blob. Treat ENS records and gateway answers as
 untrusted hints. Call `verifyAgainstOnchainState` with independently read account state, including ENS expiry and
 the pinned owner when available. Validation errors are instances of `EnsipPqDiscoveryError` and have a stable `code`.
+
+### GlauxActivation and ERC-7579 v2
+
+The `v0.14.0` tag includes the v1 adapter helpers. The unreleased SDK source for `v0.15.0` exports the following helpers from `@glaux-eth/sdk` for migrated accounts. Native `n = 0` CREATE2 clones use the v1 helpers.
+
+- `computeModuleActivationCommitment(chainId: UintLike, account: AddressLike, opening: BytesLike): Hex32` derives the `initPolicyHash` to sign in `MIGRA` or `pqSetModule`. The commitment binds the opening to the chain ID and account address.
+- `computeModuleActivationSpace(epoch: UintLike, opening: BytesLike): Hex32` derives the storage key that `GlauxActivation.space` uses for the migrated module epoch.
+- `compute7579BootstrapOpeningV2(salt: BytesLike, inits: readonly ModuleInit[]): Hex32` derives the bootstrap opening from the salt and the hash of the ABI-encoded, ordered module installations.
+- `compute7579MigratedBootstrapPolicyHash(chainId: UintLike, account: AddressLike, salt: BytesLike, inits: readonly ModuleInit[]): { opening: Hex32; policyHash: Hex32 }` returns the v2 bootstrap opening and its activation commitment. Sign `policyHash` as `initPolicyHash` in `MIGRA` or `pqSetModule` for that chain.
+- `compute7579NamespaceV2(epoch: UintLike, policyHash: BytesLike, opening: BytesLike): Hex32` derives the migrated adapter's storage namespace from the module epoch, the initial policy hash stored by the account and its opening.
+
+The `epoch` must fit in a `uint32`. The `salt`, `opening` and `policyHash` are 32 bytes each. Derive each activation opening from a fresh 256-bit random secret unique to the account and chain. For ERC-7579 v2 bootstrap, use that secret as `salt`, including when `inits` is empty. Keep the salt and opening secret until migration is final on that chain. Then pass the same `salt` and ordered `inits` to `bootstrapModules(salt, inits)` for the adapter. See the [technical reference](https://github.com/glaux-eth/glaux/blob/main/docs/sdk.md#glauxactivation-and-erc-7579-v2) for the other modules.
 
 ## Personal vault
 
@@ -242,6 +266,26 @@ await guardBeforeSign(journal, { kind: "update", account, updateNonce, payloadHa
 Supply `updateIdentity` alongside `configDigest` to compare the full recovery identity too. Both cross-checks are read-only and fail if the requested file is missing or invalid. A failed check leaves the local reservation in place. **Serialize signing across tools and devices.** A check and a reservation in different files are separate operations.
 
 With `sign-update --rpc <url>`, the CLI checks a deployed account's live `state()` and refuses a target nonce at or below its current `updateNonce`. For `SET_MODULE`, it also requires nonempty runtime code matching `--module-code-hash` and rejects both `0xef01` and `0xef00` prefixes. Clearing the module skips the module code read. These checks use one block and recheck its hash before reserving. Without `--rpc`, signing remains offline and setting a nonzero module warns that its code was not checked on-chain.
+
+## Post-quantum recovery CLI
+
+`glaux-sdk pq-recovery` plans, signs and assembles recovery operations offline. From the `sdk/` source build, invoke `node dist/esm/cli/main.js` in place of `glaux-sdk`.
+
+- `plan` prepares calls to bring network copies up to the head of a Recovery Descriptor.
+- `pq-cert` certifies a new post-quantum reserve.
+- `migra` moves the account to post-quantum mode.
+- `pq-spend` prepares a spend with the post-quantum reserve.
+
+```bash
+glaux-sdk pq-recovery plan plan.json
+glaux-sdk pq-recovery pq-cert --digest-only certificate.json
+glaux-sdk pq-recovery migra --digest-only migration.json
+glaux-sdk pq-recovery pq-spend --digest-only spend.json
+```
+
+Pass `-` in place of the input filename to read JSON from standard input. Use `--digest-only` to review the digest and operation details without loading signing keys or opening a journal.
+
+When signing, use the same `--journal FILE` for `pq-cert` and `migra`, and a separate journal for `pq-spend`. Share each journal with every signer of the corresponding operations. Run `glaux-sdk pq-recovery --help` for JSON fields, signing inputs, and exit codes.
 
 ## viem smart account and bundler client
 
