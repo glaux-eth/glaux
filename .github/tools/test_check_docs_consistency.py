@@ -1735,6 +1735,45 @@ class ReleaseCoherenceTests(unittest.TestCase):
             self.write(rel, "# SDK\n\nThe state word has `ANCHORED` set and `MODE_PQ` clear.\n")
         self.assertEqual(self.findings("STALE_CLAIM"), [])
 
+    def test_key_based_discovery_excludes_migrated_and_upgraded_copies(self) -> None:
+        self.assert_stale_claim(
+            "README.md",
+            "Retain the locator (key-based discovery excludes migrated copies).",
+            "Retain the locator (key-based discovery excludes migrated and upgraded copies).",
+        )
+        self.assert_stale_claim(
+            "docs/client-guidance.md",
+            "Every native `n = 0` account and every migrated copy needs known-address reconstruction.",
+            "Every native `n = 0` account and every migrated or upgraded copy needs known-address reconstruction.",
+        )
+
+    def test_client_discovery_prose_checks_both_flags(self) -> None:
+        valid = "Key-based discovery excludes copies with `MODE_PQ` or `UPGRADED` set."
+        for stale in (
+            "Both SDK and Python discovery scans exclude copies in `MODE_PQ`.",
+            "Retain the address because both discovery scans exclude `MODE_PQ` copies.",
+            "**Chain discovery** finds an unknown address; it works only for hybrid copies with `MODE_PQ` clear.",
+            "Key-based discovery excludes copies with `UPGRADED` set.",
+        ):
+            with self.subTest(stale=stale):
+                self.assert_stale_claim("docs/client-guidance.md", stale, valid)
+        self.write(
+            "docs/client-guidance.md",
+            "Key-based discovery works only for hybrid copies with both\n`MODE_PQ` and `UPGRADED` clear.\n"
+            "A module can still be active while `MODE_PQ` is clear.\n",
+        )
+        self.assertEqual(self.findings("STALE_CLAIM"), [])
+
+    def test_upgraded_log_reconciliation_is_for_known_addresses(self) -> None:
+        self.assert_stale_claim(
+            "docs/spec/spec-part-03.md",
+            "For a replacement core (`UPGRADED` set), discovery rejection relies on\n"
+            "[§7.9](#79-recovery) step 3 reconciling logs from the `Upgraded` event onward.",
+            "[§7.9](#79-recovery) step 2 rejects candidates with `UPGRADED` set. "
+            "For known-address reconstruction, apply the checks of [§7.9](#79-recovery) step 3\n"
+            "and reconcile logs from the `Upgraded` event onward.",
+        )
+
     def test_current_module_prefix_is_two_bytes(self) -> None:
         self.assert_stale_claim(
             "docs/comparison.md",

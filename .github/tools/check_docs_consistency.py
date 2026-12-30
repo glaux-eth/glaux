@@ -183,6 +183,24 @@ DISCOVERY_SCOPE_RE = re.compile(
     r"\bUPGRADED\s+(?:(?:is|must\s+be|are)\s+)?(?:clear|unset|not\s+set)\b|\b(?:clear|unset)\s+UPGRADED\b"
     r"|(?i:\bbase\s+(?:core|copy)\b)"
 )
+# The SDK documentation is covered by its own update.
+DISCOVERY_EXEMPT_DOCS = frozenset({"CHANGELOG.md", "docs/sdk.md", "sdk/README.md"})
+DISCOVERY_COPY_RE = re.compile(
+    r"\bkey-based discovery excludes (?:only )?(?:migrated|upgraded) copies\b"
+    r"|\bevery (?:migrated|upgraded) copy needs known-address reconstruction\b",
+    re.IGNORECASE,
+)
+DISCOVERY_MODE_RE = re.compile(
+    r"\bdiscovery(?: scans?)? excludes? (?:copies (?:in|with) )?(?:MODE_PQ|UPGRADED)\b"
+    r"|\bworks only for hybrid copies with (?:both )?(?:MODE_PQ|UPGRADED)\b",
+    re.IGNORECASE,
+)
+DISCOVERY_BOTH_MODES_RE = re.compile(
+    r"\b(?:MODE_PQ or UPGRADED|UPGRADED or MODE_PQ) set\b"
+    r"|\b(?:MODE_PQ and UPGRADED|UPGRADED and MODE_PQ) clear\b",
+)
+UPGRADED_RECONCILIATION_RE = re.compile(r"§7\.9,? step 3\b.*\bUpgraded event\b")
+KNOWN_ADDRESS_RE = re.compile(r"\bfor known-address reconstruction\b", re.IGNORECASE)
 # The v0.15.0 core rejects the two-byte 0xef01 prefix. The three-byte 0xef0100 guard belongs to v0.6.0.
 OLD_MODULE_PREFIX_RE = re.compile(
     r"\b0xef0100\s+module\s+targets?\b|\bfirst\s+(?:three|3)\s+code\s+bytes\b[^.;]*\b0xef0100\b"
@@ -197,6 +215,9 @@ SAFARI_DENOMINATOR_RE = re.compile(
 )
 STALE_SENTENCE_QUALIFIERS = {
     DISCOVERY_STATE_RE: DISCOVERY_SCOPE_RE,
+    DISCOVERY_COPY_RE: None,
+    DISCOVERY_MODE_RE: DISCOVERY_BOTH_MODES_RE,
+    UPGRADED_RECONCILIATION_RE: KNOWN_ADDRESS_RE,
     OLD_MODULE_PREFIX_RE: V060_SCOPE_RE,
     SAFARI_DENOMINATOR_RE: None,
     FANOUT_MIGRATION_RE: None,
@@ -288,8 +309,22 @@ STALE_CLAIMS: tuple[tuple[str, re.Pattern[str], frozenset[str]], ...] = (
     (
         "discovery requires ANCHORED set and both MODE_PQ and UPGRADED clear",
         DISCOVERY_STATE_RE,
-        # docs/sdk.md is updated with the SDK documentation; drop its exemption after that change merges.
-        frozenset({"CHANGELOG.md", "docs/sdk.md", "sdk/README.md"}),
+        DISCOVERY_EXEMPT_DOCS,
+    ),
+    (
+        "key-based discovery excludes migrated and upgraded copies, which require known-address reconstruction",
+        DISCOVERY_COPY_RE,
+        DISCOVERY_EXEMPT_DOCS,
+    ),
+    (
+        "key-based discovery excludes candidates with MODE_PQ or UPGRADED set",
+        DISCOVERY_MODE_RE,
+        DISCOVERY_EXEMPT_DOCS,
+    ),
+    (
+        "§7.9 step 2 rejects UPGRADED discovery candidates. Apply step 3 after Upgraded for known addresses.",
+        UPGRADED_RECONCILIATION_RE,
+        DISCOVERY_EXEMPT_DOCS,
     ),
     (
         "the v0.15.0 core rejects module targets by the 0xef01 prefix (0xef0100 belongs to v0.6.0)",
