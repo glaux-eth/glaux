@@ -903,6 +903,34 @@ test("the commitment freezes by the reserve epoch of an older migrated snapshot"
   assert.equal((await verifyLive(capsule, { ...observed, commitment: prior.commitment })).freshness.status, "live_fresh");
 });
 
+/** The state of one lineage entry on the test chain, one block before the block the provider serves. */
+const olderSnapshot = (entry: RecoveryCapsule["lineage"][number], mode_pq: boolean) => ({
+  chain_id: 1n, block_number: BLOCK_NUMBER - 1n, block_hash: word(0xb2), update_nonce: entry.update_nonce,
+  pq_epoch: entry.pq_epoch, commitment: entry.commitment, pq_root: entry.pq_root, mode_pq,
+});
+
+test("the commitment cannot freeze below the reserve epoch of an older classical snapshot", async () => {
+  const { migratedWithCertificate, certified, twiceCertified } = await fixture;
+  const before = certified.capsule.lineage.at(-1)!;
+  const after = twiceCertified.capsule.lineage.at(-1)!;
+  const withSnapshot = (entry: typeof before) =>
+    packed({ ...migratedWithCertificate.capsule.descriptor, snapshots: [olderSnapshot(entry, false)] });
+  const observed = { ...appliedTo(twiceCertified.capsule), modePq: true };
+  const frozenBefore = { ...observed, commitment: before.commitment };
+  await assert.rejects(verifyLive(withSnapshot(after), frozenBefore), EquivocationError);
+  assert.equal((await verifyLive(withSnapshot(after), observed)).freshness.status, "live_fresh");
+  assert.equal((await verifyLive(withSnapshot(before), frozenBefore)).freshness.status, "live_fresh");
+});
+
+test("a classical update after an older migrated snapshot is an equivocation", async () => {
+  const { full, twiceCertified } = await fixture;
+  const migratedAt = (entry: RecoveryCapsule["lineage"][number]) =>
+    packed({ ...full.capsule.descriptor, snapshots: [olderSnapshot(entry, true)] });
+  const observed = { ...appliedTo(full.capsule), modePq: true };
+  await assert.rejects(verifyLive(migratedAt(twiceCertified.capsule.lineage.at(-1)!), observed), EquivocationError);
+  assert.equal((await verifyLive(migratedAt(full.capsule.lineage.at(-1)!), observed)).freshness.status, "live_fresh");
+});
+
 test("a migrated copy cannot catch up its classical counter", async () => {
   const { migrated, full, account, offline } = await fixture;
   assert.ok(migrated.capsule.descriptor.migra);

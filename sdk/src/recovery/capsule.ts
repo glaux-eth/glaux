@@ -968,7 +968,8 @@ function holdsCommitment(word: StateWord, state: LineageState, root: Hex32): boo
  * configuration is looked up by its nonce independently of the reserve. Only INIT_RESERVE moves both at once.
  */
 function reachesLiveState(
-  states: readonly LineageState[], word: StateWord, reserve: LineageState, latestMigrationEpoch: number,
+  states: readonly LineageState[], word: StateWord, reserve: LineageState,
+  earliestMigrationEpoch: number, latestMigrationEpoch: number,
 ): boolean {
   const configuration = states.find((state) => state.updateNonce === word.updateNonce);
   if (configuration === undefined) {
@@ -986,11 +987,12 @@ function reachesLiveState(
     return holdsCommitment(word, configuration, reserve.pqRoot);
   }
   // MIGRA freezes the commitment at the root before any bundled certificates. An earlier PQ-mode snapshot bounds
-  // that epoch, since later certificates advance only the root.
+  // that epoch from above, since later certificates advance only the root. An earlier classical snapshot bounds it
+  // from below, since every certificate before MIGRA commits again.
   const maxFrozenEpoch = Math.min(reserve.pqEpoch, latestMigrationEpoch);
   return states.some(
     (state) =>
-      state.pqEpoch > 0 && state.pqEpoch <= maxFrozenEpoch &&
+      state.pqEpoch > 0 && state.pqEpoch >= earliestMigrationEpoch && state.pqEpoch <= maxFrozenEpoch &&
       state.keyIds.filter((id) => id !== ZERO_WORD).length >= 2 &&
       holdsCommitment(word, configuration, state.pqRoot),
   );
@@ -1032,11 +1034,16 @@ function judge(descriptor: RecoveryDescriptor, states: readonly LineageState[], 
   }
   const reserve = states.find((state) => state.pqRoot === anchor.pqRoot);
   const coreEpoch = anchor.moduleEpoch ?? 0;
+  let earliestMigrationEpoch = 0;
   let latestMigrationEpoch = head.pqEpoch;
   for (const snapshot of chainSnapshots) {
     const snapshotBlock = snapshot.block_number;
-    if (snapshot.mode_pq && snapshotBlock <= blockNumber) {
-      latestMigrationEpoch = Math.min(latestMigrationEpoch, snapshot.pq_epoch);
+    if (snapshotBlock <= blockNumber) {
+      if (snapshot.mode_pq) {
+        latestMigrationEpoch = Math.min(latestMigrationEpoch, snapshot.pq_epoch);
+      } else {
+        earliestMigrationEpoch = Math.max(earliestMigrationEpoch, snapshot.pq_epoch);
+      }
     }
     if (snapshotBlock === blockNumber) {
       if (snapshot.block_hash !== anchor.blockHash) {
@@ -1053,6 +1060,10 @@ function judge(descriptor: RecoveryDescriptor, states: readonly LineageState[], 
           (snapshot.mode_pq && !live.modePq) || (snapshot.upgrade && !live.upgraded) ||
           coreEpoch < (snapshot.upgrade?.epoch ?? 0)) {
         return diverged("the live state regresses from an older snapshot on this chain");
+      }
+      // PQ mode closes the classical updates, so the update nonce of a migrated copy never moves again.
+      if (snapshot.mode_pq && live.updateNonce !== snapshot.update_nonce) {
+        return diverged("the live state holds a classical update after an older snapshot records the migration");
       }
     } else if (live.updateNonce > snapshot.update_nonce || (reserve && reserve.pqEpoch > snapshot.pq_epoch) ||
         (live.modePq && !snapshot.mode_pq) ||
@@ -1105,7 +1116,7 @@ function judge(descriptor: RecoveryDescriptor, states: readonly LineageState[], 
   }
 
   const atHeadNonce = live.updateNonce === head.updateNonce;
-  if (reserve === undefined || !reachesLiveState(states, live, reserve, latestMigrationEpoch)) {
+  if (reserve === undefined || !reachesLiveState(states, live, reserve, earliestMigrationEpoch, latestMigrationEpoch)) {
     // When the classical configuration still matches, an unknown root could be from a later or conflicting certificate.
     const unknownRoot = anchor.pqRoot !== ZERO_WORD && reserve === undefined;
     return atHeadNonce && unknownRoot && (live.modePq || holdsCommitment(live, head, anchor.pqRoot))
