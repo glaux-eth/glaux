@@ -2595,7 +2595,7 @@ def discover_accounts_by_topic0(
     (`to_block`, or the head block when it is `None`) by the three steps of Specification §7.9:
 
     1. Its runtime code at `B` is exactly the clone of `deployment.implementation`.
-    2. Its state word at `B` has `ANCHORED` set and `MODE_PQ` clear.
+    2. Its state word at `B` has `ANCHORED` set and both `MODE_PQ` and `UPGRADED` clear.
     3. Its configuration, rebuilt from its own events up to `B`, passes the commitment and root checks against the
        state read at `B`.
 
@@ -2722,8 +2722,9 @@ def discover_accounts_by_slot_hash(
     steps of Specification §7.9:
 
     1. Its runtime code at `B` is exactly the clone of `deployment.implementation`.
-    2. Its state word at `B` has `ANCHORED` set. An account under `MODE_PQ` is rejected at this step, before any
-       of its logs is read: its curve seats authorize nothing.
+    2. Its state word at `B` has `ANCHORED` set and both `MODE_PQ` and `UPGRADED` clear. An account with either
+       flag set is rejected at this step, before any of its logs is read: its base curve seats do not establish
+       the active authority.
     3. Its configuration, rebuilt from its own events up to `B`, passes the commitment and root checks against the
        state read at `B`, and `slot_hash` occupies a current seat.
 

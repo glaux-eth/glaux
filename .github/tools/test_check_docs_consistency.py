@@ -1533,6 +1533,14 @@ class ReleaseCoherenceTests(unittest.TestCase):
             "`@glaux-eth/sdk` has not yet been published.",
             "Version `0.12.0` is not published on npm.",
             "No public client SDK is published on npm yet.",
+            "Published `@glaux-eth/sdk` `0.12.0` on the npm `alpha` channel. Promotion of the npm `latest` dist-tag "
+            "(currently `0.1.0-alpha.0`) remains open.",
+            "Promoting `latest` from `0.1.0-alpha.0` to `0.12.0` remains open.",
+            "Publication of `0.12.0` to the npm `latest` tag remains open.",
+            "npm publication is complete, while `latest` promotion remains open.",
+            "| [#5](https://example.com/5) SDK npm publication | Published on `alpha`. `latest` promotion is open. |",
+            "`@glaux-eth/sdk` `0.12.0` is on the `alpha` channel; `latest` still points to `0.1.0-alpha.0`.",
+            "`latest` promotion: pending",
         )
         for claim in stale:
             with self.subTest(stale=claim):
@@ -1541,14 +1549,11 @@ class ReleaseCoherenceTests(unittest.TestCase):
                     [(f.path, f.line) for f in self.findings("SDK_NPM_STATUS")], [("docs/milestones.md", 3)]
                 )
         valid = (
-            "Published `@glaux-eth/sdk` `0.12.0` on the npm `alpha` channel. Promotion of the npm `latest` dist-tag "
-            "(currently `0.1.0-alpha.0`) remains open.",
-            "Promoting `latest` from `0.1.0-alpha.0` to `0.12.0` remains open.",
-            "Publication of `0.12.0` to the npm `latest` tag remains open.",
-            "npm publication is complete, while `latest` promotion remains open.",
-            "| [#5](https://example.com/5) SDK npm publication | Published on `alpha`. `latest` promotion is open. |",
-            "`@glaux-eth/sdk` `0.12.0` is on the `alpha` channel; `latest` still points to `0.1.0-alpha.0`.",
+            "`@glaux-eth/sdk` `0.12.0` was promoted to `latest` on 2026-12-22.",
+            "The npm `latest` and `alpha` tags point to `0.12.0`.",
             "Publication of `@glaux-eth/sdk` `0.13.0` to npm remains open.",
+            "`latest` promotion of `0.13.0` remains open.",
+            "Promotion of the latest candidate to canonical status remains pending.",
             "The SDK cannot rebuild authorizations that were never published.",
             "Canonical salts remain unpublished.",
             "```text\nSDK npm publication remains open.\n```",
@@ -1692,6 +1697,93 @@ class ReleaseCoherenceTests(unittest.TestCase):
         self.assertEqual([(f.path, f.line) for f in self.findings("SPEC_ABI_COUNT")], [(part_3, 3)])
         self.write(part_3, "# Part 03\n\n" + claim.format("fourteenth"))
         self.assertEqual(self.findings("SPEC_ABI_COUNT"), [])
+
+    def assert_stale_claim(self, rel: str, stale: str, valid: str) -> None:
+        self.write(rel, f"## Example\n\n{stale}\n")
+        self.assertEqual([(f.path, f.line) for f in self.findings("STALE_CLAIM")], [(rel, 3)])
+        self.write(rel, f"## Example\n\n{valid}\n")
+        self.assertEqual(self.findings("STALE_CLAIM"), [])
+
+    def test_discovery_prose_requires_upgraded_clear(self) -> None:
+        valid = "The state word has `ANCHORED` set and both `MODE_PQ` and `UPGRADED` clear."
+        for stale in (
+            "The state word has `ANCHORED` set and `MODE_PQ` clear.",
+            "Verify clone code, `ANCHORED` with clear `MODE_PQ`, and seats.",
+            "Accept an emitter if `ANCHORED` is set,\n`MODE_PQ` is clear, and the seat matches.",
+            "Authenticate code, `ANCHORED`, clear `MODE_PQ`, and calldata.",
+        ):
+            with self.subTest(stale=stale):
+                self.assert_stale_claim("docs/faq.md", stale, valid)
+        self.write("docs/faq.md", "# FAQ\n\nWith `ANCHORED` set and `MODE_PQ` clear in the base core, check `c`.\n")
+        self.assertEqual(self.findings("STALE_CLAIM"), [])
+        # The SDK documents are exempt until their own update lands.
+        for rel in ("docs/sdk.md", "sdk/README.md"):
+            self.write(rel, "# SDK\n\nThe state word has `ANCHORED` set and `MODE_PQ` clear.\n")
+        self.assertEqual(self.findings("STALE_CLAIM"), [])
+
+    def test_current_module_prefix_is_two_bytes(self) -> None:
+        self.assert_stale_claim(
+            "docs/comparison.md",
+            "[Status](../README.md#status). `v0.15.0` rejects `0xef0100` module targets.",
+            "[Status](../README.md#status). `v0.6.0` rejects `0xef0100` module targets.",
+        )
+        self.assert_stale_claim(
+            "docs/primitives.md",
+            "The first three code bytes are not the designator prefix `0xef0100`.",
+            "The code does not start with the delegation prefix `0xef01`.",
+        )
+
+    def test_safari_reports_are_counted_against_matrix_rows(self) -> None:
+        valid = "Two of eight hardware qualification matrix rows (both Safari passkey rows) are verified."
+        for stale in ("Two of eight Safari passkey rows are verified.", "2/8 Safari passkey rows are verified."):
+            with self.subTest(stale=stale):
+                self.assert_stale_claim("docs/milestones.md", stale, valid)
+
+    def test_software_verifier_deployment_is_not_optional(self) -> None:
+        rel = "docs/licences.md"
+        self.write(rel, "# Licences\n\n| `p256-verifier` | Tests and optional deployment |\n")
+        self.assertEqual([(f.path, f.line) for f in self.findings("FACTUAL_REGRESSION")], [(rel, 3)])
+        self.write(rel, "# Licences\n\n| `p256-verifier` | Tests and required core deployment |\n")
+        self.assertEqual(self.findings("FACTUAL_REGRESSION"), [])
+
+    def test_older_changelog_sections_do_not_describe_the_checkout(self) -> None:
+        clean = (self.root / "CHANGELOG.md").read_text(encoding="utf-8")
+        older_footer = "[0.1.0]: https://example.com/glaux/releases/tag/v0.1.0\n"
+        for claim in ("The SDK is prepared in this\ncheckout.", "This checkout embeds the pins."):
+            with self.subTest(claim=claim):
+                body, footer = clean.split("[Unreleased]:", 1)
+                older = f"## [0.1.0] - 2026-12-01\n\n{claim}\n\n"
+                self.write("CHANGELOG.md", body + older + "[Unreleased]:" + footer + older_footer)
+                self.assertEqual([f.path for f in self.findings("STALE_CLAIM")], ["CHANGELOG.md"])
+        self.write("CHANGELOG.md", clean)
+        _append_release_notes(self.root / "CHANGELOG.md", "The SDK is prepared in this checkout.\n")
+        self.assertEqual(self.findings("STALE_CLAIM"), [])
+
+    def test_size_budget_follows_the_specification_target(self) -> None:
+        rel = "test/size/GlauxSize.t.sol"
+        target = "- **Normative runtime target for `GlauxAccount`:** at most `23,500 B`."
+        self.append("docs/spec/spec-part-01.md", target)
+        for source in (
+            "uint256 internal constant ACCOUNT_RUNTIME_BUDGET = 22_528;\n",
+            "// ACCOUNT_RUNTIME_BUDGET = 23_500;\n",
+        ):
+            with self.subTest(source=source):
+                self.write(rel, source)
+                self.assertEqual([f.path for f in self.findings("SIZE_BUDGET_DRIFT")], [rel])
+        self.write(rel, "uint256 internal constant ACCOUNT_RUNTIME_BUDGET = 23_500;\n")
+        self.assertEqual(self.findings("SIZE_BUDGET_DRIFT"), [])
+
+    def test_adr_event_layout_count_follows_the_core_events(self) -> None:
+        rel = "docs/adr-pre-canonical-v1.md"
+        events = "".join(f"event E{i}(uint8 n);\n" for i in range(8))
+        self.write("src/lib/GlauxConstants.sol", events + "// event Retired(uint8 n);\n")
+        self.write(rel, "# ADR\n\nThe five event layouts are retained.\n")
+        self.assertEqual(
+            [(f.path, f.line, f.message) for f in self.findings("EVENT_COUNT_DRIFT")],
+            [(rel, 3, "core event layouts: found 5, expected 8")],
+        )
+        self.write(rel, "# ADR\n\nAll eight core event layouts are retained.\n")
+        self.assertEqual(self.findings("EVENT_COUNT_DRIFT"), [])
 
 
 if __name__ == "__main__":
