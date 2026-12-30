@@ -28,11 +28,14 @@ pages opened that way.
 3. **Catch-up calldata.** Turns a descriptor, an exported bundle, or signed blocks into `GlauxEntry` calldata. It
    offers a `cast send` command, a dry run, and a send button when a browser wallet is present. An encrypted SDK backup
    is decrypted in the page first.
-4. **Deployment check.** Compares the code of the six v0.6.0 contracts with the hashes pinned in the app.
+4. **Deployment check.** Compares the runtime code hashes on the selected network with the pinned hashes.
+   This app pins the six deployed v0.6.0 (k1) testnet contracts. The v0.15.0 (k2) candidate has no recorded
+   deployment and changes the GlauxCold, GlauxAccount and GlauxEntry addresses. Deployment checks and transaction
+   planning support k1 only.
 5. **All chains.** Compares exported data of one account from several chains, finds the ones that lag behind, and
    builds the transactions each one still needs. A whole history can be saved as one merged recovery descriptor. It
    works offline.
-6. **Sign with two keys.** Signs a `REPLACE` of one key, or a spend for one chain, with two keys the account still has.
+6. **Sign with two keys.** Signs a `REPLACE`, `ADD` or `REMOVE` valid across chains, or a spend for one chain.
    See [Sign with two keys](#sign-with-two-keys).
 7. **Recovery capsule.** Checks a `glaux.recovery-capsule.v1` file offline and compares it with the chain, through one
    RPC or two. See [Recovery capsules](#recovery-capsules).
@@ -74,6 +77,8 @@ inside. This step makes no request. Press "Check and build" afterwards to plan, 
 
 - Decryption uses the WebCrypto of the browser: PBKDF2-SHA256 and AES-256-GCM. Browsers offer it over `https`, on
   `localhost` and usually for pages opened from disk, but not over plain `http` from another host.
+- Passphrase decryption tries NFKD first, followed by the original spelling and NFC when distinct, for compatibility
+  with older backups.
 - The passphrase field preserves spaces and accepts a single line. It is never sent or stored, and the field is cleared
   once the backup is open. Use the SDK or `decryptBackup` for passphrases containing line breaks.
 - A wrong passphrase and a changed file give the same error. The account named in the file is authenticated, and must
@@ -179,16 +184,20 @@ two of them to sign.
 
 - **Keys it can use:** wallet accounts (kind 4, `eth_signTypedData_v4`) and passkeys (kind 2, WebAuthn with user
   verification). Kinds 1 and 3 sign raw digests, so the page refuses them: use the SDK.
-- **`REPLACE`** needs both votes and a proof from the new key. The result is valid on every chain. It can be added to
-  the recovery data and taken to panel 3.
+- **Key changes** require two votes from current keys and are valid on every chain. Add any of these signed blocks
+  to the recovery data and take it to panel 3.
+  - **`REPLACE`** replaces one key and requires proof of possession of the new key.
+  - **`ADD`** activates seat 3 (3 → 4 keys) and requires proof of possession of the incoming key.
+  - **`REMOVE`** removes seat 3 (4 → 3 keys) without an incoming proof.
 - **Spend** is signed for the network in panel 1, one spend nonce and one expiry. A connected wallet must be on that
   network. A time that has already passed is refused.
 - Every signature is verified in the page before it is used. Nothing is sent from panel 6.
 - **Signing journal.** Before it asks for a signature, the page records the change in `localStorage`, by account and
   update nonce, or by account, chain and spend nonce. It then signs that content again if asked, but nothing else at
-  the same place, even if the first attempt was declined or the spend has expired. To repeat a `REPLACE`, use the same
-  salt. The journal uses Web Locks to coordinate tabs on the same origin. Signing requires a browser with Web Locks
-  and access to local storage. The journal can only track what was signed in that browser on that origin.
+  the same place, even if the first attempt was declined or the spend has expired. To repeat a `REPLACE`, `ADD` or
+  `REMOVE`, use the same salt. The journal uses Web Locks to coordinate tabs on the same origin. Signing requires
+  a browser with Web Locks and access to local storage. The journal can only track what was signed in that browser
+  on that origin.
 - Signing requires HTTPS or localhost. Open the app on the domain where the passkey was enrolled, or on a subdomain
   that the browser allows to use that enrollment domain. Enter that domain in the RP ID field when needed. A passkey
   enrolled on another site generally cannot sign from localhost or from a file. The browser enforces this domain
@@ -221,7 +230,7 @@ envelope digest covers the descriptor and lineage. Panel 7 checks framing, diges
 | --- | --- |
 | `offline_unverified_freshness` | Checked offline only. |
 | `live_fresh` | The observed state agrees with the capsule head at the block read. |
-| `live_unconfirmed` | The observed state agrees with the capsule head, but the block read is too old or dated in the future, or the capsule uses a deployment other than the pinned v0.6.0 one. The page shows this in place of `live_fresh`, with the reason. |
+| `live_unconfirmed` | The observed state agrees with the capsule head, but the block read is too old or dated in the future, or the capsule uses a deployment other than the pinned v0.6.0 (k1) deployment. The page shows this in place of `live_fresh`, with the reason. |
 | `chain_lagging` | The observed state is reachable but still behind the capsule. The result gives the last complete checkpoint and remaining update and PQ epoch counts. |
 | `unanchored_counterfactual` | The account is not initialised on the chain. |
 | `stale_against_chain` | The chain has a newer update or core upgrade, or a migration absent from the capsule. |
@@ -242,9 +251,12 @@ minutes, a `safe` block older than 30 minutes, a `finalized` block older than 60
 minutes in the future is reported with a warning, and `live_fresh` is replaced by `live_unconfirmed`.
 
 When panel 1 holds an account, a capsule made for another account is refused, both when the file is loaded and when
-the chain is read. With no account in panel 1 the page warns that the capsule itself names the account. A capsule
-whose deployment block differs from the pinned v0.6.0 deployment can be inspected, but its contracts are not checked
-and it is shown as `live_unconfirmed` at best.
+the chain is read. With no account in panel 1 the page warns that the capsule itself names the account. The page
+does not check contracts for unpinned deployments.
+
+A self-consistent k2 capsule can be inspected structurally. Its deployment is unpinned, so even a matching chain
+read is reported as `live_unconfirmed` at best, never `live_fresh`. Its descriptor cannot be used for transaction
+planning.
 
 ### Send the transactions
 
@@ -270,7 +282,7 @@ chain. Spends signed in the current page session also retain their signing chain
 - **Panel 5 is as good as its data.** It cannot see changes that happened after an export, or logs that an RPC left
   out at the end. Dry-run each transaction. The dry run uses the network and RPC of panel 1.
 - **Sending is meant for testnets.** The four recorded ones are Ethereum, Arbitrum, Base and OP Sepolia. Another chain
-  needs the six pinned contracts. The v0.6.0 deployment is a candidate and may be replaced.
+  needs the six pinned v0.6.0 (k1) contracts. The k1 deployment is a candidate and may be replaced.
 
 ## Test
 
