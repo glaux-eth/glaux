@@ -320,6 +320,75 @@ def test_cli_default_markdown_stdout(bundle_path: Path, tmp_path: Path) -> None:
     assert result.stdout.endswith("\n")
 
 
+@pytest.mark.parametrize(("version_args", "expected"), [
+    ((), "v0.6.0"),
+    (("--protocol-version", "v0.15.0"), "v0.15.0"),
+])
+def test_cli_labels_json_and_markdown_reports(
+    bundle_path: Path, tmp_path: Path, version_args: tuple[str, ...], expected: str,
+) -> None:
+    json_out, md_out = tmp_path / "report.json", tmp_path / "report.md"
+    args = ("--input", bundle_path, "--json-out", json_out, "--md-out", md_out, *version_args)
+    result = _run(*args, cwd=tmp_path)
+    assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+    assert json.loads(json_out.read_bytes())["glaux_version"] == expected
+    markdown = md_out.read_text(encoding="utf-8")
+    assert markdown.splitlines()[0] == f"# Live receipt costs for Glaux {expected}, EOA and Safe 2-of-3"
+    assert f"| Spend | Glaux {expected} |" in markdown
+    assert _run(*args, "--check", cwd=tmp_path).returncode == 0
+
+
+def test_cli_protocol_version_overrides_the_bundle(bundle_path: Path, tmp_path: Path) -> None:
+    bundle = json.loads(bundle_path.read_bytes())
+    bundle_path.write_text(json.dumps({**bundle, "protocol_version": "0.14.0"}), encoding="utf-8")
+    for version_args, expected in (((), "v0.14.0"), (("--protocol-version", "0.15.0"), "v0.15.0")):
+        result = _run("--input", bundle_path, *version_args, cwd=tmp_path)
+        assert (result.returncode, result.stderr) == (0, "")
+        assert result.stdout.splitlines()[0] == f"# Live receipt costs for Glaux {expected}, EOA and Safe 2-of-3"
+
+
+def test_cli_rejects_repeated_protocol_version(bundle_path: Path, tmp_path: Path) -> None:
+    output = tmp_path / "report.json"
+    result = _run(
+        "--input", bundle_path, "--json-out", output,
+        "--protocol-version", "v0.15", "--protocol-version", "v0.15.0", cwd=tmp_path,
+    )
+
+    assert (result.returncode, result.stdout) == (2, "")
+    assert "--protocol-version may be specified only once" in result.stderr
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("version", [
+    "",
+    "v0.15",
+    "v0.15.0.1",
+    "v0.15.0-rc1",
+    "V0.15.0",
+    "vv0.15.0",
+    " v0.15.0",
+    "v0.15.0\n",
+    "v0.15.0\n\n# Injected",
+    "v0.15.0 | injected",
+    "[v0.15.0](https://example.invalid)",
+    "<b>v0.15.0</b>",
+    'v0.15.0","chains":"',
+    "v\u0660.15.0",
+])
+def test_malformed_protocol_version_rejected(version: str) -> None:
+    bundle = _bundle(_chain(ETHEREUM, _receipt()))
+    with pytest.raises(ValueError, match="bundle.protocol_version must use vMAJOR.MINOR.PATCH"):
+        comparator.compare({**bundle, "protocol_version": version})
+    with pytest.raises(ValueError, match="--protocol-version must use vMAJOR.MINOR.PATCH"):
+        comparator.compare(bundle, protocol_version=version)
+
+
+@pytest.mark.parametrize("version", [None, 15, 0.15, True, ["v0.15.0"], {"version": "v0.15.0"}])
+def test_non_string_bundle_protocol_version_rejected(version: object) -> None:
+    with pytest.raises(ValueError, match="bundle.protocol_version must use vMAJOR.MINOR.PATCH"):
+        comparator.compare({**_bundle(_chain(ETHEREUM, _receipt())), "protocol_version": version})
+
+
 @pytest.mark.parametrize("existing", [False, True])
 def test_cli_writes_deterministic_reports_and_check_passes(bundle_path: Path, tmp_path: Path, existing: bool) -> None:
     json_out, md_out = tmp_path / "report.json", tmp_path / "report.md"
