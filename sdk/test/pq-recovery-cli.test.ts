@@ -2,7 +2,10 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync, existsSync, linkSync, lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, truncateSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -61,8 +64,9 @@ type Output = Record<string, unknown> & {
 function run(args: readonly string[], input?: unknown, extra: Readonly<Record<string, string>> = {}) {
   const result = spawnSync(process.execPath, ["--import", "tsx", "src/cli/main.ts", "pq-recovery", ...args], {
     cwd: sdk, input: typeof input === "string" ? input : JSON.stringify(input ?? {}), encoding: "utf8",
-    env: { ...process.env, ...env, ...extra },
+    env: { ...process.env, ...env, ...extra }, timeout: 30_000,
   });
+  assert.ifError(result.error);
   for (const tag of SEED_TAGS) {
     const secretHalf = tag.toString(16).repeat(32);
     assert.ok(!(result.stdout + result.stderr).includes(secretHalf), "the output holds secret key bytes");
@@ -73,6 +77,7 @@ function run(args: readonly string[], input?: unknown, extra: Readonly<Record<st
 function runJson(args: readonly string[], input: unknown, status = 0, extra?: Readonly<Record<string, string>>): Output {
   const result = run([...args, "--json", "-"], input, extra);
   assert.equal(result.status, status, result.stdout + result.stderr);
+  assert.equal(result.stderr, "");
   assert.equal(result.stdout.trim().split("\n").length, 1);
   return JSON.parse(result.stdout) as Output;
 }
@@ -83,21 +88,27 @@ function tempDir(t: TestContext): string {
   return dir;
 }
 
-/** Give the subprocess an earlier or different descriptor stat without timing-dependent filesystem changes. */
-function descriptorStat(file: string, field: "ino" | "size", value: number): Record<string, string> {
-  const { dev, ino } = lstatSync(file);
-  const preload = `
+function preload(code: string): Record<string, string> {
+  const source = `
     import fs from "node:fs";
     import { syncBuiltinESMExports } from "node:module";
+    ${code}
+    syncBuiltinESMExports();
+  `;
+  return { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(source)}` };
+}
+
+/** Give the subprocess an earlier or different descriptor stat without timing-dependent filesystem changes. */
+function descriptorStat(file: string, field: "ino" | "size" | "nlink", value: bigint): Record<string, string> {
+  const { dev, ino } = lstatSync(file, { bigint: true });
+  return preload(`
     const fstat = fs.fstatSync;
     fs.fstatSync = (fd, ...args) => {
       const stat = fstat(fd, ...args);
-      if (stat.dev === ${dev} && stat.ino === ${ino}) stat.${field} = ${value};
+      if (stat.dev === ${dev}n && stat.ino === ${ino}n) stat.${field} = ${value}n;
       return stat;
     };
-    syncBuiltinESMExports();
-  `;
-  return { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(preload)}` };
+  `);
 }
 
 const without = (value: Record<string, unknown>, field: string): Record<string, unknown> =>
@@ -119,6 +130,7 @@ test("usage errors exit 2", () => {
     [], ["bogus"], ["plan"], ["plan", "-", "-"], ["plan", "--bogus", "-"], ["plan", "--journal", "x", "-"],
     ["pq-cert", "--sk-env-a", "TEST_SLOT_A", "-"], ["migra", "--sk-env", "TEST_SLOT_A", "-"],
     ["pq-spend", "--digest-only", "--digest-only", "-"], ["plan", "/nonexistent/input.json"],
+    ["plan", ""], ["plan", "-h", "--help"], ["plan", "--help", "-", "-"],
   ]) {
     const result = run(args, spendInput);
     assert.equal(result.status, 2, args.join(" "));
@@ -127,12 +139,41 @@ test("usage errors exit 2", () => {
   }
 });
 
-async function planFixture() {
-  const manifest = TESTNET_CANDIDATE_MANIFESTS[DEFAULT_PROTOCOL_VERSION];
+test("flag values and conflicts are validated before digest-only, and -- ends option parsing", (t) => {
+  for (const flags of [
+    ["-", "--journal"], ["--journal", "--unsafe-no-journal"], ["--journal=--unsafe-no-journal"],
+    ["--sk-file="], ["--journal", "one", "--journal=two"],
+    ["--journal", "one", "--unsafe-no-journal"], ["--sk-file", "one", "--sk-env", "TEST_SLOT_A"],
+  ]) {
+    assert.equal(runJson(["pq-cert", "--digest-only", ...flags], certInput, 2).status, "ERROR");
+  }
+  assert.match(runJson(["migra", "--digest-only", "--sig-a", "0x00", "--sk-env-a", "TEST_SLOT_A"], migraInput, 2).error,
+    /exclusive/);
+  const args = ["pq-cert", "--digest-only", "--json"];
+  assert.equal(run([...args, "--", "-"], certInput).stdout, run([...args, "-"], certInput).stdout);
+  const failure = run(["pq-cert", "--digest-only", "--", "--json", "-"], certInput);
+  assert.equal(failure.status, 2);
+  assert.equal(failure.stdout, "");
+  assert.match(failure.stderr, /supply exactly one input/);
+
+  const file = join(tempDir(t), "--json");
+  writeFileSync(file, JSON.stringify(certInput));
+  assert.equal(run([...args, "--", file]).stdout, run([...args, "-"], certInput).stdout);
+  for (const flags of [["--help", "--json"], ["--json", "-h"], ["pq-cert", "--json", "--help"]]) {
+    const result = run(flags);
+    assert.equal(result.status, 0);
+    assert.equal(result.stderr, "");
+    assert.equal(result.stdout.trimEnd().split("\n").length, 1);
+    assert.match(JSON.parse(result.stdout).help, /^Usage: glaux-sdk pq-recovery plan/);
+  }
+});
+
+async function planFixture(version: keyof typeof TESTNET_CANDIDATE_MANIFESTS = DEFAULT_PROTOCOL_VERSION) {
+  const manifest = TESTNET_CANDIDATE_MANIFESTS[version];
   const initHash = deploymentInitHash(manifest);
   const birth = await classicalBirth(initHash);
   const descriptor: RecoveryDescriptor = {
-    schema: DESCRIPTOR_SCHEMA, protocol_version: DEFAULT_PROTOCOL_VERSION, account: birth.account,
+    schema: DESCRIPTOR_SCHEMA, protocol_version: version, account: birth.account,
     deployment: {
       deployer: manifest.deployer, implementation: manifest.addresses.I, entry: manifest.addresses.Entry,
       p256_soft: manifest.addresses.F, slh_verifier: manifest.addresses.V, checks: manifest.addresses.C,
@@ -210,6 +251,21 @@ test("plan refuses lossy numbers, malformed integers, duplicate keys and unknown
   const lossyInteger = manifestJson.replace('"deployable":true', '"deployable":9007199254740993');
   assert.match(planWithTextManifest(lossyInteger, 2).error, /above 2\^53 - 1/);
   assert.match(runJson(["plan"], text(target("1", ',"\\u0063hainId":2')), 2).error, /duplicate key/);
+});
+
+test("plan pins both candidate deployments and requires a noncanonical manifest opt-in", async () => {
+  const targets = '[{"chainId":1,"anchored":false,"updateNonce":0,"pqEpoch":0,"modePq":false}]';
+  for (const [family, version] of [["k1", "0.6.0"], ["k2", "0.15.0"]] as const) {
+    const { text } = await planFixture(version);
+    const manifest = readFileSync(new URL(`../../deploy/glaux-${family}-testnet-candidate.json`, import.meta.url), "utf8");
+    const options = (trustedManifest: string, allowNonCanonical?: boolean): string =>
+      `,"options":${JSON.stringify({ trustedManifest, allowNonCanonical })}`;
+    assert.match(runJson(["plan"], text(targets, options(manifest)), 2).error, /not canonical/);
+    assert.deepEqual(runJson(["plan"], text(targets, options(manifest, true))), runJson(["plan"], text(targets)));
+    const retagged = manifest.replace(/"canonical":\s*false/, '"canonical": true');
+    assert.match(runJson(["plan"], text(targets, options(retagged, true)), 2).error, /known non-canonical/);
+    assert.match(runJson(["plan"], text(targets, options(manifest + "{}", true)), 2).error, /after the JSON value/);
+  }
 });
 
 test("pq-cert --digest-only needs no key and no journal", () => {
@@ -377,6 +433,29 @@ test("secret keys are refused in arguments and in the JSON input, and never prin
   assert.ok(!diagnostic.stderr.includes("\u001b"));
 });
 
+test("usage and JSON diagnostics omit untrusted arguments, names and credential values", () => {
+  const phrase = "sample recovery passphrase";
+  const endpoint = "https://sample-user:sample-password@example.invalid/rpc?token=sample-token";
+  const cases: readonly [readonly string[], unknown, RegExp][] = [
+    [["--unknown", endpoint], certInput, /unknown option/],
+    [[`--${phrase}`], certInput, /unknown option/],
+    [[], { ...certInput, [phrase]: endpoint }, /unknown field/],
+    [[], `{${JSON.stringify(endpoint)}:0,${JSON.stringify(endpoint)}:1}`, /duplicate key/],
+  ];
+  for (const [flags, input, pattern] of cases) {
+    const args = ["pq-cert", "--digest-only", ...flags];
+    const human = run([...args, "-"], input);
+    const result = runJson(args, input, 2);
+    assert.equal(human.status, 2);
+    assert.equal(human.stdout, "");
+    assert.match(human.stderr, pattern);
+    assert.match(result.error, pattern);
+    for (const secret of [phrase, "sample-user", "sample-password", "sample-token"]) {
+      assert.ok(!human.stderr.includes(secret) && !result.error.includes(secret));
+    }
+  }
+});
+
 test("a key source must hold one well-formed key of the reserve", (t) => {
   const args = ["pq-cert", "--unsafe-no-journal"];
   assert.match(runJson([...args, "--sk-env", "TEST_UNSET"], certInput, 2).error, /not set/);
@@ -404,11 +483,16 @@ test("a key file must be a private regular file", { skip: !posix }, (t) => {
   const link = join(dir, "link");
   symlinkSync(file, link);
   assert.match(runJson([...args, link], certInput, 2).error, /regular file/);
+  const hardlink = join(dir, "hardlink");
+  linkSync(file, hardlink);
+  assert.match(runJson([...args, file], certInput, 2).error, /single link/);
+  rmSync(hardlink);
+  assert.match(runJson([...args, file], certInput, 2, descriptorStat(file, "nlink", 2n)).error, /changed/);
   assert.match(runJson([...args, dir], certInput, 2).error, /regular file/);
   assert.match(runJson([...args, join(dir, "missing")], certInput, 2).error, /ENOENT/);
   writeFileSync(file, `${first.sk}${" ".repeat(400)}`);
   assert.match(runJson([...args, file], certInput, 2).error, /too long/);
-  assert.match(runJson([...args, file], certInput, 2, descriptorStat(file, "size", 256)).error, /too long/);
+  assert.match(runJson([...args, file], certInput, 2, descriptorStat(file, "size", 256n)).error, /too long/);
 });
 
 test("migra signs with two keys, signs one side alone and assembles existing signatures", (t) => {
@@ -463,7 +547,7 @@ test("migra signs with two keys, signs one side alone and assembles existing sig
     [/input\.indexB/, ["--sig-a", low.pqSig], { ...migraInput, indexA: 0, indexB: null }],
     [/bytes, got/, ["--sig-a", "0x00"], sides],
     [/input\.indexA/, ["--sig-a", low.pqSig], migraInput],
-    [/not both/, ["--sig-a", low.pqSig, "--sk-env-a", "TEST_SLOT_A", "--unsafe-no-journal"], sides],
+    [/exclusive/, ["--sig-a", low.pqSig, "--sk-env-a", "TEST_SLOT_A", "--unsafe-no-journal"], sides],
     [/give a key or a signature/, [], sides],
     [/not a signature of this digest/, ["--sig-a", low.pqSig], { ...sides, opening: { ...opening, pqEpoch: 2 } }],
   ];
@@ -528,6 +612,33 @@ test("the CLI reads a recovery request larger than the stdin pipe buffer", () =>
   const out = runJson(["pq-spend", "--digest-only"], { ...spendInput, calls });
   assert.equal(out.status, "DIGEST_ONLY");
   assert.equal((out["decodedCalls"] as [{ dataLength: number }])[0].dataLength, dataLength);
+});
+
+test("named JSON input must be a single-link regular file and both input sources are bounded", { skip: !posix }, (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, "request.json");
+  const link = join(dir, "symlink");
+  const hardlink = join(dir, "hardlink");
+  const pipe = join(dir, "pipe");
+  const base = ["pq-cert", "--digest-only", "--json"];
+  const maxBytes = 64 * 1024 * 1024;
+  assert.equal(spawnSync("mkfifo", [pipe]).status, 0);
+  writeFileSync(file, JSON.stringify(certInput));
+  assert.equal(run([...base, file]).stdout, run([...base, "-"], certInput).stdout);
+  symlinkSync(file, link);
+  linkSync(file, hardlink);
+  for (const path of [dir, link, file, pipe]) {
+    const result = run([...base, path]);
+    assert.equal(result.status, 2);
+    assert.match(JSON.parse(result.stdout).error, /regular file with a single link/);
+  }
+  rmSync(hardlink);
+  assert.match(JSON.parse(run([...base, file], undefined, descriptorStat(file, "nlink", 2n)).stdout).error, /changed/);
+  truncateSync(file, maxBytes + 1);
+  const result = run([...base, file]);
+  assert.equal(result.status, 2);
+  assert.match(JSON.parse(result.stdout).error, /exceeds 64 MiB/);
+  assert.match(runJson(["pq-cert", "--digest-only"], " ".repeat(maxBytes + 1), 2).error, /exceeds 64 MiB/);
 });
 
 test("pq-spend refuses malformed spends", () => {
@@ -618,8 +729,8 @@ test("pq-spend refuses noncanonical journals and reads only the checked regular 
     assert.ok(!existsSync(`${journal}.lock`));
   }
   writeFileSync(journal, before);
-  const ino = lstatSync(journal).ino;
-  assert.match(runJson(args, input, 2, descriptorStat(journal, "ino", ino + 1)).error, /journal changed/);
+  const { ino } = lstatSync(journal, { bigint: true });
+  assert.match(runJson(args, input, 2, descriptorStat(journal, "ino", ino + 1n)).error, /journal changed/);
   if (posix) {
     const link = join(dir, "link.json");
     symlinkSync(journal, link);
@@ -629,4 +740,110 @@ test("pq-spend refuses noncanonical journals and reads only the checked regular 
   assert.equal(readFileSync(journal, "utf8"), before);
   assert.ok(!existsSync(`${journal}.lock`));
   assert.equal(runJson(args, input).journal, "existing");
+});
+
+test("journal paths cannot alias special files or create a file through a trailing separator", { skip: !posix }, (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, "journal");
+  const link = join(dir, "symlink");
+  const hardlink = join(dir, "hardlink");
+  const pipe = join(dir, "pipe");
+  const absent = join(dir, "absent");
+  writeFileSync(file, "keep this content");
+  symlinkSync(file, link);
+  linkSync(file, hardlink);
+  assert.equal(spawnSync("mkfifo", [pipe]).status, 0);
+  for (const [args, input] of [
+    [["pq-cert", "--sk-env", "TEST_SLOT_A"], certInput],
+    [["pq-spend", "--sk-env-a", "TEST_SLOT_A"], { ...spendInput, indexA: 0 }],
+  ] as const) {
+    for (const path of [dir, link, hardlink, pipe]) {
+      assert.match(runJson([...args, "--journal", path], input, 2).error, /regular file with a single link/);
+    }
+    assert.match(runJson([...args, "--journal", `${absent}/`], input, 2).error, /must name a file/);
+    assert.ok(!existsSync(absent));
+    assert.equal(readFileSync(file, "utf8"), "keep this content");
+    assert.deepEqual(readdirSync(dir).sort(), ["hardlink", "journal", "pipe", "symlink"]);
+  }
+});
+
+test("journal creation and retry work with a restrictive umask", { skip: !posix }, (t) => {
+  const dir = realpathSync.native(tempDir(t));
+  for (const [args, input] of [
+    [["pq-cert", "--sk-env", "TEST_SLOT_A"], certInput],
+    [["pq-spend", "--sk-env-a", "TEST_SLOT_A"], { ...spendInput, indexA: 0 }],
+  ] as const) {
+    const journal = join(dir, `${args[0]}.json`);
+    const flags = [...args, "--journal", journal];
+    // Apply the restrictive mask after the TypeScript loader has initialized.
+    const mask = preload(`
+      const lstat = fs.lstatSync;
+      let applied = false;
+      fs.lstatSync = (path, ...args) => {
+        if (!applied && path === ${JSON.stringify(journal)}) {
+          process.umask(0o777);
+          applied = true;
+        }
+        return lstat(path, ...args);
+      };
+    `);
+    assert.equal(runJson(flags, input, 0, mask).journal, "reserved");
+    assert.equal(lstatSync(journal).mode & 0o777, 0o600);
+    assert.equal(runJson(flags, input, 0, mask).journal, "existing");
+  }
+});
+
+test("spend journal failures clean up temporary files and an identical retry syncs the published record", (t) => {
+  const dir = tempDir(t);
+  const journal = join(dir, "spend.json");
+  const args = ["pq-spend", "--journal", journal, "--sk-env-a", "TEST_SLOT_A"];
+  const input = { ...spendInput, indexA: 0 };
+  const writeFault = preload(`
+    const close = fs.closeSync;
+    const sync = fs.fsyncSync;
+    let failedFd;
+    fs.fsyncSync = (fd) => {
+      if (fs.fstatSync(fd).isDirectory()) return sync(fd);
+      failedFd = fd;
+      throw Object.assign(new Error("file sync failed"), { code: "EIO" });
+    };
+    fs.closeSync = (fd) => {
+      close(fd);
+      if (fd === failedFd) throw Object.assign(new Error("close failed"), { code: "EBADF" });
+    };
+  `);
+  assert.match(runJson(args, input, 2, writeFault).error, /\(EIO\)/);
+  assert.deepEqual(readdirSync(dir), []);
+
+  const directoryFault = preload(`
+    const sync = fs.fsyncSync;
+    fs.fsyncSync = (fd) => {
+      if (fs.fstatSync(fd).isDirectory()) throw Object.assign(new Error("directory sync failed"), { code: "EIO" });
+      return sync(fd);
+    };
+  `);
+  assert.match(runJson(args, input, 2, directoryFault).error, /\(EIO\)/);
+  assert.deepEqual(readdirSync(dir), ["spend.json"]);
+  assert.match(runJson(args, input, 2, directoryFault).error, /\(EIO\)/);
+  assert.equal(runJson(args, input).journal, "existing");
+});
+
+test("publishing a new spend journal does not overwrite a file created during the reservation", (t) => {
+  const dir = realpathSync.native(tempDir(t));
+  const journal = join(dir, "spend.json");
+  const otherContent = "a file created while preparing the journal";
+  const concurrentFile = preload(`
+    const link = fs.linkSync;
+    fs.linkSync = (from, to) => {
+      if (to === ${JSON.stringify(journal)}) {
+        fs.writeFileSync(to, ${JSON.stringify(otherContent)}, { flag: "wx" });
+      }
+      link(from, to);
+    };
+  `);
+  const out = runJson(["pq-spend", "--journal", journal, "--sk-env-a", "TEST_SLOT_A"],
+    { ...spendInput, indexA: 0 }, 2, concurrentFile);
+  assert.match(out.error, /\(EEXIST\)/);
+  assert.equal(readFileSync(journal, "utf8"), otherContent);
+  assert.deepEqual(readdirSync(dir), ["spend.json"]);
 });
