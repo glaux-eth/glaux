@@ -184,8 +184,8 @@ two of them to sign.
 
 - **Keys it can use:** wallet accounts (kind 4, `eth_signTypedData_v4`) and passkeys (kind 2, WebAuthn with user
   verification). Kinds 1 and 3 sign raw digests, so the page refuses them: use the SDK.
-- **Key changes** require two votes from current keys and are valid on every chain. Add any of these signed blocks
-  to the recovery data and take it to panel 3.
+- **Key changes** require two votes from current keys. The signatures can be reused across chains. Add the signed
+  update to the recovery data and use panel 3 to plan delivery for the target account's current state.
   - **`REPLACE`** replaces one key and requires proof of possession of the new key.
   - **`ADD`** activates seat 3 (3 → 4 keys) and requires proof of possession of the incoming key.
   - **`REMOVE`** removes seat 3 (4 → 3 keys) without an incoming proof.
@@ -195,9 +195,9 @@ two of them to sign.
 - **Signing journal.** Before it asks for a signature, the page records the change in `localStorage`, by account and
   update nonce, or by account, chain and spend nonce. It then signs that content again if asked, but nothing else at
   the same place, even if the first attempt was declined or the spend has expired. To repeat a `REPLACE`, `ADD` or
-  `REMOVE`, use the same salt. The journal uses Web Locks to coordinate tabs on the same origin. Signing requires
-  a browser with Web Locks and access to local storage. The journal can only track what was signed in that browser
-  on that origin.
+  `REMOVE`, use the same operation details, including the salt. The journal uses Web Locks to coordinate tabs on
+  the same origin. Signing requires a browser with Web Locks and access to local storage. The journal can only
+  track what was recorded in that browser on that origin.
 - Signing requires HTTPS or localhost. Open the app on the domain where the passkey was enrolled, or on a subdomain
   that the browser allows to use that enrollment domain. Enter that domain in the RP ID field when needed. A passkey
   enrolled on another site generally cannot sign from localhost or from a file. The browser enforces this domain

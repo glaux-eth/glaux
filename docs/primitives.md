@@ -306,7 +306,7 @@ The status line of each entry names what remains open for that mechanism. The au
 - Send `publishConfig` standalone, never batched ([client guidance](client-guidance.md#9-send-publishconfig-on-its-own)).
 - Native `n = 0` accounts and copies after a post-MIGRA certificate cannot call `publishConfig`; read post-quantum state via `pqRoot()` and events ([Specification §7.9](spec/spec-part-03.md#79-recovery)).
 
-**Status.** On-chain recovery paths (`publishConfig`, events and calldata replay) are implemented in `v0.1.0`. The alpha TypeScript client SDK `@glaux-eth/sdk` (`0.14.0`, [TypeScript SDK](sdk.md#recovery)) was introduced in `v0.4.0` with recovery descriptors, chain reconstruction, and authenticated discovery; the SDK now offers offline multichain planning through `planMultichainFanout` and the Python recovery CLI offers `plan-exit`. A full end-user recovery UI remains on the roadmap ([milestones](milestones.md)).
+**Status.** On-chain recovery paths (`publishConfig`, events and calldata replay) are implemented in `v0.1.0`. The TypeScript client SDK `@glaux-eth/sdk` was introduced in `v0.4.0` with recovery descriptors, chain reconstruction, and authenticated discovery. SDK version `0.14.0` offers offline multichain planning through `planMultichainFanout`. The Python recovery CLI offers `plan-exit`. A full end-user recovery UI remains on the roadmap. [TypeScript SDK](sdk.md#recovery) · [Milestones](milestones.md)
 
 **Prior art.** Known technique: glaux uses on-chain event and calldata history to reconstruct account state and replay configuration changes. Public precedents include:
 
@@ -675,9 +675,9 @@ The v0.6.0 candidate runtimes are `GlauxAccount` 22,956 B, `GlauxChecks` 21,687 
 **Declared limits.**
 
 - Client safeguards hold only to the extent that the wallet software implements them.
-- The alpha TypeScript client SDK `@glaux-eth/sdk` implements write-before-sign journaling, per-call gas budgets, and strict decoders ([TypeScript SDK](sdk.md)). Version `0.12.0` shipped on npm (`npm install @glaux-eth/sdk`, `latest` and `alpha` dist-tags; publication of `0.14.0` to npm remains pending), and no full end-user wallet client ships ([milestones](milestones.md)).
+- The TypeScript client SDK `@glaux-eth/sdk` implements write-before-sign journaling, per-call gas budgets, and strict decoders. Version `0.12.0` shipped on npm under the `latest` and `alpha` dist-tags (`npm install @glaux-eth/sdk`). Publication of `0.14.0` to npm remains pending, and a full end-user wallet client is planned. [TypeScript SDK](sdk.md) · [Milestones](milestones.md)
 
-**Status.** Specified in the governing specification and [client guidance](client-guidance.md). Client SDK: alpha `@glaux-eth/sdk` `0.14.0` in [`sdk/`](../sdk/README.md); a full end-user wallet client is planned on the public roadmap ([milestones](milestones.md)).
+**Status.** The specification and client guidance define these safeguards. The repository includes `@glaux-eth/sdk` `0.14.0`. [Client guidance](client-guidance.md) · [SDK package](../sdk/README.md)
 
 **Cost.** Not applicable.
 
