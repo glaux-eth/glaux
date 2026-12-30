@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: MIT
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import fs from "node:fs";
 import {
-  existsSync, linkSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
+  existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync,
+  unlinkSync, writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { umask } from "node:process";
 import { type TestContext, test } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 
 import {
-  type Ballot, type CapsuleLineageStore, type CurveSigner, type Eip1193Provider, type Hex, type RecoveryCapsule,
+  type Ballot, type CapsuleLineageStore, type CurveSigner, type DeploymentManifest, type Eip1193Provider, type Hex,
+  type RecoveryCapsule,
   type RecoveryDescriptor, type StoredCapsuleHead, type UpdateOpName, type VerifyCapsuleLiveOptions,
   ANCHORED, CAPSULE_MAGIC, CAPSULE_SCHEMA, CodecError, CommitmentError, DEFAULT_PROTOCOL_VERSION, DESCRIPTOR_SCHEMA,
   EquivocationError, GlauxError, INIT_POLICY_SLOT, InMemoryCapsuleStore, InMemorySlhCounterStore, LocalSlhSigner,
@@ -32,12 +38,12 @@ import { classicalBirth } from "./fixtures/classical-birth.js";
 
 const manifest = TESTNET_CANDIDATE_MANIFESTS[DEFAULT_PROTOCOL_VERSION];
 const IMPLEMENTATION_CODE: Hex = "0x6001";
-const deployment = {
+const deploymentOf = (manifest: DeploymentManifest) => ({
   deployer: manifest.deployer, implementation: manifest.addresses.I, entry: manifest.addresses.Entry,
   p256_soft: manifest.addresses.F, slh_verifier: manifest.addresses.V, checks: manifest.addresses.C,
   cold: manifest.addresses.R, init_hash: deploymentInitHash(manifest),
-};
-const trust = {
+});
+const trustOf = (manifest: DeploymentManifest) => ({
   trustedManifest: {
     ...manifest,
     nick_dag: {
@@ -47,7 +53,9 @@ const trust = {
     },
   },
   allowNonCanonical: true,
-} as const;
+});
+const deployment = deploymentOf(manifest);
+const trust = trustOf(manifest);
 const word = (tag: number): Hex => bytesToHex(new Uint8Array(32).fill(tag));
 const MODULE_CODE: Hex = "0x6000";
 const moduleCodeHash = checkModuleCode(MODULE_CODE);
@@ -297,7 +305,9 @@ interface Observed {
 const BLOCK_NUMBER = 42n;
 const BLOCK_HASH = word(0xb1);
 
-function chainOf(account: Hex, observed: Observed): Eip1193Provider & { readonly calls: string[] } {
+function chainOf(
+  account: Hex, observed: Observed, { implementation } = deployment,
+): Eip1193Provider & { readonly calls: string[] } {
   const calls: string[] = [];
   const { core, policy } = observed;
   const routing = core ?? policy;
@@ -324,8 +334,8 @@ function chainOf(account: Hex, observed: Observed): Eip1193Provider & { readonly
           };
         case "eth_getCode":
           assert.deepEqual(list[1], selector);
-          if (list[0] === account) return observed.code ?? bytesToHex(cloneRuntime(deployment.implementation));
-          if (list[0] === deployment.implementation) return observed.implementationCode ?? IMPLEMENTATION_CODE;
+          if (list[0] === account) return observed.code ?? bytesToHex(cloneRuntime(implementation));
+          if (list[0] === implementation) return observed.implementationCode ?? IMPLEMENTATION_CODE;
           assert.equal(list[0], core?.target);
           return observed.coreCode ?? MODULE_CODE;
         case "eth_getStorageAt":
@@ -392,6 +402,43 @@ test("the framing refuses another magic, a short header, a wrong length and a tr
   }
   assert.throws(() => decodeRecoveryCapsule(concatBytes(frame, Uint8Array.of(0))), CodecError);
   assert.throws(() => decodeRecoveryCapsule(frame.subarray(0, -1)), CodecError);
+});
+
+test("frames use the bytes of a view regardless of its overridden properties", async () => {
+  const { capsule, frame } = (await fixture).two;
+  const backing = new Uint8Array(frame.length + 9);
+  backing.set(frame, 5);
+  const view = backing.subarray(5, 5 + frame.length);
+  Object.defineProperties(view, {
+    length: { value: 0 },
+    subarray: { value: () => assert.fail("a supplied frame method must not run") },
+  });
+  const decoded = decodeRecoveryCapsule(view);
+  assert.deepEqual(decoded, capsule);
+  backing.fill(0);
+  assert.deepEqual(encodeRecoveryCapsule(decoded), frame);
+});
+
+test("capsule builders reject descriptor accessors and sparse or inherited records", async () => {
+  const { capsule } = (await fixture).two;
+  const { descriptor } = capsule;
+  const birth = { ...descriptor.birth };
+  let getterCalls = 0;
+  Object.defineProperty(birth, "segment_bytes", { get() {
+    getterCalls++;
+    return descriptor.birth.segment_bytes;
+  } });
+  const updates = new Array(descriptor.updates.length);
+  Object.setPrototypeOf(updates, descriptor.updates);
+  for (const invalid of [
+    { ...descriptor, birth },
+    { ...descriptor, updates },
+    { ...descriptor, deployment: Object.assign(Object.create({ extra: true }), descriptor.deployment) },
+  ]) {
+    assert.throws(() => buildRecoveryCapsule(invalid, trust), CodecError);
+    assert.throws(() => encodeRecoveryCapsule({ ...capsule, descriptor: invalid }), CodecError);
+  }
+  assert.equal(getterCalls, 0);
 });
 
 test("the exported magic cannot change the wire format", async () => {
@@ -703,7 +750,7 @@ test("a new guard accepts the current capsule using pinned storage reads and no 
   assert.equal(count("eth_getLogs"), 0);
   assert.equal(count("eth_call"), 0);
   assert.equal(count("eth_getCode"), 2);
-  assert.equal(count("eth_getStorageAt"), 3);
+  assert.equal(count("eth_getStorageAt"), 5);
   assert.equal(count("eth_getBlockByNumber"), 2);
   assert.ok(Object.isFrozen(freshness) && Object.isFrozen(freshness.anchor.stateWord));
 });
@@ -715,6 +762,27 @@ test("live verification requires an authenticated capsule before reading the pro
   await assert.rejects(verifyRecoveryCapsuleLive(otherVote, { ...offline, provider, verifySignatures: false }), CodecError);
   await assert.rejects(verifyRecoveryCapsuleLive(otherVote, { ...offline, provider }), CommitmentError);
   assert.deepEqual(provider.calls, []);
+});
+
+test("block pins require canonical quantities and own data fields", async () => {
+  const { two, account, offline } = await fixture;
+  const chain = chainOf(account, appliedTo(two.capsule));
+  let getterCalls = 0;
+  const block = { number: "0x2a", timestamp: "0x64", hash: BLOCK_HASH };
+  const accessor = { ...block, get hash() { getterCalls++; return BLOCK_HASH; } };
+  for (const [method, answer] of [
+    ["eth_chainId", "0x01"],
+    ["eth_getBlockByNumber", { ...block, number: "0x02a" }],
+    ["eth_getBlockByNumber", { ...block, timestamp: "0x064" }],
+    ["eth_getBlockByNumber", Object.create(block)],
+    ["eth_getBlockByNumber", accessor],
+  ] as const) {
+    const provider: Eip1193Provider = { async request(request) {
+      return request.method === method ? answer : chain.request(request);
+    } };
+    await assert.rejects(verifyRecoveryCapsuleLive(two.frame, { ...offline, provider }), CodecError);
+  }
+  assert.equal(getterCalls, 0);
 });
 
 test("live verification rejects an implementation that does not match the trusted manifest", async () => {
@@ -749,6 +817,33 @@ test("live verification rejects an implementation that does not match the truste
     provider: chainOf(account, { ...head, implementationCode: MODULE_CODE }),
   });
   assert.equal(unpinned.freshness.status, "live_fresh");
+});
+
+test("the earlier deployment family uses its own pinned clone and implementation", async () => {
+  const protocol = "0.6.0";
+  const manifest = TESTNET_CANDIDATE_MANIFESTS[protocol];
+  const earlierDeployment = deploymentOf(manifest);
+  const birth = await classicalBirth(earlierDeployment.init_hash);
+  const trust = trustOf(manifest);
+  const capsule = buildRecoveryCapsule({
+    schema: DESCRIPTOR_SCHEMA, protocol_version: protocol, account: birth.account, deployment: earlierDeployment,
+    birth: { commitment: birth.commitment, segment_bytes: birth.birthSegment, anchor: null },
+    updates: [], pq_changes: [], snapshots: [],
+  }, trust);
+  const frame = encodeRecoveryCapsule(capsule);
+  const options = { ...trust, expectedGenesisCommitment: birth.commitment };
+  const head = appliedTo(capsule);
+  const provider = chainOf(capsule.account, head, earlierDeployment);
+  assert.equal((await verifyRecoveryCapsuleLive(frame, { ...options, provider })).freshness.status, "live_fresh");
+  assert.equal(provider.calls.includes("eth_getLogs"), false);
+  for (const observed of [
+    { ...head, code: bytesToHex(cloneRuntime(deployment.implementation)) },
+    { ...head, implementationCode: MODULE_CODE },
+  ]) {
+    await assert.rejects(verifyRecoveryCapsuleLive(frame, {
+      ...options, provider: chainOf(capsule.account, observed, earlierDeployment),
+    }), CommitmentError);
+  }
 });
 
 test("a capsule behind the chain is stale, and a guard does not store it", async () => {
@@ -791,6 +886,21 @@ test("a migrated copy must retain a reachable commitment while certificates adva
   await assert.rejects(verifyLive(migrated, { ...head, commitment: word(0xc5) }), EquivocationError);
   const { freshness } = await verifyLive(migrated, { ...head, commitment: word(0xc5) }, { failOnStaleOrDiverged: false });
   assert.equal(freshness.status, "diverged_from_chain");
+});
+
+test("the commitment freezes by the reserve epoch of an older migrated snapshot", async () => {
+  const { certified, twiceCertified } = await fixture;
+  const prior = certified.capsule.lineage.at(-1)!;
+  const capsule = packed({
+    ...twiceCertified.capsule.descriptor,
+    snapshots: [{
+      chain_id: 1n, block_number: BLOCK_NUMBER - 1n, block_hash: word(0xb2), update_nonce: prior.update_nonce,
+      pq_epoch: prior.pq_epoch, commitment: prior.commitment, pq_root: prior.pq_root, mode_pq: true,
+    }],
+  });
+  const observed = { ...appliedTo(capsule.capsule), modePq: true };
+  await assert.rejects(verifyLive(capsule, observed), EquivocationError);
+  assert.equal((await verifyLive(capsule, { ...observed, commitment: prior.commitment })).freshness.status, "live_fresh");
 });
 
 test("a migrated copy cannot catch up its classical counter", async () => {
@@ -882,6 +992,17 @@ test("module settings are bound to the lineage and checked against live storage"
   await assert.rejects(verifyLive(full, observed), EquivocationError);
   await assert.rejects(verifyLive(noModule, observed), EquivocationError);
   assert.equal((await verifyLive(different, observed)).freshness.status, "live_fresh");
+});
+
+test("an anchored classical policy must match all three storage slots even at nonce zero", async () => {
+  const { born, two } = await fixture;
+  for (const [entry, policy] of [
+    [born, { epoch: 1, target: deployment.entry, codeHash: moduleCodeHash, initPolicyHash: ZERO_WORD }],
+    [two, { epoch: 0, target: ZERO_ADDRESS, codeHash: moduleCodeHash, initPolicyHash: ZERO_WORD }],
+    [two, { epoch: 0, target: ZERO_ADDRESS, codeHash: ZERO_WORD, initPolicyHash: word(0xc0) }],
+  ] as const) {
+    await assert.rejects(verifyLive(entry, { ...appliedTo(entry.capsule), policy }), EquivocationError);
+  }
 });
 
 test("a chain on another branch is an equivocation at the head and behind it", async () => {
@@ -1173,10 +1294,14 @@ test("a file store refuses a damaged, a missing and a locked file and leaves it 
   const guard = new RecoveryCapsuleGuard(store);
   await guard.acceptOffline(two.frame, offline);
   const good = readFileSync(path, "utf8");
+  const { schema, heads } = JSON.parse(good) as { schema: string; heads: unknown[] };
+  const duplicate = { schema, heads: [...heads, ...heads] };
+  const checksum = createHash("sha256").update(JSON.stringify(duplicate)).digest("hex");
   for (const bad of [
     "", "{}", good.slice(0, -2), `${good} `, good.replace('"headUpdateNonce":2', '"headUpdateNonce":1'),
     good.replace('"headUpdateNonce":2', '"headUpdateNonce":2.0'), `{"extra":1,${good.slice(1)}`,
     good.replace('"headUpdateNonce":2', '"headUpdateNonce":2,"headUpdateNonce":2'),
+    `${JSON.stringify({ ...duplicate, checksum })}\n`,
   ]) {
     assert.notEqual(bad, good);
     writeFileSync(path, bad);
@@ -1221,4 +1346,112 @@ test("a file store refuses linked data and lock files", async (context) => {
     { name: "GlauxError", message: /lock/ });
   assert.equal(readFileSync(original, "utf8"), good);
   assert.equal(existsSync(path), false);
+});
+
+test("a file store writes readable private files under a restrictive umask", async (context) => {
+  const { one, two, account, offline } = await fixture;
+  const path = storePath(context);
+  const store = new FileCapsuleStore(path);
+  const heads = new InMemoryCapsuleStore();
+  const guard = new RecoveryCapsuleGuard(heads);
+  for (const entry of [one, two]) {
+    await guard.acceptOffline(entry.frame, offline);
+    const previous = umask(0o777);
+    try {
+      store.put(heads.get(account)!);
+    } finally {
+      umask(previous);
+    }
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+    assert.deepEqual(store.get(account), heads.get(account));
+  }
+});
+
+test("a file store refuses directories and FIFOs without replacing them", async (context) => {
+  const { one, account, offline } = await fixture;
+  const path = storePath(context);
+  const heads = new InMemoryCapsuleStore();
+  await new RecoveryCapsuleGuard(heads).acceptOffline(one.frame, offline);
+  const head = heads.get(account)!;
+  mkdirSync(path);
+  const directoryStore = new FileCapsuleStore(path);
+  assert.throws(() => directoryStore.get(account), GlauxError);
+  assert.throws(() => directoryStore.put(head), GlauxError);
+  assert.deepEqual(readdirSync(path), []);
+  rmSync(path, { recursive: true });
+  execFileSync("mkfifo", [path]);
+  const fifoStore = new FileCapsuleStore(path);
+  assert.throws(() => fifoStore.get(account), GlauxError);
+  assert.throws(() => fifoStore.put(head), GlauxError);
+  assert.ok(statSync(path).isFIFO());
+  assert.equal(existsSync(`${path}.lock`), false);
+});
+
+test("a file store retries an atomic replacement but refuses a disappeared path", async (context) => {
+  const { one, two, account, offline } = await fixture;
+  const path = storePath(context);
+  const replacement = `${path}.replacement`;
+  const reader = new FileCapsuleStore(path);
+  const heads = new InMemoryCapsuleStore();
+  const guard = new RecoveryCapsuleGuard(heads);
+  await guard.acceptOffline(one.frame, offline);
+  new FileCapsuleStore(path).put(heads.get(account)!);
+  await guard.acceptOffline(two.frame, offline);
+  const updated = heads.get(account)!;
+  new FileCapsuleStore(replacement).put(updated);
+
+  const open = fs.openSync;
+  const duringOpen = (change: () => void) => {
+    const stub = context.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+      const fd = open(...args);
+      if (args[0] === path) {
+        stub.mock.restore();
+        syncBuiltinESMExports();
+        change();
+      }
+      return fd;
+    });
+    syncBuiltinESMExports();
+  };
+  duringOpen(() => renameSync(replacement, path));
+  assert.deepEqual(reader.get(account), updated);
+  duringOpen(() => unlinkSync(path));
+  assert.throws(() => reader.get(account), GlauxError);
+  assert.throws(() => reader.put(updated), GlauxError);
+  assert.deepEqual(readdirSync(join(path, "..")), []);
+});
+
+test("a failed temporary file sync leaves the durable head intact and releases the lock", async (context) => {
+  const { one, two, account, offline } = await fixture;
+  const path = storePath(context);
+  const store = new FileCapsuleStore(path);
+  const guard = new RecoveryCapsuleGuard(store);
+  await guard.acceptOffline(one.frame, offline);
+  const original = readFileSync(path);
+  const failure = new Error("temporary file sync failed");
+  const stub = context.mock.method(fs, "fsyncSync", () => { throw failure; });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(guard.acceptOffline(two.frame, offline), failure);
+  } finally {
+    stub.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(readFileSync(path), original);
+  assert.deepEqual(readdirSync(join(path, "..")), ["heads.json"]);
+  const sync = fs.fsyncSync;
+  const lockDuringDirectorySync: boolean[] = [];
+  const tracker = context.mock.method(fs, "fsyncSync", (fd: number) => {
+    if (fs.fstatSync(fd).isDirectory()) lockDuringDirectorySync.push(existsSync(`${path}.lock`));
+    sync(fd);
+  });
+  syncBuiltinESMExports();
+  try {
+    await guard.acceptOffline(two.frame, offline);
+  } finally {
+    tracker.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(lockDuringDirectorySync, [true, false]);
+  assert.equal(store.get(account)?.headUpdateNonce, 2);
 });

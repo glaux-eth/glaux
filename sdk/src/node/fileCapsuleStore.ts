@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { resolve } from "node:path";
 import { pid } from "node:process";
 
@@ -17,7 +20,7 @@ import {
 import { JsonScanner, deepFreeze } from "../recovery/descriptor.js";
 import { readPlainArray, readPlainObject } from "../strict.js";
 import { type Fields, requireChainId } from "../support.js";
-import { replace, syncDirectory } from "./fileJournal.js";
+import { syncDirectory } from "./fileJournal.js";
 
 const SCHEMA = "glaux-capsule-store/v1";
 const HEAD_KEYS = [
@@ -148,6 +151,28 @@ function decode(raw: string): Heads {
   }
 }
 
+function replace(path: string, data: string): void {
+  const temp = `${path}.${randomUUID()}.tmp`;
+  const fd = openSync(temp, "wx", 0o600);
+  try {
+    try {
+      fchmodSync(fd, 0o600);
+      writeFileSync(fd, data);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temp, path);
+  } catch (cause) {
+    try {
+      unlinkSync(temp);
+    } catch {
+      // Preserve the original failure.
+    }
+    throw cause;
+  }
+}
+
 /** Refuse a head that leaves the stored history or fails to extend it. */
 function requireExtension(stored: StoredCapsuleHead, next: StoredCapsuleHead): void {
   const shared = Math.min(stored.lineageDigests.length, next.lineageDigests.length);
@@ -198,7 +223,7 @@ export class FileCapsuleStore implements CapsuleLineageStore {
 
   get(account: Address): StoredCapsuleHead | undefined {
     const key = assertHex(account, "account", ADDRESS_LENGTH);
-    return this.#load().get(key);
+    return this.#load(true).get(key);
   }
 
   put(head: StoredCapsuleHead): void {
@@ -238,9 +263,11 @@ export class FileCapsuleStore implements CapsuleLineageStore {
         if (completed) throw cause;
       }
     }
+    // Persist the lock removal after the head's rename is durable.
+    syncDirectory(this.#path);
   }
 
-  #load(): Heads {
+  #load(retryReplacement = false): Heads {
     let fd: number;
     try {
       fd = openSync(this.#path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -256,14 +283,22 @@ export class FileCapsuleStore implements CapsuleLineageStore {
     }
     this.#requireExisting = true;
     try {
-      const stat = fstatSync(fd);
-      // An atomic replacement can unlink the old inode while a reader still holds it open.
-      if (!stat.isFile() || stat.nlink > 1) {
-        throw new GlauxError("The capsule store must be a regular file with at most one link");
+      const stat = fstatSync(fd, { bigint: true });
+      const current = lstatSync(this.#path, { bigint: true, throwIfNoEntry: false });
+      if (!stat.isFile() || stat.nlink > 1n || (current !== undefined && (!current.isFile() || current.nlink !== 1n))) {
+        throw new GlauxError("The capsule store must be a regular file with a single link");
       }
-      return decode(readFileSync(fd, "utf8"));
+      const sameFile = current?.dev === stat.dev && current.ino === stat.ino;
+      if (sameFile && stat.nlink === 1n) {
+        return decode(readFileSync(fd, "utf8"));
+      }
+      // A concurrent rename can replace the inode between open and validation. Retry only an unlocked read.
+      if (!retryReplacement || current === undefined || sameFile) {
+        throw new GlauxError("The capsule store path changed while opening the file");
+      }
     } finally {
       closeSync(fd);
     }
+    return this.#load();
   }
 }
