@@ -315,6 +315,19 @@ export interface WalletGetCallsStatusResult {
   readonly receipts?: readonly Eip5792Receipt[];
 }
 
+function cloneCallsStatusResult(result: WalletGetCallsStatusResult): WalletGetCallsStatusResult {
+  if (result.receipts === undefined) {
+    return { ...result };
+  }
+  return {
+    ...result,
+    receipts: result.receipts.map(receipt => ({
+      ...receipt,
+      logs: receipt.logs.map(log => ({ ...log, topics: [...log.topics] })),
+    })),
+  };
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Types of the adapter.
 // ---------------------------------------------------------------------------------------------------------------
@@ -1008,9 +1021,9 @@ interface StatusPolls {
   active: number;
   /** Number of polls started: the ticket of the newest one. */
   started: number;
-  /** The highest ticket among the polls that recorded their answer. */
+  /** The ticket that produced the recorded snapshot, or zero before a poll records. */
   recordedTicket: number;
-  /** The answer recorded last. */
+  /** A private snapshot of the answer from recordedTicket. */
   recorded: WalletGetCallsStatusResult | undefined;
 }
 
@@ -1592,8 +1605,7 @@ export class GlauxEip5792Adapter {
    * every call, so an answer follows a reorganization.
    *
    * Overlapping calls for one batch do not wait for each other, so a request the provider never answers holds up its
-   * own call only. A call that a newer one overtook answers what the newer one read and records nothing, unless it
-   * alone found the batch on the chain.
+   * own call only. A call that a newer one overtook returns a copy of the newer recorded answer and records nothing.
    */
   async wallet_getCallsStatus(id: string): Promise<WalletGetCallsStatusResult> {
     const key = param(() => bundleIdOf(id, "id"));
@@ -1629,9 +1641,8 @@ export class GlauxEip5792Adapter {
     const outcome =
       bundle.lane === "native" ? await this.#nativeOutcome(chain, bundle) : await this.#userOpOutcome(chain, bundle);
     // Nothing is awaited from here on: the comparison and the records are one step.
-    const newer = ticket < polls.recordedTicket ? polls.recorded : undefined;
-    if (newer !== undefined && (outcome.receipt === undefined || newer.receipts !== undefined)) {
-      return newer;
+    if (ticket < polls.recordedTicket && polls.recorded !== undefined) {
+      return cloneCallsStatusResult(polls.recorded);
     }
     if (bundle.lane === "erc4337") {
       if (outcome.paymasterSponsored === undefined) {
@@ -1651,8 +1662,8 @@ export class GlauxEip5792Adapter {
     if (outcome.receipt !== undefined) {
       result.receipts = [outcome.receipt];
     }
-    polls.recordedTicket = Math.max(polls.recordedTicket, ticket);
-    polls.recorded = result;
+    polls.recorded = cloneCallsStatusResult(result);
+    polls.recordedTicket = ticket;
     return result;
   }
 
