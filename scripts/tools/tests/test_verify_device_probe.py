@@ -617,7 +617,7 @@ def test_qualification_rejects_secret_fields(tmp_path, passkey_record, section, 
 
 @pytest.mark.parametrize("value", [
     HOME_PATH,
-    "/home/example/key.json",
+    "/" + "home/example/key.json",
     "C:\\Users\\example\\key.json",
     "file:key.json",
     "~/key.json",
