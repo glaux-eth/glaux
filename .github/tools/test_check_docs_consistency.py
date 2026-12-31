@@ -485,7 +485,7 @@ class DocsConsistencyGateTests(unittest.TestCase):
                 "F-SEC" + "3",
                 "review_" + "pack",
                 "/".join(("", "Users", "example", "project")),
-                "/home/" + "example/project",
+                "/".join(("", "home", "example", "project")),
                 f"{gate._AI_NAMES[2]} reviewed the release",
             ):
                 with self.subTest(leak=leak):

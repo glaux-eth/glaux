@@ -42,8 +42,8 @@ RP_ID_RESULTS = ("NOT_RUN", "PASS", "FAIL", "NOT_APPLICABLE")
 SECRET_FIELD_PARTS = (
     "privatekey", "privkey", "secret", "seed", "mnemonic", "passphrase", "password", "credentialid", "rawid", "xprv"
 )
-# The home-directory prefix is assembled from fragments so that the tree scan does not match this file.
-LOCAL_PATH_RE = re.compile("/Us" + r"ers/|/home/|\\Users\\|file:|~/", re.IGNORECASE)
+# Home-directory prefixes are assembled from fragments to keep literal paths out of the source.
+LOCAL_PATH_RE = re.compile("/Us" + "ers/|/" + r"home/|\\Users\\|file:|~/", re.IGNORECASE)
 SECRET_VALUE_RE = re.compile(r"(?i:private key)|\bxprv[1-9A-HJ-NP-Za-km-z]{20}")
 # The probe page applies the same rules before it exports a record.
 DEVICE_TEXT_RE = re.compile(r"[A-Za-z0-9 .,+()_-]{0,120}")

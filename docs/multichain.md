@@ -1,6 +1,6 @@
 # Multi-chain operation
 
-A glaux account has the same address on every EVM network, including networks added in the future, with no central registry on Ethereum L1, no bridge, and no project server. Configuration changes, post-quantum certificates, and the post-quantum migration (MIGRA) are chain-agnostic messages: the holder signs them once and anyone can deliver them immediately or lazily to each network in order ([Specification §5.7](spec/spec-part-02.md#57-signature-domains)). Given the account address or its creation data (`BirthSegment`), any client can recover the account state and published history from chain data, as long as an RPC endpoint still serves the historical logs and calldata, without an app's private history or a project backend ([Specification §7.9](spec/spec-part-03.md#79-recovery); see [recovery walkthrough](recovery-walkthrough.md)).
+A glaux account has the same address on EVM networks that meet the [chain qualification requirements](add-a-chain.md#1-qualify-the-endpoint), including Ethereum CREATE2 semantics, the pinned deterministic deployment proxy, and support for the deployment bytecode. This also applies to qualifying future networks, with no central registry on Ethereum L1, no bridge, and no project server. Configuration changes, post-quantum certificates, and the post-quantum migration (MIGRA) are chain-agnostic messages: the holder signs them once and anyone can deliver them immediately or lazily to each network in order ([Specification §5.7](spec/spec-part-02.md#57-signature-domains)). Given the account address or its creation data (`BirthSegment`), any client can recover the account state and published history from chain data, as long as an RPC endpoint still serves the historical logs and calldata, without an app's private history or a project backend ([Specification §7.9](spec/spec-part-03.md#79-recovery); see [recovery walkthrough](recovery-walkthrough.md)).
 
 Lazy delivery has declared trade-offs: until a signed change reaches a lagging network, the old keys remain valid there, and signing conflicting changes for the same counter or root forks the networks ([Specification §10.4](spec/spec-part-04.md#104-limits-and-qualification-gates)).
 
@@ -74,10 +74,10 @@ In the canonical deployment design, every shared component of glaux is deployed 
 
 The six shared contracts are published per network in dependency order:
 
-1. `GlauxSlhVerifier` (Pure SLH-DSA-SHA2-128s verifier) and `P256SoftVerifier` (software P-256 verifier).
-2. `GlauxChecks` (pure verification contract of the immutable core, referencing `P256SoftVerifier` and `GlauxSlhVerifier`, and checking their deployed code hashes against `P256_SOFT_HASH` and `SLH_VERIFIER_HASH`).
-3. `GlauxCold` (cold operation bodies of the immutable core, checking the deployed code hashes of `P256SoftVerifier` and `GlauxChecks`).
-4. `GlauxAccount` (immutable account implementation, checking the deployed code hashes of `P256SoftVerifier`, `GlauxCold`, and `GlauxChecks`).
+1. `GlauxSlhVerifier` (Pure SLH-DSA-SHA2-128s verifier) and `P256Verifier` (software P-256 verifier).
+2. `GlauxChecks` (pure verification contract of the immutable core, referencing `P256Verifier` and `GlauxSlhVerifier`, and checking their deployed code hashes against `P256_SOFT_HASH` and `SLH_VERIFIER_HASH`).
+3. `GlauxCold` (cold operation bodies of the immutable core, checking the deployed code hashes of `P256Verifier` and `GlauxChecks`).
+4. `GlauxAccount` (immutable account implementation, checking the deployed code hashes of `P256Verifier`, `GlauxCold`, and `GlauxChecks`).
 5. `GlauxEntry` (stateless entry contract that creates an account inside its first operation, serves as the ERC-4337 factory, and is designed to serve as the factory that ERC-6492 verifiers call).
 
 The constructors of `GlauxChecks`, `GlauxCold`, and `GlauxAccount` inspect `EXTCODEHASH` only to accept or revert; the read value never enters the runtime bytecode, immutables, or clone init hash. Anyone can deploy these six contracts on a new EVM network from the published release manifest and obtain the exact same addresses, with no administrator, no owner, and no permission from the project.
@@ -249,9 +249,9 @@ Before a network is declared qualified and canonical contracts are published the
 
 1. **Canonical deployment and code permanence.** The deterministic deployment proxy (`0x4e59b44847b379578588920cA78FbF26c0B4956C`) must be present with expected bytecode, all six canonical contracts must deploy to their expected addresses with matching code hashes, and the network's rules must preserve canonical code and dependencies.
 2. **EVM compatibility and gas-guard qualification.** The network must support the compiled EVM semantics (`evm_version = "prague"`) and satisfy the per-call gas-minimum overhead bound so every call in a signed batch receives at least its signed minimum call gas.
-3. **P-256 verification path.** glaux verifies P-256 and WebAuthn signatures using the network P-256 precompile at `0x100` (EIP-7951 [[20]](#sources) on Ethereum, RIP-7212 on rollups), falling back to `P256SoftVerifier` unless a two-vector probe confirms `0x100` is present ([Specification §5.2](spec/spec-part-02.md#52-key-types)). Live checks found `0x100` active on Ethereum, Base, Optimism, and Arbitrum, pending formal per-network qualification.
+3. **P-256 verification path.** glaux verifies P-256 and WebAuthn signatures using the network P-256 precompile at `0x100` (EIP-7951 [[20]](#sources) on Ethereum, RIP-7212 on rollups), falling back to `P256Verifier` unless a two-vector probe confirms `0x100` is present ([Specification §5.2](spec/spec-part-02.md#52-key-types)). Live checks found `0x100` active on Ethereum, Base, Optimism, and Arbitrum, pending formal per-network qualification.
    - *Precompile trust limit:* the probe runs only after a rejection, so a network whose `0x100` precompile falsely returns success on the first call would accept any P-256 signature.
-   - *Networks without `0x100`.* Qualify the `P256SoftVerifier` path separately for P-256 and passkey signers; see the [measurement method](comparison.md#measurement-method).
+   - *Networks without `0x100`.* Qualify the `P256Verifier` path separately for P-256 and passkey signers; see the [measurement method](comparison.md#measurement-method).
 4. **Fee profile and end-to-end tests.** Test cross-network delivery on the release build and account for execution, rollup data fees, and operator fees on the receiving network; see the [cost comparison](comparison.md#cost-comparison).
 5. **Chain ID isolation and ERC-4337 bundlers.** Any shared `chainId` risk must be declared, and run-time ERC-4337 bundler acceptance of P-256 validation through `0x100` must be verified per network; the native path is unaffected ([Milestones](milestones.md)).
 
