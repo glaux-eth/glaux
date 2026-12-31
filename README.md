@@ -3,15 +3,15 @@
 Glaux is a sovereign Ethereum smart account built for personal self-custody.
 You control it with your own keys, without a seed phrase or a vendor's server.
 Two keys authorize spending. Glaux is designed for everyday use on a phone and
-supports passkeys, security keys, and hardware wallets.
+supports passkeys, security keys, and compatible hardware wallets.
 
 You can replace a lost or compromised key on-chain. The account keeps the same
 address across compatible networks, even when you change phones or wallet apps.
 
 ## Status
 
-Glaux `v0.15.0` is a local, undeployed `k2` reference candidate; the frozen `v0.6.0` `k1` core (`d7dfcb46`) is live on four Sepolia testnets.
-Both are unaudited research software (`canonical: false`): an external audit is pending, so do not hold real funds.
+Glaux `v0.15.0` includes the undeployed `k2` core candidate. The frozen `v0.6.0` `k1` core (`d7dfcb46`) is live on four Sepolia testnets.
+Both are unaudited research software (`canonical: false`). An external audit is pending. Do not hold real funds.
 
 [Security policy](SECURITY.md) · [Evidence](docs/evidence.md) · [Testnet deployments](#testnet-deployments)
 
@@ -21,48 +21,48 @@ Both are unaudited research software (`canonical: false`): an external audit is 
 ## Three everyday situations
 
 - **Changing your phone across networks.** Register three or four equal keys at creation (or enroll a fourth key later), such as `A+B` for daily smartphone use and an independent `C+D` pair kept offline. Replace a lost or retired key once and keep the same address across compatible chains. Deliver the signed change immediately on active networks, or apply it lazily on any other network together with the next spend ([concepts](docs/concepts.md), [recovery walkthrough](docs/recovery-walkthrough.md)).
-- **Wallet app disappears.** No vendor server or original app is required. Rebuild public history and prepare catch-up transactions with any compatible client or the [zero-server recovery page](apps/recovery-web/README.md), paying only native gas.
-- **Assets arrive on a network you have never used.** Anyone can add a compatible network without permission ([add a chain](docs/add-a-chain.md)). Once the core contracts are deployed there, a single transaction deploys the account at the same address, replays signed key changes in order, and sends funds.
+- **Wallet app disappears.** No vendor server or original app is required. Use accessible chain history or saved signed records to prepare catch-up transactions with a compatible client. The [zero-server recovery page](apps/recovery-web/README.md) rebuilds `k1` history from direct classical transactions.
+- **Assets arrive on a network you have never used.** Anyone can add a compatible network without permission ([add a chain](docs/add-a-chain.md)). Once the core contracts are deployed there, a transaction can deploy the account at the same address, replay signed key changes in order, and send funds. Split long histories to fit the network's [transaction limits](docs/replay-cost-curve.md).
 
 For example, suppose an account holds funds on Ethereum, Base, and Arbitrum, and the phone is replaced. Two surviving keys sign one replacement and deliver it immediately on Base. When funds are later spent on Arbitrum, the wallet submits `updateAndSpend` with the already-signed replacement and the spend in one transaction, with no second signature for the key change. Because all six pairs in a four-key set share equal authority in the core, keeping both daily keys (`A+B`) usable from one unlocked device or sync account forms a **single compromise domain**; keeping `C+D` independent protects against loss ([fourth-key rules](docs/spec/spec-part-03.md#76-fourth-key-addition-and-removal)).
 
 ## What sets glaux apart
 
 - **Built-in post-quantum reserve (`SLH-DSA`, FIPS 205).** Optional in the contract (`m = 0..4`) and required by compliant clients wherever the device supports it, with two custody profiles: a hardware-backed device keystore or encrypted backup with no paper seed phrase, or separate offline media. Stateless `SLH-DSA-SHA2-128s` means no signing state to lose and zero post-quantum verification gas on daily hybrid spends. Accounts can also start post-quantum-only (`n = 0`, `m = 2..4`) from block 0 through the `2,058 B` zero-storage Solidity verifier ([`GlauxSlhVerifier.sol`](src/GlauxSlhVerifier.sol)). Classical keys can never alter or remove a reserve of two or more post-quantum keys; two reserve keys authorize chain-agnostic `MIGRA` to retire classical signing or `SEL_UPGRADE` to replace the core at the same address ([post-quantum design](docs/post-quantum.md)).
-- **Everyday ergonomics on today's EVM.** Each account is a deterministic 52-byte `CREATE2` EIP-1167 clone that receives ETH even from 2,300-gas transfers. Batch approve-and-swap calls atomically in one transaction ([primitives](docs/primitives.md)), sign gasless two-key logins via `ERC-1271` and, before deployment, `ERC-6492` (only for accounts without post-quantum fingerprints), verify `P-256` on the native precompile (`0x100`) with a pinned MIT software fallback (`P256Verifier`), and use `ERC-4337` optionally while keeping native transactions outside mempool limits. Mix raw `P-256`, WebAuthn `P-256`, raw `secp256k1`, and readable EIP-712 `secp256k1` keys in one quorum ([keys and signatures](docs/keys-and-signatures.md)).
+- **Everyday ergonomics on today's EVM.** Each account is a deterministic `CREATE2` clone with a 52-byte EIP-1167 variant that receives ETH even from 2,300-gas transfers. Batch approve-and-swap calls atomically in one transaction ([primitives](docs/primitives.md)), sign gasless two-key logins via `ERC-1271` or a compatible `ERC-6492` verifier before deployment (for accounts without post-quantum fingerprints), and verify `P-256` on the native precompile (`0x100`) with a pinned MIT software fallback (`P256Verifier`). Use `ERC-4337` or submit native transactions independently of bundler limits. Mix raw `P-256`, WebAuthn `P-256`, raw `secp256k1`, and readable EIP-712 `secp256k1` keys in one quorum ([keys and signatures](docs/keys-and-signatures.md)).
 - **Contained, revocable modules (`ERC-7579`).** Modules ship off by default. When an opt-in module or `Glaux7579Adapter` is active, the immutable core verifies the module code hash, checks eight protected storage slots on every return, blocks EIP-7702 delegation targets (`0xef0100` on the live `v0.6.0` core; the local `v0.15.0` candidate blocks the whole `0xef01` prefix), and lets two holder keys unplug a module in `O(1)` without calling `onUninstall` ([module controls](docs/overview.md#opt-in-erc-7579-modularity-glaux7579adapter)).
 - **No waiting for a hard fork.** Everything in the core runs on today's EVM using `ecrecover`, the SHA-256 precompile, and `0x100` (with software fallback). Experimental opt-in research also explores same-address EOA-to-PQ migration under draft EIP-7851 and EIP-8151 ([local simulation](docs/eip7851-migration.md)) and transparent STARK signature batching in [`pq-stark-prover`](https://github.com/glaux-eth/pq-stark-prover) ([Poseidon2 verifier](docs/poseidon2-deep-fri.md)).
 
 ## Zero-server recovery app
 
-[`apps/recovery-web`](apps/recovery-web/README.md) is a static page with no server, build step, or dependencies. Its only network traffic goes to the RPC URLs entered in the page, and it never asks for a private key or seed phrase.
+[`apps/recovery-web`](apps/recovery-web/README.md) is a static page with no server, build step, or dependencies. The page sends requests only to the selected RPC endpoints and never asks for a private key or seed phrase.
 
-- **Two-key signing** with wallet EIP-712 accounts and passkeys ([signing](apps/recovery-web/README.md#sign-with-two-keys)).
+- **Two-key signing** for key changes and spends with EIP-712 wallet accounts and WebAuthn passkeys ([signing](apps/recovery-web/README.md#sign-with-two-keys)).
 - **Device handoff** by JSON or QR frames, so the second key can sign elsewhere.
-- **`GLXC` recovery capsules**, checked offline and compared with live state through one RPC or two for freshness ([capsules](apps/recovery-web/README.md#recovery-capsules)).
-- **Offline planning** of multichain catch-up, `MIGRA`, and exit transactions.
+- **`GLXC` recovery capsules** with offline structure and digest checks, plus live state and freshness checks through one or two RPCs. Use the SDK to authenticate imported signatures ([capsules](apps/recovery-web/README.md#recovery-capsules)).
+- **Offline planning** for multichain catch-up, `MIGRA` delivery, and spends using supplied signatures.
 
-Deployment checks and transaction planning support the `v0.6.0` `k1` contracts only.
+Deployment checks, transaction planning, and a `live_fresh` capsule verdict are limited to the pinned `v0.6.0` `k1` contracts.
 
 ## Self-custody modules and tooling
 
 Contracts in this list are opt-in, unaudited, and intended for local test benches.
 
-- **AI agent budget (`Agent Pocket`):** spending caps, delays, and an emergency freeze for automation keys, without exposing the main signing quorum ([recipe](docs/recipes/agent-pocket.md)).
+- **AI agent budget (`Agent Pocket`).** Daily caps on immediate spending, delays for larger transfers, and an emergency freeze for automation keys. The holder keeps the main signing quorum separate ([recipe](docs/recipes/agent-pocket.md)).
 - **Inheritance ([`GlauxStagioniEscrow`](src/modules/GlauxStagioniEscrow.sol)):** time-locked tranches of ETH and ERC-20 tokens.
 - **Session keys ([`GlauxDefiSessionValidator`](src/modules/GlauxDefiSessionValidator.sol)):** allowlisted contract functions with ETH and call-count caps. Call arguments, recipients, and ERC-20 amounts are not restricted ([guide](docs/defi-sessions.md)).
-- **Coalition policy ([`GlauxCoa7579Validator`](src/modules/GlauxCoA7579Validator.sol), `ERC-8596`):** checks rotations of its enrolled seats and caps the fee of each operation. It requires an external policy verifier, which this repository does not include.
-- **Custody lint and simulation:** `coa-lint` audits physical custody layouts and policy rotations offline; `auditCustodyGeometry` runs in the [survival simulator](docs/survival-simulator/).
+- **Coalition policy ([`GlauxCoa7579Validator`](src/modules/GlauxCoA7579Validator.sol)).** Checks rotations of enrolled seats through a pinned external policy verifier and caps fees per self-funded rotation UserOperation. The validator requires a separately supplied verifier. See the [draft ERC-8596 Conservation of Authority Migration Gate](https://github.com/ethereum/ERCs/pull/2455).
+- **Custody lint and simulation.** The offline [SDK custody linter](docs/sdk.md#custody-and-policy-linter) audits physical custody layouts and policy rotations. The [survival simulator](docs/survival-simulator/) includes `auditCustodyGeometry`.
 - **Experimental capability fragments ([`GlauxCapabilityFragmentAccount`](src/modules/GlauxCapabilityFragmentAccount.sol)):** a transfer-only spending-class account. Fast signers must durably reserve each leaf before signing, and unsupported assets cannot be recovered ([evidence](docs/evidence.md#experimental-capability-fragments)).
 
 ## `k2` core hardening
 
-These changes are in the local `v0.15.0` candidate, not in the live `k1` deployment:
+The local `v0.15.0` candidate includes these changes.
 
 - **Delegation guard:** module admission rejects the whole `0xef01` prefix.
 - **Upgrade confinement:** `INIT_POLICY_SLOT` confinement now applies to `GlauxCoreReplacementV2`.
-- **Arithmetic safety:** `bumpNonce` has an overflow guard, and narrowing `uint40` / `uint32` casts are removed.
-- **Size:** `GlauxAccount` runtime is `22,948 B`. `GlauxSlhVerifier.sol` is unchanged, at `2,058 B`.
+- **Arithmetic safety.** `bumpNonce` checks for overflow. The module return guard uses full-width arithmetic for the nonce and scheme epoch checks.
+- **Runtime sizes.** `GlauxAccount` is `22,948 B` and `GlauxSlhVerifier` is `2,058 B`.
 
 ## Security at a glance
 
@@ -104,7 +104,7 @@ npm install @glaux-eth/sdk
 npm install @glaux-eth/slh-dsa-verifier
 ```
 
-`@glaux-eth/slh-dsa-verifier` (`0.2.0`) is a separate Solidity package. `@glaux-eth/sdk` (`0.15.0` in this release; npm currently serves `0.12.0` under `latest` and `alpha` until `0.15.0` is published; runtime dependencies `@noble/curves` and `@noble/hashes` only) ships with:
+`@glaux-eth/slh-dsa-verifier` (`0.2.0`) is a separate Solidity package. At the `v0.15.0` repository release, the SDK's npm `latest` and `alpha` tags were recorded at `0.12.0`. The [SDK in this checkout](docs/sdk.md#package) is `0.15.0`, depends only on `@noble/curves` and `@noble/hashes` at runtime, and includes these features.
 
 - **Offline pre-deposit checks:** verify counterfactual addresses and every classical and `SLH-DSA` birth proof (`glaux-sdk verify-address`), screen destinations for lookalikes and EIP-7702 delegates (`preflightGuards`), and catch shared passkey relying-party IDs (`auditPasskeyRpIds`).
 - **Server-free recovery:** rebuild account state from chain history, export AES-256-GCM recovery descriptors (`glaux.encrypted-backup.v1`), decode calldata risks before signing via the [independent intent verifier](sdk/src/intent/verifier.ts), and support EIP-5792 and EntryPoint v0.7 (v0.8/v0.9 operation hashes are for off-chain tooling only; the account accepts v0.7).
@@ -115,13 +115,13 @@ See [docs/sdk.md](docs/sdk.md) and the [offline multi-testnet demo](docs/sdk.md#
 ## Continuous assurance
 
 - **Seeded fuzz and invariant CI** on Prague and Osaka, on pushes to `main`, release tags, nightly, and on demand ([workflow](.github/workflows/fuzz-assurance.yml)).
-- **Reproducible bytecode:** [`codehash.lock`](codehash.lock) pins 50 entries with identical Prague and Osaka bytecode.
+- **Reproducible bytecode.** [`codehash.lock`](codehash.lock) pins 50 entries. CI checks bytecode identity across Prague and Osaka.
 - **Size limits:** the strict Osaka size suite runs `44` checks (`GlauxSize`).
 - **Oracle parity:** all `15,057` `ParityRead` oracle vectors run in CI.
 - **Mutation testing:** the targeted mutation catalog lists 153 targets (115 module, 31 core, 7 `GlauxCoreReplacementV2` upgrade targets).
 - **Real devices:** Safari passkeys on MacBook Pro and iPhone 15 Pro are `founder-verified` for WebAuthn only ([Issue #26](https://github.com/glaux-eth/glaux/issues/26)).
 
-Solidity CI has [documented exclusions](docs/evidence.md#current-ci-scope-and-exclusions), last counted at `v0.11.0`: `541` methods on Prague and `616` on Osaka. See [assurance status](docs/assurance-status.md) for open work.
+The `v0.11.0` snapshot counted `541` methods on Prague and `616` on Osaka excluded from the main Solidity CI runs. See the [CI scope and exclusions](docs/evidence.md#current-ci-scope-and-exclusions) and [assurance status](docs/assurance-status.md).
 
 ## Build and verify
 
