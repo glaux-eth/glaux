@@ -164,7 +164,7 @@ See [BUILDING.md](BUILDING.md), [docs/assurance-status.md](docs/assurance-status
   - a standalone `#![no_std]` `eip8288-adapter` with 211 canonical vectors;
   - parallel FFT, Merkle, and query proving;
   - a three-column Ethereum PQ benchmark harness (`benchmarks/ethereum-pq/`).
-  - Earlier live receipts: [`v1.2.0` testnet report](https://github.com/glaux-eth/pq-stark-prover/blob/v1.2.0/quorum/reports/v1-testnet/README.md).
+  - Earlier live receipts: [`v1.0.0` live testnet receipts](https://github.com/glaux-eth/pq-stark-prover/blob/v2.0.0/quorum/reports/v1-testnet/README.md).
 - [glaux-eth/.github](https://github.com/glaux-eth/.github) — organization profile and repository index.
 
 ## Operational limits
