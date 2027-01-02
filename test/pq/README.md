@@ -111,7 +111,7 @@ them fails the gas-margin check as unlisted failures.
 
 ## PqbProps mutation cases
 
-The 132 tests in `test/pq/PqbProps.t.sol`
+The 136 tests in `test/pq/PqbProps.t.sol`
 (`test_mutations_fields_0{0,1}_{det,hedged}_*`) are no longer expected
 failures. Each test replays a VS-9 control history before running a range of
 mutation cases. The 10 controls follow

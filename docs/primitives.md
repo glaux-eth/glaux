@@ -159,7 +159,7 @@ The status line of each entry names what remains open for that mechanism. The au
 **Declared limits.**
 
 - The list of classical key types is closed: an existing account accepts only these four types, and the specification defines no path to add a new classical key type ([Specification §5.2](spec/spec-part-02.md#52-key-types), [Specification §7.4](spec/spec-part-03.md#74-key-replacement-and-deferred-delivery)). Future post-quantum schemes are addressed only through the optional module after MIGRA ([Specification §6.5](spec/spec-part-02.md#65-spending-after-migra)).
-- Compatibility with specific commercial devices, password managers and hardware wallets (including WebAuthn `clientDataJSON` layouts and EIP-712 domains without `chainId`) is not yet verified on real hardware ([Specification §3](spec/spec-part-01.md#3-assumptions), [Specification §9](spec/spec-part-03.md#9-device-compatibility)).
+- Two Safari passkey rows (MacBook Pro and iPhone 15 Pro) are `founder-verified` for WebAuthn only ([device testing](device-testing.md#hardware-qualification-matrix)); the other six matrix rows—including Chrome, Android, YubiKey, Ledger, Trezor, RP ID survival, and EIP-712 domains without `chainId`—remain `untested` on real hardware ([Specification §3](spec/spec-part-01.md#3-assumptions), [Specification §9](spec/spec-part-03.md#9-device-compatibility)).
 - Post-quantum protection depends on whether the chosen devices can hold SLH-DSA keys ([Specification §6.1](spec/spec-part-02.md#61-reserve-at-creation)).
 
 **Status.** The four verifiers are implemented in `v0.1.0`; real-device compatibility testing remains open ([milestones](milestones.md)).
